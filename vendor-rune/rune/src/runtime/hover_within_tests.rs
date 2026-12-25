@@ -101,10 +101,10 @@ fn within_next_oracle(core: &RuntimeCore, top: Option<usize>) -> (Vec<usize>, Ve
     let mut inside = Vec::new();
     let mut entering = Vec::new();
     let captured = core.hover_captured_path();
-    let has = |list: &[usize], path: &str| list.iter().any(|&j| core.tree.nodes[j].path == path);
+    let has = |list: &[usize], path: &str| list.iter().any(|&j| core.tree.node(j).path == path);
     if let Some(top) = top {
         core.for_each_live_hit_id_oracle(|id| {
-            if let Some((i, n)) = core.tree.node_index.get(&id).map(|&i| (i, &core.tree.nodes[i]))
+            if let Some((i, n)) = core.tree.node_index.get(&id).map(|i| (i, core.tree.node(i)))
                 && core.allowed(i)
                 && n.handlers.get().is_some_and(|h| h.on_hover_change.is_some())
                 && core.node_holds(i, top)
@@ -120,7 +120,7 @@ fn within_next_oracle(core: &RuntimeCore, top: Option<usize>) -> (Vec<usize>, Ve
     if !core.pointer.is_touch_input() && !core.pointer.is_touch_coasting() && core.press_retains_hover_capture() && let Some(captured) = core.pointer.press.path() {
         for path in &core.pointer.hover_within {
             if !has(&inside, path) && holds(path, captured)
-                && let Some(i) = core.tree.find_path(path, |i| core.allowed(i) && !core.tree.nodes[i].handlers.hover_tracks_bounds)
+                && let Some(i) = core.tree.find_path(path, |i| core.allowed(i) && !core.tree.node(i).handlers.hover_tracks_bounds)
             {
                 inside.push(i);
             }
@@ -239,65 +239,6 @@ fn hover_within_portals_match_full_scan_semantics() {
 }
 
 #[test]
-fn hover_within_retained_layer_nested_and_repositioned_parity() {
-    use crate::present::{PropertyUpdate, RetainedLayerId, RetainedLayerSpec};
-    use rune_motion::Vec2;
-
-    fn retained_view(_: &S, _: &mut Cx<S>) -> El {
-        let ret_child = el().key("ret_child").absolute(10.0, 10.0).size(40.0, 30.0)
-            .fill(Color::WHITE)
-            .on_hover_change(log("ret_child"));
-        let ret_parent = el().key("ret_parent").absolute(10.0, 10.0).size(100.0, 60.0)
-            .fill(Color::WHITE)
-            .hit()
-            .on_hover_change(log("ret_parent"))
-            .retained_layer(
-                RetainedLayerSpec::new(RetainedLayerId(90))
-                    .with_translation(Vec2::new(150.0, 40.0)),
-            )
-            .child(ret_child);
-        col().w_full().h_full().child(
-            el().key("outer").absolute(0.0, 0.0).size(400.0, 240.0)
-                .on_hover_change(log("outer"))
-                .child(ret_parent),
-        )
-    }
-
-    let mut rt = Runtime::new(S::default(), retained_view, (400.0, 240.0), Env::new(true, 1.0));
-    let mut t = 0.0;
-    rt.frame(t);
-
-    // Base (untranslated) coordinates only hit the non-retained `outer` container.
-    rt.pointer_move(40.0, 35.0);
-    assert_within_next_parity(rt.core(), rt.core().pos_top(), "retained base coords");
-    assert_eq!(step(&mut rt, &mut t), ["outer+"]);
-
-    // Presented coordinates enter both retained ancestors in outer-to-inner order.
-    rt.pointer_move(185.0, 75.0);
-    assert_within_next_parity(rt.core(), rt.core().pos_top(), "retained presented child");
-    assert_eq!(step(&mut rt, &mut t), ["ret_parent+", "ret_child+"]);
-
-    // Moving onto `ret_parent` outside `ret_child` leaves only `ret_child`.
-    rt.pointer_move(240.0, 95.0);
-    assert_within_next_parity(rt.core(), rt.core().pos_top(), "retained presented parent");
-    assert_eq!(step(&mut rt, &mut t), ["ret_child-"]);
-
-    // Presenter-only translation update keeps `within_next` parity without view rebuild.
-    assert!(rt.present_send_property(PropertyUpdate::SetTranslation {
-        id: RetainedLayerId(90),
-        target: Vec2::new(220.0, 80.0),
-        spring: None,
-    }).is_some());
-    rt.pointer_move(255.0, 115.0);
-    assert_within_next_parity(rt.core(), rt.core().pos_top(), "retained moved child");
-    assert_eq!(step(&mut rt, &mut t), ["ret_child+"]);
-
-    rt.pointer_leave();
-    assert_within_next_parity(rt.core(), rt.core().pos_top(), "retained leave");
-    assert_eq!(step(&mut rt, &mut t), ["outer-", "ret_parent-", "ret_child-"]);
-}
-
-#[test]
 fn hover_within_inert_disabled_pass_below_and_unhit_ancestor_parity() {
     fn masked_view(_: &S, _: &mut Cx<S>) -> El {
         let inert_box = el().key("inert_box").absolute(10.0, 10.0).size(60.0, 60.0)
@@ -338,7 +279,7 @@ fn hover_within_inert_disabled_pass_below_and_unhit_ancestor_parity() {
 
     // Drop `ghost_parent` from live `hit.hits` while keeping `ghost_child` live: the ancestor
     // walk must filter `ghost_parent` out identically to the full live-hit scan.
-    let gp_id = rt.core().tree.nodes.iter().find(|n| n.path.ends_with("ghost_parent")).unwrap().id;
+    let gp_id = rt.core().tree.iter_nodes().find(|n| n.path.ends_with("ghost_parent")).unwrap().id;
     rt.core_mut().hit.hits.retain(|&(id, _)| id != gp_id);
     rt.core_mut().hit.invalidate_grids();
 

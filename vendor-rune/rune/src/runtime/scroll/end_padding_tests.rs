@@ -16,8 +16,7 @@ fn element_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 
 fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
         .id
@@ -107,6 +106,7 @@ fn vertical_padded_and_border_layout_scroll_range_and_empty_viewport() {
 
 #[test]
 fn horizontal_padded_viewport_ltr_and_rtl_reveal_and_scroll_slots() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone, Copy)]
     struct StripState {
         dir: Direction,

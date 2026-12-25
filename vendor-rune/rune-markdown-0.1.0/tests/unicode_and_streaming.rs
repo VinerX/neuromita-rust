@@ -6,8 +6,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use rune_markdown::{
-    BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, MAX_NESTING_DEPTH, Options, Parser, Tag,
-    TagEnd,
+    BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkDef, LinkType, MAX_NESTING_DEPTH,
+    Options, Parser, ReferenceDefinitions, Tag, TagEnd, root_table_rows,
 };
 
 fn parse_checked(src: &str, opts: Options) -> Vec<(Event<'_>, Range<usize>)> {
@@ -33,6 +33,77 @@ fn parse_checked(src: &str, opts: Options) -> Vec<(Event<'_>, Range<usize>)> {
     }
     assert!(stack.is_empty(), "unclosed tags {stack:?} in {events:?}");
     events
+}
+
+#[test]
+fn root_table_rows_skip_headers_and_nested_tables() {
+    let src = concat!(
+        "> Fruit | Price\n> --- | ---\n> Pear | 3\n\n",
+        "| Item | Price |\r\n| --- | --- |\r\n| Café | 4 |\r\nTea | 3\r\n\r\n",
+        "```\n| Item | Price |\n| --- | --- |\n| Cake | 2 |\n```\n\n",
+        "Day | Hours\n--- | ---\n| Sat | 9",
+    );
+    let rows = root_table_rows(src, Options::ENABLE_TABLES, MAX_NESTING_DEPTH);
+    let slices: Vec<_> = rows.iter().map(|r| &src[r.clone()]).collect();
+    assert_eq!(slices, ["| Café | 4 |", "Tea | 3", "| Sat | 9"]);
+    assert!(root_table_rows(src, Options::empty(), MAX_NESTING_DEPTH).is_empty());
+}
+
+fn event_rows(src: &str, opts: Options, limit: usize) -> Vec<Range<usize>> {
+    let parser = Parser::new_ext_with_max_block_depth(src, opts, limit);
+    let mut depth = 0;
+    let mut rows = Vec::new();
+    for (event, range) in parser.into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 1 && matches!(tag, Tag::TableRow) {
+                    rows.push(range);
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+    rows
+}
+
+#[test]
+fn root_table_rows_match_events_while_streaming() {
+    let src = concat!(
+        "Fruit | Price\r\n--- | ---\r\n| 🍐 | 3 |\r\n|\r\n\r\n",
+        "- Day | Hours\n  --- | ---\n  | Mon | 9\n\n",
+        "<div>\nA | B\n--- | ---\n| hidden |\n</div>\n\n",
+        "[^1]: Item | Quantity\n    --- | ---\n    | Pears | 6\n\n",
+        "Item | Quantity\r--- | ---\r  | Apples \\| pears | 6",
+    );
+    let tables = Options::ENABLE_TABLES;
+    for opts in [tables, tables | Options::ENABLE_FOOTNOTES] {
+        for (at, _) in src.char_indices().chain([(src.len(), '\0')]) {
+            let prefix = &src[..at];
+            assert_eq!(
+                root_table_rows(prefix, opts, MAX_NESTING_DEPTH),
+                event_rows(prefix, opts, MAX_NESTING_DEPTH),
+                "{prefix:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn root_table_rows_respect_the_block_depth_limit() {
+    // At the default limit the extra '>' starts a paragraph. Whether the
+    // next line continues that paragraph changes the blocks at the root.
+    let quotes = ">".repeat(MAX_NESTING_DEPTH + 1);
+    let opts = Options::ENABLE_TABLES;
+    for middle in ["", "<span>\n---\n"] {
+        let src = format!("{quotes}\n{middle}a|b\n-|-\n|1|2|\n");
+        let shallow = event_rows(&src, opts, MAX_NESTING_DEPTH);
+        let deep = event_rows(&src, opts, 1024);
+        assert_ne!(shallow, deep);
+        assert_eq!(root_table_rows(&src, opts, MAX_NESTING_DEPTH), shallow);
+        assert_eq!(root_table_rows(&src, opts, 1024), deep);
+    }
 }
 
 fn events_only(src: &str, opts: Options) -> Vec<Event<'_>> {
@@ -481,4 +552,369 @@ fn setext_heading_attributes_and_standalone_attr_line() {
         Event::Start(Tag::Heading { level: HeadingLevel::H1, id: None, .. })
     ));
     assert!(disabled.iter().any(|e| matches!(e, Event::Text(t) if t == "{#off}")));
+}
+
+#[test]
+fn inline_only_parser_and_reference_definitions_insert() {
+    // ReferenceDefinitions::insert validates/normalizes labels, keeps first definition, rejects invalid.
+    let mut defs = ReferenceDefinitions::new();
+    let bad = LinkDef { dest: Cow::Borrowed("https://bad"), title: None, span: 0..0 };
+    assert!(!defs.insert("   \t\n ", bad.clone()));
+    assert!(!defs.insert("a[b", bad.clone()));
+    assert!(!defs.insert("a]b", bad.clone()));
+    assert!(!defs.insert(r"a\\[b", bad.clone()));
+    assert!(!defs.insert(&"a".repeat(1_000), bad));
+    assert!(defs.insert(
+        r"a\[b\]",
+        LinkDef { dest: Cow::Borrowed("https://example.com/esc"), title: None, span: 0..0 },
+    ));
+    assert!(defs.get(r"a\[b\]").is_some());
+    assert!(Parser::new_inline_with_refs(r"[see][a\[b\]]", Options::empty(), &defs).any(|e| {
+        matches!(e, Event::Start(Tag::Link { dest_url: Cow::Borrowed("https://example.com/esc"), .. }))
+    }));
+    assert!(defs.insert(
+        "  Foo   BAR ",
+        LinkDef {
+            dest: Cow::Borrowed("https://example.com/first"),
+            title: Some(Cow::Borrowed("Title")),
+            span: 0..0,
+        },
+    ));
+    assert!(!defs.insert(
+        "foo bar",
+        LinkDef { dest: Cow::Borrowed("https://example.com/second"), title: None, span: 0..0 },
+    ));
+    assert_eq!(defs.get("FOO bar").map(|d| d.dest.as_ref()), Some("https://example.com/first"));
+    assert_eq!(defs.len(), 2);
+
+    // Block-leading syntax stays purely inline (no block events emitted).
+    for src in [
+        "# hi",
+        "- a",
+        "---",
+        "    code",
+        "[x]: https://example.com",
+        "```\n*em*",
+    ] {
+        let p = Parser::new_inline(src, Options::all());
+        assert!(p.reference_definitions().is_empty());
+        let evs: Vec<_> = p.into_offset_iter().collect();
+        for (ev, r) in &evs {
+            assert!(r.start <= r.end && r.end <= src.len());
+            assert!(src.is_char_boundary(r.start) && src.is_char_boundary(r.end));
+            assert!(
+                !matches!(
+                    ev,
+                    Event::Start(
+                        Tag::Paragraph
+                            | Tag::Heading { .. }
+                            | Tag::List(_)
+                            | Tag::Item
+                            | Tag::CodeBlock(_)
+                            | Tag::BlockQuote(_)
+                            | Tag::HtmlBlock
+                            | Tag::Table(_)
+                    ) | Event::Html(_)
+                        | Event::Rule
+                ),
+                "unexpected block event {ev:?} for {src:?}",
+            );
+        }
+    }
+    let indented: Vec<_> = Parser::new_inline("    code", Options::empty()).collect();
+    assert_eq!(indented, [Event::Text(Cow::Borrowed("    code"))]);
+
+    // Reference links resolve via new_inline_with_refs, even after an unclosed HTML comment.
+    let ref_src = "<!-- unclosed [Foo bar]";
+    let p_ref = Parser::new_inline_with_refs(ref_src, Options::all(), &defs);
+    assert!(p_ref.reference_definitions().is_empty());
+    let ref_evs: Vec<_> = p_ref.collect();
+    assert!(ref_evs.iter().any(|e| matches!(
+        e,
+        Event::Start(Tag::Link {
+            link_type: LinkType::Shortcut,
+            dest_url: Cow::Borrowed("https://example.com/first"),
+            title: Cow::Borrowed("Title"),
+            ..
+        })
+    )));
+
+    // Footnote references remain literal in inline-only mode (no footnote definitions exist).
+    let fn_evs: Vec<_> = Parser::new_inline("see [^1]", Options::ENABLE_FOOTNOTES).collect();
+    assert!(!fn_evs.iter().any(|e| matches!(e, Event::FootnoteReference(_))));
+
+    // CRLF and CR line endings preserve exact UTF-8 byte offsets; trailing newline adds no break.
+    let crlf = "caf\u{00e9}\r\nbar";
+    let crlf_evs: Vec<_> = Parser::new_inline(crlf, Options::empty()).into_offset_iter().collect();
+    assert_eq!(
+        crlf_evs,
+        [
+            (Event::Text(Cow::Borrowed("caf\u{00e9}")), 0..5),
+            (Event::SoftBreak, 5..7),
+            (Event::Text(Cow::Borrowed("bar")), 7..10),
+        ]
+    );
+    let cr_hard = "a  \rb";
+    let cr_evs: Vec<_> = Parser::new_inline(cr_hard, Options::empty()).into_offset_iter().collect();
+    assert_eq!(
+        cr_evs,
+        [
+            (Event::Text(Cow::Borrowed("a")), 0..1),
+            (Event::HardBreak, 1..4),
+            (Event::Text(Cow::Borrowed("b")), 4..5),
+        ]
+    );
+    let trailing: Vec<_> = Parser::new_inline("hi\n", Options::empty()).into_offset_iter().collect();
+    assert_eq!(trailing, [(Event::Text(Cow::Borrowed("hi")), 0..2)]);
+    assert_eq!(Parser::new_inline("hi\r\n", Options::empty()).count(), 1);
+    assert_eq!(Parser::new_inline("", Options::empty()).count(), 0);
+}
+
+#[test]
+fn cjk_punctuation_allows_closing_emphasis_without_breaking_ascii_flanking() {
+    assert_eq!(
+        events_only("**这是重点。**后面接文字", Options::empty()),
+        [
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("这是重点。")),
+            Event::End(TagEnd::Strong),
+            Event::Text(Cow::Borrowed("后面接文字")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+    assert_eq!(
+        events_only("**（测试）**文字", Options::empty()),
+        [
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("（测试）")),
+            Event::End(TagEnd::Strong),
+            Event::Text(Cow::Borrowed("文字")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+    assert_eq!(
+        events_only("**a！**b", Options::empty()),
+        [
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("a！")),
+            Event::End(TagEnd::Strong),
+            Event::Text(Cow::Borrowed("b")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+    assert_eq!(
+        events_only("*斜体，*继续", Options::empty()),
+        [
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Emphasis),
+            Event::Text(Cow::Borrowed("斜体，")),
+            Event::End(TagEnd::Emphasis),
+            Event::Text(Cow::Borrowed("继续")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    // Common CJK/fullwidth closing and separating punctuation, plus typographic quotes before CJK.
+    for src in [
+        "**注意：**后面",
+        "**问？**答",
+        "**甲；**乙",
+        "**一、**二",
+        "**《书名》**说明",
+        "**「引用」**说明",
+        "**他说“好”**然后",
+        "前面**这是重点。**后面",
+        "**这是重点。** 后面接文字",
+    ] {
+        assert!(has_strong(src), "expected strong emphasis for {src:?}");
+    }
+
+    // GFM strikethrough also closes after CJK punctuation.
+    let strike = events_only("~~删除。~~继续", Options::ENABLE_STRIKETHROUGH);
+    assert!(
+        strike
+            .iter()
+            .any(|e| matches!(e, Event::Start(Tag::Strikethrough))),
+        "expected strikethrough for CJK punctuation close: {strike:?}",
+    );
+
+    // ASCII CommonMark 0.31.2 flanking, non-CJK smart quotes, and underscore rules stay intact.
+    assert!(!has_strong("**foo.**bar"));
+    assert!(!has_strong("**foo!**bar"));
+    assert!(!has_emphasis("*foo,*bar"));
+    assert!(!has_strong("**foo”**bar"));
+    assert!(!has_strong("__这是重点。__后面"));
+    assert!(!has_strong("a**。**b"));
+}
+
+#[test]
+fn swar_inline_triggers_and_utf8_at_offsets_0_to_15() {
+    for off in 0..16 {
+        let raw_pad = "a".repeat(off);
+        let sp_pad = if off == 0 {
+            String::new()
+        } else {
+            format!("{} ", "a".repeat(off - 1))
+        };
+
+        let utf8 = format!("{raw_pad}caf\u{00e9}\u{00a0}日🦀tail");
+        for opts in [Options::empty(), Options::all()] {
+            let evs: Vec<_> = Parser::new_inline(&utf8, opts).into_offset_iter().collect();
+            assert_eq!(evs.len(), 1);
+            assert!(matches!(&evs[0].0, Event::Text(Cow::Borrowed(t)) if *t == utf8.as_str()));
+            assert_eq!(evs[0].1, 0..utf8.len());
+        }
+
+        let punct = format!("{raw_pad},'():#%\"^");
+        let p_evs: Vec<_> = Parser::new_inline(&punct, Options::all()).into_offset_iter().collect();
+        assert_eq!(p_evs.len(), 1);
+        assert!(matches!(&p_evs[0].0, Event::Text(Cow::Borrowed(t)) if *t == punct.as_str()));
+        assert!(
+            Parser::new_inline(&format!("{punct} *x*"), Options::empty())
+                .any(|e| matches!(e, Event::Start(Tag::Emphasis)))
+        );
+
+        for sep in ["\n", "\r", "\r\n"] {
+            let s = format!("{raw_pad}{sep}z");
+            let evs: Vec<_> = Parser::new_inline(&s, Options::empty()).into_offset_iter().collect();
+            assert!(evs.iter().any(|(e, r)| *e == Event::SoftBreak && *r == (off..off + sep.len())));
+        }
+
+        for disabled in ["~~x~~", "$x$", "...", "--"] {
+            let s = format!("{raw_pad}{disabled}");
+            let evs: Vec<_> = Parser::new_inline(&s, Options::empty()).collect();
+            assert!(evs.len() == 1 && matches!(&evs[0], Event::Text(Cow::Borrowed(t)) if *t == s.as_str()));
+        }
+
+        for lead in ["", "\\! "] {
+            let raw = format!("{lead}{raw_pad}");
+            let sp = format!("{lead}{sp_pad}");
+
+            let nul: String = Parser::new_inline(&format!("{raw}\0z"), Options::empty())
+                .filter_map(|e| match e {
+                    Event::Text(t) => Some(t.into_owned()),
+                    _ => None,
+                })
+                .collect();
+            assert!(nul.contains('\u{FFFD}') && !nul.contains('\0'));
+
+            assert!(
+                Parser::new_inline(&format!("{raw}\nz"), Options::empty())
+                    .any(|e| e == Event::SoftBreak)
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}![a](https://a.b)"), Options::empty())
+                    .any(|e| matches!(e, Event::Start(Tag::Image { .. })))
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}[t](https://a.b)"), Options::empty()).any(|e| {
+                    matches!(e, Event::Start(Tag::Link { link_type: LinkType::Inline, .. }))
+                })
+            );
+            assert!(
+                Parser::new_inline(&format!("{lead}[{raw_pad}]()"), Options::empty()).any(|e| {
+                    matches!(e, Event::Start(Tag::Link { link_type: LinkType::Inline, .. }))
+                })
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}<https://a.b>"), Options::empty()).any(|e| {
+                    matches!(e, Event::Start(Tag::Link { link_type: LinkType::Autolink, .. }))
+                })
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}&amp;z"), Options::empty())
+                    .any(|e| matches!(e, Event::Text(t) if t.as_ref() == "&"))
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}`x`"), Options::empty())
+                    .any(|e| matches!(e, Event::Code(t) if t.as_ref() == "x"))
+            );
+            assert!(
+                Parser::new_inline(&format!("{sp}*x*"), Options::empty())
+                    .any(|e| matches!(e, Event::Start(Tag::Emphasis)))
+            );
+            assert!(
+                Parser::new_inline(&format!("{sp}_x_"), Options::empty())
+                    .any(|e| matches!(e, Event::Start(Tag::Emphasis)))
+            );
+            assert!(
+                Parser::new_inline(&format!("{sp}~~x~~"), Options::ENABLE_STRIKETHROUGH)
+                    .any(|e| matches!(e, Event::Start(Tag::Strikethrough)))
+            );
+            assert!(
+                Parser::new_inline(&format!("{sp}$x$"), Options::ENABLE_MATH)
+                    .any(|e| matches!(e, Event::InlineMath(_)))
+            );
+            let escaped = format!("{raw}\\*z");
+            let esc_evs: Vec<_> = Parser::new_inline(&escaped, Options::empty()).collect();
+            assert!(!esc_evs.iter().any(|e| matches!(e, Event::Start(Tag::Emphasis))));
+            assert!(esc_evs.iter().any(|e| matches!(e, Event::Text(t) if t.as_ref() == "*")));
+            assert!(
+                Parser::new_inline(&format!("{raw}..."), Options::ENABLE_SMART_PUNCTUATION)
+                    .any(|e| matches!(e, Event::Text(t) if t.as_ref() == "\u{2026}"))
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}--"), Options::ENABLE_SMART_PUNCTUATION)
+                    .any(|e| matches!(e, Event::Text(t) if t.as_ref() == "\u{2013}"))
+            );
+        }
+    }
+}
+
+#[test]
+fn swar_bare_url_leads_at_offsets_0_to_15() {
+    let cases = [
+        ("http://a.b", "http://a.b"),
+        ("HTTP://a.b", "HTTP://a.b"),
+        ("https://a.b", "https://a.b"),
+        ("HTTPS://a.b", "HTTPS://a.b"),
+        ("www.a.b", "http://www.a.b"),
+        ("WWW.a.b", "http://WWW.a.b"),
+    ];
+    for off in 0..16 {
+        let pfx = if off == 0 {
+            String::new()
+        } else {
+            format!("{} ", "a".repeat(off - 1))
+        };
+        for (url, dest) in cases {
+            let s = format!("{pfx}{url}");
+            let evs: Vec<_> =
+                Parser::new_inline(&s, Options::ENABLE_AUTOLINKS).into_offset_iter().collect();
+            assert!(evs.iter().any(|(e, r)| {
+                matches!(
+                    e,
+                    Event::Start(Tag::Link {
+                        link_type: LinkType::Autolink,
+                        dest_url,
+                        ..
+                    }) if dest_url.as_ref() == dest
+                ) && *r == (off..off + url.len())
+            }));
+        }
+
+        let mixed = format!("{}hello World \u{00a0}日🦀 WWW.ok.example", "a".repeat(off));
+        let start = mixed.len() - "WWW.ok.example".len();
+        let m_evs: Vec<_> =
+            Parser::new_inline(&mixed, Options::ENABLE_AUTOLINKS).into_offset_iter().collect();
+        assert!(m_evs.iter().any(|(e, r)| {
+            matches!(
+                e,
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Autolink,
+                    dest_url,
+                    ..
+                }) if dest_url.as_ref() == "http://WWW.ok.example"
+            ) && *r == (start..mixed.len())
+        }));
+
+        let no_lead = format!("{}v1.2.3", "a".repeat(off));
+        assert!(
+            !Parser::new_inline(&no_lead, Options::ENABLE_AUTOLINKS)
+                .any(|e| matches!(e, Event::Start(Tag::Link { .. })))
+        );
+    }
 }

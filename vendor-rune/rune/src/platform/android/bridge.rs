@@ -76,6 +76,9 @@ pub(super) fn jni_guard<R>(fallback: R, body: impl FnOnce() -> R) -> R {
 
 pub(super) fn set_java_vm(vm: *mut JavaVM) {
     JAVA_VM.store(vm, Ordering::Release);
+    // SAFETY: `set_java_vm` is called strictly from `JNI_OnLoad` with the valid, process-live
+    // `JavaVM*` supplied by ART, which stays live for the lifetime of the process.
+    unsafe { rune_core::android_jni::set_notify_vm(vm.cast()) };
 }
 
 /// Runs `f` with a `JNIEnv*` attached to the current thread, caching daemon attachment per
@@ -272,6 +275,17 @@ pub(super) unsafe fn call_void_bool(env: *mut JNIEnv, obj: jobject, method: jmet
     let arg = jvalue { z: jni_bool(value) };
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(Z)V` method.
     unsafe {
+        call_void_a(env, obj, method, &arg);
+    }
+}
+
+pub(super) unsafe fn call_void_string(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: &str) {
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(Ljava/lang/String;)V` method.
+    unsafe {
+        let Some(jstr) = to_jstring_ref(env, value) else {
+            return;
+        };
+        let arg = jvalue { l: jstr.obj() };
         call_void_a(env, obj, method, &arg);
     }
 }

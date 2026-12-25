@@ -28,6 +28,10 @@ license = "MIT"
 name = "rune_staging"
 path = "src/lib.rs"
 
+[dependencies.rune-core]
+path = '..\rune-core'
+default-features = false
+
 [dependencies.rune-gpu]
 path = '..\rune-gpu'
 default-features = false

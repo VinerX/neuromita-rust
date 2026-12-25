@@ -20,12 +20,16 @@ use crate::{
     TextLayout, TextStyle, TextSystem,
 };
 
-use super::audit::{AuditState, audit_rule_masks};
+use super::audit::{AuditState, audit_rule_masks, audit_rule_masks_with_ignore};
 use super::context::{
     ContextRule, ContextRuleSet, MAX_CONTEXT_RULES, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST,
-    push_or_merge_rule,
+    MAX_IGNORE_RULES, push_ignore_rule, push_or_merge_rule,
 };
-use super::{ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte, scan_plain_ascii};
+use super::segment::{MIN_SEGMENT_CLEAN_BYTES, MIN_SINGLE_SEGMENT_CLEAN_BYTES};
+use super::{
+    ASCII_COUNT, ASCII_START, AsciiShapeTable, MAX_CONTEXT_PAD, PRINTABLE_MASK, has_byte,
+    scan_plain_ascii,
+};
 
 const INTER: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
@@ -57,6 +61,7 @@ fn make_rule(in0: u128, back: &[u128], rest: &[u128], look: &[u128]) -> ContextR
         back_len: back.len() as u8,
         rest_len: rest.len() as u8,
         look_len: look.len() as u8,
+        ignore_mask: 0,
         back: b,
         rest: r,
         look: l,
@@ -236,10 +241,17 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let mut ts = local_text_system();
     let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("Inter AsciiLine");
-    let table = &ascii.shape_plan.as_ref().expect("Inter AsciiShapePlan").table;
+    let sp = ascii.shape_plan.as_ref().expect("Inter AsciiShapePlan");
+    let table = &sp.table;
     let ctx = table.context_rules.as_deref().expect("Inter must populate context_rules");
     assert!(ctx.rule_count() > 0 && ctx.rule_count() <= MAX_CONTEXT_RULES);
+    assert!(ctx.ignore_count() > 0 && ctx.ignore_count() <= MAX_IGNORE_RULES);
     assert!(table.heap_bytes() >= std::mem::size_of::<AsciiShapeTable>() + ctx.heap_bytes());
+    let max_adv = sp.max_x_advance().expect("Inter must expose static max_x_advance bounds");
+    assert!(max_adv[usize::from(b'*' - ASCII_START)] >= 1321, "asterisk bound must cover asterisk.case");
+    let long_arrow: i64 = b"--->".iter().map(|&b| i64::from(max_adv[usize::from(b - ASCII_START)])).sum();
+    assert!(long_arrow >= 5492, "long-arrow bound must cover rightLongArrow2, got {long_arrow}");
+    assert!(table.clone_with_overrides(&[], &[]).max_x_advance().is_none(), "synthetic clone fails closed");
     assert!(has_byte(table.fallback_second_mask, b' '), "fallback_second_mask keeps space for callers");
     assert!(!has_byte(table.pair_first_mask, b' '), "space must leave pair_first_mask");
     assert!(!has_byte(table.pair_second_mask, b' '), "space must leave pair_second_mask");
@@ -269,6 +281,12 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
         "A - alpha",
         "alpha - B",
         "row 0001 -a",
+        "a == b",
+        "a -- b",
+        "a <= b",
+        "cargo check --workspace --target debug",
+        "A-b", "a-B", "A- b", "slot-0 #1", "row-12", "utf-8", "pr-42", "v2-beta", "line:42",
+        "x=1", "foo(1) bar",
     ];
     for s in admitted {
         let mask = scan_plain_ascii(s.as_bytes()).expect("plain ascii");
@@ -282,7 +300,8 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
 
     let rejected = [
         ":-)", "A - B", "A  -  B", "A -B", "A- B", "A = B", "A  =  B", "((A", "[[0", "1:",
-        "a->b", "a=>b", "a == b", "a -- b", "a <- b", "a <= b", "A-b", "a-B", "[0]", "0001 - 2",
+        "a->b", "a=>b", "a <- b", "a --> b", "a ==> b", "a <=> b", "12:30", "[0]", "arr[0]",
+        "0001 - 2",
     ];
     for s in rejected {
         let mask = scan_plain_ascii(s.as_bytes()).expect("plain ascii");
@@ -291,6 +310,20 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
         let got = shape_plain(&mut fast, &col, inter, s);
         assert_shaped_0ulp(&exp, &got, s);
     }
+
+    // Tab must never match a literal-space `ignore sub` slot (`A-\tb` cannot suppress `A-`).
+    assert!(scan_plain_ascii(b"A-\tb").is_none());
+    let tab_mask = bit(b'A') | bit(b'-') | bit(b'\t') | bit(b'b');
+    let (tab_act, _) = ctx.active_for(tab_mask);
+    assert!(!ctx.matches_any_at(b"A- b", 1, tab_act), "literal space must suppress A-");
+    assert!(ctx.matches_any_at(b"A-\tb", 1, tab_act), "tab must not suppress A-");
+    assert_eq!(ctx.max_match_input_len_at(b"A-\tb", 1, tab_act), 2);
+    assert!(!table.can_shape(b"A-\tb", tab_mask, true, true), "A-\\tb must reject");
+    let space_mask = bit(b'A') | bit(b'-') | bit(b' ') | bit(b'b');
+    assert!(
+        !table.can_shape(b"A-\tb", space_mask, true, true),
+        "raw tab must reject even when caller sets space bit",
+    );
 
     let slice = b"  - alpha item";
     let slice_mask = scan_plain_ascii(slice).expect("plain ascii");
@@ -422,7 +455,8 @@ fn context_rule_overflow_and_edge_flags_fail_closed() {
 
     // `adj_mask` picks `rest[0]` (not `look[0]`) when `rest_len > 0`, and tab/non-ASCII/bounds are safe.
     let r_rest_look = make_rule(bit(b'a'), &[bit(b' ')], &[bit(b'b')], &[bit(b'c')]);
-    let set = ContextRuleSet::from_audited(vec![r_rest_look], PRINTABLE_MASK).expect("rule set");
+    let set = ContextRuleSet::from_audited(vec![r_rest_look], Vec::new(), PRINTABLE_MASK)
+        .expect("rule set");
     assert_eq!(set.adj_union_mask, bit(b' ') | bit(b'b'));
     let (act, in0) = set.active_for(bit(b'\t') | bit(b'a') | bit(b'b') | bit(b'c'));
     assert_eq!((act, in0), (1, bit(b'a')));
@@ -435,11 +469,15 @@ fn context_rule_overflow_and_edge_flags_fail_closed() {
     assert!(!set.matches_any_at(b" abc", usize::MAX, act));
 
     let r_in3 = make_rule(bit(b'a'), &[], &[bit(b'b'), bit(b'c')], &[]);
-    let set3 = ContextRuleSet::from_audited(vec![r_in3], PRINTABLE_MASK).expect("set3");
+    let set3 =
+        ContextRuleSet::from_audited(vec![r_in3], Vec::new(), PRINTABLE_MASK).expect("set3");
     let (act3, _) = set3.active_for(bit(b'a') | bit(b'b') | bit(b'c'));
     assert_eq!(set3.max_match_input_len_at(b"abc", 0, act3), 3);
     assert_eq!(set3.max_match_input_len_at(b"abx", 0, act3), 0);
-    assert!(ContextRuleSet::from_audited(vec![r_in3], PRINTABLE_MASK & !bit(b'c')).is_none());
+    assert!(
+        ContextRuleSet::from_audited(vec![r_in3], Vec::new(), PRINTABLE_MASK & !bit(b'c'))
+            .is_none()
+    );
 }
 
 #[test]
@@ -599,4 +637,358 @@ fn markdown_bullets_tasks_and_code_assignments_resize_with_zero_offscreen_shapes
     ));
     assert_eq!(ts_jump.shaped - before, 0, "markdown immediate 760 -> 387 must shape 0");
     assert_flow_0ulp(&j1, &drained, &samples, "markdown jump 387");
+}
+
+#[test]
+fn inter_multiglyph_ligature_prefixes_stay_fast_and_match_full_shaping_0ulp() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let mut ts = local_text_system();
+    let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("Inter AsciiLine");
+    let table = &ascii.shape_plan.as_ref().expect("Inter AsciiShapePlan").table;
+    let ctx = table.context_rules.as_deref().expect("Inter must populate context_rules");
+    assert!(ctx.rule_count() <= MAX_CONTEXT_RULES);
+
+    let cmd = "cargo check --workspace --target debug log number 000";
+    let cmd_mask = scan_plain_ascii(cmd.as_bytes()).expect("plain ascii");
+    assert!(table.can_shape(cmd.as_bytes(), cmd_mask, true, true), "must admit flag prefix line");
+    assert!(
+        table.plan_segments(cmd.as_bytes(), cmd_mask, true, true).is_none(),
+        "flag prefix line must stay on the clean ASCII fast path",
+    );
+
+    let dirty_arrow =
+        "amber lantern orchard quiet harbor copper meadow signal drift pebble willow breeze a --> b";
+    let dirty_mask = scan_plain_ascii(dirty_arrow.as_bytes()).expect("plain ascii");
+    let plan = table.plan_segments(dirty_arrow.as_bytes(), dirty_mask, true, true).expect("dirty plan");
+    let arrow_pos = dirty_arrow.find("-->").expect("needle") + 1;
+    assert!(
+        plan.dirty_spans().iter().any(|&(s, e)| (s as usize) <= arrow_pos && (e as usize) > arrow_pos),
+        "dirty spans must cover full 3-glyph ligature",
+    );
+
+    for slice in [b"a -- b".as_slice(), b"a == b".as_slice(), b"a <= b".as_slice()] {
+        let mask = scan_plain_ascii(slice).expect("plain ascii");
+        assert!(
+            !table.can_shape(slice, mask, true, false),
+            "!whole_text must fail closed for multi-glyph ligature anchor in {slice:?}",
+        );
+    }
+
+    let (col, inter) = make_inter_collection();
+    let mut reference = EngineScratch::new();
+    reference.shaper.ascii_fast_path = false;
+    let mut fast = EngineScratch::new();
+    for _ in 0..4 {
+        let _warm = shape_plain(&mut fast, &col, inter, "warmup plain ascii run");
+    }
+
+    let samples = [
+        "---", "===", "<<=", "<--", "==>", "a--", "==a", "<=", "!=", "!==", "...",
+        "fi", "fl", "ffi", "ffl",
+        "a -- b", "a == b", "a <= b", "a --> b", "a ==> b", "a <=> b",
+        "a <-- b", "a --- b", "a === b", "a != b", "a !== b", "a ... b",
+        "a<<=b", "a--b", "a==b", "a<=b", "a->b", "a=>b", "a<-b",
+        "office waffle efficient",
+        "cargo check --workspace --target debug",
+    ];
+    for s in samples {
+        let exp = shape_plain(&mut reference, &col, inter, s);
+        let got = shape_plain(&mut fast, &col, inter, s);
+        assert_shaped_0ulp(&exp, &got, s);
+    }
+
+    let tokens = ["-", "=", "<", ">", "!", ".", ":", "f", "i", "l", "a", " "];
+    let tail = ["-", "=", ">", "<", "i", "l", "a", " "];
+    let mut buf = String::with_capacity(8);
+    for t0 in tokens {
+        for t1 in tokens {
+            for t2 in tail {
+                buf.clear();
+                buf.push('a');
+                buf.push_str(t0);
+                buf.push_str(t1);
+                buf.push_str(t2);
+                buf.push('b');
+                let exp = shape_plain(&mut reference, &col, inter, &buf);
+                let got = shape_plain(&mut fast, &col, inter, &buf);
+                assert_shaped_0ulp(&exp, &got, &buf);
+            }
+        }
+    }
+}
+
+#[test]
+fn padded_edit_window_matches_full_can_shape_for_max_17_byte_rule() {
+    assert_eq!(MAX_CONTEXT_PAD, 16);
+    // 17-byte rule (`bl = 6`, `in0 = 1`, `rl = 4`, `ll = 6`): matches `b"abcdefG1234UVWXYZ"`.
+    let pat = b"abcdefG1234UVWXYZ";
+    let rule = make_rule(
+        bit(b'G'),
+        &[bit(b'f'), bit(b'e'), bit(b'd'), bit(b'c'), bit(b'b'), bit(b'a')],
+        &[bit(b'1'), bit(b'2'), bit(b'3'), bit(b'4')],
+        &[bit(b'U'), bit(b'V'), bit(b'W'), bit(b'X'), bit(b'Y'), bit(b'Z')],
+    );
+    let context_rules =
+        ContextRuleSet::from_audited(vec![rule], Vec::new(), PRINTABLE_MASK).expect("rule set");
+    let (anchor_mask, adj_union_mask) = (context_rules.anchor_mask, context_rules.adj_union_mask);
+    let mut fallback_next_mask = [0_u128; ASCII_COUNT];
+    fallback_next_mask[slot(b'-')] |= bit(b'>');
+    let table = AsciiShapeTable {
+        id: None,
+        eligible_mask: PRINTABLE_MASK,
+        outer_ctx_eligible_mask: PRINTABLE_MASK,
+        non_ascii_context_unsafe_mask: 0,
+        edge_context_unsafe_mask: 0,
+        fallback_first_mask: anchor_mask | bit(b'-'),
+        fallback_second_mask: adj_union_mask | bit(b'>'),
+        pair_first_mask: bit(b'-'),
+        pair_second_mask: bit(b'>'),
+        fallback_next_mask,
+        context_rules: Some(context_rules), closed_anchor_unsafe_mask: u128::MAX, closed_neighbor_unsafe_mask: u128::MAX,
+        kern_first_mask: 0,
+        kern_second_mask: 0,
+        glyph_id: [1; ASCII_COUNT],
+        notdef_mask: 0,
+        base_x_advance: [1; ASCII_COUNT],
+        advance_bounds: std::sync::OnceLock::from(None), bounds_seed: std::sync::Mutex::new(None),
+        kern_offsets: [0; ASCII_COUNT + 1],
+        kern_right: Box::default(),
+        kern_delta: Box::default(),
+        kern_dense: None,
+        punct: std::sync::OnceLock::new(),
+        normalized_coords: Box::default(),
+        segment_guard: 0,
+        segment_pad: 0,
+    };
+
+    let full_ok = |bytes: &[u8]| {
+        scan_plain_ascii(bytes).is_some_and(|m| table.can_shape(bytes, m, true, true))
+    };
+    let window_ok = |old: &[u8], new: &[u8], start: usize, new_end: usize| {
+        if !full_ok(old) {
+            return false;
+        }
+        let lo = start.saturating_sub(MAX_CONTEXT_PAD);
+        let hi = new_end.saturating_add(MAX_CONTEXT_PAD).min(new.len());
+        let slice = &new[lo..hi];
+        scan_plain_ascii(slice).is_some_and(|m| table.can_shape(slice, m, true, true))
+    };
+
+    assert!(!full_ok(pat), "17-byte rule must reject full pattern");
+    let offset = 24usize;
+    let margin = vec![b'_'; offset];
+
+    // Inserting the missing byte at every position 0..17 completes the 17-byte rule.
+    for pos in 0..pat.len() {
+        let mut old = margin.clone();
+        old.extend_from_slice(&pat[..pos]);
+        old.extend_from_slice(&pat[pos + 1..]);
+        old.extend_from_slice(&margin);
+        let mut new = old.clone();
+        new.insert(offset + pos, pat[pos]);
+        assert!(full_ok(&old), "incomplete pattern missing byte {pos} must pass");
+        assert!(!full_ok(&new), "completed pattern at byte {pos} must fail");
+        assert!(!window_ok(&old, &new, offset + pos, offset + pos + 1), "insert {pos}");
+
+        let mut benign = old.clone();
+        benign.insert(offset + pos, b'.');
+        assert_eq!(window_ok(&old, &benign, offset + pos, offset + pos + 1), full_ok(&benign));
+    }
+
+    // Deleting a separator byte at every interior join 1..17 completes the 17-byte rule.
+    for pos in 1..pat.len() {
+        let mut old = margin.clone();
+        old.extend_from_slice(&pat[..pos]);
+        old.push(b'!');
+        old.extend_from_slice(&pat[pos..]);
+        old.extend_from_slice(&margin);
+        let mut new = old.clone();
+        new.remove(offset + pos);
+        assert!(full_ok(&old), "split pattern at join {pos} must pass");
+        assert!(!full_ok(&new), "joined pattern at join {pos} must fail");
+        assert!(!window_ok(&old, &new, offset + pos, offset + pos), "delete join {pos}");
+    }
+
+    // Contextual 2-byte pair `->` formed by deleting `'!'`.
+    let old_pair = [margin.as_slice(), b"-!>", margin.as_slice()].concat();
+    let new_pair = [margin.as_slice(), b"->", margin.as_slice()].concat();
+    assert!(full_ok(&old_pair));
+    assert!(!window_ok(&old_pair, &new_pair, offset + 1, offset + 1));
+
+    // Unchanged `old` containing the 17-byte rule is still rejected on a distant edit.
+    let dirty_old = [margin.as_slice(), pat.as_slice(), margin.as_slice()].concat();
+    let mut dirty_new = dirty_old.clone();
+    dirty_new.push(b'.');
+    assert!(!window_ok(&dirty_old, &dirty_new, dirty_old.len(), dirty_new.len()));
+}
+
+#[test]
+fn plan_segments_single_span_and_multi_span_clean_byte_thresholds() {
+    let arrow_table = |segment_pad: u8| {
+        let mut fallback_next_mask = [0_u128; ASCII_COUNT];
+        fallback_next_mask[slot(b'-')] |= bit(b'>');
+        AsciiShapeTable {
+            id: None,
+            eligible_mask: PRINTABLE_MASK,
+            outer_ctx_eligible_mask: PRINTABLE_MASK,
+            non_ascii_context_unsafe_mask: 0,
+            edge_context_unsafe_mask: 0,
+            fallback_first_mask: bit(b'-'),
+            fallback_second_mask: bit(b'>'),
+            pair_first_mask: bit(b'-'),
+            pair_second_mask: bit(b'>'),
+            fallback_next_mask,
+            context_rules: None, closed_anchor_unsafe_mask: u128::MAX, closed_neighbor_unsafe_mask: u128::MAX,
+            kern_first_mask: 0,
+            kern_second_mask: 0,
+            glyph_id: [1; ASCII_COUNT],
+            notdef_mask: 0,
+            base_x_advance: [1; ASCII_COUNT],
+            advance_bounds: std::sync::OnceLock::from(None), bounds_seed: std::sync::Mutex::new(None),
+            kern_offsets: [0; ASCII_COUNT + 1],
+            kern_right: Box::default(),
+            kern_delta: Box::default(),
+            kern_dense: None,
+            punct: std::sync::OnceLock::new(),
+            normalized_coords: Box::default(),
+            segment_guard: 1,
+            segment_pad,
+        }
+    };
+
+    // Single span at index 0 with `segment_pad = 1` (`0..3`, 3 dirty bytes): also exercises the
+    // early length guard (`MIN_SINGLE_SEGMENT_CLEAN_BYTES + 2`), accepting `n = 11` (< old 18).
+    let pad1 = arrow_table(1);
+    for clean in 0..MIN_SINGLE_SEGMENT_CLEAN_BYTES {
+        let bytes = format!("->{}", "a".repeat(1 + clean));
+        let mask = scan_plain_ascii(bytes.as_bytes()).expect("plain ascii");
+        assert!(
+            pad1.plan_segments(bytes.as_bytes(), mask, true, true)
+                .is_none()
+        );
+    }
+    let min_single = format!("->{}", "a".repeat(1 + MIN_SINGLE_SEGMENT_CLEAN_BYTES));
+    let mask = scan_plain_ascii(min_single.as_bytes()).expect("plain ascii");
+    let plan = pad1
+        .plan_segments(min_single.as_bytes(), mask, true, true)
+        .expect("single plan");
+    assert_eq!(plan.dirty_spans(), [(0, 3)].as_slice());
+    assert_eq!(plan.dirty_bytes(), 3);
+
+    // Merged 58-byte single span (`1..59`, `segment_pad = 8`) mirroring the 73->74 byte cliff:
+    // lengths 66..=74 (8..=16 clean bytes) plan, while 65 (7 clean bytes) returns `None`.
+    let pad8 = arrow_table(8);
+    let merged = format!(
+        "{}->{}->{}->aa->{}",
+        "a".repeat(9),
+        "a".repeat(16),
+        "a".repeat(16),
+        "a".repeat(8),
+    );
+    assert_eq!(merged.len(), 59);
+    for (tail, expect_some) in [(6_usize, false), (7, true), (14, true), (15, true)] {
+        let bytes = format!("{merged}{}", "a".repeat(tail));
+        let mask = scan_plain_ascii(bytes.as_bytes()).expect("plain ascii");
+        let plan = pad8.plan_segments(bytes.as_bytes(), mask, true, true);
+        if expect_some {
+            let plan = plan.expect("merged single-span plan");
+            assert_eq!(plan.dirty_spans(), [(1, 59)].as_slice());
+            assert_eq!(plan.dirty_bytes(), 58);
+        } else {
+            assert!(plan.is_none());
+        }
+    }
+
+    // Two disjoint dirty spans (`segment_pad = 2`, `0..4` and `4 + clean..8 + clean`, 8 dirty
+    // bytes) still require `MIN_SEGMENT_CLEAN_BYTES` (16) clean bytes.
+    let pad2 = arrow_table(2);
+    for clean in [MIN_SINGLE_SEGMENT_CLEAN_BYTES, MIN_SEGMENT_CLEAN_BYTES - 1] {
+        let bytes = format!("->{}->", "a".repeat(4 + clean));
+        let mask = scan_plain_ascii(bytes.as_bytes()).expect("plain ascii");
+        assert!(
+            pad2.plan_segments(bytes.as_bytes(), mask, true, true)
+                .is_none(),
+            "two-span run with {clean} clean bytes must stay unsegmented",
+        );
+    }
+    let multi = format!("->{}->", "a".repeat(4 + MIN_SEGMENT_CLEAN_BYTES));
+    let mask = scan_plain_ascii(multi.as_bytes()).expect("plain ascii");
+    let plan = pad2
+        .plan_segments(multi.as_bytes(), mask, true, true)
+        .expect("multi plan");
+    assert_eq!(plan.dirty_spans(), [(0, 4), (20, 24)].as_slice());
+    assert_eq!(plan.dirty_bytes(), 8);
+}
+
+#[test]
+fn context_ignore_rules_merge_cap_remap_and_exact_matching() {
+    let mut r0 = make_rule(bit(b'-'), &[bit(b'A')], &[], &[]);
+    let mut r1 = make_rule(bit(b'+'), &[bit(b'A')], &[], &[]);
+    let mut r2 = make_rule(bit(b'='), &[bit(b'A')], &[], &[]);
+    (r0.ignore_mask, r1.ignore_mask, r2.ignore_mask) = (1, 2, 1);
+    let mut merged = Vec::new();
+    assert!(push_or_merge_rule(&mut merged, r0) && push_or_merge_rule(&mut merged, r1));
+    assert_eq!(merged.len(), 2, "distinct ignore_mask must not merge");
+    assert!(push_or_merge_rule(&mut merged, r2) && merged.len() == 2);
+    assert_eq!(merged[0].in0, bit(b'-') | bit(b'='));
+
+    let mut ignores = Vec::new();
+    assert!(push_ignore_rule(&mut ignores, make_rule(0, &[], &[], &[])).is_none());
+    assert!(push_ignore_rule(&mut ignores, make_rule(bit(b'-'), &[], &[bit(b'a')], &[])).is_none());
+    for k in 0..MAX_IGNORE_RULES {
+        let ign = make_rule(bit(b'!' + k as u8), &[bit(b'a')], &[], &[bit(b'c')]);
+        assert_eq!(push_ignore_rule(&mut ignores, ign), Some(1_u32 << k));
+    }
+    assert_eq!(
+        push_ignore_rule(&mut ignores, make_rule(bit(b'!'), &[bit(b'a')], &[], &[bit(b'c')])),
+        Some(1),
+    );
+    assert!(
+        push_ignore_rule(&mut ignores, make_rule(bit(b'Z'), &[bit(b'a')], &[], &[bit(b'c')]))
+            .is_none(),
+    );
+
+    let mut st = AuditState::new();
+    st.eligible = PRINTABLE_MASK;
+    audit_rule_masks_with_ignore(bit(b'-'), ok_masks(&[bit(b'A')]), ok_masks(&[]), ok_masks(&[]), false, 1, &mut st)
+        .expect("guarded 2-byte rule");
+    assert_eq!((st.context_rules.len(), st.fallback_next_mask[slot(b'A')]), (1, 0));
+    assert!(has_byte(st.edge_unsafe, b'-'));
+    for k in 1..MAX_CONTEXT_RULES {
+        audit_rule_masks(bit(b'b'), ok_masks(&[bit(b'a')]), ok_masks(&[]), ok_masks(&[bit(b'!' + k as u8)]), false, &mut st)
+            .expect("fill rules");
+    }
+    assert_eq!(st.context_rules.len(), MAX_CONTEXT_RULES);
+    audit_rule_masks_with_ignore(bit(b'+'), ok_masks(&[bit(b'Q')]), ok_masks(&[]), ok_masks(&[]), false, 1, &mut st)
+        .expect("overflow fallback");
+    assert!(st.context_rules.len() == MAX_CONTEXT_RULES && has_byte(st.fallback_next_mask[slot(b'Q')], b'+'));
+
+    let ign_unused = make_rule(bit(b'-'), &[bit(b'x')], &[], &[bit(b'y')]);
+    let ign_dropped = make_rule(bit(b'-'), &[bit(b'A')], &[], &[bit(b'z')]);
+    let ign_kept = make_rule(bit(b'-'), &[bit(b'A')], &[], &[bit(b' '), bit(b'b')]);
+    let ign_space = make_rule(bit(b' '), &[bit(b'A')], &[], &[bit(b'b')]);
+    let mut guarded = make_rule(bit(b'-'), &[bit(b'A')], &[], &[]);
+    guarded.ignore_mask = (1 << 1) | (1 << 2);
+    let mut space_rule = make_rule(bit(b' '), &[bit(b'A')], &[], &[]);
+    space_rule.ignore_mask = 1 << 3;
+    let elig = PRINTABLE_MASK & !bit(b'z');
+    let set = ContextRuleSet::from_audited(
+        vec![guarded, space_rule],
+        vec![ign_unused, ign_dropped, ign_kept, ign_space],
+        elig,
+    )
+    .expect("rule set");
+    assert_eq!(set.ignore_count(), 2);
+    assert_eq!(set.heap_bytes(), std::mem::size_of::<ContextRuleSet>() + 4 * std::mem::size_of::<ContextRule>());
+    let (act, _) = set.active_for(PRINTABLE_MASK | bit(b'\t'));
+    assert!(!set.matches_any_at(b"A- b", 1, act) && !set.matches_any_at(b"A b", 1, act));
+    for s in [b"A-z".as_slice(), b"A-\tb", b"A-\x10b", b"A-\x80b", b"A- ", b"A\tb"] {
+        assert!(set.matches_any_at(s, 1, act), "must not suppress {s:?}");
+    }
+
+    let unguarded = make_rule(bit(b'-'), &[bit(b'A')], &[bit(b' '), bit(b'b')], &[]);
+    let set2 = ContextRuleSet::from_audited(vec![guarded, unguarded], vec![ign_unused, ign_dropped, ign_kept], elig)
+        .expect("set2");
+    let (act2, _) = set2.active_for(PRINTABLE_MASK);
+    assert!(set2.matches_any_at(b"A- b", 1, act2) && set2.max_match_input_len_at(b"A- b", 1, act2) == 3);
 }

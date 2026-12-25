@@ -1,15 +1,17 @@
 //! WebGPU and WebGL2 backend setup, canvas surface configuration, and GPU frame submission.
 
-use std::{cell::{Cell, RefCell}, rc::Rc};
+use std::{cell::{Cell, RefCell}, future::Future, pin::Pin, rc::Rc};
 use rune_window::event_loop::EventLoopProxy;
-use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore, time::Instant};
+use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore};
 pub(super) use super::draw::{CpuFallbackOutcome, Draw};
-pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done};
+pub(super) use super::readback::{
+    DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done, when_done_or_timeout,
+};
 mod restore;
 pub(super) use restore::{
     acquire_texture, adopt_canvas_gpu, configure_surface, drain_configure_retry,
     has_configure_retry_due, is_unconfigured, on_covered_resized, on_presented, on_resized,
-    reblend, surface_health, unconfigure_surface,
+    reblend, surface_health, sync_under_alpha, unconfigure_surface,
 };
 
 use super::{Wake, app::{CompositorFrame, WebApp}, health, readback::{PageOnly, poll_until_done}};
@@ -103,7 +105,18 @@ impl Loss {
 /// `requestAdapter` or `requestDevice` then fails, blocking any WebGL2 fallback on the same
 /// canvas. wgpu's WebGPU backend does not need a surface to request an adapter or device, so
 /// the canvas surface is created only after both succeed.
-pub(super) async fn try_webgpu(
+#[inline(never)]
+pub(super) fn try_webgpu<'a>(
+    canvas: &'a web_sys::HtmlCanvasElement,
+    features: rune_gpu::Features,
+    reject_software: bool,
+    target: super::surface::ProbeTarget,
+) -> Pin<Box<dyn Future<Output = Result<(Gpu, rune_gpu::Surface<'static>), String>> + 'a>> {
+    Box::pin(try_webgpu_inner(canvas, features, reject_software, target))
+}
+
+#[inline(never)]
+async fn try_webgpu_inner(
     canvas: &web_sys::HtmlCanvasElement,
     features: rune_gpu::Features,
     reject_software: bool,
@@ -115,7 +128,12 @@ pub(super) async fn try_webgpu(
     let adapter = instance.request_adapter(&super::web_math::adapter_options(None))
         .await.map_err(|e| e.to_string())?;
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | rune_gpu::Features::TEXTURE_COMPRESSION_BC | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let optional_features = features
+        | rune_gpu::Features::DUAL_SOURCE_BLENDING
+        | rune_gpu::Features::TEXTURE_COMPRESSION_BC
+        | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC;
+    let (required_features, experimental_features) =
+        crate::gpu::experimental::resolve(adapter.features(), optional_features);
     let required_limits = Gpu::webgpu_required_limits_for(&adapter.limits(), required_features);
     let (device, queue) = adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("rune web"), required_features,
@@ -172,7 +190,21 @@ pub(super) async fn try_webgl2(
     Err("WebGL2 backend was retired; WebGPU is required".into())
 }
 
-pub(super) async fn gpu(
+/// Acquires a browser GPU backend in priority order behind a `wasm32`-only `!Send`
+/// `Pin<Box<dyn Future>>` so callers share one state machine.
+#[inline(never)]
+pub(super) fn gpu<'a>(
+    canvas: web_sys::HtmlCanvasElement,
+    features: rune_gpu::Features,
+    quitting: &'a std::sync::atomic::AtomicBool,
+    reject_software: bool,
+    target: super::surface::ProbeTarget,
+) -> Pin<Box<dyn Future<Output = Result<(Gpu, rune_gpu::Surface<'static>), String>> + 'a>> {
+    Box::pin(gpu_inner(canvas, features, quitting, reject_software, target))
+}
+
+#[inline(never)]
+async fn gpu_inner(
     canvas: web_sys::HtmlCanvasElement,
     features: rune_gpu::Features,
     quitting: &std::sync::atomic::AtomicBool,
@@ -339,11 +371,9 @@ pub(super) fn canvas_config(
 /// GPU frame resources prepared before encoding and submission.
 pub(super) struct PreparedGpu {
     frame: rune_gpu::SurfaceTexture,
-    encoder: rune_render::draw::TrackedEncoder,
+    encoder: rune_render_core::draw::TrackedEncoder,
     size: (u32, u32),
     armed_loop: bool,
-    pub(super) pose_only: bool,
-    pub(super) encoded_present_frame_id: Option<crate::present::FrameId>,
     part: Option<Vec<[i32; 4]>>,
     whole_why: Option<&'static str>,
     readback: bool,
@@ -351,32 +381,21 @@ pub(super) struct PreparedGpu {
     capture: Option<(crate::frame::capture::GpuCaptureBatch, Option<rune_gpu::Device>)>,
 }
 
-/// Prepares a 16-byte GPU pose-only frame without image uploads, damage diffing, or instance
-/// re-upload (`StagedPoseOp::PoseOnly` was already staged on `side.renderer`).
-pub(super) fn prepare_gpu_pose_frame(
-    side: &mut GpuSide,
-    frame: rune_gpu::SurfaceTexture,
-    encoded_present_frame_id: Option<crate::present::FrameId>,
-) -> PreparedGpu {
-    let size = (side.config.width, side.config.height);
-    side.damage.reset();
-    let encoder = side.renderer.core.create_command_encoder(&side.gpu.device, &Default::default());
-    PreparedGpu {
-        frame,
-        encoder,
-        size,
-        armed_loop: false,
-        pose_only: true,
-        encoded_present_frame_id,
-        part: None,
-        whole_why: Some("retained pose"),
-        readback: false,
-        copy: None,
-        capture: None,
+/// Resolves effective web `whole_frames` (honoring `globalThis.RUNE_WHOLE_FRAMES`) and releases
+/// any resident retained-damage texture before opening a command encoder or branching on pose frames.
+pub(super) fn effective_whole_frames_and_release(side: &mut GpuSide, configured: bool) -> bool {
+    let force = crate::window::damage::resolve_whole_frames(
+        crate::window::damage::web_whole_frames_override(),
+        configured,
+    );
+    let has_retained = side.renderer.core.retained_damage_residency().is_some();
+    if super::web_math::present::should_release_retained_for_whole_frames(force, has_retained) {
+        side.renderer.core.release_damage_copy();
     }
+    force
 }
 
-/// Uploads dirty images, registers the renderer's frame wake, plans retained partial damage (or a
+/// Uploads dirty images, syncs effect slices, registers the renderer's frame wake, plans retained partial damage (or a
 /// loop-only `Renderer::arm_loop` frame when `looped` applies), and opens the command encoder.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_gpu_frame(
@@ -386,13 +405,12 @@ pub(super) fn prepare_gpu_frame(
     readback: bool,
     looped: Option<Vec<u32>>,
     compositor_draws_own: bool,
-    encoded_present_frame_id: Option<crate::present::FrameId>,
-    stage_pose_arm: impl FnOnce(&mut GpuSide, &mut RuntimeCore, (u32, u32), bool, bool) -> bool,
+    whole_frames: bool,
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
-    #[cfg(feature = "web-video")]
+    #[cfg(feature = "native-surface")]
     crate::render::runtime_hooks::prepare_gpu_surfaces(
         &mut side.renderer,
         &side.gpu.device,
@@ -400,6 +418,9 @@ pub(super) fn prepare_gpu_frame(
         rt,
         size,
     );
+    let had_non_identity_spatial = side.renderer.has_non_identity_spatial_nodes();
+    crate::frame::host_step::sync_effect_slices(&mut side.renderer, rt);
+    side.renderer.set_spatial_nodes(crate::frame::host_step::flat_fallback_spatial_nodes(rt));
     side.renderer.set_frame_wake(rt.live_wake());
     crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
     // Register the pending instance slice and upload prefix proof BEFORE `arm_loop` so
@@ -409,30 +430,37 @@ pub(super) fn prepare_gpu_frame(
     let is_loop = looped.is_some();
     let proof = rt.upload_prefix_proof(is_loop);
     rt.note_upload_prefix_submitted(paint, proof, rt.instances.len());
-    side.renderer.next_instances_with_prefix(paint, looped.clone(), proof, &rt.instances);
+    side.renderer.next_instances_with_prefix(paint, looped.as_deref(), proof, &rt.instances);
     let copy_dst = side.config.usage.contains(rune_gpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
     let has_surfaces = !rt.surfaces.is_empty();
     let fade_stops = rt.fade_stops();
     let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
-    let pose_arming = stage_pose_arm(side, rt, size, images_changed, is_loop);
+    let force_whole_frames = effective_whole_frames_and_release(side, whole_frames);
+    let spatial_whole = crate::frame::host_step::spatial_forces_whole_frame(
+        had_non_identity_spatial,
+        rt.has_non_identity_spatial_nodes(),
+        side.renderer.has_non_identity_spatial_nodes(),
+        false,
+    );
     let whole_reason = super::web_math::present::web_gpu_whole_damage_reason(
         super::web_math::present::WebGpuDamageGate {
+            spatial_whole,
             images_changed,
             has_surfaces,
             compositor_draws_own,
             gpu_whole_reason: side.gpu.whole_frames_reason(),
-            force_whole_frames: crate::window::damage::whole_frames(),
+            force_whole_frames,
             supports_clear: crate::render::supports_clear(clear),
             size_cap_reason: side.renderer.core.damage_size_cap_reason(size, side.config.format),
             scroll_active: rt.web_scroll_damage_active(),
         },
     );
-    let (armed_loop, part, whole_why) = if pose_arming {
-        side.damage.reset();
-        (false, None, Some("retained pose arm"))
-    } else if let Some(why) = whole_reason {
+    let (armed_loop, part, whole_why) = if let Some(why) = whole_reason {
+        if spatial_whole && side.renderer.armed() {
+            side.renderer.disarm_damage();
+        }
         if compositor_draws_own {
             side.damage.reset();
         } else {
@@ -509,7 +537,7 @@ pub(super) fn prepare_gpu_frame(
         }
     };
     let encoder = side.renderer.core.create_command_encoder(&side.gpu.device, &Default::default());
-    PreparedGpu { frame, encoder, size, armed_loop, pose_only: false, encoded_present_frame_id, part, whole_why, readback, copy: None, capture: None }
+    PreparedGpu { frame, encoder, size, armed_loop, part, whole_why, readback, copy: None, capture: None }
 }
 
 /// Encodes the UI or custom compositor pass (plus optional hand-over drift readback copy) into
@@ -528,7 +556,7 @@ pub(super) fn encode_gpu_frame(
         format: (side.renderer.format() != side.config.format).then_some(side.renderer.format()),
         ..Default::default()
     });
-    let comp_animating = if app.has_compositor() && !prepared.armed_loop && !prepared.pose_only {
+    let comp_animating = if app.has_compositor() && !prepared.armed_loop {
         app.render_compositor(CompositorFrame {
             device: &side.gpu.device,
             queue: &side.gpu.queue,
@@ -595,15 +623,18 @@ pub(super) fn encode_gpu_frame(
         }
     }
     // Every frame: one drawn whole leaves the kept frame behind.
-    let (present_rect, whole_why) = if prepared.pose_only {
-        (None, prepared.whole_why)
-    } else {
-        match (side.renderer.damage_drawn(), prepared.part.take()) {
-            (Ok(crate::render::KeptDraw::Partial), part) => (part, prepared.whole_why),
-            (Ok(crate::render::KeptDraw::Whole), Some(_)) => (None, Some("kept behind")),
-            (Err(why), Some(_)) => (None, Some(why)),
-            (Ok(crate::render::KeptDraw::Whole) | Err(_), None) => (None, prepared.whole_why),
+    let (present_rect, whole_why) = match (side.renderer.damage_drawn(), prepared.part.take()) {
+        (Ok(crate::render::KeptDraw::Partial), part) => (part, prepared.whole_why),
+        (Ok(crate::render::KeptDraw::PartialWholePresent), Some(_)) => {
+            (None, Some("whole present"))
         }
+        (Ok(crate::render::KeptDraw::Whole), Some(_)) => (None, Some("kept behind")),
+        (Err(why), Some(_)) => (None, Some(why)),
+        (
+            Ok(crate::render::KeptDraw::PartialWholePresent | crate::render::KeptDraw::Whole)
+            | Err(_),
+            None,
+        ) => (None, prepared.whole_why),
     };
     app.rt_mut().record_gpu_present_damage(present_rect.as_deref(), whole_why);
     comp_animating
@@ -613,8 +644,6 @@ pub(super) fn encode_gpu_frame(
 /// presents the canvas texture.
 pub(super) struct SubmittedGpu {
     pub(super) present_ok: bool,
-    pub(super) pose_only: bool,
-    pub(super) encoded_present_frame_id: Option<crate::present::FrameId>,
     pub(super) copy: Option<Readback>,
 }
 
@@ -628,8 +657,6 @@ pub(super) fn submit_gpu_frame(
     let PreparedGpu {
         frame,
         mut encoder,
-        pose_only,
-        encoded_present_frame_id,
         copy,
         capture,
         ..
@@ -639,7 +666,7 @@ pub(super) fn submit_gpu_frame(
             for item in batch.items { frame_capture.send(item.id, Err(crate::CaptureError::DeviceLost)); }
         }
         drop((encoder, frame));
-        return SubmittedGpu { present_ok: false, pose_only, encoded_present_frame_id, copy: None };
+        return SubmittedGpu { present_ok: false, copy: None };
     }
     in_canvas.before_submit(encoder.encoder_mut());
     side.renderer.core.submit_tracked(&side.gpu.queue, encoder);
@@ -648,7 +675,7 @@ pub(super) fn submit_gpu_frame(
             for item in batch.items { frame_capture.send(item.id, Err(crate::CaptureError::DeviceLost)); }
         }
         drop(frame);
-        return SubmittedGpu { present_ok: false, pose_only, encoded_present_frame_id, copy: None };
+        return SubmittedGpu { present_ok: false, copy: None };
     }
     before_present();
     side.gpu.queue.present(frame);
@@ -656,7 +683,7 @@ pub(super) fn submit_gpu_frame(
     if let Some((batch, poll_device)) = capture {
         finish_capture(batch, poll_device, frame_capture.sink());
     }
-    SubmittedGpu { present_ok: !side.gpu.is_lost(), pose_only, encoded_present_frame_id, copy }
+    SubmittedGpu { present_ok: !side.gpu.is_lost(), copy }
 }
 
 fn finish_capture(
@@ -689,6 +716,6 @@ fn finish_capture(
         }
     });
     if let Some(device) = poll_device {
-        poll_until_done(device, &done, Instant::now() + FINISH_LIMIT);
+        poll_until_done(device, &done, FINISH_LIMIT, None);
     }
 }

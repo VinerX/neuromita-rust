@@ -34,7 +34,7 @@ const MAX_DELAY: f32 = 96.0;
 
 impl Rise {
     #[doc(hidden)] pub fn new(
-        top: f32, across: f32, below: f32, clearance: f32, nodes: &[Node], i: usize,
+        top: f32, across: f32, below: f32, clearance: f32, tree: &types::TreeState, geom: types::NodeGeom<'_>, i: usize,
     ) -> Option<Self> {
         if !(clearance > 0.0 && clearance.is_finite()) { return None; }
         // Leave the vertical leg alone. Give a long return more time to bring
@@ -44,24 +44,30 @@ impl Rise {
         let mut delay = (1.0 + far.powf(2.0 / 3.0)).min(MAX_DELAY);
         let mut room = 1.0;
         let mut preceding = None;
-        use crate::runtime::scroll::sticky::vertical_viewport;
-        let viewport = vertical_viewport(nodes, i);
+        use crate::runtime::scroll::sticky::vertical_viewport_tree;
+        let viewport = vertical_viewport_tree(tree, i);
         // When returning a whole viewport, keep the opening leg upright
         // until it clears anything floating over the bottom edge.
-        if viewport.is_some_and(|v| below + clearance > nodes[v].local.h) {
+        if viewport.is_some_and(|v| below + clearance > geom.h(tree.node(v))) {
             delay = delay.max(3.0);
         }
-        if across < -1.0 && let Some(key) = nodes[i].key.as_deref()
+        if across < -1.0 && let Some(key) = tree.node(i).key.as_deref()
             && let Some(viewport) = viewport
-            && let Some(j) = (viewport + 1..i).rev().find(|&j| {
-                nodes[j].key.as_deref() == Some(key) && vertical_viewport(nodes, j) == Some(viewport)
-            })
         {
-            preceding = Some(nodes[j].id);
-            room = ((nodes[j].target[0] - nodes[i].target[2]) / -across + 1.0).clamp(0.25, 1.0);
+            let mut last_match = None;
+            for j in tree.walk_present_from(viewport).skip(1) {
+                if j == i { break; }
+                if tree.node(j).key.as_deref() == Some(key) && vertical_viewport_tree(tree, j) == Some(viewport) {
+                    last_match = Some(j);
+                }
+            }
+            if let Some(j) = last_match {
+                preceding = Some(tree.node(j).id);
+                room = ((geom.target_tree(tree, j)[0] - geom.target_tree(tree, i)[2]) / -across + 1.0).clamp(0.25, 1.0);
+            }
         }
-        let viewport = viewport.map(|v| nodes[v].id);
-        Some(Self { top, across, end_x: nodes[i].target[0], clearance, viewport, delay, room, preceding, resumed_at: 0.0, previous: None, last: None })
+        let viewport = viewport.map(|v| tree.node(v).id);
+        Some(Self { top, across, end_x: geom.target_tree(tree, i)[0], clearance, viewport, delay, room, preceding, resumed_at: 0.0, previous: None, last: None })
     }
 
     fn sample(&self, time: f64, scroll: &crate::runtime::scroll::requests::ScrollTables, u: f32, scale: f32, straight: f32, destination: f32, bottom: f32, after: Option<f32>) -> Sample {
@@ -162,21 +168,27 @@ impl Rise {
     }
 }
 
+fn rise_bottom_at(index: usize, paint: &crate::runtime::paint_state::PaintState, scale: f32) -> Option<f32> {
+    let h = paint.inh_scratch.get(index)?;
+    let (clip, painted) = paint.inh_clips_of(h);
+    let clip = crate::runtime::elements::spatial_clip_px_from(paint, index, clip);
+    let painted = crate::runtime::elements::spatial_clip_px_from(paint, index, painted);
+    // A retained scrollport opens its inherited clip for capture. Its
+    // own drawn rectangle still gives the visible edge in screen points.
+    let [_, y, _, h] = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, index, *paint.drawn.get(index)?);
+    Some(clip[3].min(painted[3]).min((y + h) * scale))
+}
+
 impl Launches {
     // While a new row grows, its local clip can be much shorter than the
     // viewport. The airborne copy passes over the rows, so the scrollport
     // itself is the edge it leaves through when the hand takes over.
-    #[doc(hidden)] pub fn rise_bottom(
-        &self, id: NodeId, parent: Option<usize>, nodes: &[Node], paint: &crate::runtime::paint_state::PaintState, scale: f32,
+    pub(in crate::runtime::motion) fn rise_bottom_tree(
+        &self, id: NodeId, parent: Option<usize>, tree: &types::TreeState, paint: &crate::runtime::paint_state::PaintState, scale: f32,
     ) -> Option<f32> {
         let viewport = self.flight(id)?.rise.as_ref()?.viewport?;
-        let index = std::iter::successors(parent, |&p| nodes[p].parent()).find(|&i| nodes[i].id == viewport)?;
-        let h = paint.inh_scratch.get(index)?;
-        let (clip, painted) = paint.inh_clips_of(h);
-        // A retained scrollport opens its inherited clip for capture. Its
-        // own drawn rectangle still gives the visible edge in screen points.
-        let [_, y, _, h] = *paint.drawn.get(index)?;
-        Some(clip[3].min(painted[3]).min((y + h) * scale))
+        let index = std::iter::successors(parent, |&p| tree.parent_of(p)).find(|&i| tree.node(i).id == viewport)?;
+        rise_bottom_at(index, paint, scale)
     }
 
     /// Probes, occlusion and the source placeholder use the same edge as paint.
@@ -197,7 +209,7 @@ impl Launches {
             Some(y + (scene.presented(prior.id)?.rect.h + 2.0) * scale)
         });
         let Some(rise) = self.flight_mut(id).and_then(|l| l.rise.as_mut()) else { return ([0.0; 2], None) };
-        let u = scene.get(id, prop::TRAVEL).map_or(1.0, |v| v.x).clamp(0.0, 1.0);
+        let u = scene_access::get_custom(scene, id, prop::TRAVEL).map_or(1.0, |v| v.x).clamp(0.0, 1.0);
         // On the first paint the viewport knows its new range. Estimate when
         // the destination will pass the lift height: the return loses its
         // remaining distance about twice as fast as the flight. Solve

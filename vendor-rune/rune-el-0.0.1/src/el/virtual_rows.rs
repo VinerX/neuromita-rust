@@ -16,7 +16,11 @@ mod estimates;
 mod ops;
 mod sections;
 
-use ops::{ErasedRowSource, TypedRowSource, WithKeyRowSource, cow_common_prefix_deque, cow_common_suffix_deque};
+use ops::{
+    ErasedRowSource, TypedRowSource, WithKeyRowSource, cow_common_prefix_deque,
+    cow_common_suffix_deque, with_key_collect_range, with_key_common_prefix_deque,
+    with_key_common_suffix_deque, with_key_mismatch,
+};
 
 pub use sections::{GridSection, GridSectionItem};
 
@@ -160,10 +164,8 @@ fn eager_row_kind(el: &El) -> EagerRowKind {
     {
         return EagerRowKind::None;
     }
-    let Some(spec) = crate::a11y::roles::spec(el.role_name()) else {
-        return EagerRowKind::None;
-    };
-    let crate::a11y::roles::AkRole::Fixed(role) = spec.ak else {
+    let Some(crate::a11y::roles::AkRole::Fixed(role)) = crate::a11y::roles::ak_role(el.role_name())
+    else {
         return EagerRowKind::None;
     };
     if role == crate::a11y::Role::Row {
@@ -231,6 +233,16 @@ impl EagerSetItems {
     }
 }
 
+type RowPlainTextFn = dyn for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Option<&'a str>;
+
+/// Unrecorded plain-text reader metadata boxed behind a thin `Rc` so `RowSource` stays compact.
+#[doc(hidden)]
+pub struct PlainRowText {
+    pub child_path: &'static str,
+    pub leaf_key: Option<&'static str>,
+    pub(super) text: Box<RowPlainTextFn>,
+}
+
 static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The rows of an index-built list, built at layout time from the window's state.
@@ -241,9 +253,15 @@ static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
     #[doc(hidden)] pub deps: Option<crate::memo::deferred::Deferred>,
     pub provided: Option<Rc<crate::runtime::ScopeNode>>,
     tracked: bool,
+    #[doc(hidden)] pub evicted: Option<(u64, u64)>,
+    #[doc(hidden)] pub plain_text: Option<Rc<PlainRowText>>,
 }
 
 fn key_fn<F: for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>>(f: F) -> F {
+    f
+}
+
+pub(super) fn plain_text_fn<F: for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Option<&'a str>>(f: F) -> F {
     f
 }
 
@@ -274,6 +292,17 @@ impl RowSource {
 
     #[doc(hidden)] pub fn build_row_unrecorded(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
         crate::runtime::with_provided(self.provided.as_ref(), || self.ops.build_row(state, index))
+    }
+
+    #[doc(hidden)] pub fn plain_row_text_unrecorded<'a>(
+        &self,
+        state: crate::states::StatesRef<'a>,
+        index: usize,
+    ) -> Option<(&'static str, Option<&'static str>, &'a str)> {
+        self.plain_text.as_ref().and_then(|p| {
+            let line = crate::runtime::with_provided(self.provided.as_ref(), || (p.text)(state, index))?;
+            Some((p.child_path, p.leaf_key, line))
+        })
     }
 
     #[doc(hidden)] pub fn retain_rows(&self, live: impl FnMut(usize) -> bool) {
@@ -396,6 +425,8 @@ impl RowSource {
             deps: crate::memo::deferred::Deferred::capture(),
             provided: crate::runtime::capture_provided(),
             tracked: crate::tracked::is_recording(),
+            evicted: None,
+            plain_text: None,
         }
     }
 }

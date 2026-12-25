@@ -4,16 +4,22 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::hash::Hasher;
-use std::sync::OnceLock;
 
 pub use crate::ResidentTileEntry;
 use crate::{
-    BackdropFilterDraw, EffectBackdropDraw, Instance, KIND_IMAGE, LayerDropShadowDraw,
+    BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, LayerDropShadowDraw,
     LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw, MAX_SHADER_TEXTURES, NO_CLIP,
     ShaderPending, ShaderSpec, shader_consts,
 };
+
+mod cull;
+mod rgba;
+
+#[doc(hidden)]
+pub use cull::SubtreeTileCuller;
+pub use rgba::{premul_to_straight_rgba, straight_alpha};
 
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying a custom element
 /// shader (distinct from `0.0` plain layers and `1.0` `El::cache` layers).
@@ -144,6 +150,7 @@ impl ElementShaderDraw {
 
 /// Isolated paint stream for a single keyed element subtree, translated so its top-left sits at
 /// `(0, 0)` in a `size` (device pixels) transparent target.
+#[derive(Clone)]
 #[doc(hidden)]
 pub struct SubtreeCapture<S = ()> {
     pub instances: Vec<Instance>,
@@ -159,6 +166,170 @@ pub struct SubtreeCapture<S = ()> {
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     pub backdrop_filters: Vec<BackdropFilterDraw>,
     pub effect_backdrops: Vec<EffectBackdropDraw>,
+}
+
+/// Hard ceiling (256 MiB) on raw straight-alpha RGBA8 bytes for a single subtree capture or
+/// band-tiled export.
+#[doc(hidden)]
+pub const MAX_SUBTREE_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of GPU readback tiles produced for a single band-tiled subtree capture.
+#[doc(hidden)]
+pub const MAX_CAPTURE_TILES: usize = 256;
+
+/// One device-pixel sub-rectangle inside a tiled subtree capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct CaptureTile {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl<S: Clone> SubtreeCapture<S> {
+    /// Returns a cloned capture shifted so device-pixel sub-rectangle `(x, y, width, height)`
+    /// maps to `(0, 0, width, height)`, culling off-tile instances and disjoint or empty layer
+    /// scopes, translating and remapping attached layer-effect and backdrop draws, and refreshing
+    /// their packed opening-layer `state_hash` markers.
+    #[doc(hidden)]
+    pub fn shifted_tile(&self, x: u32, y: u32, width: u32, height: u32) -> Self {
+        cull::shifted_tile(self, x, y, width, height)
+    }
+
+    /// Builds a reusable [`SubtreeTileCuller`] that precomputes sidecar sort order and
+    /// 64-instance block summaries once for repeated [`SubtreeTileCuller::shifted_tile`] calls.
+    #[doc(hidden)]
+    pub fn tile_culler(&self) -> SubtreeTileCuller<'_, S> {
+        cull::tile_culler(self)
+    }
+}
+
+/// Computes `width * height * 4` without overflow, returning `None` when zero, overflowing
+/// `u64` or `usize`, or exceeding `max_bytes`.
+#[inline]
+#[doc(hidden)]
+pub fn checked_capture_bytes(width: u32, height: u32, max_bytes: u64) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)?;
+    if bytes > max_bytes {
+        return None;
+    }
+    usize::try_from(bytes).ok()
+}
+
+/// Fallibly allocates a zero-initialized `byte_len`-byte RGBA buffer, returning `Err` instead of
+/// aborting on allocation failure.
+#[doc(hidden)]
+pub fn try_alloc_capture_rgba(byte_len: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(byte_len)
+        .map_err(|_| format!("failed to allocate {byte_len} bytes for subtree capture"))?;
+    buf.resize(byte_len, 0);
+    Ok(buf)
+}
+
+/// Splits a `(width, height)` device-pixel target into row-major non-overlapping tiles whose
+/// edges each fit in `1..=max_dim`, rejecting zero sizes, byte counts exceeding
+/// `max_bytes.min(MAX_SUBTREE_CAPTURE_BYTES)`, `usize` overflow, or plans needing more than
+/// [`MAX_CAPTURE_TILES`] tiles.
+#[doc(hidden)]
+pub fn plan_capture_tiles(
+    width: u32,
+    height: u32,
+    max_dim: u32,
+    max_bytes: u64,
+) -> Result<(Vec<CaptureTile>, usize), String> {
+    if width == 0 || height == 0 {
+        return Err("subtree capture has zero size".into());
+    }
+    let tile_dim = max_dim.max(1);
+    let cap = max_bytes.min(MAX_SUBTREE_CAPTURE_BYTES);
+    let Some(total_bytes) = checked_capture_bytes(width, height, cap) else {
+        return Err(format!(
+            "subtree capture ({width}x{height}) exceeds capture byte limit {cap}"
+        ));
+    };
+    let cols = width.div_ceil(tile_dim) as usize;
+    let rows = height.div_ceil(tile_dim) as usize;
+    let Some(count) = cols.checked_mul(rows).filter(|&n| n <= MAX_CAPTURE_TILES) else {
+        return Err(format!(
+            "subtree capture ({width}x{height}) requires too many tiles for GPU max texture size {tile_dim}"
+        ));
+    };
+    let mut tiles = Vec::with_capacity(count);
+    let mut y = 0u32;
+    while y < height {
+        let th = (height - y).min(tile_dim);
+        let mut x = 0u32;
+        while x < width {
+            let tw = (width - x).min(tile_dim);
+            tiles.push(CaptureTile {
+                x,
+                y,
+                width: tw,
+                height: th,
+            });
+            x += tw;
+        }
+        y += th;
+    }
+    Ok((tiles, total_bytes))
+}
+
+/// Copies one tightly packed RGBA8 tile into its destination rectangle inside a full
+/// `(full_width, full_height)` RGBA8 buffer, returning `false` on any out-of-bounds or
+/// length-mismatched input without panicking.
+#[doc(hidden)]
+pub fn blit_capture_tile(
+    dst: &mut [u8],
+    full_width: u32,
+    full_height: u32,
+    tile: CaptureTile,
+    src: &[u8],
+) -> bool {
+    let Some(x_end) = tile.x.checked_add(tile.width) else {
+        return false;
+    };
+    let Some(y_end) = tile.y.checked_add(tile.height) else {
+        return false;
+    };
+    if x_end > full_width || y_end > full_height {
+        return false;
+    }
+    let Some(dst_stride) = (full_width as usize).checked_mul(4) else {
+        return false;
+    };
+    let Some(dst_need) = dst_stride.checked_mul(full_height as usize) else {
+        return false;
+    };
+    if tile.width == 0 || tile.height == 0 {
+        return dst.len() == dst_need && src.is_empty();
+    }
+    let Some(src_row) = (tile.width as usize).checked_mul(4) else {
+        return false;
+    };
+    let Some(src_need) = src_row.checked_mul(tile.height as usize) else {
+        return false;
+    };
+    if dst.len() != dst_need || src.len() != src_need {
+        return false;
+    }
+    if tile.x == 0 && tile.width == full_width {
+        let dst_start = (tile.y as usize) * dst_stride;
+        dst[dst_start..dst_start + src_need].copy_from_slice(src);
+        return true;
+    }
+    let dst_x_off = (tile.x as usize) * 4;
+    for row in 0..tile.height as usize {
+        let src_start = row * src_row;
+        let dst_start = (tile.y as usize + row) * dst_stride + dst_x_off;
+        dst[dst_start..dst_start + src_row].copy_from_slice(&src[src_start..src_start + src_row]);
+    }
+    true
 }
 
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
@@ -221,6 +392,14 @@ pub struct TilePlacement {
     pub rect: [f32; 4],
     pub bucket: [u32; 2],
 }
+
+/// Whether [`TileGrid`] includes its test-only `cols` and `rows` fields in this build.
+///
+/// Downstream size assertions read this flag rather than their own `cfg(test)` or
+/// `feature = "test-hooks"` predicate so Cargo feature unification on `rune-paint/test-hooks`
+/// does not trip the non-test size bound in crates compiled without `test-hooks`.
+#[doc(hidden)]
+pub const TILE_GRID_HAS_TEST_FIELDS: bool = cfg!(any(test, feature = "test-hooks"));
 
 /// Pure geometric layout of a tiled layer's grid and visible tile window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -444,7 +623,9 @@ fn is_whole_finite(v: f32) -> bool {
 /// sampling yields the same colour as 4-tap bilinear sampling at every half-integer pixel centre.
 #[inline]
 pub fn is_unit_aligned_image(inst: &Instance) -> bool {
-    if inst.params[1] != KIND_IMAGE
+    // Spatial-tagged images may move by a fractional `SpatialNode::offset` without re-uploading
+    // the wide instance buffer, so keep them on linear filtering rather than baking `NEAREST`.
+    if inst.kind() != Some(Kind::Image) || inst.spatial_id() != 0
         || !(0.0..=MAX_IMAGE_FLAGS).contains(&inst.params[2])
         || !(0.0..=MAX_WRAP_PARAM).contains(&inst.params[3])
     {
@@ -501,49 +682,4 @@ pub fn is_unit_aligned_image(inst: &Instance) -> bool {
 pub fn is_promotable_unit_image(inst: &Instance) -> bool {
     is_unit_aligned_image(inst)
         && (((inst.params[2] + 0.5) as u32) & shader_consts::IMAGE_FLAG_NEAREST) == 0
-}
-
-fn srgb_decode_lut() -> &'static [f32; 256] {
-    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
-    LUT.get_or_init(|| std::array::from_fn(|c| rune_core::color::srgb_decode(c as f32 / 255.0)))
-}
-
-/// Un-premultiplies `*Srgb` target RGBA8 pixels in linear light into straight sRGB bytes.
-pub fn straight_alpha(pixels: &mut [u8]) {
-    let decode = srgb_decode_lut();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        let alpha = f32::from(pixel[3]) / 255.0;
-        if alpha == 0.0 {
-            pixel[..3].fill(0);
-        } else if alpha < 1.0 {
-            for c in &mut pixel[..3] {
-                let linear = decode[usize::from(*c)] / alpha;
-                *c = (rune_core::color::srgb_encode(linear.clamp(0.0, 1.0)) * 255.0).round() as u8;
-            }
-        }
-    }
-}
-
-/// Converts premultiplied RGBA8/BGRA8 target pixels in place into straight-alpha sRGB RGBA8
-/// pixels suitable for `Pixels::set`.
-pub fn premul_to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
-    if bgra {
-        for p in pixels.as_chunks_mut::<4>().0 {
-            p.swap(0, 2);
-        }
-    }
-    if srgb_target {
-        straight_alpha(pixels);
-    } else {
-        for p in pixels.as_chunks_mut::<4>().0 {
-            let a = p[3];
-            if a == 0 {
-                p[..3].fill(0);
-            } else if a != 255 {
-                for c in &mut p[..3] {
-                    *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-                }
-            }
-        }
-    }
 }

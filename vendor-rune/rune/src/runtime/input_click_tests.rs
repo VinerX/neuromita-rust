@@ -105,7 +105,7 @@ fn rect_of(rt: &Runtime<Form>, key: &str) -> [f32; 4] {
 
 /// Window point `(x, y)` at `frac` (`0.0..1.0`) across the glyph cluster at `byte` in `key`.
 fn point_in_cluster(rt: &Runtime<Form>, key: &str, byte: usize, frac: f32) -> (f32, f32) {
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
     let piece = n.text_layout().unwrap().view().piece_at(byte);
     let (l, byte) = (piece.layout, piece.shaped(byte));
     let s = rt.env.scale;
@@ -114,7 +114,7 @@ fn point_in_cluster(rt: &Runtime<Form>, key: &str, byte: usize, frac: f32) -> (f
     let cur = crate::text::Cursor::from_byte_index(l, byte, Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let r = rect_of(rt, key);
-    let ins = rt.tree.tables.node_inset(n);
+    let ins = rt.node_inset(n);
     (
         r[0] + ins[0] + (x0 + adv * frac) / s,
         r[1] + ins[1] + (piece.y + (bb.y0 + bb.y1) * 0.5) / s,
@@ -378,7 +378,7 @@ fn right_half_of_char_and_pill_trailing_padding_select_the_hit_word_and_pill() {
     assert_eq!(rt.state.single.selected(), if WIN == 1 { "make " } else { "make" });
 
     // In "pills" ("@maya hello" where 0..5 is a pill), find the trailing inline box of "@maya".
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pills")).unwrap();
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("pills")).unwrap();
     let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     let s = rt.env.scale;
     let line = l.get(0).unwrap();
@@ -390,7 +390,7 @@ fn right_half_of_char_and_pill_trailing_padding_select_the_hit_word_and_pill() {
         })
         .expect("pill trailing inline box");
     let r = rect_of(&rt, "pills");
-    let ins = rt.tree.tables.node_inset(n);
+    let ins = rt.node_inset(n);
     let trail_pt = (r[0] + ins[0] + (trail.x + trail.width * 0.5) / s, r[1] + r[3] * 0.5);
 
     // Single click on trailing pill padding puts caret at pill end (5); double-click selects the pill (0..5).
@@ -623,13 +623,13 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
 
     // Drawn window coordinates of byte `byte` inside field `key`, computed by the canonical paint rule.
     let drawn_byte_pt = |rt: &Runtime<AlignForm>, key: &str, byte: usize| -> (f32, f32) {
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
-        let n = &rt.tree.nodes[i];
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.node(i);
         let spec = n.text().unwrap();
         let flow = n.text_layout().unwrap().view();
         let s = rt.env.scale;
         let rect = rt.drawn_box(i);
-        let [ox, oy] = links::origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+        let [ox, oy] = links::origin(rt.node_inset(n), spec, flow, rect, s, 1.0);
         let bb = flow.caret(byte, crate::text::Affinity::Downstream, 1.5 * s);
         (ox + bb.x0 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) / s)
     };
@@ -669,7 +669,7 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
     assert_eq!(rt.state.rtl.focus, rtl_byte, "RTL single-line click at drawn byte {rtl_byte}");
 
     // Multi-line input ignores any single-line `input_scroll` entry for its path.
-    let multi_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("multi")).unwrap().path.clone();
+    let multi_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("multi")).unwrap().path.clone();
     rt.edit.input_scroll.insert(multi_path.to_string(), 150.0);
     let pt = drawn_byte_pt(&rt, "multi", 2);
     rt.pointer_move(pt.0, pt.1);

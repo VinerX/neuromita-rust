@@ -27,7 +27,7 @@ fn solid(rgba: [u8; 4]) -> Pixels {
 fn cpu_pixels<S>(rt: &Runtime<S>) -> Vec<[u8; 4]> {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == KIND_IMAGE)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Image))
         .map(|q| {
             let page = &rt.images.pages[q.params[0] as usize];
             let at = ((q.uv[1] as u32 * page.width + q.uv[0] as u32) * 4) as usize;
@@ -320,6 +320,6 @@ fn render_tier_adapter_classification_and_abi_invariants() {
 
     // Core layout size invariants remain pinned.
     assert_eq!(std::mem::size_of::<El>(), 160);
-    assert_eq!(std::mem::size_of::<Node>(), 136);
+    assert!(std::mem::size_of::<Node>() <= 104);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

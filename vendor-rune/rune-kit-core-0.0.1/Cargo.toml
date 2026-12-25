@@ -28,12 +28,14 @@ ansi-log = []
 chart = []
 code-editor = []
 default = ["syntax"]
+extra-widgets = []
 frame-profile = ["rune/frame-profile"]
 markdown = ["dep:rune-markdown"]
 math = [
     "markdown",
     "dep:rune-deflate",
     "dep:rune-font",
+    "dep:rune-sha",
     "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",
@@ -44,6 +46,7 @@ media-viewer = [
     "timeline",
     "zoom-pan",
 ]
+menu = []
 mermaid = [
     "markdown",
     "dep:rune-mermaid",
@@ -54,22 +57,28 @@ node-graph = [
 ]
 number-pad = []
 serde = ["rune-headless/serde"]
+shell-layout = []
 sortable = []
 studio = [
     "ansi-log",
     "chart",
     "code-editor",
+    "extra-widgets",
     "media-viewer",
+    "menu",
     "node-graph",
     "number-pad",
+    "shell-layout",
     "sortable",
     "swipe-row",
+    "table",
     "timeline",
     "wheel-picker",
     "zoom-pan",
 ]
-swipe-row = []
+swipe-row = ["menu"]
 syntax = ["dep:rune-highlights"]
+table = []
 timeline = ["zoom-pan"]
 wheel-picker = []
 zoom-pan = []
@@ -88,10 +97,16 @@ path = '..\procwatch'
 [dependencies.rune]
 path = '..\rune'
 features = [
+    "css-grid",
     "full-runtime",
+    "icons",
     "text-full",
     "virtual-list",
 ]
+default-features = false
+
+[dependencies.rune-core]
+path = '..\rune-core'
 default-features = false
 
 [dependencies.rune-deflate]
@@ -102,6 +117,7 @@ default-features = false
 [dependencies.rune-font]
 path = '..\rune-font'
 optional = true
+default-features = false
 
 [dependencies.rune-headless]
 path = '..\rune-headless'
@@ -121,15 +137,29 @@ optional = true
 [dependencies.rune-motion]
 path = '..\rune-motion'
 
+[dependencies.rune-sha]
+path = '..\rune-sha'
+optional = true
+default-features = false
+
 [dependencies.rune-unicode]
 path = '..\rune-unicode'
 
 [dev-dependencies.rune]
 path = '..\rune'
-default-features = true
-
-[dev-dependencies.rune-theme-opencode]
-path = '..\..\themes\opencode'
+features = [
+    "a11y-tree",
+    "aat",
+    "autohint",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "retained-paint",
+    "test-hooks",
+    "text-edit",
+    "tt-hinting",
+]
+default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"

@@ -1,4 +1,5 @@
 use super::*;
+use rune_core::fx::FxHashMap;
 use crate::{App, AppSpec, el};
 
 fn connect_unused(_: bool, _: Sink) -> Result<NativeBackend, ShortcutError> {
@@ -13,8 +14,8 @@ fn mock_backend_errors_are_not_confused_with_conflicts() {
         fn unregister(&mut self, _: ShortcutId) -> Result<(), ShortcutError> { Ok(()) }
     }
     for error in [ShortcutError::Conflict, ShortcutError::Unsupported, ShortcutError::PermissionDenied, ShortcutError::Backend("disconnected".into())] {
-        let bindings = Bindings::Connected { native: Box::new(Mock(error.clone())) as NativeBackend, registrations: HashMap::new() };
-        let mut engine = Engine { title: "mock", wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings };
+        let bindings = Bindings::Connected { native: Box::new(Mock(error.clone())) as NativeBackend, registrations: FxHashMap::default() };
+        let mut engine = Engine { title: "mock".into(), wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings };
         assert_eq!(engine.register(ShortcutId(1), "ctrl+a".parse().unwrap()), Err(error));
         assert!(matches!(engine.bindings, Bindings::Disconnected));
     }
@@ -31,7 +32,7 @@ fn conflicts_name_the_app_that_holds_the_chord() {
         fn unregister(&mut self, _: ShortcutId) -> Result<(), ShortcutError> { Ok(()) }
     }
     let chord: Shortcut = "ctrl+alt+shift+f17".parse().unwrap();
-    let native = |title| Engine { title, wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings: Bindings::Connected { native: Box::new(Accept) as NativeBackend, registrations: HashMap::new() } };
+    let native = |title: &'static str| Engine { title: title.into(), wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings: Bindings::Connected { native: Box::new(Accept) as NativeBackend, registrations: FxHashMap::default() } };
     let (mut first, mut second) = (native("First"), native("Second"));
     first.register(ShortcutId(u32::MAX - 1), chord.clone()).unwrap();
     assert_eq!(second.register(ShortcutId(u32::MAX - 2), chord.clone()), Err(ShortcutError::Conflict),
@@ -63,14 +64,14 @@ fn headless_handlers_share_state_and_unregister_cancels_queued_activation() {
     let handle = app.handle();
     let guard = Guard::attach(&app.shared, Arc::new(|| {}), true, false);
     let shortcut = "cmd+shift+space".parse().unwrap();
-    app.shared.shortcuts.fire(&shortcut).unwrap();
+    app.shared.shortcuts.hub().fire(&shortcut).unwrap();
     let mut state = 0;
     let receiving = guard.receiving();
     for f in app.shared.take().updates { f(&mut state, &mut Tx::default()); }
     assert_eq!(state, 1);
     assert_eq!(handle.register_shortcut(shortcut, |_, _| {}), Err(ShortcutError::Conflict));
     let id = handle.register_shortcut("ctrl+a".parse().unwrap(), |s, _| *s += 10).unwrap();
-    app.shared.shortcuts.fire(&"ctrl+a".parse().unwrap()).unwrap();
+    app.shared.shortcuts.hub().fire(&"ctrl+a".parse().unwrap()).unwrap();
     handle.unregister_shortcut(id).unwrap();
     for f in app.shared.take().updates { f(&mut state, &mut Tx::default()); }
     assert_eq!(state, 1);
@@ -104,7 +105,7 @@ fn a_chord_without_a_modifier_is_refused_unless_it_is_a_function_key() {
     let guard = Guard::attach(&app.shared, Arc::new(|| {}), true, false);
     assert!(handle.take_shortcut_errors().is_empty());
     for chord in ["print", "ctrl+printscreen", "alt+printscreen"] {
-        app.shared.shortcuts.fire(&chord.parse().unwrap()).unwrap();
+        app.shared.shortcuts.hub().fire(&chord.parse().unwrap()).unwrap();
     }
     let mut state = 0u32;
     let receiving = guard.receiving();
@@ -145,7 +146,7 @@ fn activation_tokens_are_scoped_to_the_handler_and_shutdown_breaks_handle_cycles
         captured.activate(tx.activation_token().unwrap());
         *state = true;
     }).unwrap();
-    app.shared.shortcuts.control.call(move |engine| {
+    app.shared.shortcuts.hub().control.call(move |engine| {
         (engine.sink)(id, ShortcutPhase::Pressed, Some("compositor-token".into()));
         Ok(())
     }).unwrap();
@@ -187,7 +188,7 @@ fn grab(_: bool, _: Sink) -> Result<NativeBackend, ShortcutError> { Ok(Box::new(
 fn a_backend_retires_before_its_chord_stops_naming_an_owner() {
     RETIRED_WITH_CLAIM.lock().unwrap().clear();
     let shortcut = GRAB_CHORD.parse::<Shortcut>().unwrap();
-    let mut engine = Engine { title: "Grab", wayland: false, sink: Arc::new(|_, _, _| {}), connect: grab, bindings: Bindings::Disconnected };
+    let mut engine = Engine { title: "Grab".into(), wayland: false, sink: Arc::new(|_, _, _| {}), connect: grab, bindings: Bindings::Disconnected };
     let id = ShortcutId(0x7000_0001);
     engine.register(id, shortcut.clone()).unwrap();
     engine.unregister(id).unwrap();
@@ -278,7 +279,7 @@ fn startup_batch_records_partial_failures_and_preserves_error_order() {
     // Only the accepted shortcut stays registered and owned.
     assert_eq!(handle.shortcut_owner(&"ctrl+alt+super+f16".parse().unwrap()).as_deref(), Some("Partial"));
     assert_eq!(handle.shortcut_owner(&"ctrl+alt+super+f17".parse().unwrap()), None);
-    assert_eq!(app.shared.shortcuts.handlers.lock().unwrap().len(), 1);
+    assert_eq!(app.shared.shortcuts.hub().handlers.lock().unwrap().len(), 1);
     drop(guard);
 }
 
@@ -316,9 +317,9 @@ fn startup_batch_keeps_registering_after_backend_conflict() {
     assert_eq!(handle.shortcut_owner(&"ctrl+alt+super+f19".parse().unwrap()), None);
     assert_eq!(handle.shortcut_owner(&"ctrl+alt+super+f20".parse().unwrap()).as_deref(), Some("ConflictBatch"));
 
-    app.shared.shortcuts.fire(&"ctrl+alt+super+f18".parse().unwrap()).unwrap();
-    assert_eq!(app.shared.shortcuts.fire(&"ctrl+alt+super+f19".parse().unwrap()), Err(ShortcutError::UnknownId));
-    app.shared.shortcuts.fire(&"ctrl+alt+super+f20".parse().unwrap()).unwrap();
+    app.shared.shortcuts.hub().fire(&"ctrl+alt+super+f18".parse().unwrap()).unwrap();
+    assert_eq!(app.shared.shortcuts.hub().fire(&"ctrl+alt+super+f19".parse().unwrap()), Err(ShortcutError::UnknownId));
+    app.shared.shortcuts.hub().fire(&"ctrl+alt+super+f20".parse().unwrap()).unwrap();
     let mut state = 0;
     let receiving = guard.receiving();
     for f in app.shared.take().updates { f(&mut state, &mut Tx::default()); }
@@ -345,19 +346,19 @@ fn hold_shortcut_emits_press_and_release_deduplicates_and_synthesizes_release_on
 
     // Press-only handler ignores Released phases cleanly.
     let press_only: Shortcut = "ctrl+alt+a".parse().unwrap();
-    app.shared.shortcuts.fire_phase(&press_only, ShortcutPhase::Pressed).unwrap();
-    app.shared.shortcuts.fire_phase(&press_only, ShortcutPhase::Released).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&press_only, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&press_only, ShortcutPhase::Released).unwrap();
     drain(&mut state);
     assert_eq!(state, vec![(ShortcutId(0), ShortcutPhase::Pressed)]);
     state.clear();
 
     // Hold handler receives Pressed once (repeat deduplicated) and Released once (orphan ignored).
     let hold_chord: Shortcut = "ctrl+alt+space".parse().unwrap();
-    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Released).unwrap();
-    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Pressed).unwrap();
-    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Pressed).unwrap();
-    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Released).unwrap();
-    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Released).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&hold_chord, ShortcutPhase::Released).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&hold_chord, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&hold_chord, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&hold_chord, ShortcutPhase::Released).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&hold_chord, ShortcutPhase::Released).unwrap();
     drain(&mut state);
     assert_eq!(state.len(), 2);
     assert_eq!(state[0].1, ShortcutPhase::Pressed);
@@ -368,12 +369,12 @@ fn hold_shortcut_emits_press_and_release_deduplicates_and_synthesizes_release_on
     // Runtime hold shortcut: unregistering while held synthesizes one Released.
     let ptt: Shortcut = "ctrl+alt+p".parse().unwrap();
     let id = handle.register_hold_shortcut(ptt.clone(), |s, ev, _| s.push((ev.id, ev.phase))).unwrap();
-    app.shared.shortcuts.fire_phase(&ptt, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&ptt, ShortcutPhase::Pressed).unwrap();
     drain(&mut state);
     assert_eq!(state, vec![(id, ShortcutPhase::Pressed)]);
 
     // Even if a real release is already queued before unregister, handler observes exactly one Released.
-    app.shared.shortcuts.fire_phase(&ptt, ShortcutPhase::Released).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&ptt, ShortcutPhase::Released).unwrap();
     handle.unregister_shortcut(id).unwrap();
     drain(&mut state);
     assert_eq!(state, vec![(id, ShortcutPhase::Pressed), (id, ShortcutPhase::Released)]);
@@ -381,7 +382,7 @@ fn hold_shortcut_emits_press_and_release_deduplicates_and_synthesizes_release_on
 
     // Unregistering when Pressed was queued but never yet delivered synthesizes nothing.
     let id2 = handle.register_hold_shortcut(ptt.clone(), |s, ev, _| s.push((ev.id, ev.phase))).unwrap();
-    app.shared.shortcuts.fire_phase(&ptt, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.hub().fire_phase(&ptt, ShortcutPhase::Pressed).unwrap();
     handle.unregister_shortcut(id2).unwrap();
     drain(&mut state);
     assert!(state.is_empty());
@@ -420,11 +421,11 @@ fn double_press_registers_conflicts_cleanly_and_supports_hold_mode() {
     };
 
     // Press-only double-press fires on Pressed and ignores Released.
-    app.shared.shortcuts.fire_double_press(ShortcutModifier::LeftAlt, ShortcutPhase::Pressed).unwrap();
-    app.shared.shortcuts.fire_double_press(ShortcutModifier::LeftAlt, ShortcutPhase::Released).unwrap();
+    app.shared.shortcuts.hub().fire_double_press(ShortcutModifier::LeftAlt, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.hub().fire_double_press(ShortcutModifier::LeftAlt, ShortcutPhase::Released).unwrap();
     // Hold double-press delivers both Pressed and Released.
-    app.shared.shortcuts.fire_double_press(ShortcutModifier::RightAlt, ShortcutPhase::Pressed).unwrap();
-    app.shared.shortcuts.fire_double_press(ShortcutModifier::RightAlt, ShortcutPhase::Released).unwrap();
+    app.shared.shortcuts.hub().fire_double_press(ShortcutModifier::RightAlt, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.hub().fire_double_press(ShortcutModifier::RightAlt, ShortcutPhase::Released).unwrap();
     drain(&mut state);
     assert_eq!(
         state,
@@ -438,7 +439,7 @@ fn double_press_registers_conflicts_cleanly_and_supports_hold_mode() {
     // Unregistering a runtime double-press-hold while held synthesizes Released.
     state.clear();
     let id = handle.register_double_press_hold(ShortcutModifier::RightCtrl, |s, ev, _| s.push(("right-ctrl", ev.phase))).unwrap();
-    app.shared.shortcuts.fire_double_press(ShortcutModifier::RightCtrl, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.hub().fire_double_press(ShortcutModifier::RightCtrl, ShortcutPhase::Pressed).unwrap();
     drain(&mut state);
     assert_eq!(state, vec![("right-ctrl", ShortcutPhase::Pressed)]);
     handle.unregister_shortcut(id).unwrap();

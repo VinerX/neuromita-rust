@@ -24,8 +24,7 @@ fn shown_elements<S>(rt: &Runtime<S>) -> Vec<(String, [i32; 4], Option<String>)>
 fn scroll_x_of<S>(rt: &Runtime<S>, key: &str) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .map(|n| n.id)
         .expect("scroll viewport node");
@@ -541,7 +540,7 @@ fn frame_stats_counts_rebuilds_relayouts_and_remounts_exactly() {
     assert_eq!(rt.stats.remounts, 0);
 
     // Let initial overscan fill settle (takes Remount commits).
-    while rt.frame(1.0 / 120.0) {}
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {}
     assert_stats_sum(&rt);
 
     // 1. Window width resize (height unchanged so virtual window stays put) -> pure Relayout.
@@ -650,7 +649,7 @@ fn retained_region_in_staying_virtual_row_remounts_and_leaving_or_entering_falls
     );
     rt.frame(0.0);
     // Let Frame 0's deferred unpinned overscan fill settle so offscreen overscan row 8 mounts.
-    while rt.frame(1.0 / 120.0) {}
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {}
     assert!(rt.state.row8.is_mounted(), "row 8 retained region must mount initially");
     assert!(!rt.state.row45.is_mounted());
 
@@ -669,7 +668,7 @@ fn retained_region_in_staying_virtual_row_remounts_and_leaving_or_entering_falls
         false
     });
     rt.frame(1.0 / 60.0);
-    while rt.frame(1.0 / 60.0) {}
+    while rt.frame(1.0 / 60.0) || rt.wake_deadline().is_some() {}
     assert_eq!(rt.stats.rebuilds, rb0, "staying RetainedRegion row must stay on CommitKind::Remount");
     assert_eq!(views.load(Ordering::Relaxed), v0, "root view must not re-run when RetainedRegion row stays");
     assert!(rt.stats.remounts > rm0, "scroll with staying RetainedRegion row must count as remount");
@@ -792,7 +791,7 @@ fn cloned_entering_retained_region_row_falls_back_from_remount() {
     );
 
     // Let any deferred overscan fill finish, then verify isolated splice and unmount/remount cycle.
-    while rt.frame(1.0 / 120.0) {}
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {}
     let rb1 = rt.stats.rebuilds;
     rt.update_retained(|s, tx| {
         s.tick = 1;

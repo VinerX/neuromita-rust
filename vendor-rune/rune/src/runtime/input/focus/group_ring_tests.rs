@@ -6,8 +6,12 @@
 //! - Unchanged keyboard-only / non-excluding defaults, `PaintKeep` parity, `El::cache` scoping,
 //!   and `El`/`Tx` size invariants.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::edit::TextEdit;
-use crate::render::{Instance, KIND_RECT};
+use crate::render::Instance;
 use crate::runtime::paint::cache_layer::RasterPhase;
 use crate::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextStyle, Tx, col, el, row, text_input};
 
@@ -25,7 +29,7 @@ fn approx4(a: [f32; 4], b: [f32; 4]) -> bool {
 fn ring_colors<S: 'static>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
     rt.instances
         .iter()
-        .filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.params[1] == KIND_RECT)
+        .filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.kind() == Some(crate::render::Kind::Rect))
         .map(|i| i.border)
         .collect()
 }
@@ -59,7 +63,7 @@ fn focus_path<S: 'static>(rt: &mut Runtime<S>, path: Option<String>, keyboard: b
 
 fn paint_frame<S: 'static>(rt: &mut Runtime<S>, dt: f64, label: &str) {
     let before = rt.core().paint_count();
-    rt.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     rt.frame(dt);
     assert!(rt.core().paint_count() > before, "{label}: expected paint pass to run");
 }
@@ -67,8 +71,7 @@ fn paint_frame<S: 'static>(rt: &mut Runtime<S>, dt: f64, label: &str) {
 fn path_of<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .path
@@ -78,8 +81,7 @@ fn path_of<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
 fn id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> crate::runtime::NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .id
@@ -296,8 +298,8 @@ fn focus_within_ring_except_supports_multiple_keys_wrappers_siblings_outer_cards
     assert_eq!(count_ring(&rt, BTN_RING), 0, "descendant with same key is excluded");
 
     // Verify deduplication and zero cold allocation for empty key.
-    let ga_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("group-a")).unwrap();
-    assert_eq!(rt.core().tree.nodes[ga_idx].focus.ring_except.len(), 3, "duplicates & empty ignored");
+    let ga_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("group-a")).unwrap();
+    assert_eq!(rt.core().tree.node(ga_idx).focus.ring_except.len(), 3, "duplicates & empty ignored");
     let bare = el().focus_within_ring_except("");
     assert!(bare.cold.focus.is_empty(), "empty key must not allocate FocusSpec");
 }
@@ -604,7 +606,7 @@ fn paint_keep_and_cache_layer_track_pointer_ring_always_and_within_except_accura
     rtc.set_srgb_blend(false);
     rtc.frame(0.0);
     let panel_id = id_of(&rtc, "panel");
-    let hash_of = |rt: &Runtime<bool>| match rt.core().paint.node_caches.get(&panel_id).expect("cached panel").phase {
+    let hash_of = |rt: &Runtime<bool>| match rt.core().paint.node_caches.or_init().get(&panel_id).expect("cached panel").phase {
         RasterPhase::Raster { paint_hash } => paint_hash,
         RasterPhase::Live => panic!("expected RasterPhase::Raster"),
     };

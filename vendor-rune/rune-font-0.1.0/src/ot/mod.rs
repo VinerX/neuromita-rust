@@ -1,13 +1,17 @@
+#[cfg(feature = "aat")]
 pub mod aat;
 pub(crate) mod buffer;
 pub(crate) mod complex;
 mod context;
+mod digest;
 pub(crate) mod fallback;
 #[allow(dead_code)] // `RangedPlan::has_ranged` has no callers yet.
 pub(crate) mod features;
 pub(crate) mod gdef;
 pub(crate) mod gpos;
+mod gpos_pair;
 pub(crate) mod gsub;
+mod gsub_lig;
 pub(crate) mod lang;
 pub(crate) mod layout;
 pub(crate) mod normalize;
@@ -16,8 +20,18 @@ pub(crate) mod shape;
 pub(crate) mod shaper;
 pub(crate) mod value;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "aat"))]
 mod aat_tests;
+#[cfg(test)]
+mod context_digest_tests;
+#[cfg(test)]
+mod fast_path_tests;
+#[cfg(test)]
+mod gpos_pair_tests;
+#[cfg(test)]
+mod gsub_lig_tests;
+#[cfg(test)]
+mod lazy_context_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]

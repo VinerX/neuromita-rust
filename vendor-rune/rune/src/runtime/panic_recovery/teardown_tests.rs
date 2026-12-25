@@ -1,3 +1,4 @@
+use crate::runtime::paint::PaintSlotExt as _;
 use std::time::Duration;
 
 use crate::el::KeyboardDismissMode;
@@ -14,8 +15,7 @@ const DT: f64 = 1.0 / 60.0;
 fn has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .any(|n| n.key.as_deref() == Some(key) && !rt.core().is_exiting(n.id))
 }
 
@@ -127,7 +127,7 @@ fn caught_panic_clears_app_ime_composition_unblocks_idle_paint_and_restores_fiel
     rt.frame(0.0);
     rt.invalidate();
     rt.frame(DT);
-    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some());
 
     rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
     rt.frame(DT);
@@ -135,7 +135,7 @@ fn caught_panic_clears_app_ime_composition_unblocks_idle_paint_and_restores_fiel
     rt.core_mut().edit.ime_reset = false;
     let gen0 = rt.core().edit.composition_gen;
     assert!(rt.core().edit.app_ime_composing());
-    assert!(rt.core().paint.fast.idle_stamp.is_none());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_none());
 
     rt.state.panic_ime = true;
     rt.ime(Ime::Preedit("か2".into(), Some((0, 4)), Vec::new()));
@@ -151,7 +151,7 @@ fn caught_panic_clears_app_ime_composition_unblocks_idle_paint_and_restores_fiel
     rt.frame(DT);
     rt.invalidate();
     rt.frame(DT);
-    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some());
 
     // Queued IME actions are retained out while non-IME actions remain, and empty-preedit clears.
     let gen1 = rt.core().edit.composition_gen;

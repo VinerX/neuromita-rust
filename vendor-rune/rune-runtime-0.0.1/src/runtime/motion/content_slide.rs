@@ -66,6 +66,12 @@ impl SlidePhase {
 }
 
 impl ContentSlides {
+    /// Whether no row in this stack currently has an active content slide.
+    #[inline]
+    #[doc(hidden)] pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Each sliding node and how far down from its layout it shows.
     #[doc(hidden)] pub fn shifts(&self) -> impl Iterator<Item = (NodeId, f32)> + '_ {
         self.0.iter().map(|s| (s.node, s.phase.dy()))
@@ -129,6 +135,8 @@ impl tracks::MotionState {
         else { return dy };
         let Some(c) = nodes[row].parent() else { return dy };
         let (Some(stack), Some(g)) = (self.stacks.get_mut(&nodes[c].id), self.grows.get(&nodes[row].id)) else { return dy };
-        stack.slides.follow(id, nodes[row].id, g, dy)
+        let rem = stack.slides.follow(id, nodes[row].id, g, dy);
+        self.mark_growth_active();
+        rem
     }
 }

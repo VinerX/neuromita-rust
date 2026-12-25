@@ -201,6 +201,15 @@ pub enum Label<'a> {
     /// The web hidden password input's fallback accessible name when a focused secure field has no
     /// label or placeholder of its own (English: `"Password input"`).
     PasswordInput,
+    /// A table column resize divider's accessible name for `column`
+    /// (English: `"Resize {column}"`).
+    ResizeColumn(&'a str),
+    /// A table column resize divider's accessible description when keyboard resizing is enabled
+    /// (English: `"Drag, or use Left and Right arrow keys; Enter fits or resets"`).
+    ResizeColumnHint,
+    /// A button or action that cancels a dialog, prompt, or in-progress operation
+    /// (English: `"Cancel"`).
+    Cancel,
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -341,6 +350,11 @@ pub fn label(label: Label<'_>) -> String {
         Label::CollapseFold(line) => format!("Collapse fold at line {line}"),
         Label::TextInput => "Text input".into(),
         Label::PasswordInput => "Password input".into(),
+        Label::ResizeColumn(column) => ["Resize ", column].concat(),
+        Label::ResizeColumnHint => {
+            "Drag, or use Left and Right arrow keys; Enter fits or resets".into()
+        }
+        Label::Cancel => "Cancel".into(),
     }
 }
 

@@ -70,8 +70,7 @@ fn make_runtime() -> Runtime<State> {
 
 fn field_path(rt: &Runtime<State>) -> String {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("field"))
         .expect("field node")
         .path
@@ -87,6 +86,7 @@ fn pick_cached_suggestion(rt: &mut Runtime<State>, path: &str) {
         toggle: None,
         languages: None,
         custom_pick: None,
+        copy_text: None,
     };
     let (core, mut app) = rt.split_mut();
     let mut tx = core.transaction(&app);
@@ -204,4 +204,334 @@ fn field_menu_pick_rechecks_secure_and_skip_before_suggestion_replace() {
     rt.frame(1.0 / 60.0);
     pick_cached_suggestion(&mut rt, &path);
     assert_eq!(rt.state.edit.text, "Hello wrong world");
+}
+
+#[test]
+fn desktop_right_click_blank_space_does_not_select_misspelled_word() {
+    let _guard = crate::spell::with_test_misspelled(fake_checker);
+    let mut rt = make_runtime();
+    assert!(
+        !rt.core().host.text_menus,
+        "desktop test runtime must have host.text_menus == false"
+    );
+
+    rt.state.edit = TextEdit::new("hello wrnog");
+    rt.state.edit.focused = true;
+    rt.state.edit.set_caret(0);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let (gx, gy, rect) = {
+        let c = rt.core();
+        let i = c
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some("field"))
+            .unwrap();
+        let n = c.tree.node(i);
+        let (spec, flow, s) = (
+            n.text().unwrap(),
+            n.text_layout().unwrap().view(),
+            c.env.scale,
+        );
+        let rect = c.drawn_box(i);
+        let [ox, oy] =
+            crate::runtime::text_origin(c.node_inset(n), spec, flow, rect, s, 1.0);
+        let bb = flow.caret(7, crate::text::Affinity::Downstream, 1.5 * s);
+        (ox + bb.x0 / s + 1.0, oy + ((bb.y0 + bb.y1) * 0.5) / s, rect)
+    };
+
+    // 1. Right-click blank space to the right of trailing misspelled "wrnog": collapsed caret,
+    //    no Learn Spelling, and secondary_claim stays "field".
+    let right_x = rect[0] + rect[2] - 12.0;
+    rt.pointer_move(right_x, gy);
+    rt.secondary_down(right_x, gy);
+    assert_eq!(
+        rt.core().secondary_claim(),
+        "field",
+        "blank space past misspelled word must not claim app menu"
+    );
+    rt.secondary_up(right_x, gy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.edit.range(),
+        (11, 11),
+        "blank space right-click must leave a collapsed caret"
+    );
+    assert!(
+        rt.popup_menu()
+            .expect("field menu opens on blank trailing space")
+            .find("learn-spelling")
+            .is_none(),
+        "blank space right-click must not offer Learn Spelling",
+    );
+    rt.resolve_popup(None).expect("dismiss trailing-blank menu");
+
+    // 2. Right-click blank space below line 0 (horizontally over "wrnog"): also collapsed caret.
+    rt.state.edit.set_caret(0);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let below_y = (gy + 32.0).min(rect[1] + rect[3] - 4.0);
+    rt.pointer_move(gx, below_y);
+    rt.secondary_down(gx, below_y);
+    assert_eq!(
+        rt.core().secondary_claim(),
+        "field",
+        "blank space below misspelled word must not claim app menu"
+    );
+    rt.secondary_up(gx, below_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.edit.range(),
+        (11, 11),
+        "below-text right-click must leave a collapsed caret"
+    );
+    assert!(
+        rt.popup_menu()
+            .expect("field menu opens below text")
+            .find("learn-spelling")
+            .is_none(),
+        "below-text right-click must not offer Learn Spelling",
+    );
+    rt.resolve_popup(None).expect("dismiss below-text menu");
+
+    // 3. Right-click directly on "wrnog"'s glyphs: selects "wrnog", claims "app", and offers Learn Spelling.
+    rt.pointer_move(gx, gy);
+    rt.secondary_down(gx, gy);
+    assert_eq!(
+        rt.core().secondary_claim(),
+        "app",
+        "direct right-click on misspelled word must claim app menu"
+    );
+    rt.secondary_up(gx, gy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.edit.range(),
+        (6, 11),
+        "direct right-click on misspelled word must select it"
+    );
+    assert!(
+        rt.popup_menu()
+            .expect("field menu opens on misspelled word")
+            .find("learn-spelling")
+            .is_some(),
+        "direct right-click on misspelled word must offer Learn Spelling",
+    );
+    rt.resolve_popup(None)
+        .expect("dismiss misspelled-word menu");
+}
+
+#[test]
+fn single_line_vertical_padding_and_empty_geometry_fall_back_consistently() {
+    let _guard = crate::spell::with_test_misspelled(fake_checker);
+
+    struct PadState {
+        single: TextEdit,
+        empty_geom: TextEdit,
+    }
+
+    fn pad_view(s: &PadState, _: &mut Cx<PadState>) -> El {
+        col()
+            .size(400.0, 200.0)
+            .child(
+                text_input(&s.single, style())
+                    .key("single")
+                    .label("Single")
+                    .single_line()
+                    .w(360.0)
+                    .h(80.0)
+                    .spellcheck(true)
+                    .on_edit(|s: &mut PadState| &mut s.single),
+            )
+            .child(
+                text_input(&s.empty_geom, style())
+                    .key("empty-geom")
+                    .label("EmptyGeom")
+                    .single_line()
+                    .text_geometry(Vec::<crate::TextGeometryLine>::new())
+                    .w(360.0)
+                    .h(40.0)
+                    .spellcheck(true)
+                    .on_edit(|s: &mut PadState| &mut s.empty_geom),
+            )
+    }
+
+    let mut single = TextEdit::new("hello wrnog");
+    single.focused = true;
+    single.set_caret(0);
+    let mut rt = Runtime::new(
+        PadState {
+            single,
+            empty_geom: TextEdit::new("hello wrnog"),
+        },
+        pad_view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let probe = |rt: &Runtime<PadState>, key: &str| {
+        let c = rt.core();
+        let i = c
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap();
+        let n = c.tree.node(i);
+        let (spec, flow, s) = (
+            n.text().unwrap(),
+            n.text_layout().unwrap().view(),
+            c.env.scale,
+        );
+        let rect = c.drawn_box(i);
+        let [ox, oy] =
+            crate::runtime::text_origin(c.node_inset(n), spec, flow, rect, s, 1.0);
+        let bb = flow.caret(7, crate::text::Affinity::Downstream, 1.5 * s);
+        (
+            ox + bb.x0 / s + 1.0,
+            oy + ((bb.y0 + bb.y1) * 0.5) / s,
+            oy + bb.y1 / s,
+            rect,
+        )
+    };
+
+    // 1. Single-line field: clicking in vertical padding below "wrnog" must neither select it
+    //    nor claim "app_field" (caret placement still lands on the line).
+    let (sx, sy, s_bottom, s_rect) = probe(&rt, "single");
+    let pad_y = s_rect[1] + s_rect[3] - 4.0;
+    assert!(
+        pad_y > s_bottom + 4.0,
+        "test point pad_y={pad_y} must sit strictly below line bottom {s_bottom}"
+    );
+    rt.pointer_move(sx, pad_y);
+    rt.secondary_down(sx, pad_y);
+    assert_eq!(
+        rt.core().secondary_claim_web(),
+        "field",
+        "vertical padding below single-line misspelled word must not claim app_field"
+    );
+    rt.secondary_up(sx, pad_y);
+    rt.frame(1.0 / 60.0);
+    let r = rt.state.single.range();
+    assert_eq!(
+        r.0, r.1,
+        "vertical padding right-click must leave a collapsed caret, got {r:?}"
+    );
+    assert!(
+        rt.popup_menu()
+            .expect("single-line menu opens in vertical padding")
+            .find("learn-spelling")
+            .is_none(),
+        "vertical padding right-click must not offer Learn Spelling"
+    );
+    rt.resolve_popup(None).expect("dismiss padding menu");
+
+    // 2. Single-line field: direct right-click on "wrnog"'s glyphs still selects it and claims "app_field".
+    rt.pointer_move(sx, sy);
+    rt.secondary_down(sx, sy);
+    assert_eq!(rt.core().secondary_claim_web(), "app_field");
+    rt.secondary_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.single.range(), (6, 11));
+    assert!(
+        rt.popup_menu()
+            .expect("single-line menu opens on word")
+            .find("learn-spelling")
+            .is_some()
+    );
+    rt.resolve_popup(None).expect("dismiss word menu");
+
+    // 3. Empty custom text_geometry falls back to shaped layout identically on web and desktop.
+    rt.update(|_, tx| tx.focus("empty-geom", false));
+    rt.frame(1.0 / 60.0);
+    let (ex, ey, _, e_rect) = probe(&rt, "empty-geom");
+    rt.pointer_move(ex, ey);
+    rt.secondary_down(ex, ey);
+    assert_eq!(
+        rt.core().secondary_claim_web(),
+        "app_field",
+        "empty text_geometry must fall back to shaped layout for web secondary claim"
+    );
+    rt.secondary_up(ex, ey);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.empty_geom.range(), (6, 11));
+    rt.resolve_popup(None).expect("dismiss empty-geom menu");
+
+    rt.state.empty_geom.set_caret(0);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let e_right = e_rect[0] + e_rect[2] - 12.0;
+    rt.pointer_move(e_right, ey);
+    rt.secondary_down(e_right, ey);
+    assert_eq!(rt.core().secondary_claim_web(), "field");
+    rt.secondary_up(e_right, ey);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.empty_geom.range(), (11, 11));
+    rt.resolve_popup(None)
+        .expect("dismiss empty-geom blank menu");
+}
+
+#[test]
+fn field_menu_custom_copy_skips_snapshot_and_deferred_non_copy_clears_pending() {
+    use crate::{App, AppSpec, ClipboardContent, FieldMenuRequest, Tx, el};
+    struct S {
+        show: bool,
+        custom_copy: bool,
+        edit: TextEdit,
+        menu: Option<FieldMenuRequest>,
+    }
+    fn v(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(320.0, 120.0);
+        if s.show {
+            let mut f = text_input(&s.edit, style()).key("f").size(220.0, 32.0).on_edit(|s: &mut S| &mut s.edit);
+            if s.custom_copy {
+                f = f.on_input_copy(|_: &mut S, _, _| Some(ClipboardContent::new("TRANSFORMED")));
+            }
+            root = root.child(f);
+        }
+        if s.menu.is_some() {
+            root = root.child(el().key("m").size(80.0, 40.0).modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                s.menu = None;
+                tx.resolve_field_menu(None);
+            }));
+        }
+        root
+    }
+    let init = || {
+        let mut edit = TextEdit::new("secret-raw");
+        edit.focused = true;
+        edit.set_selection(0, "secret-raw".len());
+        S { show: true, custom_copy: true, edit, menu: None }
+    };
+    let board = crate::clipboard::memory();
+    let mut rt = App::new(AppSpec::new("fm-policy", (320.0, 120.0), init, v))
+        .on_field_menu(|s: &mut S, req: FieldMenuRequest, _| s.menu = Some(req))
+        .headless_runtime((320.0, 120.0), Env::new(true, 1.0));
+    rt.core_mut().host.force_field_menu_fallback = true;
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // 1. Custom on_input_copy never snapshots copy_text; deferred Copy on unmount cancels and clears pending.
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    assert_eq!(rt.core().host.field_menu_fallback.as_ref().unwrap().field.copy_text, None);
+    rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_field_menu(Some("copy")); });
+    rt.frame(0.0);
+    assert!(board.content().is_none());
+    assert!(rt.core().host.field_menu_fallback.is_none());
+
+    // 2. Deferred Cut and Paste on an unmounted field discard pending menu and snapshot after modal closes.
+    for action in ["cut", "paste"] {
+        rt.update(|s, _| {
+            s.show = true; s.custom_copy = false; s.edit = TextEdit::new("hello");
+            s.edit.focused = true; s.edit.set_selection(0, 5);
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent::from(Key::ContextMenu));
+        rt.frame(0.0);
+        assert_eq!(rt.core().host.field_menu_fallback.as_ref().unwrap().field.copy_text.as_deref(), Some("hello"));
+        rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_field_menu(Some(action)); });
+        rt.frame(0.0);
+        assert!(rt.core().host.field_menu_fallback.is_none(), "deferred {action} must clear pending menu");
+        assert_eq!(rt.state.edit.text, "hello");
+        assert!(board.content().is_none());
+    }
 }

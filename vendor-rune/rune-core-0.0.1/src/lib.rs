@@ -52,6 +52,7 @@ pub mod network;
 #[doc(hidden)]
 pub mod offscreen_latch;
 pub mod prefs;
+pub mod process;
 #[doc(hidden)]
 pub mod render_used;
 pub mod renderer_kind;
@@ -68,6 +69,8 @@ pub mod task;
 pub mod text;
 pub mod theme;
 pub mod time;
+#[doc(hidden)]
+pub mod tls;
 pub mod tok;
 pub mod tracked;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -121,9 +124,13 @@ pub use locale::DecimalSymbols;
 pub use locale::NameWidth;
 pub use locale::Weekday;
 pub use network::{NetworkKind, NetworkStatus};
-pub use renderer_kind::{RenderTier, RendererKind};
+pub use renderer_kind::{BlurPolicy, RenderTier, RendererKind};
 #[doc(hidden)]
 pub use rest_hooks::hash_usable_cap;
+#[doc(hidden)]
+pub use rune_alloc::SmallBuf;
+#[doc(hidden)]
+pub use rune_alloc::SmallVec;
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
 pub use system_prefs::{ScrollBars, ShortcutsInhibitStatus, SystemAccent, SystemContrast};

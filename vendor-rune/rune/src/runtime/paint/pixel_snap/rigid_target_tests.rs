@@ -2,6 +2,10 @@
 //! half-pixel retarget convergence, observer-independent user-scroll detection, and one-shot
 //! `give_way` final-step `AnchorShift` scoping.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::{Glides, RIGID_EPS};
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::{Color, Cx, El, Env, Runtime, WheelEvent, col, el, row, text};
@@ -136,8 +140,8 @@ fn observer_less_wheel_scroll_interrupts_hold_corr_and_clears_after_step() {
     });
     rt.frame(1.0 / 60.0);
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
     let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
     assert!(!st.pinned(), "scrolled-up viewport must be unpinned for give_way target-lock");
     assert_eq!(st.mode.hand().source, crate::ScrollSource::Direct, "observer-less viewport keeps latched hand.source");
@@ -164,8 +168,8 @@ fn observer_less_wheel_scroll_interrupts_hold_corr_and_clears_after_step() {
         tx.keep_on_screen("hdr");
     });
     rt_pin.frame(1.0 / 60.0);
-    let pin_idx = rt_pin.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let pin_id = rt_pin.tree.nodes[pin_idx].id;
+    let pin_idx = rt_pin.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let pin_id = rt_pin.tree.node(pin_idx).id;
     let st_pin = rt_pin.core().scroll.scrolls.get(&pin_id).unwrap();
     assert!(st_pin.pinned());
     let (py_driven, _, phold_corr_y, ptarget_y_end) = rt_pin.core().debug_scroll_rigid_motion_y(pin_idx, st_pin);
@@ -207,8 +211,8 @@ fn give_way_final_step_clears_just_finished_give_for_subsequent_stationary_ancho
     });
     rt.frame(1.0 / 60.0);
 
-    let fold_id = rt.tree.nodes.iter().find(|n| n.named("fold")).unwrap().id;
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+    let fold_id = rt.tree.iter_nodes().find(|n| n.named("fold")).unwrap().id;
+    let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
     assert!(rt.core().motion.grows.get(&fold_id).is_some_and(|g| g.give.is_some()), "fold must start with give_way");
 
     // Simulate the final give_way step clearing `g.give` right before `lower_hold(..., finished = true)`.
@@ -433,13 +437,13 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
     rt.update(|s, _| s.open = false);
     rt.frame(1.0 / 60.0);
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
-    assert!(rt.core().paint.pixel_snap.has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
+    assert!(rt.core().paint.pixel_snap.or_init().has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
 
-    // Interrupt with a non-notched direct wheel scroll of 80.0 pt (exact 100.0 px @ 1.25x,
+    // Interrupt with a non-notched direct wheel scroll of 160.0 pt (exact 200.0 px @ 1.25x,
     // preserving the sub-pixel phase) while unpinning the viewport: direct_hint keeps it gliding.
-    rt.wheel(150.0, 160.0, 80.0);
+    rt.wheel(150.0, 160.0, 160.0);
     rt.frame(1.0 / 60.0);
     let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
     assert!(!st.pinned(), "upward wheel delta must unpin stick_bottom");
@@ -447,7 +451,7 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
     let (y_driven, reflow_only_y, hold_corr_y, _) = rt.core().debug_scroll_rigid_motion_y(scroll_idx, st);
     assert!(!y_driven && !reflow_only_y && !hold_corr_y, "direct wheel clears hold_corr_y without setting y_driven");
     assert!(
-        rt.core().paint.pixel_snap.has_active_rigid(scroll_id),
+        rt.core().paint.pixel_snap.or_init().has_active_rigid(scroll_id),
         "matching-phase direct wheel interrupting held collapse must keep RigidGlide active"
     );
 }
@@ -511,8 +515,8 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
             rt.frame(1.0 / 60.0);
         }
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-        let scroll_id = rt.tree.nodes[scroll_idx].id;
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+        let scroll_id = rt.tree.node(scroll_idx).id;
         assert!(!rt.core().scroll.scrolls[&scroll_id].pinned());
         assert_eq!(rt.core().scroll.scrolls[&scroll_id].snap_phase.current_phase(), 0.0);
 
@@ -525,7 +529,7 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
             tx.animated();
         });
 
-        let fold_id = rt.tree.nodes.iter().find(|n| n.named("fold")).unwrap().id;
+        let fold_id = rt.tree.iter_nodes().find(|n| n.named("fold")).unwrap().id;
         let mut saw_clamped_move = false;
         let mut saw_target_lock = false;
         let mut settled = false;
@@ -560,7 +564,7 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
         let final_offset = rt.core().scroll.scrolls[&scroll_id].offset;
         assert!((final_offset - 489.0).abs() < 0.05, "scale={scale}: landed at {final_offset}");
         assert!(
-            !rt.core().paint.pixel_snap.easing(),
+            !rt.core().paint.pixel_snap.or_init().easing(),
             "scale={scale}: target-locked bottom-clamped settle must not schedule RIGID_SETTLE easing"
         );
     }
@@ -568,7 +572,6 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
 
 #[test]
 fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
-    use crate::render::{KIND_GLYPH, KIND_RECT};
 
     #[derive(Clone, Copy)]
     struct State {
@@ -658,8 +661,8 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 rt.frame(dt);
             }
 
-            let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
-            let fold_id = rt.tree.nodes.iter().find(|n| n.named("fold")).unwrap().id;
+            let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
+            let fold_id = rt.tree.iter_nodes().find(|n| n.named("fold")).unwrap().id;
 
             rt.update(|s, tx| {
                 s.open = false;
@@ -695,13 +698,13 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                     let lifted_rects: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_RECT && is_blue(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && is_blue(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     let lifted_glyphs: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_GLYPH && is_green(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && is_green(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     if rt.core().motion.grows[&fold_id].moving()
@@ -730,13 +733,13 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                     let after_rects: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_RECT && is_red(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && is_red(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     let after_glyphs: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_GLYPH && is_red(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && is_red(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     assert!(!after_rects.is_empty() && !after_glyphs.is_empty(), "scale={scale} hz={hz} f={f}: missing after instances");
@@ -761,7 +764,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 if settle_frame.is_none() && !rt.animating && f > 5 {
                     settle_frame = Some(f);
                     assert!(
-                        !rt.core().paint.pixel_snap.easing(),
+                        !rt.core().paint.pixel_snap.or_init().easing(),
                         "scale={scale} hz={hz} f={f}: settle must not schedule RIGID_SETTLE"
                     );
                 }
@@ -933,5 +936,63 @@ fn keep_deadband_scales_with_device_quantum_and_preserves_unit_floor() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn fractional_growth_row_in_animating_scroll_keeps_scaled_height() {
+    use crate::Live;
+
+    struct State {
+        lead_h: f32,
+        open: bool,
+        frac: Live<f32>,
+    }
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut fold = col().key("fold").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0))
+            .child(el().key("hdr").w_full().h(20.0));
+        if s.open {
+            fold = fold.child(el().key("body").w_full().h(40.0));
+        }
+        let target = el().key("frac-row").w_full().h(100.0).live_h_frac(&s.frac).fill(RED);
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([fold, target]);
+        let content = col().w_full().child(el().key("lead").w_full().h(s.lead_h)).child(stack);
+        col().key("scroll").size(200.0, 400.0).scroll(ScrollSpec::stick_bottom()).child(content)
+    }
+
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        let mut rt = Runtime::new(
+            State { lead_h: 20.0, open: true, frac: Live::new(0.5) },
+            view,
+            (200.0, 400.0),
+            Env::new(true, scale),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.lead_h = 80.0;
+            s.open = false;
+            tx.animated();
+        });
+        let mut saw_moving_growth_row = false;
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            let row_idx = rt.tree.find_slot(|n| n.named("frac-row")).unwrap();
+            let row_id = rt.tree.node(row_idx).id;
+            if rt.core().paint.row_h_at(row_idx) >= 0.0 && rt.core().scene.rest(row_id).is_some() {
+                saw_moving_growth_row = true;
+            }
+            let rect = rt.instances.iter().find(|i| {
+                i.kind() == Some(crate::render::Kind::Rect) && i.fill[0] > 0.99 && i.fill[1] < 0.01 && i.fill[2] < 0.01
+            }).unwrap_or_else(|| panic!("scale={scale}: missing frac-row rect instance"));
+            let want_h_px = 50.0 * scale;
+            assert!(
+                (rect.rect[3] - want_h_px).abs() <= 1.0 + 1e-3,
+                "scale={scale}: expected painted height ~{want_h_px} px (50 pt), got {} px",
+                rect.rect[3]
+            );
+        }
+        assert!(saw_moving_growth_row, "scale={scale}: expected animating growth_row in scroll");
     }
 }

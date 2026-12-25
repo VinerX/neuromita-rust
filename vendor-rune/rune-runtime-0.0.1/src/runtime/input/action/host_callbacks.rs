@@ -23,22 +23,34 @@ macro_rules! queue_a11y_actions {
     };
 }
 
+#[inline(always)]
+fn frame_capture_enabled() -> bool {
+    cfg!(feature = "hot") || crate::el::used::frame_capture_used()
+}
+
 macro_rules! host_callback_queue {
     (
         field: $field:ident, variant: $variant:ident, pending: $pending:ty, result: $result:ty,
+        $(guard: $guard:expr,)?
         has_pending: $has_pending:ident, take: $take:ident, answer: $answer:ident, run: $run:ident,
         cancel: $cancel:ident($($carg:ident: $cty:ty),*) => $make_val:expr, msg: $msg:literal,
     ) => {
-        #[inline]
+        #[inline(always)]
         #[doc(hidden)] pub fn $has_pending(&self) -> bool {
+            $(if !$guard { return false; })?
             self.host.$field.has_pending()
         }
+        #[inline(always)]
         #[doc(hidden)] pub fn $take(&mut self) -> Vec<$pending> {
+            $(if !$guard { return Vec::new(); })?
             self.host.$field.take_pending()
         }
+        #[inline]
         #[doc(hidden)] pub fn $answer(&mut self, id: u64, result: $result) {
+            $(if !$guard { return; })?
             self.frame.queue.push(Action::$variant(id, result));
         }
+        #[inline]
         #[doc(hidden)] pub fn $run(
             &mut self,
             app: &mut dyn AppDriver,
@@ -46,13 +58,16 @@ macro_rules! host_callback_queue {
             result: $result,
             one: &mut Tx,
         ) -> bool {
+            $(if !$guard { return false; })?
             let Some(f) = self.host.$field.take_callback(id) else {
                 return false;
             };
             f(app.states(), result, one);
             true
         }
+        #[inline]
         #[doc(hidden)] pub fn $cancel(&mut self, app: &mut dyn AppDriver $(, $carg: $cty)*) {
+            $(if !$guard { return; })?
             self.cancel_queued_callbacks(
                 app,
                 |rt| {
@@ -95,9 +110,11 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn clear_a11y_proxy_actions(&mut self) {
-        self.frame
-            .queue
-            .retain(|a| !matches!(a, Action::A11y(_, A11yAct::Delegate(del)) if del.proxy.is_some()));
+        self.frame.queue.retain(|a| match a {
+            Action::A11y(_, A11yAct::Delegate(del)) => del.proxy.is_none(),
+            Action::A11y(_, A11yAct::DelegateText(_)) => false,
+            _ => true,
+        });
     }
 
     #[doc(hidden)] pub fn clear_revisioned_a11y_actions(&mut self) {
@@ -135,6 +152,7 @@ impl RuntimeCore {
             self.latch_requests(app, &mut one);
             merge(&mut self.frame.pending, one);
             self.commit.dirty = true;
+            self.commit.note_state_mutated();
         }
         on_overflow(self);
         self.frame.queue.retain(|a| !is_action(a));
@@ -143,6 +161,7 @@ impl RuntimeCore {
     host_callback_queue! {
         field: frame_captures, variant: FrameCaptured, pending: PendingCapture,
         result: Result<CapturedData, crate::CaptureError>,
+        guard: frame_capture_enabled(),
         has_pending: has_pending_frame_captures, take: take_frame_captures,
         answer: answer_frame_capture, run: run_frame_capture,
         cancel: cancel_frame_captures(error: crate::CaptureError) => Err(error.clone()),

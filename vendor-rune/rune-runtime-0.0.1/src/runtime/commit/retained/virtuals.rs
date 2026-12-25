@@ -11,7 +11,7 @@ use super::eligibility::{el_splice_blocker, path_eq_or_under};
 use super::*;
 
 struct VirtualSpliceCheckpointInner {
-    dirty_prefixes: Vec<String>,
+    dirty_prefixes: Option<Vec<String>>,
     saved_virtuals: HashMap<String, VirtualListUndo>,
     saved_recent: Option<parked_virtuals::RecentVirtuals>,
     saved_items: Vec<(String, virtual_items::ItemContainer)>,
@@ -19,12 +19,15 @@ struct VirtualSpliceCheckpointInner {
     saved_touch_scroll: Option<scroll_touch::TouchScroll>,
     saved_resize_proportions: measure::ResizeProportions,
     saved_virtual_inputs: Vec<(String, Box<InputSpec>)>,
+    saved_virtual_focus: Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
     saved_virtual_culled: HashSet<String>,
+    saved_key_diagnostics: Option<crate::input::key_diagnostics::KeyDiagnostics>,
+    saved_next_id: Option<u64>,
 }
 
-/// Pre-splice snapshot of virtual-list and scroll state mutated by interior virtual windowing
-/// and `measure_virtuals`, so both in-pass fallbacks and `CommitState::discard_measured`
-/// restore exact pre-splice state before full `Rebuild` runs.
+/// Pre-pass snapshot of virtual-list and scroll state mutated by interior virtual windowing
+/// and `measure_virtuals`, so in-pass `RetainedRegion` fallbacks and `CommitState::discard_measured`
+/// (including discarded non-committing probes) restore exact prior state.
 ///
 /// Dirty `VirtualList` entries start as `O(visible)` [`VirtualListUndo::Delta`] journals and
 /// only promote to a full clone lazily before an `O(total_rows)` destructive mutation.
@@ -33,11 +36,6 @@ struct VirtualSpliceCheckpointInner {
 impl Drop for VirtualSpliceCheckpoint {
     #[inline]
     fn drop(&mut self) {
-        if !retained_region_active() {
-            debug_assert!(self.0.is_none());
-            std::mem::forget(self.0.take());
-            return;
-        }
         if let Some(inner) = self.0.take() {
             drop_checkpoint_cold(inner);
         }
@@ -87,13 +85,13 @@ impl VirtualSpliceCheckpointInner {
         touch_scroll: &mut Option<scroll_touch::TouchScroll>,
         resize_proportions: &mut measure::ResizeProportions,
         virtual_inputs: &mut HashMap<String, Box<InputSpec>>,
+        virtual_focus: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
         virtual_culled: &mut HashSet<String>,
     ) {
-        let dirty_prefixes = &self.dirty_prefixes;
         let is_dirty = |path: &str| {
-            dirty_prefixes
-                .iter()
-                .any(|prefix| path_eq_or_under(path, prefix))
+            self.dirty_prefixes
+                .as_deref()
+                .is_none_or(|prefixes| prefixes.iter().any(|prefix| path_eq_or_under(path, prefix)))
         };
 
         virtuals.retain(|path, _| !is_dirty(path) || self.saved_virtuals.contains_key(path));
@@ -106,7 +104,7 @@ impl VirtualSpliceCheckpointInner {
         }
         if let Some(recent) = self.saved_recent {
             *recent_virtuals = recent;
-        }
+        } else { recent_virtuals.rollback_dropped_under(&is_dirty); }
         virtual_items.restore_under(is_dirty, self.saved_items);
         *scrolls = self.saved_scrolls;
         *touch_scroll = self.saved_touch_scroll;
@@ -114,6 +112,12 @@ impl VirtualSpliceCheckpointInner {
         virtual_inputs.retain(|path, _| !is_dirty(path));
         for (path, input) in self.saved_virtual_inputs {
             virtual_inputs.insert(path, input);
+        }
+        if virtual_focus.as_deref().is_some_and(|vf| is_dirty(&vf.path)) {
+            *virtual_focus = None;
+        }
+        if let Some(vf) = self.saved_virtual_focus {
+            *virtual_focus = Some(vf);
         }
         *virtual_culled = self.saved_virtual_culled;
     }
@@ -127,11 +131,20 @@ impl VirtualSpliceCheckpoint {
 
     /// Captures all pre-splice virtual and scroll state for dirty `plans` in `O(visible)`.
     #[doc(hidden)] pub fn capture(m: &Measurement<'_>, plans: &[SplicePlan]) -> Self {
-        let dirty_prefixes: Vec<String> = plans.iter().map(|p| p.path.clone()).collect();
+        Self::capture_inner(m, Some(plans.iter().map(|p| p.path.clone()).collect()))
+    }
+
+    /// Captures all virtual and scroll state for a full non-committing probe (`O(visible)`,
+    /// zero heap allocation when virtual and scroll maps are empty).
+    #[doc(hidden)] pub fn capture_all(m: &Measurement<'_>) -> Self {
+        Self::capture_inner(m, None)
+    }
+
+    fn capture_inner(m: &Measurement<'_>, dirty_prefixes: Option<Vec<String>>) -> Self {
         let is_dirty = |path: &str| {
             dirty_prefixes
-                .iter()
-                .any(|prefix| path_eq_or_under(path, prefix))
+                .as_deref()
+                .is_none_or(|prefixes| prefixes.iter().any(|prefix| path_eq_or_under(path, prefix)))
         };
 
         let mut saved_virtuals = HashMap::default();
@@ -140,7 +153,12 @@ impl VirtualSpliceCheckpoint {
                 saved_virtuals.insert(path.clone(), VirtualListUndo::capture(v));
             }
         }
-        let saved_recent = m.recent_virtuals.snapshot_if_any_under(is_dirty);
+        // Non-committing probes never pop `recent_virtuals` entries; they only append to
+        // `probe_paths`, which `CommitState::discard_measured` drains via `rollback_probes`.
+        let saved_recent = m
+            .committing
+            .then(|| m.recent_virtuals.snapshot_if_any_under(is_dirty))
+            .flatten();
         let saved_items = m.virtual_items.snapshot_under(is_dirty);
         let saved_virtual_inputs = m
             .virtual_inputs
@@ -148,6 +166,11 @@ impl VirtualSpliceCheckpoint {
             .filter(|(p, _)| is_dirty(p))
             .map(|(p, inp)| (p.clone(), inp.clone()))
             .collect();
+        let saved_virtual_focus = m
+            .virtual_focus
+            .as_ref()
+            .filter(|vf| is_dirty(&vf.path))
+            .cloned();
 
         Self(Some(VirtualSpliceCheckpointInner {
             dirty_prefixes,
@@ -158,7 +181,10 @@ impl VirtualSpliceCheckpoint {
             saved_touch_scroll: *m.touch_scroll,
             saved_resize_proportions: m.resize_proportions.clone(),
             saved_virtual_inputs,
+            saved_virtual_focus,
             saved_virtual_culled: m.virtual_culled.clone(),
+            saved_key_diagnostics: (!m.committing).then(|| m.key_diagnostics.clone()),
+            saved_next_id: (!m.committing).then_some(m.tree.next_id),
         }))
     }
 
@@ -166,9 +192,6 @@ impl VirtualSpliceCheckpoint {
     /// before an `O(total_rows)` destructive mutation runs on `v`.
     #[inline]
     #[doc(hidden)] pub fn promote_full(&mut self, path: &str, v: &VirtualList) {
-        if !retained_region_active() {
-            return;
-        }
         if let Some(inner) = self.0.as_mut() {
             inner.promote_full_cold(path, v);
         }
@@ -183,9 +206,6 @@ impl VirtualSpliceCheckpoint {
         v: &VirtualList,
         row: usize,
     ) {
-        if !retained_region_active() {
-            return;
-        }
         if let Some(inner) = self.0.as_mut() {
             inner.record_measured_row_cold(path, v, row);
         }
@@ -200,12 +220,23 @@ impl VirtualSpliceCheckpoint {
         index: usize,
         next: bool,
     ) {
-        if !retained_region_active() {
-            return;
-        }
         if let Some(inner) = self.0.as_mut() {
             inner.record_no_anchor_cold(path, v, index, next);
         }
+    }
+
+    /// Takes saved pre-probe key diagnostics (present only for non-committing probe checkpoints).
+    #[inline]
+    #[doc(hidden)] pub fn take_probe_key_diagnostics(
+        &mut self,
+    ) -> Option<crate::input::key_diagnostics::KeyDiagnostics> {
+        self.0.as_mut().and_then(|inner| inner.saved_key_diagnostics.take())
+    }
+
+    /// Returns the saved pre-probe monotonic `next_id` (present only for non-committing probes).
+    #[inline]
+    #[doc(hidden)] pub fn saved_next_id(&self) -> Option<u64> {
+        self.0.as_ref().and_then(|inner| inner.saved_next_id)
     }
 
     /// Restores pre-splice virtual and scroll state atomically across all dirty prefixes.
@@ -220,11 +251,9 @@ impl VirtualSpliceCheckpoint {
         touch_scroll: &mut Option<scroll_touch::TouchScroll>,
         resize_proportions: &mut measure::ResizeProportions,
         virtual_inputs: &mut HashMap<String, Box<InputSpec>>,
+        virtual_focus: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
         virtual_culled: &mut HashSet<String>,
     ) {
-        if !retained_region_active() {
-            return;
-        }
         if let Some(inner) = self.0.take() {
             inner.rollback_cold(
                 virtuals,
@@ -234,6 +263,7 @@ impl VirtualSpliceCheckpoint {
                 touch_scroll,
                 resize_proportions,
                 virtual_inputs,
+                virtual_focus,
                 virtual_culled,
             );
         }
@@ -249,10 +279,11 @@ impl VirtualSpliceCheckpoint {
             m.touch_scroll,
             m.resize_proportions,
             m.virtual_inputs,
+            m.virtual_focus,
             m.virtual_culled,
         );
         m.windowed.clear();
-        m.kept_lists.clear();
+        m.kept_lists.clear(); m.parked_scroll_seed = None;
     }
 }
 
@@ -291,18 +322,23 @@ fn node_has_live_size(n: &Node) -> bool {
 /// underwent `apply_scroll_x_child` post-`window_tree` style rewrites), preserving bit-exact
 /// `KnownHeightsKey` parity with full `Rebuild`.
 fn reconstruct_spine_ctx(
-    nodes: &[Node],
+    tree: &types::TreeState,
     layout: &LayoutEngine,
     viewport: (f32, f32),
     content_sizing: crate::ContentSizing,
-    container_idx: usize,
+    container_slot: usize,
     child: &El,
 ) -> Result<SpineWindowCtx, RetainedFallbackReason> {
     let mut spine = Vec::new();
-    let mut cur = Some(container_idx);
+    let mut cur = Some(container_slot);
+    let mut limit = tree.live_len();
     while let Some(idx) = cur {
+        if limit == 0 || !tree.is_alive(idx) {
+            return Err(RetainedFallbackReason::UnsupportedSubtree);
+        }
         spine.push(idx);
-        cur = nodes[idx].parent();
+        cur = tree.parent_of(idx);
+        limit -= 1;
     }
     spine.reverse();
 
@@ -321,7 +357,7 @@ fn reconstruct_spine_ctx(
     let mut child_styles: Vec<&CompactStyle> = Vec::new();
 
     for (step, &idx) in spine.iter().enumerate() {
-        let node = &nodes[idx];
+        let node = tree.node(idx);
         if node_has_live_size(node) {
             return Err(RetainedFallbackReason::UnsupportedSubtree);
         }
@@ -335,7 +371,7 @@ fn reconstruct_spine_ctx(
 
         if step + 1 < spine.len() {
             let next_idx = spine[step + 1];
-            let next_style = layout.style(nodes[next_idx].taffy);
+            let next_style = layout.style(tree.node(next_idx).taffy);
             let scrolls_x = node.scroll.is_some() && node.scroll_axes.x();
             let scrolls_y = node.scroll.is_some() && node.scroll_axes.y();
             if scrolls_x {
@@ -356,15 +392,15 @@ fn reconstruct_spine_ctx(
                 );
             child_styles.clear();
             if row_flex || col_flex {
-                let mut scan = idx + 1;
-                while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= idx) {
-                    if nodes[scan].parent() == Some(idx) {
-                        if node_has_live_size(&nodes[scan]) {
-                            return Err(RetainedFallbackReason::UnsupportedSubtree);
-                        }
-                        child_styles.push(layout.style(nodes[scan].taffy));
+                for c in tree.children(idx) {
+                    if !tree.is_present(c) {
+                        continue;
                     }
-                    scan += 1;
+                    let cn = tree.node(c);
+                    if node_has_live_size(cn) {
+                        return Err(RetainedFallbackReason::UnsupportedSubtree);
+                    }
+                    child_styles.push(layout.style(cn.taffy));
                 }
             }
             let bx = crate::el::virtual_list::child_bounds_x_styles(
@@ -390,7 +426,7 @@ fn reconstruct_spine_ctx(
         }
     }
 
-    let container = &nodes[container_idx];
+    let container = tree.node(container_slot);
     Ok(SpineWindowCtx {
         bounds_xy: (avail_w, avail_h),
         inert: container.inert(),
@@ -423,6 +459,12 @@ fn collect_windowed_virtual_paths(el: &El, parent: &str, index: usize, out: &mut
 }
 
 impl Measurement<'_> {
+    /// Captures pre-probe virtual-list and scroll state so `CommitState::discard_measured` rolls
+    /// back mutations performed by a non-committing measurement pass.
+    #[doc(hidden)] pub fn arm_probe_rollback(&mut self) {
+        self.splice_undo = Some(VirtualSpliceCheckpoint::capture_all(self));
+    }
+
     /// Windows every dirty `RetainedRegion` plan whose built child contains virtual containers,
     /// re-checking populated rows/items against splice eligibility before returning.
     #[doc(hidden)] pub fn window_retained_plans(
@@ -442,11 +484,11 @@ impl Measurement<'_> {
                 continue;
             }
             let ctx = match reconstruct_spine_ctx(
-                self.nodes,
+                &self.tree,
                 self.layout,
                 self.viewport,
                 self.content_sizing,
-                plan.old_idx,
+                plan.container_slot,
                 child,
             ) {
                 Ok(ctx) => ctx,
@@ -486,6 +528,10 @@ impl Measurement<'_> {
                 .virtual_inputs
                 .keys()
                 .any(|p| path_eq_or_under(p, &plan.path))
+                || self
+                    .virtual_focus
+                    .as_deref()
+                    .is_some_and(|vf| path_eq_or_under(&vf.path, &plan.path))
             {
                 result = Err(RetainedFallbackReason::FocusOrIme);
                 break;

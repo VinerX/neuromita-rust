@@ -2,12 +2,16 @@
 //! `VersionedShapeSlot` splicing inside `RuntimeCore::loop_step`, `paint_at_scale` isolation,
 //! semi-transparent keyed-cycle fallback, and HiDPI / `pixel_snap(false)` slide `Rewind` parity.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::el::PassiveShapeMode;
-use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
+use crate::render::Instance;
 use crate::rewind::Rewind;
 use crate::runtime::selection::blink::{IDLE_TIMEOUT_SECS, PULSE_MIN_ALPHA, pulse_alpha};
 use crate::runtime::{AnimSource, RuntimeCore};
@@ -51,7 +55,7 @@ fn caret_index<S: 'static>(rt: &Runtime<S>) -> usize {
     rt.instances
         .iter()
         .position(|q| {
-            q.params[1] == KIND_RECT && q.fill[3] > 0.0 && q.rect[2] > 0.0 && q.rect[2] <= 6.0
+            q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.0 && q.rect[2] > 0.0 && q.rect[2] <= 6.0
         })
         .expect("expected visible caret rect instance")
 }
@@ -134,7 +138,7 @@ fn caret_pulse_runs_on_loop_step_bit_exact_and_isolates_paint_at_scale() {
         "paint_at_scale must succeed"
     );
     assert!(
-        fast.core().paint.keep.cycles.caret_pulse.is_some(),
+        fast.core().paint.keep.or_init().cycles.caret_pulse.is_some(),
         "paint_at_scale must never clear or overwrite live CaretPulseSlot"
     );
     for step in 1..=6u32 {
@@ -332,7 +336,7 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
         .core()
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_RECT)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect))
         .map(|q| q.rect[2])
         .collect();
     assert!(widths.contains(&18.0) && widths.contains(&20.0));
@@ -340,7 +344,7 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
         fast.core()
             .instances
             .iter()
-            .any(|q| q.params[1] == KIND_GLYPH)
+            .any(|q| q.kind() == Some(crate::render::Kind::Glyph))
     );
 
     // A subsequent clean spinner tick keeps `paint_count` unchanged AND still includes the
@@ -554,7 +558,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
         ref_rt.frame(0.0);
         for &(clk, t) in steps {
             ref_rt.core_mut().set_loop_check_clock(clk);
-            ref_rt.core_mut().paint.keep.cycles.check_t = Some(t);
+            ref_rt.core_mut().paint.keep.or_insert().cycles.check_t = Some(t);
             ref_rt.frame(DT);
         }
         assert_eq!(
@@ -915,9 +919,7 @@ fn hidpi_large_x_and_no_pixel_snap_slides_match_full_rewind_bit_for_bit() {
         let hidden_idx = fast
             .core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("hidden-item"))
+            .find_slot(|n| n.key.as_deref() == Some("hidden-item"))
             .unwrap();
         assert_eq!(
             fast.core().paint.drawn[hidden_idx],

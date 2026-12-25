@@ -15,6 +15,7 @@
 
 use super::*;
 use crate::edit::CaretMove;
+use crate::runtime::input::focus::set::fallback::find_node_at_path;
 use crate::runtime::selectable::phase;
 use crate::runtime::selectable::virtual_selection::EndRef;
 
@@ -88,28 +89,28 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn caret_browsing_host_of(&self, i: usize) -> Option<usize> {
         if self.is_selectable(i) {
             if let Some(g) = self.group_of(i)
-                && self.is_caret_browsing_node(&self.tree.nodes[g])
+                && self.is_caret_browsing_node(self.tree.node(g))
             {
                 return Some(g);
             }
-            if self.is_caret_browsing_node(&self.tree.nodes[i]) {
+            if self.is_caret_browsing_node(self.tree.node(i)) {
                 return Some(i);
             }
             return None;
         }
-        self.is_caret_browsing_node(&self.tree.nodes[i]).then_some(i)
+        self.is_caret_browsing_node(self.tree.node(i)).then_some(i)
     }
 
     /// The currently focused caret-browsing host, when mounted, focusable and not disabled.
     #[doc(hidden)] pub fn caret_browsing_focused_host(&self) -> Option<usize> {
         let f = self.focused_index()?;
-        (self.is_caret_browsing_node(&self.tree.nodes[f]) && self.can_focus(f) && !self.node_disabled(f))
+        (self.is_caret_browsing_node(self.tree.node(f)) && self.can_focus(f) && !self.node_disabled(f))
             .then_some(f)
     }
 
     /// Mounted selectable texts belonging to caret-browsing host `host`, in tree order.
     #[doc(hidden)] pub fn caret_browsing_texts(&self, host: usize) -> Vec<usize> {
-        if self.tree.nodes[host].selection_group() {
+        if self.tree.node(host).selection_group() {
             self.group_texts(host)
         } else if self.is_selectable(host) && !self.subtree_exiting(host) && self.allowed(host) {
             vec![host]
@@ -120,7 +121,7 @@ impl RuntimeCore {
 
     /// Whether selectable text node `text_node` belongs to caret-browsing host `host`.
     #[doc(hidden)] pub fn caret_browsing_contains(&self, host: usize, text_node: usize) -> bool {
-        if self.tree.nodes[host].selection_group() {
+        if self.tree.node(host).selection_group() {
             self.member(text_node, host)
         } else {
             text_node == host && self.is_selectable(host) && !self.subtree_exiting(host) && self.allowed(host)
@@ -132,8 +133,8 @@ impl RuntimeCore {
         match end {
             EndRef::Mounted(j) => self.caret_browsing_contains(host, j),
             EndRef::Offscreen(..) => {
-                self.tree.nodes[host].selection_group()
-                    && self.end_group_path(end) == Some(self.tree.nodes[host].path.as_str())
+                self.tree.node(host).selection_group()
+                    && self.end_group_path(end) == Some(self.tree.node(host).path.as_str())
             }
         }
     }
@@ -158,10 +159,17 @@ impl RuntimeCore {
     ) -> bool {
         if self.kbd.focus.path() != Some(host_path) {
             self.set_focus(app, Some(host_path.to_owned()), true);
+        } else {
+            self.kbd.focus.step(crate::runtime::focus_machine::FocusEvent::Navigated);
         }
         let (Some(ai), Some(fi)) = (self.live(&anchor_path), self.live(&focus_path)) else {
             return false;
         };
+        if self.tree.has_released_text_layouts {
+            for idx in ai.min(fi)..=ai.max(fi) {
+                self.ensure_text_layout(idx);
+            }
+        }
         let a_content = self.content_of(ai).to_owned();
         let a = a_content.floor_char_boundary(anchor.min(a_content.len()));
         let f_content = self.content_of(fi).to_owned();
@@ -185,77 +193,78 @@ impl RuntimeCore {
     /// Ensures a newly focused caret-browsing host has a collapsed caret when focus enters it
     /// (e.g. via Tab, `Tx::focus`, or assistive tech) without an existing selection inside it.
     #[doc(hidden)] pub fn enter_caret_browsing_focus(&mut self, host: usize) {
-        if !self.is_caret_browsing_node(&self.tree.nodes[host]) || self.caret_browsing_selection_in(host) {
+        if !self.is_caret_browsing_node(self.tree.node(host)) || self.caret_browsing_selection_in(host) {
             return;
         }
         let texts = self.caret_browsing_texts(host);
         let Some(&first) = texts.first() else { return };
-        let path = self.tree.nodes[first].path.clone();
+        self.ensure_text_layout(first);
+        let path = self.tree.node(first).path.clone();
         let content = self.content_of(first).to_owned();
         self.select_step(phase::Event::Select(phase::Selection::new(path.to_string(), content, (0, 0), (0, 0))));
     }
 
     /// Focused caret-browsing host's mounted focus text node, clamped focus byte and affinity in
     /// `nodes`, when a caret-browsing host holds focus.
-    #[doc(hidden)] pub fn caret_browse_focus_in(&self, nodes: &[Node]) -> Option<(usize, usize, crate::text::Affinity)> {
-        let focus_path = self.kbd.focus.path()?;
-        let committed = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        // Only the committed tree's ids index `nodes`; a fresh slice is scanned.
-        let host = if committed {
-            self.tree.find_path(focus_path, |_| true)?
-        } else {
-            nodes.iter().position(|n| n.path == focus_path)?
-        };
-        if !self.is_caret_browsing_node(&nodes[host])
-            || !self.takes_focus(&nodes[host])
-            || std::iter::successors(nodes[host].parent(), |&p| nodes[p].parent())
-                .any(|p| nodes[p].a11y.disabled && nodes[p].focus.opt_out)
+    #[doc(hidden)] pub fn caret_browse_focus_in_tree(&self) -> Option<(usize, usize, crate::text::Affinity)> {
+        let host = self.tree.find_path(self.kbd.focus.path()?, |_| true)?;
+        let hn = self.tree.node(host);
+        if !self.is_caret_browsing_node(hn) || !self.takes_focus(hn) || !self.can_focus(host) || self.node_disabled(host)
+            || std::iter::successors(hn.parent(), |&p| self.tree.parent_of(p)).any(|p| self.tree.node(p).a11y.disabled && self.tree.node(p).focus.opt_out)
         {
             return None;
         }
-        if committed && (!self.can_focus(host) || self.node_disabled(host)) {
+        let sel = self.edit.selectable.phase.selection()?;
+        let EndRef::Mounted(focus_i) = self.focus_holder_end(self.selection_holder_end()?)? else { return None };
+        if !self.caret_browsing_contains(host, focus_i) { return None; }
+        let content = self.tree.node(focus_i).text()?.content_str();
+        Some((focus_i, content.floor_char_boundary(sel.focus.min(content.len())), self.edit.selectable.affinity))
+    }
+
+    #[doc(hidden)] pub fn caret_browse_focus_in(&self, nodes: &[Node]) -> Option<(usize, usize, crate::text::Affinity)> {
+        if self.normalize_slice_nodes(nodes).is_none() { return self.caret_browse_focus_in_tree(); }
+        let host = find_node_at_path(&self.tree, nodes, self.kbd.focus.path()?)?;
+        if !self.is_caret_browsing_node(&nodes[host]) || !self.takes_focus(&nodes[host])
+            || std::iter::successors(nodes[host].parent(), |&p| nodes[p].parent()).any(|p| nodes[p].a11y.disabled && nodes[p].focus.opt_out)
+        {
             return None;
         }
         let sel = self.edit.selectable.phase.selection()?;
-        let focus_i = if committed {
-            let h = self.selection_holder_end()?;
-            let EndRef::Mounted(fi) = self.focus_holder_end(h)? else { return None };
-            if !self.caret_browsing_contains(host, fi) {
-                return None;
-            }
-            fi
+        let target_path = sel.far.as_ref().map_or(sel.path.as_str(), |f| f.path.as_str());
+        let focus_i = find_node_at_path(&self.tree, nodes, target_path)?;
+        let fn_node = &nodes[focus_i];
+        if fn_node.input.is_some() || !fn_node.text().is_some_and(|t| t.selectable && !t.redacted) { return None; }
+        let in_host = if nodes[host].selection_group() {
+            std::iter::successors(fn_node.parent(), |&p| nodes[p].parent()).find(|&p| nodes[p].selection_group()) == Some(host)
         } else {
-            let target_path = sel.far.as_ref().map_or(sel.path.as_str(), |f| f.path.as_str());
-            let fi = nodes.iter().position(|n| n.path == target_path)?;
-            let fn_node = &nodes[fi];
-            if fn_node.input.is_some() || !fn_node.text().is_some_and(|t| t.selectable && !t.redacted) {
-                return None;
-            }
-            let in_host = if nodes[host].selection_group() {
-                std::iter::successors(fn_node.parent(), |&p| nodes[p].parent())
-                    .find(|&p| nodes[p].selection_group())
-                    == Some(host)
-            } else {
-                fi == host
-            };
-            if !in_host {
-                return None;
-            }
-            fi
+            focus_i == host
         };
-        let content = nodes[focus_i].text()?.content_str();
-        let byte = content.floor_char_boundary(sel.focus.min(content.len()));
-        Some((focus_i, byte, self.edit.selectable.affinity))
+        if !in_host { return None; }
+        let content = fn_node.text()?.content_str();
+        Some((focus_i, content.floor_char_boundary(sel.focus.min(content.len())), self.edit.selectable.affinity))
+    }
+
+    /// Whether the painted collapsed caret is visible for caret-browsing host `host`: `true`
+    /// under keyboard focus modality or when the host opted into [`crate::El::caret_on_pointer_focus`].
+    #[inline]
+    #[doc(hidden)] pub fn caret_browse_caret_visible(&self, host: usize) -> bool {
+        self.kbd.focus.keyboard()
+            || self.tree.get_node(host).is_some_and(|n| n.focus.caret_on_pointer_focus)
     }
 
     /// The collapsed caret `(byte, affinity)` to paint on selectable text node `i`, if node `i`
-    /// holds a collapsed caret inside the currently focused caret-browsing host.
+    /// holds a collapsed caret inside the currently focused caret-browsing host and its painted
+    /// caret is visible under the current focus modality (or [`crate::El::caret_on_pointer_focus`]).
     #[doc(hidden)] pub fn caret_browse_collapsed_on(&self, i: usize) -> Option<(usize, crate::text::Affinity)> {
+        let host = self.caret_browsing_focused_host()?;
+        if !self.caret_browse_caret_visible(host) {
+            return None;
+        }
         let sel = self.edit.selectable.phase.selection()?;
         if sel.far.is_some() || sel.anchor != sel.focus {
             return None;
         }
-        let (fi, byte, affinity) = self.caret_browse_focus_in(&self.tree.nodes)?;
+        let (fi, byte, affinity) = self.caret_browse_focus_in_tree()?;
         (fi == i).then_some((byte, affinity))
     }
 
@@ -301,21 +310,25 @@ impl RuntimeCore {
 
     /// Window-point caret line `[x, y, 1.5, h]` for caret-browsing selectable text node `i` at
     /// `(byte, affinity)` after scrolling, sticky shifts and growth stack deltas.
-    #[doc(hidden)] pub fn caret_browse_node_rect(
-        &self,
-        nodes: &[Node],
-        i: usize,
-        byte: usize,
-        affinity: crate::text::Affinity,
+    pub(crate) fn caret_browse_node_rect_in_tree(&self, i: usize, byte: usize, affinity: crate::text::Affinity) -> Option<[f32; 4]> {
+        self.caret_browse_node_rect_opt(None, i, byte, affinity)
+    }
+
+    pub(crate) fn caret_browse_node_rect_opt(
+        &self, nodes: Option<&[Node]>, i: usize, byte: usize, affinity: crate::text::Affinity,
     ) -> Option<[f32; 4]> {
-        let n = &nodes[i];
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
         let spec = n.text()?;
-        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
-        let y = t[1] + self.stack_row_dy(nodes, i);
+        let win = self.anchor_window_bounds(false);
+        let (t, dy) = match nodes {
+            None => (self.anchored_target_tree(i, win), self.stack_row_dy_in_tree(i)),
+            Some(ns) => (sticky::anchored_target(ns, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, win), self.stack_row_dy(ns, i)),
+        };
+        let y = t[1] + dy;
         let style = spec.cold.caret_style;
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-        let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
-        let ins = self.tree.tables.node_inset(n);
+        let half = crate::runtime::paint::state::caret_center_offset_px(style, width_pt);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let rect = [t[0], y, t[2], y + (t[3] - t[1])];
             let tf = super::super::positioned::PositionedTransform::from_window_box(ins, pt, rect, 1.0);
@@ -339,13 +352,14 @@ impl RuntimeCore {
 
     /// Unscrolled root-space text origin `[x, y]` in points for node `i`.
     #[doc(hidden)] pub fn text_unscrolled_origin(&self, i: usize) -> Option<[f32; 2]> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (spec, laid) = (n.text()?, n.text_layout()?);
         let flow = laid.view();
         let s = self.env.scale;
-        let ins = self.tree.tables.node_inset(n);
-        let (x0, x1) = (n.target[0] + ins[0], n.target[2] - ins[2]);
-        let (y0, y1) = (n.target[1] + ins[1], n.target[3] - ins[3]);
+        let ins = self.node_inset(n);
+        let nt = self.node_target(i);
+        let (x0, x1) = (nt[0] + ins[0], nt[2] - ins[2]);
+        let (y0, y1) = (nt[1] + ins[1], nt[3] - ins[3]);
         let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / s, flow, 1.0 / s);
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         Some([ox, oy])
@@ -353,10 +367,10 @@ impl RuntimeCore {
 
     /// Unscrolled root-space `[caret_x, caret_mid_y, line_h]` in points for `(i, byte, affinity)`.
     #[doc(hidden)] pub fn caret_unscrolled_pos(&self, i: usize, byte: usize, affinity: crate::text::Affinity) -> Option<[f32; 3]> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let spec = n.text()?;
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, self.node_target(i), 1.0);
             let c = pt.caret(byte)?;
             let h = (c[3] * tf.sy).max(1.0);
             return Some([tf.ox + c[0] * tf.sx, tf.oy + (c[1] + c[3] * 0.5) * tf.sy, h]);
@@ -373,10 +387,10 @@ impl RuntimeCore {
 
     /// Hit-tests unscrolled point `(x, y)` against node `i`'s laid-out text.
     #[doc(hidden)] pub fn hit_unscrolled(&self, i: usize, x: f32, y: f32) -> (usize, crate::text::Affinity) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text() else { return (0, crate::text::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, self.node_target(i), 1.0);
             let Some([sx, sy]) = tf.to_source(x, y) else { return (0, crate::text::Affinity::Downstream) };
             return (pt.hit(sx, sy).0, crate::text::Affinity::Downstream);
         }
@@ -390,10 +404,10 @@ impl RuntimeCore {
 
     /// Hit-tests unscrolled x on node `i`'s first (`first`) or last (`!first`) visual line.
     #[doc(hidden)] pub fn edge_hit_unscrolled(&self, i: usize, x: f32, first: bool) -> (usize, crate::text::Affinity) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text() else { return (0, crate::text::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, self.node_target(i), 1.0);
             let sx = if tf.sx > 1e-6 { (x - tf.ox) / tf.sx } else { 0.0 };
             return (pt.edge_line_hit(sx, first), crate::text::Affinity::Downstream);
         }
@@ -435,6 +449,10 @@ impl RuntimeCore {
         let Some((mov, shift)) = crate::edit::classify_caret_key_on(ev, key_platform, false) else {
             return false;
         };
+        if !self.kbd.focus.keyboard() {
+            self.kbd.focus.step(crate::runtime::focus_machine::FocusEvent::Navigated);
+            self.edit.caret_blink.activity();
+        }
         self.move_selection_in_host(app, host, mov, shift, pending::Scope::FocusedCaretHost, one)
     }
 
@@ -470,6 +488,50 @@ impl RuntimeCore {
         self.move_selection_in_host(app, host, mov, true, pending::Scope::ActiveSelection, one)
     }
 
+    fn hydrate_caret_host_virtuals(&mut self, app: &dyn crate::runtime::ViewDriver, host: usize, mov: CaretMove) {
+        let focus_end = self.selection_holder_end().and_then(|h| self.focus_holder_end(h));
+        let focus_virt = focus_end.and_then(|e| self.virtual_end_of(e, 0));
+        let focus_node = match focus_end {
+            Some(EndRef::Mounted(fi)) => Some(fi),
+            _ => None,
+        };
+        for (ln, lp) in self.host_virtual_lists(host) {
+            let Some(v) = self.commit.virtuals.get(&lp) else { continue };
+            if !v.has_unhydrated_prefix() {
+                continue;
+            }
+            let target = match mov {
+                CaretMove::DocEnd => usize::MAX,
+                CaretMove::PageDown => {
+                    let off = match focus_virt.as_ref() {
+                        Some(ve) if ve.list_path == lp && ve.row_index < v.keys.len() => {
+                            v.pad_start_f64() + v.item_offset(ve.row_index) + v.item_extent_f64(ve.row_index)
+                        }
+                        _ => v.pad_start_f64(),
+                    };
+                    v.prefix_hydration_target(off)
+                }
+                CaretMove::Right | CaretMove::WordRight | CaretMove::Down | CaretMove::ParagraphDown => {
+                    match focus_virt.as_ref() {
+                        Some(ve) if ve.list_path == lp && ve.row_index.saturating_add(2) >= v.keys.len() => {
+                            ve.row_index.saturating_add(4)
+                        }
+                        _ => continue,
+                    }
+                }
+                CaretMove::Left | CaretMove::WordLeft | CaretMove::Up | CaretMove::ParagraphUp => {
+                    if focus_node.is_some_and(|fi| crate::runtime::selectable::virtual_selection::order::is_after_subtree(&self.tree, fi, ln)) {
+                        usize::MAX
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            self.hydrate_virtual_prefix_to(app, &lp, target);
+        }
+    }
+
     fn move_selection_in_host(
         &mut self,
         app: &mut dyn AppDriver,
@@ -484,6 +546,9 @@ impl RuntimeCore {
         let texts = self.caret_browsing_texts(host);
         if texts.is_empty() && self.host_virtual_lists(host).is_empty() {
             return false;
+        }
+        if self.has_unhydrated_virtual_prefix() {
+            self.hydrate_caret_host_virtuals(app, host, mov);
         }
 
         // If the selection's focus itself scrolled offscreen (e.g. via mouse wheel), drive a
@@ -501,13 +566,13 @@ impl RuntimeCore {
             if !shift && h != EndRef::Offscreen(vi, ti) && matches!(mov, CaretMove::Left | CaretMove::Right) {
                 let right = mov == CaretMove::Right;
                 let anchor_first = self.tree_order(h) < self.tree_order(EndRef::Offscreen(vi, ti));
-                let forward = right == (self.tree.nodes[host].flow() == crate::el::Flow::Ltr);
+                let forward = right == (self.tree.node(host).flow() == crate::el::Flow::Ltr);
                 let pick_focus = forward == anchor_first;
                 let target_end = if pick_focus { EndRef::Offscreen(vi, ti) } else { h };
                 let target_off = if pick_focus { focus_byte } else { anchor_byte };
                 match target_end {
                     EndRef::Mounted(mi) => {
-                        let p = self.tree.nodes[mi].path.clone();
+                        let p = self.tree.node(mi).path.clone();
                         let c = self.content_of(mi).to_owned();
                         let b = c.floor_char_boundary(target_off.min(c.len()));
                         self.select_step(phase::Event::Select(phase::Selection::new(p.to_string(), c, (b, b), (b, b))));
@@ -557,7 +622,7 @@ impl RuntimeCore {
             }
             _ if scope == pending::Scope::FocusedCaretHost => {
                 let first = texts[0];
-                let path = self.tree.nodes[first].path.clone();
+                let path = self.tree.node(first).path.clone();
                 let content = self.content_of(first).to_owned();
                 self.select_step(phase::Event::Select(phase::Selection::new(path.to_string(), content, (0, 0), (0, 0))));
                 (EndRef::Mounted(first), 0, first, 0, false)
@@ -565,6 +630,7 @@ impl RuntimeCore {
             _ => return false,
         };
         let affinity = self.edit.selectable.affinity;
+        self.ensure_text_layout(focus_node);
 
         let (dest_node, dest_byte, dest_aff, next_goal_x) = match mov {
             CaretMove::Left | CaretMove::Right if !shift && has_selection => {
@@ -619,7 +685,7 @@ impl RuntimeCore {
                     .selectable
                     .goal_x
                     .or_else(|| self.caret_unscrolled_pos(focus_node, focus_byte, affinity).map(|p| p[0]))
-                    .unwrap_or_else(|| self.tree.nodes[focus_node].target[0]);
+                    .unwrap_or_else(|| self.node_target(focus_node)[0]);
                 match self.step_vertical(host, &texts, focus_pos, focus_byte, affinity, down, shift, gx) {
                     StepOut::Mounted(dn, db, da) => (dn, db, da, Some(gx)),
                     StepOut::Seek(target) => {
@@ -647,7 +713,7 @@ impl RuntimeCore {
                     .selectable
                     .goal_x
                     .or_else(|| self.caret_unscrolled_pos(focus_node, focus_byte, affinity).map(|p| p[0]))
-                    .unwrap_or_else(|| self.tree.nodes[focus_node].target[0]);
+                    .unwrap_or_else(|| self.node_target(focus_node)[0]);
                 if let Some(target) = self.virtual_page_target(host, &texts, focus_node, focus_byte, affinity, down, shift, gx) {
                     self.request_and_drive_pending_caret(app, target, scope);
                     one.live_only();
@@ -673,7 +739,8 @@ impl RuntimeCore {
     /// affinity `dest_aff` and goal `goal_x`, extending from `extend_from` when given (Shift) and
     /// replacing the selection otherwise; then it follows the caret.
     #[doc(hidden)] pub fn land_caret(&mut self, dest_node: usize, dest_byte: usize, dest_aff: crate::text::Affinity, goal_x: Option<f32>, extend_from: Option<EndRef>) {
-        let dest_path = self.tree.nodes[dest_node].path.clone();
+        self.ensure_text_layout(dest_node);
+        let dest_path = self.tree.node(dest_node).path.clone();
         let dest_content = self.content_of(dest_node).to_owned();
         let dest_byte = dest_content.floor_char_boundary(dest_byte.min(dest_content.len()));
         if let Some(anchor_end) = extend_from {

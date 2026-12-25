@@ -8,12 +8,6 @@ use super::super::{features::releases::Surface, release_state::ReleaseIntent};
 use neuromita::presentation::ReleaseLoadState;
 use rune::{El, ScrollSpec, col, row};
 pub fn view(s: &State) -> El {
-    view_impl(s, true)
-}
-
-const RELEASE_LAYER: rune::present::RetainedLayerId = rune::present::RetainedLayerId(0x4e4d_0001);
-
-fn view_impl(s: &State, retained: bool) -> El {
     let Some(feed) = s.release_read(Surface::Full) else {
         return rune::el();
     };
@@ -112,18 +106,6 @@ fn view_impl(s: &State, retained: bool) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(list);
-    let viewport = if retained {
-        viewport.retained_layer(
-            rune::present::RetainedLayerSpec::new(RELEASE_LAYER).with_scroll(
-                rune::present::ScrollConfig::vertical(
-                    rune::present::PopulatedRange::default(),
-                    0.0,
-                ),
-            ),
-        )
-    } else {
-        viewport
-    };
     col()
         .key("page-releases")
         .w_full()
@@ -152,7 +134,7 @@ fn view_impl(s: &State, retained: bool) -> El {
 }
 
 #[cfg(test)]
-mod retained_tests {
+mod scroll_tests {
     use super::*;
     use neuromita::{presentation::ReleasesSnapshot, releases::ReleaseRecord};
     use rune::{Cx, Env, Runtime};
@@ -181,10 +163,7 @@ mod retained_tests {
     }
     fn full(s: &State, cx: &mut Cx<State>) -> El {
         if s.page == Page::Releases {
-            rune_kit::root(
-                super::super::super::shell(s, view_impl(s, false)),
-                std::iter::empty(),
-            )
+            rune_kit::root(super::super::super::shell(s, view(s)), std::iter::empty())
         } else {
             super::super::super::view(s, cx)
         }
@@ -238,8 +217,8 @@ mod retained_tests {
         }
         (count, max, bounds)
     }
-    fn release_control_runtime(count: usize, retained: bool) -> Runtime<State> {
-        let view: fn(&State, &mut Cx<State>) -> El = if retained {
+    fn release_control_runtime(count: usize, production: bool) -> Runtime<State> {
+        let view: fn(&State, &mut Cx<State>) -> El = if production {
             super::super::super::view
         } else {
             full
@@ -289,7 +268,7 @@ mod retained_tests {
     #[test]
     fn rune_release_ordinary_resize_control() {
         let mut rt = release_control_runtime(30, false);
-        assert!(rt.present_layer_content(RELEASE_LAYER).is_none());
+        assert!(rt.find("release-scroll").is_some());
         rt.set_viewport((1040., 640.), 1.25);
         settle(&mut rt);
         assert_eq!(rt.paint_keep_mismatches(), 0);
@@ -313,25 +292,20 @@ mod retained_tests {
         }
     }
 
-    fn release_notch_control(retained: bool, arm: bool, post_landing: bool) {
+    fn release_notch_control(production: bool, arm: bool, post_landing: bool) {
         let px = [1400, 850];
-        let mut a = release_control_runtime(100, retained);
+        let mut a = release_control_runtime(100, production);
         let mut b = release_control_runtime(100, false);
         assert_release_control_pixels(&mut a, &mut b, px, "before wheel");
         if arm {
-            a.present_arm_pose_headless(px).unwrap();
+            a.set_paint_keep_copies(true);
         }
         let (_, y) = a.find("release-scroll").unwrap();
         for rt in [&mut a, &mut b] {
             assert!(rt.wheel_glide());
             rt.wheel_event(rune::WheelEvent::new(0., -120.).at(650., y).notch(true));
         }
-        if arm {
-            let plan = a.present_step_pose_headless(px).unwrap();
-            assert_eq!(plan.layer_id, RELEASE_LAYER);
-        } else {
-            a.frame(1.0 / 120.0);
-        }
+        a.frame(1.0 / 120.0);
         b.frame(1.0 / 120.0);
         println!(
             "matched first step: clocks={:?} scroll={:?}",
@@ -381,22 +355,22 @@ mod retained_tests {
     }
 
     #[test]
-    fn rune_release_unarmed_notch_control() {
+    fn rune_release_production_notch_control() {
         release_notch_control(true, false, false);
     }
 
     #[test]
-    fn rune_release_matched_pose_notch_control() {
+    fn rune_release_copy_notch_control() {
         release_notch_control(true, true, false);
     }
 
     #[test]
-    fn rune_release_unarmed_notch_post_landing_control() {
+    fn rune_release_production_notch_post_landing_control() {
         release_notch_control(true, false, true);
     }
 
     #[test]
-    fn rune_release_matched_pose_notch_post_landing_control() {
+    fn rune_release_copy_notch_post_landing_control() {
         release_notch_control(true, true, true);
     }
 
@@ -503,7 +477,7 @@ mod retained_tests {
             let diff = compare_pixels(&raster(&mut a, &ai, px), &raster(&mut b, &bi, px), px);
             println!("ordinary gallery control dpi={dpi} initial diff={diff:?}");
             // Diagnostic control: record whether independent ordinary runtimes are an exact oracle.
-            // The result is not a retained-layer acceptance test.
+            // The result is not a copied-layer acceptance test.
             assert_eq!(
                 a.scroll_offset_f64("gallery-scroll"),
                 b.scroll_offset_f64("gallery-scroll")
@@ -512,9 +486,9 @@ mod retained_tests {
     }
 
     #[test]
-    #[ignore = "diagnostic only: Gallery retained layer is not enabled in production"]
-    fn rune_gallery_retained_edge_diagnostic() {
-        use super::super::gallery::{GALLERY_TEST_LAYER, view_impl as gallery_view};
+    #[ignore = "diagnostic only: inspect gallery edge rasterization"]
+    fn rune_gallery_copy_edge_diagnostic() {
+        use super::super::gallery::view as gallery_view;
         use crate::desktop::gallery_state::Photo;
         let root = std::env::temp_dir().join(format!("gallery-probe-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -546,9 +520,9 @@ mod retained_tests {
                 }
             })
             .collect::<Vec<_>>();
-        fn retained_view(s: &State, _: &mut Cx<State>) -> El {
+        fn copied_view(s: &State, _: &mut Cx<State>) -> El {
             rune_kit::root(
-                super::super::super::shell(s, gallery_view(s, true)),
+                super::super::super::shell(s, gallery_view(s)),
                 std::iter::empty(),
             )
         }
@@ -563,15 +537,16 @@ mod retained_tests {
                 }
                 s
             };
-            let mut retained = Runtime::new(fixture(), retained_view, size, Env::new(true, dpi));
+            let mut copied = Runtime::new(fixture(), copied_view, size, Env::new(true, dpi));
             let mut reference = Runtime::new(
                 fixture(),
                 super::super::super::view,
                 size,
                 Env::new(true, dpi),
             );
-            for rt in [&mut retained, &mut reference] {
-                rt.set_paint_keep_strict(true);
+            copied.set_paint_keep_copies(true);
+            reference.set_paint_keep_strict(true);
+            for rt in [&mut copied, &mut reference] {
                 rt.add_font(
                     include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf")
                         .as_slice(),
@@ -584,18 +559,18 @@ mod retained_tests {
                 }
             }
             let px = [(size.0 * dpi) as u32, (size.1 * dpi) as u32];
-            let initial = retained.instances().to_vec();
+            let initial = copied.instances().to_vec();
             let base = reference.instances().to_vec();
             let expected = raster(&mut reference, &base, px);
-            let diff = compare_pixels(&raster(&mut retained, &initial, px), &expected, px);
+            let diff = compare_pixels(&raster(&mut copied, &initial, px), &expected, px);
             println!(
-                "gallery dpi={dpi} viewport={:?} retained={} ordinary={} raw diff={diff:?}",
-                retained.presented("gallery-scroll"),
+                "gallery dpi={dpi} viewport={:?} copied={} ordinary={} raw diff={diff:?}",
+                copied.presented("gallery-scroll"),
                 initial.len(),
                 base.len()
             );
             if let Some([l, t, r, b]) = diff.2 {
-                for (name, instances) in [("retained", &initial), ("ordinary", &base)] {
+                for (name, instances) in [("copied", &initial), ("ordinary", &base)] {
                     for (i, v) in instances.iter().enumerate().filter(|(_, v)| {
                         v.rect[0] <= (r + 1) as f32
                             && v.rect[1] <= (b + 1) as f32
@@ -611,43 +586,23 @@ mod retained_tests {
                     }
                 }
             }
-            match retained.present_arm_pose_headless(px) {
-                Ok(arm) => {
-                    let frame = retained.present_latest_frame().unwrap();
-                    let content = retained.present_layer_content(GALLERY_TEST_LAYER).unwrap();
-                    let mut composed = initial[..arm.retained_start as usize].to_vec();
-                    rune::present::append_sampled_layer_instances(
-                        frame.layer(GALLERY_TEST_LAYER).unwrap(),
-                        content,
-                        frame.viewport,
-                        frame.dpi_scale,
-                        &mut composed,
-                        None,
-                    );
-                    composed.extend_from_slice(&initial[arm.retained_end as usize..]);
-                    println!(
-                        "gallery dpi={dpi} composed diff={:?} scissor={:?}",
-                        compare_pixels(&raster(&mut retained, &composed, px), &expected, px),
-                        arm.scissor_px
-                    );
-                }
-                Err(reason) => println!("gallery dpi={dpi} cannot arm: {reason:?}"),
-            }
+            assert_eq!(reference.paint_keep_mismatches(), 0);
         }
     }
 
     #[test]
-    fn rune_retained_release_pose_pixel_and_interaction_parity() {
+    fn rune_release_scroll_copy_pixel_and_interaction_parity() {
         for (size, dpi) in [((1440., 900.), 1.), ((1120., 680.), 1.25)] {
-            let mut retained = Runtime::new(
+            let mut copied = Runtime::new(
                 fixture(30),
                 super::super::super::view,
                 size,
                 Env::new(true, dpi),
             );
             let mut reference = Runtime::new(fixture(30), full, size, Env::new(true, dpi));
-            for rt in [&mut retained, &mut reference] {
-                rt.set_paint_keep_strict(true);
+            copied.set_paint_keep_copies(true);
+            reference.set_paint_keep_strict(true);
+            for rt in [&mut copied, &mut reference] {
                 rt.add_font(
                     include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf")
                         .as_slice(),
@@ -661,38 +616,24 @@ mod retained_tests {
                 assert!(rt.images.dirty_images().is_none());
             }
             let px = [(size.0 * dpi) as u32, (size.1 * dpi) as u32];
-            let initial = retained.instances().to_vec();
+            let initial = copied.instances().to_vec();
             let base = reference.instances().to_vec();
             let diff = compare_pixels(
-                &raster(&mut retained, &initial, px),
+                &raster(&mut copied, &initial, px),
                 &raster(&mut reference, &base, px),
                 px,
             );
             println!("scale={dpi} initial pixel diff={diff:?}");
             assert_eq!(diff, (0, 0, None));
-            let arm = retained.present_arm_pose_headless(px).unwrap();
-            assert_eq!(initial.len(), arm.total_instances as usize);
-            println!(
-                "scale={dpi} retained={} initial={} total={} scissor={:?} captured_heap_bytes={}",
-                arm.retained_end - arm.retained_start,
-                initial.len(),
-                arm.total_instances,
-                arm.scissor_px,
-                retained
-                    .present_layer_content(RELEASE_LAYER)
-                    .unwrap()
-                    .approx_heap_bytes()
-            );
-            let (_, y) = retained.find("release-scroll").unwrap();
-            let commits = retained.present_view_commits();
+            let (_, y) = copied.find("release-scroll").unwrap();
             for delta in [-32., -32., -32., -32., -32., 32., 32., 32., 32., 32.] {
-                for rt in [&mut retained, &mut reference] {
+                for rt in [&mut copied, &mut reference] {
                     rt.wheel(650., y, delta);
                 }
-                let step = retained.present_step_pose_headless(px).unwrap();
+                copied.frame(0.016);
                 reference.frame(0.016);
                 assert_eq!(
-                    retained.scroll_offset_f64("release-scroll"),
+                    copied.scroll_offset_f64("release-scroll"),
                     reference.scroll_offset_f64("release-scroll")
                 );
                 for i in 0..30 {
@@ -704,7 +645,7 @@ mod retained_tests {
                         if let Some((_, y)) = reference.find(&key) {
                             if (160.0..size.1 - 40.).contains(&y) {
                                 assert_eq!(
-                                    retained.presented(&key),
+                                    copied.presented(&key),
                                     reference.presented(&key),
                                     "{key}"
                                 );
@@ -712,117 +653,98 @@ mod retained_tests {
                         }
                     }
                 }
-                let frame = retained.present_latest_frame().unwrap();
-                let content = retained.present_layer_content(RELEASE_LAYER).unwrap();
-                let mut composed = initial[..step.retained_start as usize].to_vec();
-                rune::present::append_sampled_layer_instances(
-                    frame.layer(RELEASE_LAYER).unwrap(),
-                    content,
-                    frame.viewport,
-                    frame.dpi_scale,
-                    &mut composed,
-                    None,
-                );
-                composed.extend_from_slice(&initial[step.retained_end as usize..]);
+                let composed = copied.instances().to_vec();
                 let base = reference.instances().to_vec();
                 let diff = compare_pixels(
-                    &raster(&mut retained, &composed, px),
+                    &raster(&mut copied, &composed, px),
                     &raster(&mut reference, &base, px),
                     px,
                 );
                 println!(
                     "offset={:?} delta={delta} pixel diff={diff:?}",
-                    retained.scroll_offset_f64("release-scroll")
+                    copied.scroll_offset_f64("release-scroll")
                 );
                 assert_eq!(diff, (0, 0, None));
             }
-            assert_eq!(retained.present_view_commits(), commits);
-            println!("telemetry={:?}", retained.present_pose_telemetry());
-            for rt in [&mut retained, &mut reference] {
+            assert_eq!(reference.paint_keep_mismatches(), 0);
+            for rt in [&mut copied, &mut reference] {
                 rt.wheel(650., y, -32.);
             }
-            retained.present_step_pose_headless(px).unwrap();
+            copied.frame(0.016);
             reference.frame(0.016);
             let key = "release-details-release-1";
-            for rt in [&mut retained, &mut reference] {
+            for rt in [&mut copied, &mut reference] {
                 let (x, y) = rt.find(key).unwrap();
                 rt.pointer_move(x, y);
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
-                if rt.present_layer_content(RELEASE_LAYER).is_some() {
-                    let rejection = rt.present_step_pose_headless(px).unwrap_err();
-                    println!("interactive fallback: {rejection:?}");
-                }
                 rt.frame(0.016);
                 settle(rt);
                 assert_eq!(rt.state.release_ui.expanded(), Some("release-1"));
             }
             assert_eq!(
-                retained.presented("release-1"),
+                copied.presented("release-1"),
                 reference.presented("release-1")
             );
             assert_eq!(
-                retained.scroll_offset_f64("release-scroll"),
+                copied.scroll_offset_f64("release-scroll"),
                 reference.scroll_offset_f64("release-scroll")
             );
-            let a = retained.instances().to_vec();
+            let a = copied.instances().to_vec();
             let b = reference.instances().to_vec();
             let diff = compare_pixels(
-                &raster(&mut retained, &a, px),
+                &raster(&mut copied, &a, px),
                 &raster(&mut reference, &b, px),
                 px,
             );
             println!("expanded pixel diff={diff:?}");
             assert_eq!(diff, (0, 0, None));
             let resized = (size.0 - 80., size.1 - 40.);
-            for rt in [&mut retained, &mut reference] {
+            for rt in [&mut copied, &mut reference] {
                 rt.set_viewport(resized, dpi);
                 settle(rt);
             }
             assert_eq!(
-                retained.presented("release-1"),
+                copied.presented("release-1"),
                 reference.presented("release-1")
             );
             assert_eq!(
-                retained.scroll_offset_f64("release-scroll"),
+                copied.scroll_offset_f64("release-scroll"),
                 reference.scroll_offset_f64("release-scroll")
             );
             let px = [(resized.0 * dpi) as u32, (resized.1 * dpi) as u32];
-            let a = retained.instances().to_vec();
+            let a = copied.instances().to_vec();
             let b = reference.instances().to_vec();
             let diff = compare_pixels(
-                &raster(&mut retained, &a, px),
+                &raster(&mut copied, &a, px),
                 &raster(&mut reference, &b, px),
                 px,
             );
             println!("resized pixel diff={diff:?}");
             assert_eq!(diff, (0, 0, None));
-            retained.update(|s, _| s.navigate(Page::Home));
-            settle(&mut retained);
-            assert!(
-                retained
-                    .present_latest_frame()
-                    .is_none_or(|f| f.layer(RELEASE_LAYER).is_none())
-            );
-            retained.update(|s, _| s.navigate(Page::Releases));
-            settle(&mut retained);
-            assert!(retained.present_layer_content(RELEASE_LAYER).is_some());
+            copied.update(|s, _| s.navigate(Page::Home));
+            settle(&mut copied);
+            assert!(copied.find("release-scroll").is_none());
+            copied.update(|s, _| s.navigate(Page::Releases));
+            settle(&mut copied);
+            assert!(copied.find("release-scroll").is_some());
         }
     }
     #[test]
-    fn rune_retained_release_default_notch_and_feed_replacement() {
+    fn rune_release_copy_default_notch_and_feed_replacement() {
         let size = (1120., 680.);
         let dpi = 1.25;
         let px = [1400, 850];
-        let mut retained = Runtime::new(
+        let mut copied = Runtime::new(
             fixture(100),
             super::super::super::view,
             size,
             Env::new(true, dpi),
         );
         let mut reference = Runtime::new(fixture(100), full, size, Env::new(true, dpi));
-        for rt in [&mut retained, &mut reference] {
-            rt.set_paint_keep_strict(true);
+        copied.set_paint_keep_copies(true);
+        reference.set_paint_keep_strict(true);
+        for rt in [&mut copied, &mut reference] {
             rt.add_font(
                 include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice(),
             );
@@ -834,67 +756,46 @@ mod retained_tests {
                 rt.images.drain_page_uploads(i, false, |_, _, _, _, _| {});
             }
         }
-        let content = retained.present_layer_content(RELEASE_LAYER).unwrap();
-        println!(
-            "100-record capture: instances={} estimated_heap_bytes={}",
-            content.instances.len(),
-            content.approx_heap_bytes()
-        );
-        retained.present_arm_pose_headless(px).unwrap();
-        let (_, y) = retained.find("release-scroll").unwrap();
-        for rt in [&mut retained, &mut reference] {
+        let (_, y) = copied.find("release-scroll").unwrap();
+        for rt in [&mut copied, &mut reference] {
             rt.wheel_event(rune::WheelEvent::new(0., -120.).at(650., y).notch(true));
         }
-        let plan = retained
-            .present_step_pose_headless(px)
-            .expect("pinned Rune admits a notched WheelEase pose");
-        assert_eq!(plan.layer_id, RELEASE_LAYER);
-        assert_eq!(
-            retained
-                .present_latest_frame()
-                .unwrap()
-                .layer(RELEASE_LAYER)
-                .unwrap()
-                .scroll_offset
-                .y as f64,
-            retained.scroll_offset_f64("release-scroll").unwrap().1
-        );
-        println!("default wheel notch admitted pose; compare settled scroll and pixels");
-        for rt in [&mut retained, &mut reference] {
+        assert_eq!(reference.paint_keep_mismatches(), 0);
+        for rt in [&mut copied, &mut reference] {
             settle(rt);
         }
-        finish_notch(&mut retained, &mut reference);
+        finish_notch(&mut copied, &mut reference);
         assert_eq!(
-            retained.scroll_offset_f64("release-scroll"),
+            copied.scroll_offset_f64("release-scroll"),
             reference.scroll_offset_f64("release-scroll")
         );
         assert!(reference.scroll_offset_f64("release-scroll").unwrap().1 > 0.);
-        let a = retained.instances().to_vec();
+        let a = copied.instances().to_vec();
         let b = reference.instances().to_vec();
         let diff = compare_pixels(
-            &raster(&mut retained, &a, px),
+            &raster(&mut copied, &a, px),
             &raster(&mut reference, &b, px),
             px,
         );
         println!("notch settled pixel diff={diff:?}");
         assert_eq!(diff, (0, 0, None));
         let fresh = fixture(2).release_ui.snapshot().clone();
-        for rt in [&mut retained, &mut reference] {
+        for rt in [&mut copied, &mut reference] {
             let next = fresh.clone();
             rt.update(|s, _| {
                 s.release_ui.observe(next);
             });
             settle(rt);
         }
-        assert!(retained.find("release-99").is_none());
+        assert!(copied.find("release-99").is_none());
         assert_eq!(
-            retained.scroll_offset_f64("release-scroll"),
+            copied.scroll_offset_f64("release-scroll"),
             reference.scroll_offset_f64("release-scroll")
         );
-        let a = retained.instances().to_vec();
+        let a = copied.instances().to_vec();
         let b = reference.instances().to_vec();
         let diff = compare_pixels(
-            &raster(&mut retained, &a, px),
+            &raster(&mut copied, &a, px),
             &raster(&mut reference, &b, px),
             px,
         );

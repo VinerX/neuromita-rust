@@ -1,6 +1,8 @@
 //! Bit-exact parity and exclusion tests for settled-paragraph `TextQuads` reuse inside an
 //! actively revealing text node.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::runtime::motion::reveal_phase::{FadingUnit, RevealPhase};
 use crate::{
@@ -21,7 +23,7 @@ fn make_pair<S: 'static>(
         rt.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
         rt.set_wheel_glide(false);
     }
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
     (cached, uncached)
 }
 
@@ -32,7 +34,7 @@ fn instance_bytes<S>(rt: &Runtime<S>) -> Vec<u8> {
 fn glyph_pages<S>(rt: &Runtime<S>) -> Vec<(u16, usize)> {
     let mut counts: Vec<(u16, usize)> = Vec::new();
     for inst in &rt.instances {
-        if inst.params[1] == KIND_GLYPH {
+        if inst.kind() == Some(crate::render::Kind::Glyph) {
             let page = inst.params[2] as u16;
             match counts.iter_mut().find(|p| p.0 == page) {
                 Some(p) => p.1 += 1,
@@ -45,8 +47,7 @@ fn glyph_pages<S>(rt: &Runtime<S>) -> Vec<(u16, usize)> {
 
 fn node_id_by_key<S>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node `{key}`"))
         .id
@@ -197,11 +198,11 @@ fn settled_prefix_paragraphs_hit_quads_while_tail_fades_and_miss_on_ink_or_layou
     uncached.frame(0.0);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
     let id = node_id_by_key(&cached, "code");
-    assert_eq!(cached.paint.text_quads.len(), 2, "two settled lines cached");
+    assert_eq!(cached.paint.text_quads.or_init().len(), 2, "two settled lines cached");
     assert!(
         cached
             .paint
-            .text_quads
+            .text_quads.or_init()
             .cached_pages(id, 0)
             .is_some_and(|p| !p.is_empty())
     );
@@ -212,8 +213,8 @@ fn settled_prefix_paragraphs_hit_quads_while_tail_fades_and_miss_on_ink_or_layou
     }
     for step in 0..8 {
         let copies_before = cached.paint.quads_copied();
-        cached.paint.keep.off_once = true;
-        uncached.paint.keep.off_once = true;
+        cached.paint.keep.or_insert().off_once = true;
+        uncached.paint.keep.or_insert().off_once = true;
         cached.frame(1.0 / 120.0);
         uncached.frame(1.0 / 120.0);
         assert!(
@@ -241,7 +242,7 @@ fn settled_prefix_paragraphs_hit_quads_while_tail_fades_and_miss_on_ink_or_layou
         rt.update(|s, _| {
             s.spans[0].color = Some(rgb(0.2, 0.95, 0.45));
         });
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert!(cached.motion.reveal_fading(id));
@@ -253,8 +254,8 @@ fn settled_prefix_paragraphs_hit_quads_while_tail_fades_and_miss_on_ink_or_layou
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
     let copies_after_recolor = cached.paint.quads_copied();
-    cached.paint.keep.off_once = true;
-    uncached.paint.keep.off_once = true;
+    cached.paint.keep.or_insert().off_once = true;
+    uncached.paint.keep.or_insert().off_once = true;
     cached.frame(1.0 / 120.0);
     uncached.frame(1.0 / 120.0);
     assert_eq!(cached.paint.quads_copied(), copies_after_recolor + 2);
@@ -267,7 +268,7 @@ fn settled_prefix_paragraphs_hit_quads_while_tail_fades_and_miss_on_ink_or_layou
             s.width = 72.0;
             tx.instant();
         });
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(
@@ -324,7 +325,7 @@ beta"),
                 words: vec![FadingUnit::new(5, now + 0.02, 0.18), FadingUnit::new(6, now + 0.04, 0.18)],
             },
         );
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
     }
     let copies_before_eq = cached.paint.quads_copied();
     cached.frame(0.01);
@@ -349,7 +350,7 @@ beta"),
                 words: vec![FadingUnit::new(4, now2, 0.18), FadingUnit::new(6, now2 + 0.04, 0.18)],
             },
         );
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
     }
     let copies_before_gt = cached.paint.quads_copied();
     cached.frame(0.01);
@@ -374,7 +375,7 @@ beta"),
     // settled (`end <= first`) and hits TextQuads.
     for rt in [&mut cached, &mut uncached] {
         rt.update(|s, _| s.text.push_str("\u{0301}!\ngamma"));
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
     }
     let copies_cont = cached.paint.quads_copied();
     cached.frame(1.0 / 120.0);
@@ -396,7 +397,7 @@ beta"),
     }
     for rt in [&mut cached, &mut uncached] {
         rt.update(|s, _| s.text.push_str("\u{0303}\ndelta"));
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
     }
     let copies_reshape = cached.paint.quads_copied();
     cached.frame(1.0 / 120.0);
@@ -409,8 +410,8 @@ beta"),
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
     let copies_reshape_next = cached.paint.quads_copied();
-    cached.paint.keep.off_once = true;
-    uncached.paint.keep.off_once = true;
+    cached.paint.keep.or_insert().off_once = true;
+    uncached.paint.keep.or_insert().off_once = true;
     cached.frame(1.0 / 120.0);
     uncached.frame(1.0 / 120.0);
     assert_eq!(
@@ -463,8 +464,8 @@ fn rtl_bidi_ligatures_and_reshaped_tail_match_uncached_bit_for_bit() {
         }
         for step in 0..8 {
             let before = cached.paint.quads_copied();
-            cached.paint.keep.off_once = true;
-            uncached.paint.keep.off_once = true;
+            cached.paint.keep.or_insert().off_once = true;
+            uncached.paint.keep.or_insert().off_once = true;
             cached.frame(1.0 / 120.0);
             uncached.frame(1.0 / 120.0);
             assert!(cached.motion.reveal_fading(id));
@@ -546,8 +547,8 @@ fn fractional_scroll_clip_and_fade_during_reveal_match_uncached() {
         let before = cached.paint.quads_copied();
         cached.wheel(80.0, 60.0, dy);
         uncached.wheel(80.0, 60.0, dy);
-        cached.paint.keep.off_once = true;
-        uncached.paint.keep.off_once = true;
+        cached.paint.keep.or_insert().off_once = true;
+        uncached.paint.keep.or_insert().off_once = true;
         cached.frame(1.0 / 120.0);
         uncached.frame(1.0 / 120.0);
         assert!(
@@ -617,14 +618,14 @@ fn color_glyph_miss_in_settled_paragraph_matches_uncached_while_plain_sibling_hi
     uncached.frame(0.0);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
     assert!(
-        cached.instances.iter().any(|i| i.params[1] == KIND_IMAGE),
+        cached.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Image)),
         "COLR glyph 'X' must emit a KIND_IMAGE quad"
     );
     let id = node_id_by_key(&cached, "colr");
     assert!(
         cached
             .paint
-            .text_quads
+            .text_quads.or_init()
             .instance_ptr_and_cap(id, 0)
             .is_none(),
         "paragraph 0 with COLR glyph must not stay in monochrome TextQuads"
@@ -632,7 +633,7 @@ fn color_glyph_miss_in_settled_paragraph_matches_uncached_while_plain_sibling_hi
     assert!(
         cached
             .paint
-            .text_quads
+            .text_quads.or_init()
             .instance_ptr_and_cap(id, 1)
             .is_some(),
         "plain monochrome paragraph 1 must cache in TextQuads"
@@ -644,8 +645,8 @@ fn color_glyph_miss_in_settled_paragraph_matches_uncached_while_plain_sibling_hi
     }
     for step in 0..6 {
         let before = cached.paint.quads_copied();
-        cached.paint.keep.off_once = true;
-        uncached.paint.keep.off_once = true;
+        cached.paint.keep.or_insert().off_once = true;
+        uncached.paint.keep.or_insert().off_once = true;
         cached.frame(1.0 / 120.0);
         uncached.frame(1.0 / 120.0);
         assert!(cached.motion.reveal_fading(id));
@@ -657,7 +658,7 @@ fn color_glyph_miss_in_settled_paragraph_matches_uncached_while_plain_sibling_hi
         assert!(
             cached
                 .paint
-                .text_quads
+                .text_quads.or_init()
                 .instance_ptr_and_cap(id, 0)
                 .is_none()
         );
@@ -723,7 +724,7 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
                 s.text.push_str("\nfading tail selection line");
                 tx.select_all_text("grp");
             });
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
         }
         let before = cached.paint.quads_copied();
         cached.frame(1.0 / 120.0);
@@ -768,7 +769,7 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
             s.edit
                 .ime(&Ime::Preedit("かな".to_owned(), Some((0, 6)), Vec::new()));
         });
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
     }
     let f_id = node_id_by_key(&fc, "inp");
     let now = fc.t;
@@ -785,7 +786,7 @@ second line"[..24],
                 words: vec![FadingUnit::new(19, now, 0.20)],
             },
         );
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
     }
     let before_ime = fc.paint.quads_copied();
     fc.frame(1.0 / 120.0);
@@ -882,7 +883,7 @@ second line"[..24],
                 s.text
                     .push_str("\nfading tail words extra overflow text for clamp and columns");
             });
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
         }
         let before = cc.paint.quads_copied();
         cc.frame(1.0 / 120.0);
@@ -957,8 +958,7 @@ fn plain_text_input_paints_without_input_plain_content_panic() {
     for key in ["plain", "revealed_input"] {
         let node = rt
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node `{key}`"));
         assert!(node.text().expect("TextSpec").is_input_plain_content());
@@ -973,7 +973,7 @@ fn plain_text_input_paints_without_input_plain_content_panic() {
         s.revealed_input.text.push_str(" theme");
         s.revealed_text.push_str(" preview");
     });
-    rt.paint.keep.off_once = true;
+    rt.paint.keep.or_insert().off_once = true;
     rt.frame(1.0 / 120.0);
     let rev_id = node_id_by_key(&rt, "revealed_text");
     assert!(rt.motion.reveal_fading(rev_id));

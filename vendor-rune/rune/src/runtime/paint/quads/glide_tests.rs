@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
 use crate::text::{FontSmoothing, SubpixelOrder, note_dual_source};
@@ -67,7 +69,7 @@ fn sidebar_view(x: &f32, _: &mut Cx<f32>) -> El {
 #[test]
 fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
     use crate::text::outline::Support;
-    use rune_render::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
+    use rune_render_core::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
 
     note_dual_source(true);
     let configs: &[(FontSmoothing, SubpixelOrder, Option<Support>, f32)] = &[
@@ -101,7 +103,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
             rt.set_font_smoothing(mode);
             let _o = rt.text.set_subpixel_order(order);
         }
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         cached.frame(0.0);
         uncached.frame(0.0);
@@ -122,10 +124,10 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
         for step in 1..=36 {
             let before_hits = cached.paint.quads_copied();
             for rt in [&mut cached, &mut uncached] {
-                rt.paint.keep.off_once = true;
+                rt.paint.keep.or_insert().off_once = true;
                 rt.frame(1.0 / 120.0);
             }
-            let glyphs: Vec<_> = cached.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = cached.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty(), "{mode:?}/{order:?}/{support:?} step={step}: must emit glyphs");
             assert!(
                 glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -147,7 +149,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
             );
             assert_eq!(cached.stats.glyphs, uncached.stats.glyphs);
 
-            if cached.paint.text_quads.glide_len() > 0 {
+            if cached.paint.text_quads.or_init().glide_len() > 0 {
                 glided_frames += 1;
             }
             total_hits += cached.paint.quads_copied() - before_hits;
@@ -155,7 +157,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
             if support == Some(Support::MasksOnly) {
                 let _rep = painter.fill_masks(&mut cached.text.atlas);
                 let scene = Scene::new(&cached.instances, &cached.text.atlas, &cached.images, (pw, ph), cached.clear_color())
-                    .lcd(cached.text.atlas.lcd);
+                    .lcd(cached.text.atlas.lcd).spatial_nodes(cached.spatial_nodes());
                 assert_eq!(scene.needs_gpu(), None);
                 painter
                     .paint(&scene, &mut Target::new(&mut buf, pw, ph))
@@ -182,7 +184,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
 #[test]
 fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_cleartype() {
     use crate::text::outline::Support;
-    use rune_render::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
+    use rune_render_core::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
 
     fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
         col()
@@ -219,7 +221,7 @@ fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_clearty
             rt.set_font_smoothing(mode);
         }
         let expect_compact = matches!(mode, FontSmoothing::Windfoil | FontSmoothing::WindfoilChromium);
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         cached.frame(0.0);
         uncached.frame(0.0);
@@ -230,7 +232,7 @@ fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_clearty
             let before = cached.paint.quads_copied();
             for rt in [&mut cached, &mut uncached] {
                 rt.wheel(100.0, 80.0, -0.22);
-                rt.paint.keep.off_once = true;
+                rt.paint.keep.or_insert().off_once = true;
                 rt.frame(1.0 / 160.0);
             }
             assert_instances_draw_bits_eq(&cached, &uncached, &format!("{mode:?}/{support:?} scroll step={step}"));
@@ -240,7 +242,7 @@ fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_clearty
                     cached
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_GLYPH)
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
                         .all(|g| g.radii[3] == 0.0
                             && matches!(
                                 classify_glyph_instance(g, Some(g.params[2] as u32)),
@@ -359,7 +361,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
         attach_text(&mut rt.text.atlas);
         rt.set_font_smoothing(FontSmoothing::WindfoilRgb);
     }
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
@@ -368,11 +370,11 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     }
     for _ in 0..10 {
         for rt in [&mut cached, &mut uncached] {
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.frame(1.0 / 120.0);
         }
     }
-    assert!(cached.paint.text_quads.glide_len() > 0);
+    assert!(cached.paint.text_quads.or_init().glide_len() > 0);
 
     let warm_slide = |cached: &mut Runtime<f32>, uncached: &mut Runtime<f32>, target: f32| {
         for rt in [&mut *cached, &mut *uncached] {
@@ -380,7 +382,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
         }
         for _ in 0..8 {
             for rt in [&mut *cached, &mut *uncached] {
-                rt.paint.keep.off_once = true;
+                rt.paint.keep.or_insert().off_once = true;
                 rt.frame(1.0 / 120.0);
             }
         }
@@ -391,7 +393,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     cached.text.release_masks();
     uncached.text.release_masks();
     for rt in [&mut cached, &mut uncached] {
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(cached.paint.quads_copied(), hits_before, "atlas reset must invalidate TextQuads");
@@ -402,7 +404,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     let hits_before = cached.paint.quads_copied();
     for rt in [&mut cached, &mut uncached] {
         assert!(rt.text.set_subpixel_order(SubpixelOrder::Bgr));
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(cached.paint.quads_copied(), hits_before, "subpixel order change must invalidate TextQuads");
@@ -413,7 +415,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     let hits_before = cached.paint.quads_copied();
     for rt in [&mut cached, &mut uncached] {
         rt.set_font_smoothing(FontSmoothing::On);
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(cached.paint.quads_copied(), hits_before, "smoothing change must invalidate TextQuads");
@@ -424,7 +426,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     let hits_before = cached.paint.quads_copied();
     for rt in [&mut cached, &mut uncached] {
         rt.set_viewport((320.0, 200.0), 2.0);
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(cached.paint.quads_copied(), hits_before, "scale change must invalidate TextQuads");
@@ -437,7 +439,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
         }
     }
     cached.rest();
-    assert_eq!(cached.paint.text_quads.glide_len(), 0, "Runtime::rest() drops glide-phase entries");
+    assert_eq!(cached.paint.text_quads.or_init().glide_len(), 0, "Runtime::rest() drops glide-phase entries");
 }
 
 /// Regression test: nonnegative piece origin (`[0.0, 0.0]`), glyph pen Y `-0.25` (with zero top
@@ -559,7 +561,7 @@ fn signed_zero_negative_pen_y_with_nonnegative_origin_and_neg_glide_matches_fres
 fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_uses_compact_atlas() {
     use crate::live::Live;
     use crate::text::outline::Support;
-    use rune_render::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
+    use rune_render_core::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
 
     fn press_view(pressed: &u32, _: &mut Cx<u32>) -> El {
         let _ = pressed;
@@ -598,7 +600,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
         press_rt.text.atlas.outlines.set_support(Support::Drawn);
         press_rt.frame(0.0);
 
-        let rest_g: Vec<_> = press_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let rest_g: Vec<_> = press_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!rest_g.is_empty());
         assert!(
             rest_g.iter().all(|g| g.radii[3] == 0.0
@@ -612,7 +614,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
         press_rt.pointer_move(60.0, 30.0);
         press_rt.pointer_down(60.0, 30.0);
         press_rt.frame(1.0 / 120.0);
-        let moving_g: Vec<_> = press_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let moving_g: Vec<_> = press_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!moving_g.is_empty());
         assert!(
             moving_g.iter().all(|g| g.radii[3] > 0.0),
@@ -625,7 +627,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
                 break;
             }
         }
-        let landed_g: Vec<_> = press_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let landed_g: Vec<_> = press_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!landed_g.is_empty());
         assert!(
             landed_g.iter().all(|g| g.radii[3] == 0.0
@@ -654,7 +656,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
         zr_rt.set_outline_gliding(false);
         zr_rt.frame(0.0);
 
-        let rot_rest: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let rot_rest: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!rot_rest.is_empty());
         assert!(
             rot_rest.iter().all(|g| g.radii[3] > 0.0),
@@ -663,7 +665,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
 
         zoom.set(1.35);
         zr_rt.frame(1.0 / 120.0);
-        let rot_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let rot_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!rot_zoom.is_empty() && rot_zoom.iter().all(|g| g.radii[3] > 0.0));
 
         for _ in 0..60 {
@@ -671,7 +673,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
                 break;
             }
         }
-        let rot_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let rot_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(
             !rot_settled.is_empty() && rot_settled.iter().all(|g| g.radii[3] > 0.0),
             "{mode:?}: settled rotated + zoomed text must remain on Emit::Outline"
@@ -687,7 +689,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
                 break;
             }
         }
-        let upright_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let upright_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!upright_settled.is_empty());
         assert!(
             upright_settled.iter().all(|g| g.radii[3] == 0.0
@@ -701,7 +703,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
         // Unrotated live_scale zoom still emits Emit::Outline while changing.
         zoom.set(1.75);
         zr_rt.frame(1.0 / 120.0);
-        let upright_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let upright_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(
             !upright_zoom.is_empty() && upright_zoom.iter().all(|g| g.radii[3] > 0.0),
             "{mode:?}: active unrotated ScaleMotion::Live zoom must keep Emit::Outline"

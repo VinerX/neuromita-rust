@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::keyboard::{Key, KeyLocation, NamedKey};
-use crate::unix::poll_loop::{TimerQueue, WakePipe, poll_fds};
+use crate::unix::poll_loop::{TimerQueue, WakePipe, duration_to_poll_ms, poll_fds};
 use crate::unix::xkb::keymap::{keysym_location, keysym_to_key};
 
 #[test]
@@ -37,6 +37,45 @@ fn wake_pipe_and_poll_fds_wake_and_drain() {
 }
 
 #[test]
+fn duration_to_poll_ms_rounds_up_and_saturates() {
+    let max_ms = libc::c_int::MAX as u64;
+    let cases = [
+        (Duration::ZERO, 0),
+        (Duration::from_nanos(1), 1),
+        (Duration::from_nanos(999_999), 1),
+        (Duration::from_millis(1), 1),
+        (Duration::from_nanos(1_000_001), 2),
+        (Duration::from_millis(5), 5),
+        (Duration::from_micros(5_001), 6),
+        (Duration::new(0, 999_999_999), 1_000),
+        (Duration::from_micros(496_600), 497),
+        (Duration::from_millis(max_ms), libc::c_int::MAX),
+        (Duration::from_millis(max_ms) + Duration::from_nanos(1), libc::c_int::MAX),
+        (Duration::from_secs(u64::MAX), libc::c_int::MAX),
+        (Duration::MAX, libc::c_int::MAX),
+    ];
+    for (dur, expected) in cases {
+        assert_eq!(duration_to_poll_ms(dur), expected, "dur={dur:?}");
+    }
+}
+
+#[test]
+fn poll_fds_fractional_timeout_does_not_wake_early() {
+    let pipe = WakePipe::new().expect("create WakePipe");
+    let dummy = WakePipe::new().expect("create dummy display pipe");
+    let wait = Duration::from_micros(5_800);
+
+    let t0 = rune_core::time::now();
+    let ready = poll_fds(dummy.read_fd(), pipe.read_fd(), None, Some(wait))
+        .expect("poll fractional timeout");
+    let elapsed = rune_core::time::now().saturating_duration_since(t0);
+
+    assert!(!ready.wake_readable);
+    assert!(!ready.display_readable);
+    assert!(elapsed >= wait, "poll_fds returned early: elapsed={elapsed:?}, wait={wait:?}");
+}
+
+#[test]
 fn timer_queue_orders_cancels_and_pops_due() {
     let base = rune_core::time::now();
     let mut q = TimerQueue::default();
@@ -62,7 +101,7 @@ mod wayland_tests {
     use rune_wayland::protocol::wl_pointer::AxisSource;
 
     use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
-    use crate::event::{MouseScrollDelta, TouchPhase};
+    use crate::event::{MouseScrollDelta, MouseScrollSource, TouchPhase};
     use crate::unix::wayland::output::{remove_monitor, upsert_monitor};
     use crate::unix::wayland::seat::axis::{
         AxisFrame, PendingAxisFrame, translate_axis_frame, value120_to_lines,
@@ -252,9 +291,9 @@ mod wayland_tests {
             vertical: AxisFrame { absolute: 15.0, discrete: 0, value120: 60, stop: false },
             source: Some(AxisSource::Wheel),
         };
-        let (delta, out_phase) = translate_axis_frame(wheel, 2.0, true, &mut phase).unwrap();
+        let (delta, out_phase, source) = translate_axis_frame(wheel, 2.0, true, &mut phase).unwrap();
         assert_eq!(delta, MouseScrollDelta::LineDelta(0.0, -0.5));
-        assert_eq!(out_phase, TouchPhase::Moved);
+        assert_eq!((out_phase, source), (TouchPhase::Moved, MouseScrollSource::Wheel));
         assert_eq!(phase, TouchPhase::Ended);
 
         let finger = PendingAxisFrame {
@@ -262,10 +301,10 @@ mod wayland_tests {
             vertical: AxisFrame { absolute: 2.0, discrete: 0, value120: 0, stop: false },
             source: Some(AxisSource::Finger),
         };
-        let (delta, out_phase) = translate_axis_frame(finger, 2.0, true, &mut phase).unwrap();
+        let (delta, out_phase, source) = translate_axis_frame(finger, 2.0, true, &mut phase).unwrap();
         // -2.0 * 12.0 * scale(2.0) = -48.0 physical px
         assert_eq!(delta, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -48.0)));
-        assert_eq!(out_phase, TouchPhase::Started);
+        assert_eq!((out_phase, source), (TouchPhase::Started, MouseScrollSource::Touchpad));
         assert_eq!(phase, TouchPhase::Started);
 
         let stop = PendingAxisFrame {
@@ -273,8 +312,8 @@ mod wayland_tests {
             vertical: AxisFrame { absolute: 0.0, discrete: 0, value120: 0, stop: true },
             source: Some(AxisSource::Finger),
         };
-        let (_, end_phase) = translate_axis_frame(stop, 2.0, true, &mut phase).unwrap();
-        assert_eq!(end_phase, TouchPhase::Ended);
+        let (_, end_phase, end_source) = translate_axis_frame(stop, 2.0, true, &mut phase).unwrap();
+        assert_eq!((end_phase, end_source), (TouchPhase::Ended, MouseScrollSource::Touchpad));
         assert_eq!(phase, TouchPhase::Ended);
     }
 }
@@ -373,6 +412,8 @@ mod x11_tests {
     fn xinput2_focus_filter_ignores_grab_ungrab_and_pointer() {
         assert!(ignores_xinput2_focus(NotifyMode::GRAB, NotifyDetail::ANCESTOR));
         assert!(ignores_xinput2_focus(NotifyMode::UNGRAB, NotifyDetail::NONLINEAR));
+        assert!(ignores_xinput2_focus(NotifyMode::PASSIVE_GRAB, NotifyDetail::ANCESTOR));
+        assert!(ignores_xinput2_focus(NotifyMode::PASSIVE_UNGRAB, NotifyDetail::NONLINEAR));
         assert!(ignores_xinput2_focus(NotifyMode::NORMAL, NotifyDetail::POINTER));
         assert!(ignores_xinput2_focus(NotifyMode::WHILE_GRABBED, NotifyDetail::POINTER));
 

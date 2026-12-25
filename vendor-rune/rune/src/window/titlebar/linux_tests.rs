@@ -637,7 +637,7 @@ fn system_headerbar_wraps_root_with_title_buttons_edges_and_tracks_live_title_up
     let focused_key = |rt: &Runtime<State>| {
         rt.core()
             .focused_index()
-            .and_then(|i| rt.tree.nodes[i].key.as_deref().map(str::to_owned))
+            .and_then(|i| rt.tree.node(i).key.as_deref().map(str::to_owned))
     };
 
     let state = State { seen_size: Cell::new((0.0, 0.0)), zoom: 1.0 };
@@ -647,7 +647,7 @@ fn system_headerbar_wraps_root_with_title_buttons_edges_and_tracks_live_title_up
     rt.frame(0.0);
 
     let has_key = |rt: &Runtime<State>, key: &str| {
-        rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(key))
+        rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).is_some()
     };
     assert!(has_key(&rt, FRAME_KEY));
     assert!(has_key(&rt, HEADERBAR_KEY));
@@ -655,12 +655,12 @@ fn system_headerbar_wraps_root_with_title_buttons_edges_and_tracks_live_title_up
     assert!(has_key(&rt, EDGES_KEY));
     assert!(has_key(&rt, BORDER_KEY));
     let has_text = |rt: &Runtime<State>, needle: &str| {
-        rt.tree.nodes.iter().any(|n| n.text_spec().map(|t| t.content.as_str()) == Some(needle))
+        rt.tree.find_slot(|n| n.text_spec().map(|t| t.content.as_str()) == Some(needle)).is_some()
     };
     assert!(has_text(&rt, "Initial Title"));
 
     // Cx::window_size reports the exact content height below the 36 pt headerbar.
-    let content_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("content")).unwrap();
+    let content_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("content")).unwrap();
     assert_eq!(content_idx, 1, "view root must remain child 0 of FRAME_KEY");
     let content_box = rt.core().drawn_box(content_idx);
     assert!((content_box[1] - SYSTEM_HEADERBAR_HEIGHT).abs() < 0.5, "content_y={}", content_box[1]);
@@ -721,7 +721,7 @@ fn system_headerbar_wraps_root_with_title_buttons_edges_and_tracks_live_title_up
     assert!(!has_key(&rt, BUTTONS_KEY));
     assert!(!has_key(&rt, EDGES_KEY));
     assert!(!has_key(&rt, BORDER_KEY));
-    let content_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("content")).unwrap();
+    let content_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("content")).unwrap();
     assert!(rt.core().drawn_box(content_idx)[1].abs() < 0.5);
     assert_eq!(rt.state.seen_size.get(), (640.0, 480.0));
 }
@@ -736,7 +736,7 @@ fn system_headerbar_chrome_unmounts_immediately_with_motion_enabled() {
     }
 
     let has_key = |rt: &Runtime<u32>, key: &str| {
-        rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(key))
+        rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).is_some()
     };
 
     let mut rt = Runtime::new(0u32, view, (640.0, 480.0), Env { scale: 1.0, system_dark: true });
@@ -808,11 +808,11 @@ fn custom_titlebar_floating_wayland_border_ring_scales_with_zoom_passes_hits_and
     rt.frame(0.0);
 
     let border_idx = |rt: &Runtime<State>| {
-        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(BORDER_KEY))
+        rt.tree.find_slot(|n| n.key.as_deref() == Some(BORDER_KEY))
     };
-    assert!(rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(FRAME_KEY)));
-    assert!(!rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(HEADERBAR_KEY)));
-    let ring = &rt.tree.nodes[border_idx(&rt).expect("floating Wayland custom titlebar mounts 1 pt border ring")];
+    assert!(rt.tree.find_slot(|n| n.key.as_deref() == Some(FRAME_KEY)).is_some());
+    assert!(!rt.tree.find_slot(|n| n.key.as_deref() == Some(HEADERBAR_KEY)).is_some());
+    let ring = rt.tree.node(border_idx(&rt).expect("floating Wayland custom titlebar mounts 1 pt border ring"));
     assert!(ring.inert(), "perimeter border ring must stay hit-transparent");
     assert!((ring.vis.border_width() - 1.0).abs() < 1e-4);
     assert_eq!(ring.vis.radii(), [SYSTEM_CORNER_RADIUS; 4]);
@@ -826,7 +826,7 @@ fn custom_titlebar_floating_wayland_border_ring_scales_with_zoom_passes_hits_and
     // Under UI zoom, border thickness and corner radius divide by zoom to stay 1 pt / 10 pt in window points.
     rt.update(|s, _| s.zoom = 1.5);
     rt.frame(0.0);
-    let zoomed_ring = &rt.tree.nodes[border_idx(&rt).expect("border ring stays mounted under zoom")];
+    let zoomed_ring = rt.tree.node(border_idx(&rt).expect("border ring stays mounted under zoom"));
     assert!((zoomed_ring.vis.border_width() - 1.0 / 1.5).abs() < 1e-4);
     for r in zoomed_ring.vis.radii() {
         assert!((r - SYSTEM_CORNER_RADIUS / 1.5).abs() < 1e-4);
@@ -839,4 +839,45 @@ fn custom_titlebar_floating_wayland_border_ring_scales_with_zoom_passes_hits_and
     }));
     rt.frame(0.0);
     assert!(border_idx(&rt).is_none(), "square window must omit floating perimeter border ring");
+}
+
+#[test]
+fn effective_own_frame_matrix_covers_wayland_fallback_x11_and_env_overrides() {
+    use crate::{DecorationMode, Titlebar};
+
+    let modes = [DecorationMode::Unknown, DecorationMode::Server, DecorationMode::Client];
+    for is_wayland in [false, true] {
+        for env_raw in [None, Some("0"), Some("1")] {
+            let forced_env = forced(env_raw);
+            let forced_native = forced_env == Some(false);
+            for titlebar_own in [false, true] {
+                let tb = titlebar_own.then(|| Titlebar::new(40.0).own_frame(true));
+                for probe_needs_frame in [false, true] {
+                    let initial = decide_own_frame(tb, forced_env, is_wayland, || probe_needs_frame);
+                    for mode in modes {
+                        let expected = if !is_wayland {
+                            initial
+                        } else {
+                            match mode {
+                                DecorationMode::Server => false,
+                                DecorationMode::Client => !forced_native,
+                                _ => initial,
+                            }
+                        };
+                        assert_eq!(
+                            effective_own_frame(initial, forced_native, is_wayland, mode),
+                            expected,
+                            "wayland={is_wayland} env={env_raw:?} titlebar_own={titlebar_own} probe={probe_needs_frame} mode={mode:?}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Confirmed Wayland Server is authoritative over own_frame(true) / RUNE_LINUX_FRAME=1,
+    // while X11 retains creation-time own_frame and Unknown preserves it before configure.
+    assert!(!effective_own_frame(true, false, true, DecorationMode::Server));
+    assert!(effective_own_frame(true, false, true, DecorationMode::Unknown));
+    assert!(effective_own_frame(true, false, false, DecorationMode::Server));
 }

@@ -16,10 +16,12 @@ use rune_win32::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetWindowPlacement, GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST,
-    HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetWindowLongW, SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT, WINDOWPOS,
+    GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowPlacement, GetWindowRect, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, SW_HIDE, SW_MINIMIZE,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetWindowLongW, SetWindowPlacement, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINDOWPLACEMENT, WINDOWPOS, WPF_RESTORETOMAXIMIZED, WS_MAXIMIZE,
 };
 use rune_win32::core::BOOL;
 
@@ -31,6 +33,7 @@ use super::event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID;
 use super::monitor::{
     current_monitor, find_matching_devmode, get_monitor_info, monitor_handle_from_hmonitor,
 };
+use super::show_plan::set_window_placement_no_activate;
 use super::state::{FullscreenBounds, SavedWindow, WindowFlags, WindowState, clamp_u32_to_i32};
 use super::wndproc::WindowData;
 
@@ -176,6 +179,179 @@ pub(crate) unsafe fn taskbar_mark_fullscreen(hwnd: HWND, fullscreen: bool) {
     crate::win32::ignore(unsafe { (tb.vtbl().MarkFullscreenWindow)(tb.as_raw(), hwnd, i32::from(fullscreen)) });
 }
 
+/// Actions emitted when re-syncing `ITaskbarList2::MarkFullscreenWindow` after uncloaking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskbarFullscreenSync {
+    /// Window is hidden while fullscreen; skip Explorer notification until visible.
+    Skip,
+    /// Clear Explorer's cached fullscreen mark (`MarkFullscreenWindow(hwnd, FALSE)`).
+    Clear,
+    /// Flush Explorer's cached mark (`FALSE` then `TRUE`) and optionally raise to `HWND_TOP`.
+    ResetAndMark { raise_top: bool },
+}
+
+/// Plans the post-uncloak taskbar fullscreen notification sequence for a window.
+#[inline]
+pub(crate) const fn plan_taskbar_fullscreen_sync(
+    fullscreen: bool,
+    visible: bool,
+    always_on_bottom: bool,
+    foreground: bool,
+) -> TaskbarFullscreenSync {
+    if fullscreen {
+        if !visible {
+            TaskbarFullscreenSync::Skip
+        } else {
+            TaskbarFullscreenSync::ResetAndMark {
+                raise_top: !always_on_bottom && foreground,
+            }
+        }
+    } else {
+        TaskbarFullscreenSync::Clear
+    }
+}
+
+/// Re-syncs Explorer's `ITaskbarList2::MarkFullscreenWindow` state for `hwnd` after `DWMWA_CLOAK`
+/// clears. Explorer ignores (or caches without demoting the taskbar) fullscreen notifications
+/// sent while a window is cloaked; resetting `FALSE` then `TRUE` flushes that cached state.
+pub(crate) unsafe fn resync_taskbar_fullscreen(
+    hwnd: HWND,
+    fullscreen: bool,
+    visible: bool,
+    always_on_bottom: bool,
+) {
+    // SAFETY: `GetForegroundWindow` is a read-only Win32 query taking no pointers.
+    let foreground = fullscreen
+        && visible
+        && !always_on_bottom
+        && unsafe { GetForegroundWindow() == hwnd };
+    match plan_taskbar_fullscreen_sync(fullscreen, visible, always_on_bottom, foreground) {
+        TaskbarFullscreenSync::Skip => {}
+        TaskbarFullscreenSync::Clear => {
+            // SAFETY: caller guarantees `hwnd` is a live window owned by this UI thread.
+            unsafe { taskbar_mark_fullscreen(hwnd, false) };
+        }
+        TaskbarFullscreenSync::ResetAndMark { raise_top } => {
+            // SAFETY: caller guarantees `hwnd` is a live window owned by this UI thread.
+            unsafe {
+                taskbar_mark_fullscreen(hwnd, false);
+                taskbar_mark_fullscreen(hwnd, true);
+                if raise_top {
+                    crate::win32::ignore(SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Whether `placement` saved before entering fullscreen represents a maximized window (including
+/// a minimized window flagged `WPF_RESTORETOMAXIMIZED`).
+#[inline]
+pub(crate) const fn placement_was_maximized(show_cmd: u32, flags: u32) -> bool {
+    show_cmd == SW_SHOWMAXIMIZED as u32
+        || (show_cmd == SW_SHOWMINIMIZED as u32 && (flags & WPF_RESTORETOMAXIMIZED) != 0)
+}
+
+/// Updates fullscreen markers and `WindowFlags::MAXIMIZED` for a fullscreen transition.
+///
+/// Entering fullscreen clears `MAXIMIZED` so the HWND does not retain `WS_MAXIMIZE` while
+/// fullscreen (the prior placement is kept in `WindowState::saved_window`). Leaving fullscreen
+/// restores `MAXIMIZED` from `restore_maximized` when a saved placement was consumed.
+pub(crate) fn apply_fullscreen_flag_transition(
+    flags: &mut WindowFlags,
+    fullscreen: Option<&Fullscreen>,
+    restore_maximized: Option<bool>,
+) {
+    flags.set(
+        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
+        matches!(fullscreen, Some(Fullscreen::Exclusive(_))),
+    );
+    flags.set(
+        WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+        matches!(fullscreen, Some(Fullscreen::Borderless(_))),
+    );
+    if fullscreen.is_some() {
+        flags.remove(WindowFlags::MAXIMIZED);
+    } else if let Some(was_maximized) = restore_maximized {
+        flags.set(WindowFlags::MAXIMIZED, was_maximized);
+    }
+}
+
+/// Computes the `(GWL_STYLE, GWL_EXSTYLE)` pair written via `SetWindowLongW` before applying
+/// `bounds`. When restoring a maximized `WINDOWPLACEMENT`, `WS_MAXIMIZE` is deferred to
+/// `SetWindowPlacement(SW_SHOWMAXIMIZED)` so Windows transitions the HWND from the monitor rect
+/// back into the work area instead of treating it as already zoomed.
+pub(crate) fn fullscreen_diff_styles(
+    new: WindowFlags,
+    bounds: &FullscreenBounds,
+) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
+    let (mut style, style_ex) = new.to_window_styles();
+    if let FullscreenBounds::Restore(saved) = bounds {
+        if saved.placement.showCmd == SW_SHOWMAXIMIZED as u32 {
+            style &= !WS_MAXIMIZE;
+        }
+    }
+    (style, style_ex)
+}
+
+/// Returns `0` when `SetWindowPos` may activate a visible, activatable fullscreen window, or
+/// `SWP_NOACTIVATE` for non-fullscreen, hidden, inactive (`!MARKER_ACTIVATE`), or `NO_ACTIVATE`
+/// (`WS_EX_NOACTIVATE`) windows.
+#[inline]
+pub(crate) const fn fullscreen_swp_activate_flag(new: WindowFlags) -> u32 {
+    let is_fullscreen = new.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN)
+        || new.contains(WindowFlags::MARKER_BORDERLESS_FULLSCREEN);
+    if is_fullscreen
+        && new.contains(WindowFlags::VISIBLE)
+        && new.contains(WindowFlags::MARKER_ACTIVATE)
+        && !new.contains(WindowFlags::NO_ACTIVATE)
+    {
+        0
+    } else {
+        SWP_NOACTIVATE
+    }
+}
+
+/// Adjusts a saved pre-fullscreen `WINDOWPLACEMENT` for `SetWindowPlacement` so leaving
+/// fullscreen never unhides a hidden window or activates an inactive (`!MARKER_ACTIVATE` or
+/// `NO_ACTIVATE`) window. Returns `(placement, guard_no_activate)`, where `guard_no_activate`
+/// is `true` when restoring `SW_SHOWMAXIMIZED` on an inactive visible window requires
+/// [`set_window_placement_no_activate`].
+pub(crate) fn plan_fullscreen_restore_placement(
+    mut placement: WINDOWPLACEMENT,
+    new: WindowFlags,
+) -> (WINDOWPLACEMENT, bool) {
+    if !new.contains(WindowFlags::VISIBLE) {
+        placement.showCmd = SW_HIDE as u32;
+        return (placement, false);
+    }
+    let can_activate =
+        new.contains(WindowFlags::MARKER_ACTIVATE) && !new.contains(WindowFlags::NO_ACTIVATE);
+    if can_activate {
+        return (placement, false);
+    }
+    match placement.showCmd as i32 {
+        SW_HIDE | SW_SHOWNA | SW_SHOWNOACTIVATE | SW_SHOWMINNOACTIVE => (placement, false),
+        SW_SHOWMINIMIZED | SW_MINIMIZE => {
+            placement.showCmd = SW_SHOWMINNOACTIVE as u32;
+            (placement, false)
+        }
+        SW_SHOWMAXIMIZED => (placement, true),
+        _ => {
+            placement.showCmd = SW_SHOWNOACTIVATE as u32;
+            (placement, false)
+        }
+    }
+}
+
 /// Whether leaving fullscreen can restore the saved outer rect in one atomic `SetWindowPos`.
 pub(crate) fn can_restore_rect_directly(show_cmd: u32, rect: RECT, monitor_exists: bool) -> bool {
     show_cmd != SW_SHOWMAXIMIZED as u32
@@ -212,11 +388,8 @@ pub(crate) fn apply_fullscreen_diff(
         (ptr::null_mut(), SWP_NOZORDER)
     };
 
-    let (style, style_ex) = new.to_window_styles();
-    let entering = new.intersects(
-        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
-    );
-    let activate_flag = if entering { 0 } else { SWP_NOACTIVATE };
+    let (style, style_ex) = fullscreen_diff_styles(new, &bounds);
+    let activate_flag = fullscreen_swp_activate_flag(new);
 
     // SAFETY: synchronous style + placement update on `window` owned by this UI thread.
     unsafe {
@@ -257,7 +430,13 @@ pub(crate) fn apply_fullscreen_diff(
                         z_flag | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     ));
                 } else {
-                    crate::win32::ignore(SetWindowPlacement(window, &saved.placement));
+                    let (placement, guard_no_activate) =
+                        plan_fullscreen_restore_placement(saved.placement, new);
+                    if guard_no_activate {
+                        set_window_placement_no_activate(window, &placement);
+                    } else {
+                        crate::win32::ignore(SetWindowPlacement(window, &placement));
+                    }
                     crate::win32::ignore(SetWindowPos(
                         window,
                         insert_after,
@@ -374,20 +553,17 @@ pub(crate) fn apply_fullscreen_transition(
             .map_or(FullscreenBounds::FrameOnly, FullscreenBounds::Restore),
     };
 
+    let restore_maximized = match &bounds {
+        FullscreenBounds::Restore(saved) => {
+            Some(placement_was_maximized(saved.placement.showCmd, saved.placement.flags))
+        }
+        FullscreenBounds::Rect(_) | FullscreenBounds::FrameOnly => None,
+    };
     WindowState::set_fullscreen_flags(
         window_state.lock().unwrap_or_else(|e| e.into_inner()),
         window,
         bounds,
-        |f| {
-            f.set(
-                WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
-                matches!(fullscreen, Some(Fullscreen::Exclusive(_))),
-            );
-            f.set(
-                WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
-                matches!(fullscreen, Some(Fullscreen::Borderless(_))),
-            );
-        },
+        |f| apply_fullscreen_flag_transition(f, fullscreen.as_ref(), restore_maximized),
     );
 
     // SAFETY: mark fullscreen with taskbar AFTER styles and bounds are final.

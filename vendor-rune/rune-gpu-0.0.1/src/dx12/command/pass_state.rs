@@ -39,6 +39,9 @@ const INLINE_DYNAMIC_OFFSETS: usize = 8;
 /// D3D12 root signatures cap total root parameter storage at 64 32-bit DWORDs (256 bytes).
 const MAX_IMMEDIATE_DWORDS: usize = 64;
 
+/// Bitmask covering every bind group slot (`0..MAX_BIND_GROUPS`).
+const ALL_GROUPS_MASK: u32 = (1u32 << MAX_BIND_GROUPS) - 1;
+
 /// Dynamic buffer byte offsets stored inline for common counts (up to 8).
 #[derive(Clone, Debug)]
 enum DynamicOffsets {
@@ -105,6 +108,7 @@ pub(crate) trait Dx12PipelineRef: Clone {
     fn immediates_root(&self) -> Option<(u32, u32)>;
     fn sampler_heap_root(&self) -> Option<u32>;
     fn special_constants_root(&self) -> u32;
+    fn same_layout(&self, _other: &Self) -> bool { false }
 }
 
 /// Graphics-specific pipeline metadata required when flushing before a draw call.
@@ -112,6 +116,10 @@ pub(crate) trait Dx12GraphicsPipelineRef: Dx12PipelineRef {
     type Topology: Copy + Eq;
     fn topology(&self) -> Self::Topology;
     fn vertex_strides(&self) -> &[u32];
+    fn required_vertex_slots(&self) -> u32 {
+        let len = self.vertex_strides().len().min(MAX_VERTEX_BUFFERS);
+        if len == 0 { 0 } else { u32::MAX >> (MAX_VERTEX_BUFFERS - len) }
+    }
 }
 
 /// Command emitter invoked when flushing dirty root-signature and bind-group state.
@@ -162,6 +170,7 @@ macro_rules! impl_dx12_pipeline_ref {
             #[inline] fn immediates_root(&self) -> Option<(u32, u32)> { self.layout.immediates_root }
             #[inline] fn sampler_heap_root(&self) -> Option<u32> { self.layout.sampler_heap_root }
             #[inline] fn special_constants_root(&self) -> u32 { self.layout.special_constants_root }
+            #[inline] fn same_layout(&self, other: &Self) -> bool { Arc::ptr_eq(&self.layout, &other.layout) }
         }
     };
 }
@@ -173,6 +182,7 @@ impl Dx12GraphicsPipelineRef for Dx12RenderPipeline {
     type Topology = D3D_PRIMITIVE_TOPOLOGY;
     #[inline] fn topology(&self) -> D3D_PRIMITIVE_TOPOLOGY { self.topology }
     #[inline] fn vertex_strides(&self) -> &[u32] { &self.vertex_strides }
+    #[inline] fn required_vertex_slots(&self) -> u32 { self.required_vertex_slots }
 }
 
 fn bind_group_slot(index: u32) -> Result<usize, Dx12Error> {
@@ -249,7 +259,6 @@ fn validate_group_against_info<P: Dx12PipelineRef>(
     pipeline: &P,
     slot: usize,
     group: &P::Group,
-    dynamic_offsets: &[u32],
     info: BindGroupRootInfo,
 ) -> Result<(), Dx12Error> {
     if !pipeline.is_group_compatible(slot, group) {
@@ -262,8 +271,8 @@ fn validate_group_against_info<P: Dx12PipelineRef>(
             "bind group at slot {slot} is missing required descriptor table"
         )));
     }
+    // Dynamic offsets are already validated when staging in `set_bind_group`.
     let dyn_bufs = group.dynamic_buffers();
-    validate_dynamic_offsets(dyn_bufs, dynamic_offsets)?;
     let (mut ubo_count, mut storage_count) = (0u32, 0u32);
     for entry in dyn_bufs {
         match *entry {
@@ -289,30 +298,25 @@ fn validate_group_against_info<P: Dx12PipelineRef>(
 fn validate_state<P: Dx12PipelineRef>(
     pipeline: &P,
     groups: &[GroupSlot<P::Group>; MAX_BIND_GROUPS],
-) -> Result<(), Dx12Error> {
+    validated_groups: u32,
+) -> Result<u32, Dx12Error> {
+    let mut next = validated_groups;
     for (slot, entry) in groups.iter().enumerate() {
-        let Some(info) = pipeline.bind_group_info(slot) else { continue };
+        let bit = 1u32 << slot;
+        if (next & bit) != 0 { continue; }
+        let Some(info) = pipeline.bind_group_info(slot) else { next |= bit; continue; };
         match entry {
             GroupSlot::Empty => {
                 return Err(Dx12Error::InvalidArgument(format!("missing bind group for slot {slot}")));
             }
             GroupSlot::Invalid => {
-                return Err(Dx12Error::InvalidArgument(format!(
-                    "invalid bind group bound for slot {slot}"
-                )));
+                return Err(Dx12Error::InvalidArgument(format!("invalid bind group bound for slot {slot}")));
             }
-            GroupSlot::Bound(b) => {
-                validate_group_against_info(
-                    pipeline,
-                    slot,
-                    &b.group,
-                    b.dynamic_offsets.as_slice(),
-                    info,
-                )?;
-            }
+            GroupSlot::Bound(b) => validate_group_against_info(pipeline, slot, &b.group, info)?,
         }
+        next |= bit;
     }
-    Ok(())
+    Ok(next)
 }
 
 fn emit_bind_group<P, G, S>(group: &G, dynamic_offsets: &[u32], info: BindGroupRootInfo, sink: &mut S)
@@ -365,8 +369,11 @@ pub(crate) struct PassBindState<P, G> {
     applied_pso_ptr: usize,
     groups: [GroupSlot<G>; MAX_BIND_GROUPS],
     dirty_groups: u32,
+    validated_groups: u32,
     immediates: Vec<u32>,
     immediates_dirty: bool,
+    immediates_flushed: bool,
+    immediates_cleared: bool,
     special_constants: Option<[u32; 3]>,
     special_dirty: bool,
 }
@@ -390,8 +397,11 @@ impl<P, G> PassBindState<P, G> {
             applied_pso_ptr: 0,
             groups: core::array::from_fn(|_| GroupSlot::Empty),
             dirty_groups: 0,
+            validated_groups: 0,
             immediates: Vec::new(),
             immediates_dirty: false,
+            immediates_flushed: false,
+            immediates_cleared: false,
             special_constants: None,
             special_dirty: false,
         }
@@ -405,23 +415,32 @@ impl<P, G> PassBindState<P, G> {
             *slot = GroupSlot::Empty;
         }
         self.dirty_groups = 0;
+        self.validated_groups = 0;
         self.immediates.clear();
         self.immediates_dirty = false;
+        if self.immediates_flushed {
+            self.immediates_cleared = true;
+            self.immediates_flushed = false;
+        }
         self.special_constants = None;
         self.special_dirty = false;
     }
 
-    pub(crate) fn set_pipeline(&mut self, pipeline: &P)
-    where
-        P: Clone,
-    {
+    pub(crate) fn set_pipeline(&mut self, pipeline: &P) where P: Dx12PipelineRef {
+        // Compare while `self.pipeline` still retains the prior `Arc<Dx12PipelineLayout>` (zero ABA).
+        if !self.pipeline.as_ref().is_some_and(|prev| prev.same_layout(pipeline)) {
+            self.validated_groups = 0;
+        }
         self.pipeline = Some(pipeline.clone());
     }
 
-    pub(crate) fn clear_pipeline(&mut self) { self.pipeline = None; }
+    pub(crate) fn clear_pipeline(&mut self) { self.pipeline = None; self.validated_groups = 0; }
 
     #[cfg(test)]
     pub(crate) fn active_pipeline(&self) -> Option<&P> { self.pipeline.as_ref() }
+
+    #[cfg(test)]
+    pub(crate) fn validated_groups(&self) -> u32 { self.validated_groups }
 
     pub(crate) fn set_bind_group(&mut self, index: u32, group: &G, dynamic_offsets: &[u32]) -> Result<(), Dx12Error>
     where
@@ -443,6 +462,7 @@ impl<P, G> PassBindState<P, G> {
             dynamic_offsets: DynamicOffsets::from_slice(dynamic_offsets),
         });
         self.dirty_groups |= 1u32 << slot;
+        self.validated_groups &= !(1u32 << slot);
         Ok(())
     }
 
@@ -455,6 +475,7 @@ impl<P, G> PassBindState<P, G> {
         }
         self.groups[slot] = GroupSlot::Empty;
         self.dirty_groups |= 1u32 << slot;
+        self.validated_groups &= !(1u32 << slot);
         Ok(())
     }
 
@@ -462,6 +483,7 @@ impl<P, G> PassBindState<P, G> {
         let slot = bind_group_slot(index)?;
         self.groups[slot] = GroupSlot::Invalid;
         self.dirty_groups |= 1u32 << slot;
+        self.validated_groups &= !(1u32 << slot);
         Ok(())
     }
 
@@ -504,7 +526,20 @@ impl<P, G> PassBindState<P, G> {
         let Some(pipeline) = self.pipeline.as_ref() else {
             return Err(Dx12Error::InvalidArgument("pipeline must be bound before draw or dispatch".into()));
         };
-        validate_state(pipeline, &self.groups)
+        if self.validated_groups != ALL_GROUPS_MASK {
+            validate_state(pipeline, &self.groups, self.validated_groups)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_validated(&mut self) -> Result<(), Dx12Error> where P: Dx12PipelineRef<Group = G>, G: Dx12GroupRef {
+        let Some(pipeline) = self.pipeline.as_ref() else {
+            return Err(Dx12Error::InvalidArgument("pipeline must be bound before draw or dispatch".into()));
+        };
+        if self.validated_groups != ALL_GROUPS_MASK {
+            self.validated_groups = validate_state(pipeline, &self.groups, self.validated_groups)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn flush_before_dispatch<S>(
@@ -517,10 +552,8 @@ impl<P, G> PassBindState<P, G> {
         G: Dx12GroupRef,
         S: RootCommandSink<P, G>,
     {
-        let Some(pipeline) = self.pipeline.as_ref() else {
-            return Err(Dx12Error::InvalidArgument("pipeline must be bound before draw or dispatch".into()));
-        };
-        validate_state(pipeline, &self.groups)?;
+        self.ensure_validated()?;
+        let pipeline = self.pipeline.as_ref().expect("validated above");
 
         let new_sig = pipeline.signature_ptr();
         if self.signature_ptr != new_sig {
@@ -572,9 +605,19 @@ impl<P, G> PassBindState<P, G> {
 
         if self.immediates_dirty {
             if let Some((root_idx, layout_dwords)) = pipeline.immediates_root() {
-                let count = self.immediates.len().min(layout_dwords as usize);
-                if count > 0 {
+                let cap = (layout_dwords as usize).min(MAX_IMMEDIATE_DWORDS);
+                let count = self.immediates.len().min(cap);
+                if self.immediates_cleared {
+                    if cap > 0 {
+                        let mut padded = [0u32; MAX_IMMEDIATE_DWORDS];
+                        padded[..count].copy_from_slice(&self.immediates[..count]);
+                        sink.set_root_constants(root_idx, 0, &padded[..cap]);
+                    }
+                    self.immediates_cleared = false;
+                    self.immediates_flushed = count > 0;
+                } else if count > 0 {
                     sink.set_root_constants(root_idx, 0, &self.immediates[..count]);
+                    self.immediates_flushed = true;
                 }
             }
             self.immediates_dirty = false;
@@ -596,6 +639,8 @@ pub(crate) struct GraphicsPassState<P: Dx12GraphicsPipelineRef, G> {
     applied_topology: Option<P::Topology>,
     vertex_buffers: [Option<PendingVertexBuffer>; MAX_VERTEX_BUFFERS],
     dirty_vbos: u32,
+    bound_vertex_slots: u32,
+    has_index_buffer: bool,
 }
 
 /// Concrete direct-DX12 graphics pass state stored on [`super::Dx12CommandEncoder`].
@@ -612,6 +657,8 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
             applied_topology: None,
             vertex_buffers: [None; MAX_VERTEX_BUFFERS],
             dirty_vbos: 0,
+            bound_vertex_slots: 0,
+            has_index_buffer: false,
         }
     }
 
@@ -620,10 +667,32 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
         self.applied_topology = None;
         self.vertex_buffers = [None; MAX_VERTEX_BUFFERS];
         self.dirty_vbos = 0;
+        self.bound_vertex_slots = 0;
+        self.has_index_buffer = false;
+    }
+
+    #[inline]
+    pub(crate) fn set_index_buffer(&mut self) { self.has_index_buffer = true; }
+
+    #[inline]
+    pub(crate) fn clear_index_buffer(&mut self) { self.has_index_buffer = false; }
+
+    #[inline]
+    pub(crate) fn validate_index_buffer(&self) -> Result<(), Dx12Error> {
+        if self.has_index_buffer {
+            Ok(())
+        } else {
+            Err(Dx12Error::InvalidArgument("index buffer must be bound before indexed draw".into()))
+        }
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: &P) { self.root.set_pipeline(pipeline); }
-    pub(crate) fn clear_pipeline(&mut self) { self.root.clear_pipeline(); }
+    pub(crate) fn clear_pipeline(&mut self) {
+        self.root.clear_pipeline();
+        self.vertex_buffers = [None; MAX_VERTEX_BUFFERS];
+        self.dirty_vbos = 0;
+        self.bound_vertex_slots = 0;
+    }
     pub(crate) fn try_set_immediates(&mut self, offset: u32, data: &[u8]) -> Result<(), Dx12Error> {
         self.root.try_set_immediates(offset, data)
     }
@@ -641,16 +710,31 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
         self.root.poison_bind_group(index)
     }
 
+    pub(crate) fn clear_vertex_buffer(&mut self, slot: u32) {
+        if let Ok(idx) = usize::try_from(slot)
+            && idx < MAX_VERTEX_BUFFERS
+        {
+            let bit = 1u32 << idx;
+            self.vertex_buffers[idx] = None;
+            self.dirty_vbos &= !bit;
+            self.bound_vertex_slots &= !bit;
+        }
+    }
+
     pub(crate) fn set_vertex_buffer(&mut self, slot: u32, gpu_va: u64, size: u32) -> Result<(), Dx12Error> {
         let idx = usize::try_from(slot)
             .ok()
             .filter(|&i| i < MAX_VERTEX_BUFFERS)
             .ok_or_else(|| Dx12Error::InvalidArgument(format!("vertex buffer slot {slot} out of range")))?;
-        if self.vertex_buffers[idx].is_some_and(|e| e.gpu_va == gpu_va && e.size == size) {
+        let bit = 1u32 << idx;
+        if (self.bound_vertex_slots & bit) != 0
+            && self.vertex_buffers[idx].is_some_and(|e| e.gpu_va == gpu_va && e.size == size)
+        {
             return Ok(());
         }
         self.vertex_buffers[idx] = Some(PendingVertexBuffer { gpu_va, size, applied_stride: None });
-        self.dirty_vbos |= 1u32 << idx;
+        self.dirty_vbos |= bit;
+        self.bound_vertex_slots |= bit;
         Ok(())
     }
 }
@@ -660,6 +744,9 @@ impl<P: Dx12GraphicsPipelineRef<Group = G>, G: Dx12GroupRef> GraphicsPassState<P
         self.root.set_bind_group(index, group, dynamic_offsets)
     }
 
+    #[cfg(test)]
+    pub(crate) fn validated_groups(&self) -> u32 { self.root.validated_groups() }
+
     pub(crate) fn flush_before_draw<S>(
         &mut self,
         special: [u32; 3],
@@ -668,6 +755,16 @@ impl<P: Dx12GraphicsPipelineRef<Group = G>, G: Dx12GroupRef> GraphicsPassState<P
     where
         S: GraphicsCommandSink<P, G>,
     {
+        self.root.ensure_validated()?;
+        let pipeline = self.root.pipeline.as_ref().expect("validated above");
+        let required = pipeline.required_vertex_slots();
+        let missing = required & !self.bound_vertex_slots;
+        if missing != 0 {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "vertex buffer slot {} must be bound before draw",
+                missing.trailing_zeros()
+            )));
+        }
         self.root.flush_before_dispatch(special, sink)?;
         let pipeline = self.root.pipeline.as_ref().expect("validated by root flush");
         let topology = pipeline.topology();
@@ -677,14 +774,20 @@ impl<P: Dx12GraphicsPipelineRef<Group = G>, G: Dx12GroupRef> GraphicsPassState<P
         }
         for (slot, &stride) in pipeline.vertex_strides().iter().enumerate().take(MAX_VERTEX_BUFFERS) {
             let bit = 1u32 << slot;
-            let is_dirty = (self.dirty_vbos & bit) != 0;
-            if let Some(vbo) = self.vertex_buffers[slot].as_mut() {
-                if is_dirty || vbo.applied_stride != Some(stride) {
-                    sink.set_vertex_buffer(slot as u32, vbo.gpu_va, vbo.size, stride);
-                    vbo.applied_stride = Some(stride);
-                }
-                self.dirty_vbos &= !bit;
+            if (required & bit) == 0 {
+                continue;
             }
+            let is_dirty = (self.dirty_vbos & bit) != 0;
+            let Some(vbo) = self.vertex_buffers[slot].as_mut() else {
+                return Err(Dx12Error::InvalidArgument(format!(
+                    "vertex buffer slot {slot} must be bound before draw"
+                )));
+            };
+            if is_dirty || vbo.applied_stride != Some(stride) {
+                sink.set_vertex_buffer(slot as u32, vbo.gpu_va, vbo.size, stride);
+                vbo.applied_stride = Some(stride);
+            }
+            self.dirty_vbos &= !bit;
         }
         Ok(())
     }

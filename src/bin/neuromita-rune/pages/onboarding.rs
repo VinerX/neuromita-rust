@@ -7,31 +7,7 @@ use super::super::{
 };
 use neuromita::{onboarding, settings::GuideLevel};
 use rune::{El, ScrollSpec, col, row};
-const CONSENT_LAYER: rune::present::RetainedLayerId = rune::present::RetainedLayerId(0x4e4d_0030);
-const GUIDE_CONTENTS_LAYER: rune::present::RetainedLayerId =
-    rune::present::RetainedLayerId(0x4e4d_0031);
-const GUIDE_DETAIL_LAYER: rune::present::RetainedLayerId =
-    rune::present::RetainedLayerId(0x4e4d_0032);
-
-fn scroll_candidate(
-    viewport: El,
-    layer: rune::present::RetainedLayerId,
-    candidate: Option<rune::present::RetainedLayerId>,
-) -> El {
-    if candidate == Some(layer) {
-        viewport.retained_layer(rune::present::RetainedLayerSpec::new(layer).with_scroll(
-            rune::present::ScrollConfig::vertical(rune::present::PopulatedRange::default(), 0.0),
-        ))
-    } else {
-        viewport
-    }
-}
-
 pub fn consent(s: &State) -> El {
-    consent_impl(s, None)
-}
-
-fn consent_impl(s: &State, candidate: Option<rune::present::RetainedLayerId>) -> El {
     let lease = s.mount_lease(super::super::shell_route::Mount::Consent);
     let consent_locale = s.locale.clone();
     let code = if s.locale.as_str() == "ru" {
@@ -58,20 +34,14 @@ fn consent_impl(s: &State, candidate: Option<rune::present::RetainedLayerId>) ->
                 .grow(1.0)
                 .min_h(0.0)
                 .child(
-                    panel()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .padding(18.0)
-                        .child(scroll_candidate(
-                            col()
-                                .key("consent-scroll")
-                                .grow(1.0)
-                                .min_h(0.0)
-                                .scroll(ScrollSpec::default())
-                                .child(body(onboarding::eula_text(code)).wrap()),
-                            CONSENT_LAYER,
-                            candidate,
-                        )),
+                    panel().grow(1.0).min_w(0.0).padding(18.0).child(
+                        col()
+                            .key("consent-scroll")
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .scroll(ScrollSpec::default())
+                            .child(body(onboarding::eula_text(code)).wrap()),
+                    ),
                 )
                 .child(
                     panel()
@@ -270,19 +240,6 @@ pub(in crate::desktop) fn guide_view<S: 'static>(
     logo: El,
     send: fn(&mut S, Option<GuideBinding>, GuideAction),
 ) -> El {
-    guide_view_impl(
-        model,
-        logo,
-        send,
-        (model.level == GuideLevel::Full).then_some(GUIDE_CONTENTS_LAYER),
-    )
-}
-fn guide_view_impl<S: 'static>(
-    model: &GuideSnapshot,
-    logo: El,
-    send: fn(&mut S, Option<GuideBinding>, GuideAction),
-    candidate: Option<rune::present::RetainedLayerId>,
-) -> El {
     let binding = model.binding;
     let send = move |s: &mut S, action| send(s, binding, action);
     let level = model.level;
@@ -452,39 +409,26 @@ fn guide_view_impl<S: 'static>(
                 .min_h(0.0)
                 .gap(12.0)
                 .child(
-                    panel()
-                        .w(250.0)
-                        .min_h(0.0)
-                        .padding(10.0)
-                        .child(scroll_candidate(
-                            col()
-                                .key("guide-contents")
-                                .w_full()
-                                .grow(1.0)
-                                .min_h(0.0)
-                                .scroll(ScrollSpec::default())
-                                .child(contents),
-                            GUIDE_CONTENTS_LAYER,
-                            candidate,
-                        )),
+                    panel().w(250.0).min_h(0.0).padding(10.0).child(
+                        col()
+                            .key("guide-contents")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .scroll(ScrollSpec::default())
+                            .child(contents),
+                    ),
                 )
                 .child(
-                    panel()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .min_h(0.0)
-                        .padding(16.0)
-                        .child(scroll_candidate(
-                            col()
-                                .key(format!("guide-detail-{index}"))
-                                .w_full()
-                                .grow(1.0)
-                                .min_h(0.0)
-                                .scroll(ScrollSpec::default())
-                                .child(detail),
-                            GUIDE_DETAIL_LAYER,
-                            candidate,
-                        )),
+                    panel().grow(1.0).min_w(0.0).min_h(0.0).padding(16.0).child(
+                        col()
+                            .key(format!("guide-detail-{index}"))
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .scroll(ScrollSpec::default())
+                            .child(detail),
+                    ),
                 ),
         )
         .child(
@@ -578,17 +522,14 @@ mod tests {
 }
 
 #[cfg(test)]
-mod retained_probe {
+mod scroll_probe {
     use super::*;
     use crate::desktop::paint_probe::{compare_pixels, raster};
     use neuromita::localization::LocaleId;
     use rune::{Cx, Env, Runtime};
 
     fn consent_ordinary(s: &State, _: &mut Cx<State>) -> El {
-        consent_impl(s, None)
-    }
-    fn consent_candidate(s: &State, _: &mut Cx<State>) -> El {
-        consent_impl(s, Some(CONSENT_LAYER))
+        consent(s)
     }
 
     struct GuideFixture {
@@ -606,45 +547,26 @@ mod retained_probe {
             _ => {}
         }
     }
-    fn guide_ordinary(s: &GuideFixture, _: &mut Cx<GuideFixture>) -> El {
-        guide_view_impl(&s.model, guide_logo(Some(&s.logo)), apply_action, None)
-    }
-    fn contents_candidate(s: &GuideFixture, _: &mut Cx<GuideFixture>) -> El {
-        guide_view_impl(
-            &s.model,
-            guide_logo(Some(&s.logo)),
-            apply_action,
-            Some(GUIDE_CONTENTS_LAYER),
-        )
-    }
     fn guide_production(s: &GuideFixture, _: &mut Cx<GuideFixture>) -> El {
         guide_view(&s.model, guide_logo(Some(&s.logo)), apply_action)
-    }
-    fn detail_candidate(s: &GuideFixture, _: &mut Cx<GuideFixture>) -> El {
-        guide_view_impl(
-            &s.model,
-            guide_logo(Some(&s.logo)),
-            apply_action,
-            Some(GUIDE_DETAIL_LAYER),
-        )
     }
 
     fn probe<S: 'static>(
         name: &str,
         key: &str,
-        id: rune::present::RetainedLayerId,
         size: (f32, f32),
         dpi: f32,
         fixture: impl Fn() -> S,
         ordinary: fn(&S, &mut Cx<S>) -> El,
-        candidate: fn(&S, &mut Cx<S>) -> El,
         strict: bool,
     ) -> bool {
         let mut a = Runtime::new(fixture(), ordinary, size, Env::new(true, dpi));
         let mut b = Runtime::new(fixture(), ordinary, size, Env::new(true, dpi));
-        let mut c = Runtime::new(fixture(), candidate, size, Env::new(true, dpi));
+        let mut c = Runtime::new(fixture(), ordinary, size, Env::new(true, dpi));
+        a.set_paint_keep_strict(strict);
+        b.set_paint_keep_strict(strict);
+        c.set_paint_keep_copies(true);
         for rt in [&mut a, &mut b, &mut c] {
-            rt.set_paint_keep_strict(strict);
             rt.add_font(
                 include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice(),
             );
@@ -656,14 +578,14 @@ mod retained_probe {
         let range = a.scroll_max_f64(key).expect("ordinary scrollport");
         if b.scroll_max_f64(key) != Some(range) || c.scroll_max_f64(key) != Some(range) {
             println!(
-                "RETAINED_CANDIDATE {name} dpi={dpi} range divergence ordinary={range:?} control={:?} candidate={:?}",
+                "SCROLL_COPY {name} dpi={dpi} range divergence ordinary={range:?} control={:?} candidate={:?}",
                 b.scroll_max_f64(key),
                 c.scroll_max_f64(key)
             );
             return false;
         }
         if range.1 <= 0.0 {
-            println!("RETAINED_CANDIDATE {name} dpi={dpi} range={range:?} no vertical overflow");
+            println!("SCROLL_COPY {name} dpi={dpi} range={range:?} no vertical overflow");
             return true;
         }
         let px = [(size.0 * dpi) as u32, (size.1 * dpi) as u32];
@@ -675,26 +597,18 @@ mod retained_probe {
             raster(&mut b, &bi, px),
             raster(&mut c, &ci, px),
         ) else {
-            println!("RETAINED_CANDIDATE {name} dpi={dpi} range={range:?} CPU raster unavailable");
+            println!("SCROLL_COPY {name} dpi={dpi} range={range:?} CPU raster unavailable");
             return false;
         };
         let control = compare_pixels(&ar, &br, px);
         let initial = compare_pixels(&ar, &cr, px);
         println!(
-            "RETAINED_CANDIDATE {name} dpi={dpi} range={range:?} control={control:?} initial={initial:?}"
+            "SCROLL_COPY {name} dpi={dpi} range={range:?} control={control:?} initial={initial:?}"
         );
         if control.0 != 0 || initial.0 != 0 {
             return false;
         }
-        match c.present_arm_pose_headless(px) {
-            Ok(_) => {}
-            Err(reason) => {
-                println!("RETAINED_CANDIDATE {name} dpi={dpi} arm rejected: {reason:?}");
-                return false;
-            }
-        }
         let (x, y) = a.find(key).expect("scrollport center");
-        let commits = c.present_view_commits();
         let start = a.scroll_offset_f64(key);
         let mut moved = 0;
         for delta in [-32., -32., -32., -32., 32., 32., 32., 32.] {
@@ -703,32 +617,15 @@ mod retained_probe {
             }
             a.frame(0.016);
             b.frame(0.016);
-            let step = match c.present_step_pose_headless(px) {
-                Ok(step) => step,
-                Err(reason) => {
-                    println!("RETAINED_CANDIDATE {name} dpi={dpi} step rejected: {reason:?}");
-                    return false;
-                }
-            };
+            c.frame(0.016);
             if a.scroll_offset_f64(key) != b.scroll_offset_f64(key)
                 || a.scroll_offset_f64(key) != c.scroll_offset_f64(key)
             {
-                println!("RETAINED_CANDIDATE {name} dpi={dpi} offset divergence");
+                println!("SCROLL_COPY {name} dpi={dpi} offset divergence");
                 return false;
             }
             moved += usize::from(a.scroll_offset_f64(key) != start);
-            let frame = c.present_latest_frame().unwrap();
-            let content = c.present_layer_content(id).unwrap();
-            let mut composed = ci[..step.retained_start as usize].to_vec();
-            rune::present::append_sampled_layer_instances(
-                frame.layer(id).unwrap(),
-                content,
-                frame.viewport,
-                frame.dpi_scale,
-                &mut composed,
-                None,
-            );
-            composed.extend_from_slice(&ci[step.retained_end as usize..]);
+            let composed = c.instances().to_vec();
             let ai = a.instances().to_vec();
             let bi = b.instances().to_vec();
             let (Ok(ar), Ok(br), Ok(cr)) = (
@@ -736,33 +633,32 @@ mod retained_probe {
                 raster(&mut b, &bi, px),
                 raster(&mut c, &composed, px),
             ) else {
-                println!("RETAINED_CANDIDATE {name} dpi={dpi} scrolling raster unavailable");
+                println!("SCROLL_COPY {name} dpi={dpi} scrolling raster unavailable");
                 return false;
             };
             let control = compare_pixels(&ar, &br, px);
             let diff = compare_pixels(&ar, &cr, px);
             println!(
-                "RETAINED_CANDIDATE {name} dpi={dpi} delta={delta} control={control:?} pose={diff:?}"
+                "SCROLL_COPY {name} dpi={dpi} delta={delta} control={control:?} pose={diff:?}"
             );
             if control.0 != 0 || diff.0 != 0 {
                 return false;
             }
         }
         println!(
-            "RETAINED_CANDIDATE {name} dpi={dpi} exact CPU pose steps=8 moved={moved} view_commits={} verifier={:?}",
-            c.present_view_commits() - commits,
+            "SCROLL_COPY {name} dpi={dpi} steps=8 moved={moved} verifier={:?}",
             [
                 a.paint_keep_mismatches(),
                 b.paint_keep_mismatches(),
                 c.paint_keep_mismatches()
             ]
         );
-        c.present_view_commits() == commits && moved > 0
+        a.paint_keep_mismatches() == 0 && b.paint_keep_mismatches() == 0 && moved > 0
     }
 
     #[test]
-    #[ignore = "diagnostic only: diagnostic: consent and detail candidates not enabled"]
-    fn onboarding_retained_candidate_matrix() {
+    #[ignore = "diagnostic matrix including layouts without overflow"]
+    fn onboarding_scroll_copy_matrix() {
         for (size, dpi) in [((1440., 900.), 1.), ((1120., 680.), 1.25)] {
             for russian in [false, true] {
                 let fixture = || {
@@ -777,12 +673,10 @@ mod retained_probe {
                 probe(
                     &format!("consent/{russian}"),
                     "consent-scroll",
-                    CONSENT_LAYER,
                     size,
                     dpi,
                     fixture,
                     consent_ordinary,
-                    consent_candidate,
                     false,
                 );
             }
@@ -816,23 +710,19 @@ mod retained_probe {
                 probe(
                     &format!("guide-contents/{russian}"),
                     "guide-contents",
-                    GUIDE_CONTENTS_LAYER,
                     size,
                     dpi,
                     fixture,
-                    guide_ordinary,
-                    contents_candidate,
+                    guide_production,
                     false,
                 );
                 probe(
                     &format!("guide-detail/{russian}"),
                     &format!("guide-detail-{index}"),
-                    GUIDE_DETAIL_LAYER,
                     size,
                     dpi,
                     fixture,
-                    guide_ordinary,
-                    detail_candidate,
+                    guide_production,
                     false,
                 );
             }
@@ -840,7 +730,7 @@ mod retained_probe {
     }
 
     #[test]
-    fn guide_contents_retained_production_parity() {
+    fn guide_contents_scroll_copy_parity() {
         let logo = State::fixture().assets.logo.clone();
         for (size, dpi, links) in [
             ((1180., 820.), 1., true),
@@ -869,19 +759,18 @@ mod retained_probe {
                 assert!(probe(
                     &format!("production/links={links}/ru={russian}"),
                     "guide-contents",
-                    GUIDE_CONTENTS_LAYER,
                     size,
                     dpi,
                     fixture,
-                    guide_ordinary,
                     guide_production,
                     true
                 ));
-                let mut a = Runtime::new(fixture(), guide_ordinary, size, Env::new(true, dpi));
+                let mut a = Runtime::new(fixture(), guide_production, size, Env::new(true, dpi));
                 let mut c = Runtime::new(fixture(), guide_production, size, Env::new(true, dpi));
                 let px = [(size.0 * dpi) as u32, (size.1 * dpi) as u32];
+                a.set_paint_keep_strict(true);
+                c.set_paint_keep_copies(true);
                 for rt in [&mut a, &mut c] {
-                    rt.set_paint_keep_strict(true);
                     rt.add_font(
                         include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf")
                             .as_slice(),
@@ -902,12 +791,11 @@ mod retained_probe {
                     (0, 0, None)
                 );
                 if a.scroll_max_f64("guide-contents").unwrap().1 > 32.0 {
-                    c.present_arm_pose_headless(px).unwrap();
                     let (x, y) = a.find("guide-contents").unwrap();
                     for rt in [&mut a, &mut c] {
                         rt.wheel(x, y, -32.);
                     }
-                    c.present_step_pose_headless(px).unwrap();
+                    c.frame(0.016);
                     a.frame(0.016);
                 }
                 for key in [
@@ -942,10 +830,7 @@ mod retained_probe {
                     );
                 }
                 assert_eq!(c.state.model.level, GuideLevel::Basic);
-                assert!(
-                    c.present_latest_frame()
-                        .is_none_or(|f| f.layer(GUIDE_CONTENTS_LAYER).is_none())
-                );
+                assert_eq!(a.paint_keep_mismatches(), 0);
                 let resized = (size.0 - 40., size.1 - 20.);
                 for rt in [&mut a, &mut c] {
                     rt.set_viewport(resized, dpi);

@@ -2,7 +2,7 @@
 //! one-shot acquire timeouts, Android `VK_SUBOPTIMAL_KHR` pass-through, frame-bound semaphore
 //! pairing, discard semaphore consumption, and device-lost-safe RAII teardown (P0-6, P0-7, P1-3, P1-10).
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -10,9 +10,10 @@ use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::device::VulkanDeviceShared;
+use super::display_timing::{self, PresentTimingState};
 use super::surface::VulkanSurfaceHandle;
 use super::sync::{RetainedObject, VulkanQueue, submit_empty_drain};
-use crate::types::{Extent3d, SurfaceConfiguration, SurfaceStatus, TextureFormat};
+use crate::types::{Extent3d, PastPresentationTiming, SurfaceConfiguration, SurfaceStatus, TextureFormat};
 
 #[path = "swapchain_policy.rs"]
 mod policy;
@@ -21,8 +22,11 @@ pub use self::policy::{
     PresentRects, PresentRectsMode, clamp_present_rect, compute_swapchain_extent_for,
     select_pre_transform, select_present_mode,
 };
-pub(crate) use self::policy::{compute_swapchain_extent, resolve_swapchain_view_formats};
-use self::policy::{normalize_suboptimal, plan_swapchain_create};
+pub(crate) use self::policy::{ActiveSwapchainConfig, acquire_requires_recreate, compute_swapchain_extent, present_requires_recreate, resolve_swapchain_view_formats};
+use self::policy::{
+    acquired_image_layout, mark_presented_image, normalize_suboptimal, plan_swapchain_create,
+    take_presented_image,
+};
 
 pub(crate) struct BinarySemSlot {
     pub(crate) raw: vk::Semaphore,
@@ -85,6 +89,8 @@ pub(crate) struct SwapchainGeneration {
     pub(crate) image_layouts: Mutex<Vec<vk::ImageLayout>>,
     pub(crate) last_used_serial: AtomicU64,
     pub(crate) has_presented: AtomicBool,
+    pub(crate) presented_images_mask: AtomicU32,
+    pub(crate) allows_preserving: bool,
     pub(crate) needs_recreate: AtomicBool,
     pub(crate) defer_retire: AtomicBool,
     pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
@@ -173,6 +179,8 @@ pub struct VulkanSurfaceTexture {
     pub(crate) index: u32,
     pub(crate) acquire_sem_idx: usize,
     pub(crate) suboptimal: bool,
+    pub(crate) image_preserved: bool,
+    pub(crate) submit_failed: bool,
     pub(crate) acquire_consumed: bool,
     pub(crate) present_signaled: bool,
     pub(crate) presented: bool,
@@ -182,6 +190,7 @@ impl VulkanSurfaceTexture {
     #[must_use] pub fn raw_image(&self) -> vk::Image { self.generation.images[self.index as usize] }
     #[must_use] pub fn raw_view(&self) -> vk::ImageView { self.generation.views[self.index as usize] }
     #[must_use] pub const fn image_index(&self) -> u32 { self.index }
+    #[must_use] pub const fn image_preserved(&self) -> bool { self.image_preserved }
     #[must_use] pub fn format(&self) -> TextureFormat { self.generation.format }
     #[must_use] pub fn extent(&self) -> Extent3d {
         Extent3d { width: self.generation.extent.width, height: self.generation.extent.height, depth_or_array_layers: 1 }
@@ -323,6 +332,7 @@ struct SwapchainState {
     next_acquire_index: usize,
     next_acquire_timeout: Option<Duration>,
     present_rects: PresentRects,
+    present_timing: PresentTimingState,
 }
 
 /// Active Vulkan swapchain owned by `VulkanSurface` (shared via `Arc` so acquire waits and
@@ -370,7 +380,7 @@ impl VulkanSwapchain {
             .filter(|o| Arc::ptr_eq(&o.generation.device, device))
             .map_or(vk::SwapchainKHR::null(), |o| o.generation.raw);
         let Some(mut plan) =
-            plan_swapchain_create(surface, config, &caps, &formats, &modes, supports_mutable, old_handle)?
+            plan_swapchain_create(surface, config, &caps, &formats, &modes, supports_mutable, surface_handle.is_wayland && device.has_incremental_present, old_handle)?
         else {
             return Ok(None);
         };
@@ -448,6 +458,8 @@ impl VulkanSwapchain {
                 image_layouts,
                 last_used_serial: AtomicU64::new(0),
                 has_presented: AtomicBool::new(false),
+                presented_images_mask: AtomicU32::new(0),
+                allows_preserving: plan.allows_preserving,
                 needs_recreate: AtomicBool::new(false),
                 defer_retire: AtomicBool::new(false),
                 surface_handle: Arc::clone(surface_handle),
@@ -459,6 +471,7 @@ impl VulkanSwapchain {
                 next_acquire_index: 0,
                 next_acquire_timeout: None,
                 present_rects: PresentRects::new(device.has_incremental_present, extent),
+                present_timing: PresentTimingState::new(device.has_display_timing),
             }),
         }))
     }
@@ -477,6 +490,10 @@ impl VulkanSwapchain {
     pub fn set_next_acquire_timeout(&self, timeout: Option<Duration>) {
         lock_unpoison(&self.state).next_acquire_timeout = timeout;
     }
+    #[must_use] pub fn supports_display_timing(&self) -> bool { self.generation.device.has_display_timing }
+    pub fn set_next_present_id(&self, id: u32) { lock_unpoison(&self.state).present_timing.set_next(id); }
+    #[must_use] pub fn refresh_cycle_duration_ns(&self) -> Option<u64> { display_timing::refresh_cycle_duration_ns(&self.generation, &self.retired, &self.op_lock) }
+    pub fn take_past_presentation_timings(&self, out: &mut Vec<PastPresentationTiming>) { display_timing::drain_swapchain(&self.generation, &self.retired, &self.op_lock, out); }
 
     fn precheck_acquire(&self) -> Option<SurfaceStatus> {
         if self.generation.device.is_lost() {
@@ -505,7 +522,7 @@ impl VulkanSwapchain {
         let deadline = effective.and_then(|d| rune_core::time::now().checked_add(d));
         let remaining = || deadline.map(|dl| dl.saturating_duration_since(rune_core::time::now()));
 
-        let (sem_idx, index, raw_suboptimal) = loop {
+        let (sem_idx, index, raw_suboptimal, image_preserved) = loop {
             if let Some(status) = self.precheck_acquire() {
                 return Ok(AcquireOutcome::Status(status));
             }
@@ -557,8 +574,9 @@ impl VulkanSwapchain {
                     Ok(pair) => {
                         let len = self.generation.acquire_semaphores.len();
                         lock_unpoison(&self.state).next_acquire_index = (sem_idx + 1) % len;
-                        self.generation.set_image_layout(pair.0, vk::ImageLayout::UNDEFINED);
-                        Ok(pair)
+                        let preserved = take_presented_image(&self.generation.presented_images_mask, pair.0, self.generation.allows_preserving);
+                        self.generation.set_image_layout(pair.0, acquired_image_layout(preserved));
+                        Ok((pair.0, pair.1, preserved))
                     }
                     Err(vk::Result::ERROR_DEVICE_LOST) => {
                         self.generation.device.mark_hardware_lost_locked();
@@ -568,7 +586,7 @@ impl VulkanSwapchain {
                 }
             };
             match acquire_res {
-                Ok((idx, subopt)) => break (sem_idx, idx, subopt),
+                Ok((idx, subopt, preserved)) => break (sem_idx, idx, subopt, preserved),
                 Err(vk::Result::TIMEOUT) => return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)),
                 Err(vk::Result::NOT_READY) if timeout_ns == 0 => return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)),
                 Err(vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(AcquireOutcome::Status(SurfaceStatus::Outdated)),
@@ -586,6 +604,8 @@ impl VulkanSwapchain {
             index,
             acquire_sem_idx: sem_idx,
             suboptimal: normalize_suboptimal(raw_suboptimal),
+            image_preserved,
+            submit_failed: false,
             acquire_consumed: false,
             present_signaled: false,
             presented: false,
@@ -625,7 +645,7 @@ impl VulkanSwapchain {
     }
 
     pub fn discard(&self, mut texture: VulkanSurfaceTexture) {
-        lock_unpoison(&self.state).present_rects.on_discard();
+        { let mut st = lock_unpoison(&self.state); st.present_rects.on_discard(); st.present_timing.clear(); }
         texture.consume_pending_semaphores();
         // Without `VK_EXT_swapchain_maintenance1`, an unpresented acquired image stays owned by
         // the application until the swapchain is recreated with `old_swapchain`.
@@ -635,6 +655,7 @@ impl VulkanSwapchain {
     }
 
     pub fn present(&self, queue: &VulkanQueue, texture: VulkanSurfaceTexture) -> Result<SurfaceStatus, VulkanError> {
+        super::sync::flush_pending_writes_for_present(&self.generation.device, &queue.shared);
         self.present_with(queue, texture, |info| {
             let _lock = lock_unpoison(&queue.shared.queue_lock);
             // SAFETY: serialized by `op_lock` and `queue_lock`; `info` and any chained present regions outlive the call.
@@ -691,21 +712,25 @@ impl VulkanSwapchain {
                 p_image_indices: indices.as_ptr(),
                 ..Default::default()
             };
-            let rects = lock_unpoison(&self.state).present_rects.take_for_present();
+            let (rects, present_id) = {
+                let mut st = lock_unpoison(&self.state);
+                (if texture.submit_failed { st.present_rects.on_discard(); Vec::new() } else { st.present_rects.take_for_present() }, st.present_timing.take_for_present())
+            };
             let region;
             let mut regions;
             if !rects.is_empty() {
-                region = [vk::PresentRegionKHR {
-                    rectangle_count: rects.len() as u32,
-                    p_rectangles: rects.as_ptr(),
-                }];
-                regions = vk::PresentRegionsKHR {
-                    swapchain_count: region.len() as u32,
-                    p_regions: region.as_ptr(),
-                    ..Default::default()
-                };
+                region = [vk::PresentRegionKHR { rectangle_count: rects.len() as u32, p_rectangles: rects.as_ptr() }];
+                regions = vk::PresentRegionsKHR { swapchain_count: 1, p_regions: region.as_ptr(), ..Default::default() };
                 // SAFETY: `info` and `regions` have Vulkan headers and outlive `vkQueuePresentKHR`.
                 unsafe { vk::push_next(&mut info, &mut regions) };
+            }
+            let present_time;
+            let mut present_times;
+            if present_id != 0 {
+                present_time = [vk::PresentTimeGOOGLE { present_id, desired_present_time: 0 }];
+                present_times = vk::PresentTimesInfoGOOGLE { swapchain_count: 1, p_times: present_time.as_ptr(), ..Default::default() };
+                // SAFETY: `info` and `present_times` have Vulkan headers and outlive `vkQueuePresentKHR`.
+                unsafe { vk::push_next(&mut info, &mut present_times) };
             }
             let res = submit_present(&info);
             lock_unpoison(&self.state).present_rects.on_present_result(res.is_ok());
@@ -714,6 +739,7 @@ impl VulkanSwapchain {
                 Ok(_) => {
                     // Only `VK_SUCCESS` and `VK_SUBOPTIMAL_KHR` enqueue the present on the queue.
                     self.generation.has_presented.store(true, Ordering::Release);
+                    mark_presented_image(&self.generation.presented_images_mask, texture.index, self.generation.allows_preserving && !texture.submit_failed);
                     texture.presented = true;
                 }
                 Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {}
@@ -772,3 +798,6 @@ impl VulkanSwapchain {
 #[cfg(test)]
 #[path = "swapchain_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "swapchain_preserving_tests.rs"]
+mod preserving_tests;

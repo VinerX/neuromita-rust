@@ -1,5 +1,5 @@
 use super::*;
-use crate::render::{Instance, KIND_RECT};
+use crate::render::Instance;
 use crate::{Color, MotionElement, ScrollSpec};
 use rune_motion::{AnimExt, Curve, Easing, Velocity};
 
@@ -67,7 +67,7 @@ fn approx_color(inst: &Instance, c: Color) -> bool {
 fn pic_instance(rt: &Runtime<GalleryApp>) -> Instance {
     *rt.instances
         .iter()
-        .find(|q| q.params[1] == KIND_RECT && approx_color(q, PIC_COLOR))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, PIC_COLOR))
         .expect("picture quad emitted")
 }
 
@@ -366,6 +366,6 @@ fn unclipped_flights_and_matched_in_place_preserve_existing_clip_semantics() {
 
     assert_eq!(std::mem::size_of::<El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136);
+    assert!(std::mem::size_of::<Node>() <= 104);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

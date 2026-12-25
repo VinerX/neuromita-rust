@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::el::{PressFn, Tx};
-use crate::states::{States, downcast};
+use crate::states::downcast;
 
 use super::TxHandler;
 
@@ -19,28 +19,6 @@ mod sealed {
 
     pub trait Sealed<M> {
         fn chain_into(self, slot: PressSlot<'_>) -> bool;
-    }
-}
-
-fn chain_press_closure(
-    slot: &mut Option<PressFn>,
-    next: impl Fn(States<'_>, &mut Tx) + 'static,
-) -> bool {
-    rune_core::render_used::mark_layer_isolation();
-    match slot.take() {
-        Some(prev) => {
-            *slot = Some(Rc::new(move |mut s, tx| {
-                prev(s.reborrow(), tx);
-                let flags = super::take_chain_flags(tx);
-                next(s, tx);
-                super::merge_chain_flags(tx, flags);
-            }));
-            false
-        }
-        None => {
-            *slot = Some(Rc::new(next));
-            true
-        }
     }
 }
 
@@ -93,21 +71,27 @@ impl IntoPressHandler<sealed::Erased> for TxHandler {
 impl<S: 'static, F: Fn(&mut S) + 'static> sealed::Sealed<sealed::StateOnly<S>> for F {
     #[inline]
     fn chain_into(self, slot: sealed::PressSlot<'_>) -> bool {
-        chain_press_closure(slot.0, move |s, _tx| self(downcast::<S>(s)))
+        super::setters::chain_press_fn(
+            slot.0,
+            <Self as IntoPressHandler<sealed::StateOnly<S>>>::into_tx_handler(self).0,
+        )
     }
 }
 impl<S: 'static, F: Fn(&mut S) + 'static> IntoPressHandler<sealed::StateOnly<S>> for F {
     #[inline]
     fn into_tx_handler(self) -> TxHandler {
         rune_core::render_used::mark_layer_isolation();
-        TxHandler(Rc::new(move |s, _tx| self(downcast::<S>(s))))
+        TxHandler(super::zst_cache::cached_press::<super::zst_cache::PressStateOnly, S, F>(
+            self,
+            |f| -> PressFn { Rc::new(move |s, _tx| f(downcast::<S>(s))) },
+        ))
     }
 }
 
 impl<S: 'static, F: Fn(&mut S, &mut Tx) + 'static> sealed::Sealed<sealed::StateTx<S>> for F {
     #[inline]
     fn chain_into(self, slot: sealed::PressSlot<'_>) -> bool {
-        chain_press_closure(slot.0, move |s, tx| self(downcast::<S>(s), tx))
+        super::setters::chain_press_fn(slot.0, TxHandler::new(self).0)
     }
 }
 impl<S: 'static, F: Fn(&mut S, &mut Tx) + 'static> IntoPressHandler<sealed::StateTx<S>> for F {

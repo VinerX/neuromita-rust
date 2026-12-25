@@ -42,8 +42,8 @@ default = [
 ]
 desktop-shell = []
 devtools = ["headless"]
-frame-profile = ["tooling"]
-headless = []
+frame-profile = []
+headless = ["static-html-snapshot"]
 json = [
     "dep:rune-json",
     "rune-core/json",
@@ -54,6 +54,7 @@ json = [
 media = []
 native-file-dialog = ["desktop-shell"]
 spellcheck = ["dep:rune-spell"]
+static-html-snapshot = []
 test-helpers = ["test-support"]
 test-support = []
 text-edit = ["dep:rune-edit"]
@@ -94,6 +95,8 @@ optional = true
 
 [dependencies.rune-layout]
 path = '..\rune-layout'
+features = ["block-layout"]
+default-features = false
 
 [dependencies.rune-motion]
 path = '..\rune-motion'

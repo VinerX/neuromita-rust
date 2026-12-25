@@ -842,3 +842,108 @@ fn partial_list_and_quote_endpoints_and_missing_image_alt_text_copy_cleanly() {
     assert!(!partial.contains("First list alpha"), "{partial}");
     assert!(!partial.contains("target end."), "{partial}");
 }
+
+#[test]
+fn windowed_copy_parses_chunked_streaming_list_endpoints() {
+    let mut doc = String::from("# Start\n\n");
+    for i in 0..40 {
+        writeln!(doc, "- Item {i:02}").unwrap();
+    }
+    doc.push('\n');
+    for i in 2..38 {
+        writeln!(doc, "Middle paragraph {i:02}.\n").unwrap();
+    }
+    for i in 0..40 {
+        if i > 0 {
+            doc.push('\n');
+        }
+        write!(doc, "- Tail {i:02}").unwrap();
+    }
+
+    let style = MarkdownStyle::neutral(false).text_width(400.0);
+    let mut rt = Runtime::new(
+        (doc, style),
+        |(src, s): &(String, MarkdownStyle), _| {
+            col()
+                .key("vp")
+                .size(400.0, 160.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    Markdown::new(src.as_str())
+                        .key("md")
+                        .streaming(true)
+                        .reveal(0.0)
+                        .selectable(true)
+                        .windowed(true)
+                        .render(s),
+                )
+        },
+        (400.0, 160.0),
+        Env::new(false, 1.0),
+    );
+    settle(&mut rt);
+    let vblocks_path = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vblocks"))
+        .expect("vblocks path")
+        .path;
+    // `b1` is a settled list (not an open streaming tail), so its items render directly under `#0`
+    // without `g/c` chunk wrappers; `b38` below remains the chunked streaming tail endpoint.
+    let start = VirtualSelectionEndpoint::new(&vblocks_path, "b1", "#0/i33/#1/b0", "Item ".len());
+    let end = VirtualSelectionEndpoint::new(&vblocks_path, "b38", "#0/g0/c1/i34/#1/b0", "Tail 3".len());
+    assert!(rt.set_virtual_selection(start, end));
+    let partial = copy_cmd(&mut rt);
+    assert!(partial.starts_with("33\n- Item 34"), "{partial}");
+    assert!(partial.contains("Middle paragraph 10."), "{partial}");
+    assert!(partial.contains("- Tail 33\n- Tail 3"), "{partial}");
+    assert!(partial.ends_with("Tail 3"), "{partial}");
+    assert!(!partial.contains("Item 32"), "{partial}");
+    assert!(!partial.contains("Tail 35"), "{partial}");
+}
+
+#[test]
+fn windowed_markdown_intra_list_selection_keeps_all_bullets_and_not_truncated() {
+    let mut doc = String::from("# Start\n\n- Alpha\n- Beta\n- Gamma\n- Delta\n\n");
+    for i in 2..40 {
+        writeln!(doc, "Paragraph {i:02}.\n").unwrap();
+    }
+    let style = MarkdownStyle::neutral(false).text_width(400.0);
+    let mut rt = Runtime::new(
+        (doc, style, None::<(String, usize, bool)>),
+        |(src, s, _): &(String, MarkdownStyle, Option<(String, usize, bool)>), _| {
+            col()
+                .key("vp")
+                .size(400.0, 260.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .on_selection_change(
+                    |st: &mut (String, MarkdownStyle, Option<(String, usize, bool)>), change, _| {
+                        if let Some(sel) = change.selection() {
+                            st.2 = Some((sel.text().to_owned(), sel.texts().len(), sel.truncated()));
+                        }
+                    },
+                )
+                .child(Markdown::new(src.as_str()).key("md").selectable(true).windowed(true).render(s))
+        },
+        (400.0, 260.0),
+        Env::new(false, 1.0),
+    );
+    settle(&mut rt);
+    let vblocks_path = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vblocks"))
+        .expect("vblocks path")
+        .path;
+    let start = VirtualSelectionEndpoint::new(&vblocks_path, "b1", "#0/i0/#1/b0", 0);
+    let end = VirtualSelectionEndpoint::new(&vblocks_path, "b1", "#0/i3/#1/b0", "Delta".len());
+    assert!(rt.set_virtual_selection(start, end));
+    settle(&mut rt);
+    let expected = "- Alpha\n- Beta\n- Gamma\n- Delta";
+    assert_eq!(rt.state.2, Some((expected.to_owned(), 4, false)));
+    rt.update(|st, tx| {
+        let sel = tx.text_selection().expect("tx selection");
+        st.2 = Some((sel.text().to_owned(), sel.texts().len(), sel.truncated()));
+    });
+    assert_eq!(rt.state.2, Some((expected.to_owned(), 4, false)));
+}

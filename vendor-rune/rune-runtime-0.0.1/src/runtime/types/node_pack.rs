@@ -44,23 +44,49 @@ impl Clone for NodeColdSlot {
     }
 }
 
+#[inline]
+pub(crate) fn text_is_secure(spec: &TextSpec) -> bool {
+    spec.redacted || spec.cold.get().is_some_and(|c| c.secure_revealed || c.secure_concealed)
+}
+
+impl Drop for super::Node {
+    #[inline]
+    fn drop(&mut self) {
+        if self.in_secure() {
+            self.cold.discard_cold();
+        }
+    }
+}
+
 impl Drop for NodeColdSlot {
     #[inline]
     fn drop(&mut self) {
-        if let Some(mut extra) = self.0.take() {
-            // Drop payload fields before touching TLS so nested drops cannot re-enter `EXTRA_POOL`.
-            if let Some(nt) = extra.text.take() {
-                drop(nt.layout);
-                crate::el::pool::recycle_text_spec_rc(nt.spec.into_rc());
-            }
-            extra.cold = crate::cold::Cold::NONE;
-            recycle_extra_box(extra);
+        if let Some(extra) = self.0.take() {
+            Self::drop_extra(extra);
         }
     }
 }
 
 impl NodeColdSlot {
     #[doc(hidden)] pub const NONE: Self = Self(None);
+
+    /// Outlined slow path for dropping payload fields and recycling a populated [`NodeExtra`] box.
+    #[cold]
+    #[inline(never)]
+    fn drop_extra(mut extra: Box<NodeExtra>) {
+        // Drop payload fields before touching TLS so nested drops cannot re-enter `EXTRA_POOL`.
+        let discard_cold = extra.text.as_ref().is_some_and(|nt| text_is_secure(&nt.spec));
+        if let Some(nt) = extra.text.take() {
+            drop(nt.layout);
+            crate::el::pool::recycle_text_spec_rc(nt.spec.into_rc());
+        }
+        if discard_cold {
+            extra.cold.discard();
+        } else {
+            extra.cold = crate::cold::Cold::NONE;
+        }
+        recycle_extra_box(extra);
+    }
 
     #[inline]
     #[doc(hidden)] pub fn from_parts(text: Option<NodeText>, cold: crate::cold::Cold<super::NodeCold>) -> Self {
@@ -77,6 +103,14 @@ impl NodeColdSlot {
     #[inline(always)]
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
         self.0.as_deref().is_none_or(|e| e.cold.is_empty())
+    }
+
+    /// Drops any owned `Cold<NodeCold>` without returning it to the recycle pool.
+    #[inline]
+    #[doc(hidden)] pub fn discard_cold(&mut self) {
+        if let Some(extra) = self.0.as_deref_mut() {
+            extra.cold.discard();
+        }
     }
 
     #[inline(always)]
@@ -184,6 +218,7 @@ impl super::Node {
 
     #[inline(always)]
     #[doc(hidden)] pub fn text_mut(&mut self) -> Option<&mut crate::cold::SharedBox<TextSpec>> {
+        self.layout_flags.set_text_no_hard_break(false);
         self.cold.text_mut().map(|t| &mut t.spec)
     }
 
@@ -195,6 +230,7 @@ impl super::Node {
     #[inline(always)]
     #[doc(hidden)] pub fn set_text_layout(&mut self, layout: Option<crate::text::TextLayout>) {
         if let Some(t) = self.cold.text_mut() {
+            self.layout_flags.set_layout_released(false);
             t.layout = layout;
         } else {
             debug_assert!(layout.is_none(), "set_text_layout(Some) on non-text node");

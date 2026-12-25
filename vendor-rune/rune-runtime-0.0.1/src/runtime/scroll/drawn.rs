@@ -526,18 +526,10 @@ impl RuntimeCore {
     /// deepest stable row stack.
     #[doc(hidden)] pub fn scroll_snap_sample_into(&self, i: usize, pinned: bool, rows: &mut Vec<RowSample>) -> SnapSample {
         rows.clear();
-        let top = self.tree.nodes[i].target[1];
+        let top = self.node_target(i)[1];
         let mut container = self.scroll_stack(i).unwrap_or(i);
-        let live_children = |p: usize| {
-            (p + 1..self.tree.nodes.len())
-                .take_while(move |&j| self.tree.nodes[j].parent() >= Some(p))
-                .filter(move |&j| {
-                    self.tree.nodes[j].parent() == Some(p)
-                        && !self.is_exiting(self.tree.nodes[j].id)
-                        && self.scene.contains(self.tree.nodes[j].id)
-                })
-        };
-        if self.tree.nodes[container].growth.is_none() {
+        let live_children = |p: usize| self.scroll_children(p);
+        if self.tree.node(container).growth.is_none() {
             loop {
                 let mut kids = live_children(container);
                 let (Some(first), None) = (kids.next(), kids.next()) else { break };
@@ -545,7 +537,7 @@ impl RuntimeCore {
                     break;
                 }
                 container = first;
-                if self.tree.nodes[container].growth.is_some() {
+                if self.tree.node(container).growth.is_some() {
                     break;
                 }
             }
@@ -556,8 +548,8 @@ impl RuntimeCore {
         let mut base_y64 = 0.0f64;
         let mut cur = container;
         while cur != i {
-            let cn = &self.tree.nodes[cur];
-            base_y64 += f64::from(cn.local.y);
+            let cn = self.tree.node(cur);
+            base_y64 += f64::from(self.node_local(cur).y);
             if cn.virtual_list() && let Some(v) = self.commit.virtuals.get(cn.path.as_str()) {
                 base_y64 += v.layout_origin;
             }
@@ -570,25 +562,27 @@ impl RuntimeCore {
             if !self.paint.row_dy_exact.is_empty() { self.paint.row_dy_exact_at(idx) } else { f64::from(self.paint.row_dy_at(idx)) }
         };
         let row_entry = |j: usize, base_y: f64, anc_dy: f64, anc_phase: f64, anc_settled: bool| -> RowSample {
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             let row_h = self.paint.row_h_at(j);
-            let h_settled = row_h < 0.0 || (row_h - n.local.h).abs() <= 1e-4;
+            let nr = self.node_local(j);
+            let h_settled = row_h < 0.0 || (row_h - nr.h).abs() <= 1e-4;
             let local_dy = exact_dy_of(j);
             let row_dy = anc_dy + local_dy;
-            let bottom_dy = row_dy + if row_h >= 0.0 { f64::from(row_h) - f64::from(n.local.h) } else { 0.0 };
+            let bottom_dy = row_dy + if row_h >= 0.0 { f64::from(row_h) - f64::from(nr.h) } else { 0.0 };
             let settled = anc_settled && local_dy.abs() <= 1e-4 && h_settled;
             let cum_phase = anc_phase + self.paint.row_phase_pt_at(j);
             let after_phase_pt = anc_phase + self.paint.row_after_phase_pt_at(j);
             let (raw_top, raw_bottom) = if use_local {
-                let y = base_y + f64::from(n.local.y);
-                (y, y + f64::from(n.local.h))
+                let y = base_y + f64::from(nr.y);
+                (y, y + f64::from(nr.h))
             } else {
-                (f64::from(n.target[1]) - top64, f64::from(n.target[3]) - top64)
+                let nt = self.node_target(j);
+                (f64::from(nt[1]) - top64, f64::from(nt[3]) - top64)
             };
             let edges = TailEdges { id: n.id, top: raw_top - cum_phase, bottom: raw_bottom - after_phase_pt };
             RowSample { edges, settled, h_settled, row_dy, after_phase_pt, bottom_dy }
         };
-        let prefers_tail = |ch: usize| self.tree.nodes[ch].local.h > 1e-4 || self.motion.stacks.contains_key(&self.tree.nodes[ch].id);
+        let prefers_tail = |ch: usize| self.node_h(self.tree.node(ch)) > 1e-4 || self.motion.stacks.contains_key(&self.tree.node(ch).id);
         let (mut tail_node, mut last) = if pinned {
             let (mut pref, mut fallback) = (None, None);
             for j in live_children(container) {
@@ -604,30 +598,31 @@ impl RuntimeCore {
         };
         // Descend into nested growth stacks so `SnapPhase` sees the deepest tail row's causal phase.
         let has_nested_stacks = !self.motion.stacks.is_empty()
-            && (self.tree.nodes[container].growth.is_none() || self.motion.stacks.len() > 1);
+            && (self.tree.node(container).growth.is_none() || self.motion.stacks.len() > 1);
         if has_nested_stacks {
             let (mut anc_base_y64, mut anc_row_dy, mut anc_phase, mut anc_settled) = (base_y64, 0.0f64, 0.0f64, true);
             while let Some(cur_j) = tail_node && let Some(cur_entry) = last {
-                if self.tree.nodes[cur_j].scroll.is_some() { break; }
+                if self.tree.node(cur_j).scroll.is_some() { break; }
                 let mut probe = cur_j;
-                let mut extra_y64 = f64::from(self.tree.nodes[cur_j].local.y);
-                if self.tree.nodes[cur_j].virtual_list()
-                    && let Some(v) = self.commit.virtuals.get(self.tree.nodes[cur_j].path.as_str())
+                let mut extra_y64 = f64::from(self.node_local(cur_j).y);
+                if self.tree.node(cur_j).virtual_list()
+                    && let Some(v) = self.commit.virtuals.get(self.tree.node(cur_j).path.as_str())
                 {
                     extra_y64 += v.layout_origin;
                 }
                 let mut extra_dy = exact_dy_of(cur_j);
                 let mut extra_phase = self.paint.row_phase_pt_at(cur_j);
                 let mut extra_settled = cur_entry.settled;
-                let mut found_stack = (self.tree.nodes[cur_j].growth.is_some()
-                    && self.motion.stacks.contains_key(&self.tree.nodes[cur_j].id))
+                let mut found_stack = (self.tree.node(cur_j).growth.is_some()
+                    && self.motion.stacks.contains_key(&self.tree.node(cur_j).id))
                     .then_some(cur_j);
                 if found_stack.is_none() {
                     for _ in 0..8 {
                         let Some(child) = live_children(probe).filter(|&ch| prefers_tail(ch)).last().or_else(|| live_children(probe).last()) else { break };
-                        let cn = &self.tree.nodes[child];
+                        let cn = self.tree.node(child);
                         if cn.scroll.is_some() { break; }
-                        extra_y64 += f64::from(cn.local.y);
+                        let cr = self.node_local(child);
+                        extra_y64 += f64::from(cr.y);
                         if cn.virtual_list() && let Some(v) = self.commit.virtuals.get(cn.path.as_str()) {
                             extra_y64 += v.layout_origin;
                         }
@@ -635,7 +630,7 @@ impl RuntimeCore {
                         let c_rh = self.paint.row_h_at(child);
                         extra_dy += c_dy;
                         extra_phase += self.paint.row_phase_pt_at(child);
-                        extra_settled &= c_dy.abs() <= 1e-4 && (c_rh < 0.0 || (c_rh - cn.local.h).abs() <= 1e-4);
+                        extra_settled &= c_dy.abs() <= 1e-4 && (c_rh < 0.0 || (c_rh - cr.h).abs() <= 1e-4);
                         if cn.growth.is_some() && self.motion.stacks.contains_key(&cn.id) {
                             found_stack = Some(child);
                             break;
@@ -660,9 +655,9 @@ impl RuntimeCore {
                 if next_node.is_none() { break; }
                 // Preserve any non-delegated outer-row `bottom_dy` and `after_phase_pt` residual
                 // when descending into a nested stack.
-                let cur_in_outer_stack = self.tree.nodes[cur_j]
+                let cur_in_outer_stack = self.tree.node(cur_j)
                     .parent()
-                    .is_some_and(|p| self.motion.stacks.contains_key(&self.tree.nodes[p].id));
+                    .is_some_and(|p| self.motion.stacks.contains_key(&self.tree.node(p).id));
                 if cur_in_outer_stack
                     && self.paint.row_h_at(cur_j) >= 0.0
                     && let Some(ref mut nl) = next_last
@@ -690,10 +685,10 @@ impl RuntimeCore {
             |r| (Some(r.edges), r.settled, r.h_settled, r.row_dy, r.after_phase_pt, r.bottom_dy),
         );
         // True when `container`'s direct-child branch is the tallest scroll child controlling overflow.
-        let branch = std::iter::successors(Some(container), |&c| self.tree.nodes[c].parent().filter(|&p| p != i)).last();
+        let branch = std::iter::successors(Some(container), |&c| self.tree.node(c).parent().filter(|&p| p != i)).last();
         let child_end = |c: usize| {
-            let n = &self.tree.nodes[c];
-            f64::from(n.target[1] - top) + self.stack_extent(c).unwrap_or(f64::from(n.target[3] - n.target[1]))
+            let nt = self.node_target(c);
+            f64::from(nt[1] - top) + self.stack_extent(c).unwrap_or(f64::from(nt[3] - nt[1]))
         };
         let controls_scroll = branch.is_none_or(|b| {
             let be = child_end(b);

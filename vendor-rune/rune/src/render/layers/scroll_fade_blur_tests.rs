@@ -28,7 +28,7 @@ fn approx(a: f32, b: f32, eps: f32) -> bool {
 fn scroll_fade_blur_size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
@@ -268,7 +268,7 @@ fn scroll_fade_blur_cpu_fallback_hit_testing_and_captures() {
         (200, 200),
         [0.0, 0.0, 0.0, 1.0],
     )
-    .fade_stops(rt_blur.fade_stops());
+    .fade_stops(rt_blur.fade_stops()).spatial_nodes(rt_blur.spatial_nodes());
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::ScrollFadeBlur));
     let mut painter = CpuPainter::new(1);
     let mut buf = vec![0u8; 200 * 200 * 4];
@@ -585,30 +585,39 @@ fn scroll_fade_blur_give_back_all_releases_strips_and_slabs() {
     renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
     renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
 
-    assert!(renderer.layers.scroll_fade_blur.has_targets(), "scrolled blur edge allocates strip targets");
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets(), "scrolled blur edge allocates strip targets");
     assert_eq!(renderer.layer_stats().targets, 1);
-    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_ne!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 
-    // Visible idle rest (`all = false`) keeps active strip targets resident.
+    // Visible idle rest (`all = false`) releases ephemeral strip targets and unpins LayerSlabs.
     renderer.give_back(false, &mut core.text.atlas.resident_caches, &core.images);
-    assert!(renderer.layers.scroll_fade_blur.has_targets(), "visible idle rest keeps active strips");
+    assert!(!renderer.layers_fx().scroll_fade_blur.has_targets(), "visible idle rest must release strip targets");
+    assert_eq!(renderer.layer_stats().targets, 0);
+    assert_eq!(renderer.layer_stats().bytes, 0);
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers_fx().slabs.capacity(), 0);
     assert!(renderer.residency().check_invariants());
+
+    // Resuming after give_back(false) recreates strip targets and slabs cleanly.
+    renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets());
 
     // Hidden/minimized rest (`all = true`) releases strip targets and unpins LayerSlabs.
     renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
-    assert!(!renderer.layers.scroll_fade_blur.has_targets(), "give_back(true) must release strip targets");
+    assert!(!renderer.layers_fx().scroll_fade_blur.has_targets(), "give_back(true) must release strip targets");
     assert_eq!(renderer.layer_stats().targets, 0);
     assert_eq!(renderer.layer_stats().bytes, 0);
-    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
-    assert_eq!(renderer.layers.slabs.capacity(), 0);
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers_fx().slabs.capacity(), 0);
     assert!(renderer.residency().check_invariants());
 
     // Resuming after give_back(true) recreates strip targets and slabs cleanly.
     renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
     renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
-    assert!(renderer.layers.scroll_fade_blur.has_targets());
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets());
     assert_eq!(renderer.layer_stats().targets, 1);
-    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_ne!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 }
 
 #[test]
@@ -727,7 +736,7 @@ fn scroll_fade_blur_gpu_nested_scroll_fade_blur_stays_visible_with_inner_fade() 
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
 
     let sfb_count = renderer
-        .layers
+        .layers_fx()
         .planner
         .dispositions
         .iter()
@@ -736,17 +745,17 @@ fn scroll_fade_blur_gpu_nested_scroll_fade_blur_stays_visible_with_inner_fade() 
     assert_eq!(
         sfb_count, 1,
         "only outer scroll viewport may take Disposition::ScrollFadeBlur: {:?}",
-        renderer.layers.planner.dispositions,
+        renderer.layers_fx().planner.dispositions,
     );
     assert!(
         renderer
-            .layers
+            .layers_fx()
             .planner
             .dispositions
             .iter()
             .any(|d| matches!(d, super::plan::Disposition::Render { .. })),
         "downgraded inner scroll_fade_blur must render offscreen to preserve its fade: {:?}",
-        renderer.layers.planner.dispositions,
+        renderer.layers_fx().planner.dispositions,
     );
 
     let img = target.read(&gpu.device);

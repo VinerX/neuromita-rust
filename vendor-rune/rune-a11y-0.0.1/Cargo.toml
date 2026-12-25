@@ -38,6 +38,9 @@ path = "src/lib.rs"
 path = '..\rune-core'
 default-features = false
 
+[dependencies.rune-text-types]
+path = '..\rune-text-types'
+
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.rune-dbus]
 path = '..\rune-dbus'
 optional = true

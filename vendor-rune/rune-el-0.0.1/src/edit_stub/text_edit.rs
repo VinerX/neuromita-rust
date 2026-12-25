@@ -78,6 +78,7 @@ impl Hash for TextEdit {
 }
 
 impl Drop for TextEdit {
+    #[inline(never)]
     fn drop(&mut self) {
         rune_core::wipe(&mut self.text);
     }
@@ -85,6 +86,37 @@ impl Drop for TextEdit {
 
 impl TextEdit {
     pub const MAX_HISTORY_STEPS: usize = 128;
+
+    /// Recommended `String` capacity (in bytes) for a non-secure `TextEdit` holding `len` UTF-8
+    /// bytes, mirroring `rune_edit::TextEdit::editing_capacity` when `text-edit` is disabled.
+    ///
+    /// Clamps headroom to `isize::MAX as usize` whenever `len <= isize::MAX as usize` (matching
+    /// `String::with_capacity`'s ceiling) and saturates at `usize::MAX` otherwise.
+    #[inline]
+    pub const fn editing_capacity(len: usize) -> usize {
+        const MIN_LEN: usize = 64 * 1024;
+        const MIN_SLACK: usize = 16 * 1024;
+        const ALIGN: usize = 4096;
+        if len < MIN_LEN {
+            return len;
+        }
+        let eighth = len >> 3;
+        let slack = if eighth > MIN_SLACK {
+            eighth
+        } else {
+            MIN_SLACK
+        };
+        let target = len.saturating_add(slack);
+        let cap = match target.checked_next_multiple_of(ALIGN) {
+            Some(aligned) => aligned,
+            None => target,
+        };
+        if len <= isize::MAX as usize && cap > isize::MAX as usize {
+            isize::MAX as usize
+        } else {
+            cap
+        }
+    }
 
     pub fn new(text: impl Into<String>) -> TextEdit {
         Self { text: text.into(), ..Self::default() }
@@ -173,12 +205,20 @@ impl TextEdit {
     #[doc(hidden)]
     pub fn view_snapshot(&self) -> TextEdit { self.clone() }
     #[doc(hidden)]
+    pub fn view_snapshot_certified(&self) -> TextEdit {
+        self.view_snapshot()
+    }
+    #[doc(hidden)]
     pub fn refresh_view_snapshot_into(&self, dst: &mut TextEdit) {
         if self.secure || dst.secure {
             *dst = self.view_snapshot();
         } else {
             dst.clone_from(self);
         }
+    }
+    #[doc(hidden)]
+    pub fn refresh_view_snapshot_certified_into(&self, dst: &mut TextEdit) {
+        self.refresh_view_snapshot_into(dst);
     }
     #[doc(hidden)]
     pub fn reset_for_non_secure_pool(&mut self) -> bool {
@@ -444,13 +484,13 @@ impl TextEdit {
     pub fn content_revision(&self) -> u64 { 0 }
     #[doc(hidden)]
     pub fn last_edit(&self) -> Option<LastEdit> { None }
+    #[doc(hidden)]
+    pub fn prev_edit(&self) -> Option<LastEdit> { None }
     pub fn model_id(&self) -> u64 { 0 }
     pub fn text_fingerprint(&self) -> (usize, u64) { (self.text.len(), Self::hash_bytes(self.text.as_bytes())) }
     #[doc(hidden)]
     pub fn hash_bytes(bytes: &[u8]) -> u64 {
-        let mut h = rune_core::fx::FxHasher::default();
-        bytes.hash(&mut h);
-        h.finish()
+        rune_text_types::edit::hints::fx_hash_bytes(bytes)
     }
     #[doc(hidden)]
     pub fn cached_text_hash(&self) -> Option<u64> { None }
@@ -458,6 +498,18 @@ impl TextEdit {
     pub fn certify_text_hash(&mut self) -> u64 { Self::hash_bytes(self.text.as_bytes()) }
     #[doc(hidden)]
     pub fn certified_text_hash(&self) -> Option<u64> { None }
+    #[doc(hidden)]
+    pub fn clear_certified_text_hash(&mut self) {}
+    #[doc(hidden)]
+    pub fn begin_edit_burst(&mut self) -> Option<std::num::NonZeroU64> { None }
+    #[doc(hidden)]
+    pub fn finish_edit_burst(&mut self, _token: std::num::NonZeroU64) {}
+
+    #[doc(hidden)]
+    pub fn cancel_edit_burst(_token: std::num::NonZeroU64) {}
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn take_splice_fingerprint_pairs() -> usize { 0 }
     fn masked_display(&self) -> String {
         match self.masking() {
             Masking::Hidden { multiline: false } => {
@@ -501,6 +553,10 @@ impl TextEdit {
     pub fn substitutions(&self) -> TextSubstitutions { TextSubstitutions::NONE }
     pub fn set_substitutions(&mut self, _substitutions: TextSubstitutions) {}
     pub fn with_substitutions(self, _substitutions: TextSubstitutions) -> Self { self }
+    #[doc(hidden)]
+    pub fn can_arm_double_space_period(&self, _space_start: usize) -> bool { false }
+    #[doc(hidden)]
+    pub fn try_substitute_double_space_period(&mut self, _insert_start: usize, _insert_end: usize) -> bool { false }
     pub fn text_replacements(&self) -> &[TextReplacement] { &[] }
     pub fn set_text_replacements(&mut self, _replacements: Option<Arc<[TextReplacement]>>) {}
     pub fn with_text_replacements(

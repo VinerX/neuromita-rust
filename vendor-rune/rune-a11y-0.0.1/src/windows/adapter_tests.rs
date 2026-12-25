@@ -384,6 +384,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         &display,
         &activity,
         Some(mock_ok),
+        || false,
         |_, _| {
             fallback_called = true;
             Ok(())
@@ -409,6 +410,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         &display,
         &activity,
         None,
+        || false,
         |el, event_id| {
             assert_eq!(el.as_raw(), element.as_raw());
             fallback_event = Some(event_id);
@@ -426,6 +428,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         &display,
         &activity,
         Some(mock_not_impl),
+        || false,
         |_, event_id| {
             fallback_event = Some(event_id);
             Ok(())
@@ -442,6 +445,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         &display,
         &activity,
         Some(mock_fail),
+        || false,
         |_, _| {
             fallback_called = true;
             Ok(())
@@ -450,6 +454,10 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
     .unwrap_err();
     assert!(!fallback_called);
     assert_eq!(err, HResult::E_FAIL);
+
+    let (mut checks, mut canceled_fallback) = (0usize, false);
+    raise_notification_with(&element, NotificationKind_Other, NotificationProcessing_All, &display, &activity, Some(mock_not_impl), || { checks += 1; checks > 1 }, |_, _| { canceled_fallback = true; Ok(()) }).unwrap();
+    assert_eq!((checks, canceled_fallback), (2, false));
 
     assert!(
         resolve_uia_raise_notification_event().is_some(),
@@ -575,7 +583,10 @@ fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
     let root_froot: ComPtr<IRawElementProviderFragmentRoot> = root_simple.cast().unwrap();
     // SAFETY: calling our in-process COM provider methods directly in a unit test.
     unsafe {
-        let _ = test_client::provider_options(&root_simple).unwrap();
+        assert_eq!(
+            test_client::provider_options(&root_simple).unwrap(),
+            ProviderOptions_ServerSideProvider,
+        );
         let _ = test_client::get_property_value(&root_simple, UIA_NamePropertyId).unwrap();
         drop(test_client::get_pattern_provider(&root_simple, UIA_WindowPatternId));
         drop(test_client::get_focus(&root_froot));
@@ -893,6 +904,8 @@ fn wrapper_overflows_unwraps_range_set_value_and_null_hwnd_client_top_left_are_g
         };
         assert_eq!((w(1).0, w(2).0, w(3).0), (None, None, Some(i32::MAX)));
         assert_eq!((w(4).1, w(5).1), (Some(HeadingLevel1 + 8), Some(HeadingLevel1 + 1)));
+        let (n4, mut b4) = (tree.node_by_id(NodeId(4)).unwrap(), Vec::new());
+        assert!(NodeWrapper { node: &n4, string_buffer: &mut b4 }.aria_properties().is_none());
         assert_eq!(w(6), (None, None, false, 0.0, 0.0, 0.0, 0.0, ToggleState_Off));
         assert_eq!(w(12).3, 0.0);
     }

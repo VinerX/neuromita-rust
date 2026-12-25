@@ -383,13 +383,13 @@ impl El {
         /// let snapped = el().key("label").frame_motion(Anim::INSTANT);
         /// # let _ = (eased, snapped);
         /// ```
-        [cold(frame_motion)] frame_motion(anim: impl Into<Anim>) => Some(Box::new(anim.into()));
+        [el(e)] frame_motion(anim: impl Into<Anim>) => { e.cold.set_frame_motion(anim.into()); };
         /// Override the curve this element's own opacity changes on, with an optional delay
         /// ([`AnimExt::delay`](crate::AnimExt::delay)). The first paint and explicit
         /// instant/settle transactions still land immediately. A new element's entrance runs on
         /// its [`transition`](Self::transition) and multiplies this opacity; hold all of it with
         /// [`enter_delay`](Self::enter_delay).
-        [cold(opacity_motion)] opacity_motion(anim: impl Into<Anim>) => { rune_core::render_used::mark_layer_isolation(); Some(Box::new(anim.into())) };
+        [el(e)] opacity_motion(anim: impl Into<Anim>) => { rune_core::render_used::mark_layer_isolation(); e.cold.set_opacity_motion(anim.into()); };
         /// When this element travels, its leading edge moves on `lead` and its trailing edge on `trail`
         /// (width leads).
         [cold(lead)] lead(lead: Spring, trail: Spring) => Some((lead, trail));
@@ -458,7 +458,7 @@ impl El {
         /// their height, and text it mounts shows whole. Motion already running keeps running, and
         /// streaming growth and loops keep moving. A handler that means the motion anyway calls
         /// [`Tx::animated`](crate::Tx::animated).
-        [cold(transition)] transition(t: Transition) => { if t.insertion.blur > 0.0 || t.removal.blur > 0.0 || t.insertion.scale != 1.0 || t.removal.scale != 1.0 { rune_core::render_used::mark_layer_effects(); } else if t != Transition::none() { rune_core::render_used::mark_layer_isolation(); } Some(Box::new(t)) };
+        [el(e)] transition(t: Transition) => { if t.insertion.blur > 0.0 || t.removal.blur > 0.0 || t.insertion.scale != 1.0 || t.removal.scale != 1.0 { rune_core::render_used::mark_layer_effects(); } else if t != Transition::none() { rune_core::render_used::mark_layer_isolation(); } e.cold.set_transition(t); };
         /// Override the enter and exit curves for this element's presence [`transition`](Self::transition),
         /// accepting any [`Anim`] (including timed [`Curve::tween`](crate::Curve::tween) curves and
         /// [`Anim::INSTANT`]) in place of `Transition::springs`.
@@ -656,8 +656,8 @@ impl El {
         /// ```
         [cold(loop_times)] loop_times(times: u32) => Some(times);
         /// Removes any [`Self::motion_blur`] configuration without allocating cold storage if unset.
-        [el(e)] clear_motion_blur() => if let Some(rare) = e.vis.cold.rare_get_mut_if_some() {
-            rare.motion_blur = None;
+        [el(e)] clear_motion_blur() => if let Some(extra) = e.vis.cold.rare_extra_get_mut_if(|ex| ex.motion_blur.is_some()) {
+            extra.motion_blur = None;
         };
         /// Bind directional shutter motion blur (`[dx, dy]` logical points over the shutter) to a
         /// latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween) without rebuilding or
@@ -709,8 +709,8 @@ impl El {
     /// without allocating cold storage.
     pub fn motion_blur(mut self, blur: MotionBlur) -> Self {
         if blur == MotionBlur::NONE {
-            if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
-                rare.motion_blur = None;
+            if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|ex| ex.motion_blur.is_some()) {
+                extra.motion_blur = None;
             }
             return self;
         }

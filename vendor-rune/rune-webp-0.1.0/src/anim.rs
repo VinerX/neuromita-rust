@@ -3,13 +3,17 @@
 
 use alloc::vec::Vec;
 
-use crate::error::{ChunkBudget, DecodeLimits, WebpError, try_alloc_filled};
+use crate::error::{ChunkBudget, DecodeLimits, WebpError, try_alloc_vec};
 use crate::riff::{
     Bitstream, ChunkIter, ParsedPayload, WebpInfo, parse_container, validate_anmf_bounds,
 };
 use crate::{
-    AlphaMode, decode_bitstream_rgba8, decode_bitstream_rgba8_alloc, premultiply_rgba8, vp8, vp8l,
+    ALPHA_MASK_U64, AlphaMode, decode_bitstream_rgba8, decode_bitstream_rgba8_alloc,
+    load_u64_pair_le, premultiply_rgba8, premultiply_rgba8_into, vp8, vp8l,
 };
+
+/// Stack tile size (256 RGBA8 pixels = 1 KiB) for single-pass fill and premultiply emission.
+const RGBA_TILE_BYTES: usize = 1024;
 
 /// Frame blending method from an `ANMF` header (RFC 9649 Section 2.7.1.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,19 +248,33 @@ impl<'a> AnimDecoder<'a> {
         }
 
         // Allocate and initialize the canvas only after the first sub-frame decodes.
+        let mut copied_full = false;
         if self.canvas.is_empty() {
-            self.canvas = try_alloc_filled(canvas_len, 0u8, self.limits.max_bytes)?;
-            fill_rgba(&mut self.canvas, self.background);
+            let mut canvas = try_alloc_vec(canvas_len, self.limits.max_bytes)?;
+            let full_overwrite = frame_info.x == 0
+                && frame_info.y == 0
+                && frame_info.width == self.info.width
+                && frame_info.height == self.info.height
+                && frame_info.blend == BlendOp::None;
+            if full_overwrite {
+                canvas.extend_from_slice(&self.frame_scratch[..canvas_len]);
+                copied_full = true;
+            } else {
+                push_filled_rgba(&mut canvas, canvas_len, self.background);
+            }
+            self.canvas = canvas;
         } else if let DecoderState::PendingDispose(rect) = self.state {
             fill_rect(&mut self.canvas, self.info.width, rect, self.background);
         }
 
-        composite_rect(
-            &mut self.canvas,
-            self.info.width,
-            frame_info,
-            &self.frame_scratch[..frame_len],
-        );
+        if !copied_full {
+            composite_rect(
+                &mut self.canvas,
+                self.info.width,
+                frame_info,
+                &self.frame_scratch[..frame_len],
+            );
+        }
 
         self.state = match frame_info.dispose {
             DisposeOp::None => DecoderState::Ready,
@@ -272,9 +290,9 @@ impl<'a> AnimDecoder<'a> {
     }
 
     fn copy_canvas_to(&self, dst: &mut [u8], alpha_mode: AlphaMode) {
-        dst.copy_from_slice(&self.canvas);
-        if alpha_mode == AlphaMode::Premultiplied {
-            premultiply_rgba8(dst);
+        match alpha_mode {
+            AlphaMode::Straight => dst.copy_from_slice(&self.canvas),
+            AlphaMode::Premultiplied => premultiply_rgba8_into(&self.canvas, dst),
         }
     }
 
@@ -301,14 +319,17 @@ impl<'a> AnimDecoder<'a> {
                 return Some(Err(e));
             }
         };
-        let mut pixels = match try_alloc_filled(canvas_len, 0u8, self.limits.max_bytes) {
+        let mut pixels = match try_alloc_vec(canvas_len, self.limits.max_bytes) {
             Ok(v) => v,
             Err(e) => {
                 self.state = DecoderState::Done;
                 return Some(Err(e));
             }
         };
-        self.copy_canvas_to(&mut pixels, alpha_mode);
+        match alpha_mode {
+            AlphaMode::Straight => pixels.extend_from_slice(&self.canvas),
+            AlphaMode::Premultiplied => push_premultiplied_rgba8(&self.canvas, &mut pixels),
+        }
         Some(Ok(CompositedFrame {
             width: self.info.width,
             height: self.info.height,
@@ -322,69 +343,130 @@ impl<'a> AnimDecoder<'a> {
     }
 }
 
-/// Decodes and composites only the first `ANMF` frame into `dst` without cloning `WebpInfo`
-/// metadata (`ICCP` / `EXIF`) or retaining a separate compositor canvas when full-frame.
+/// Canvas geometry, background color, and alpha mode for single-frame-0 still decoding.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FirstFrameSpec {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) background: [u8; 4],
+    pub(crate) alpha_mode: AlphaMode,
+}
+
+/// Decodes and composites only the first `ANMF` frame directly inside `dst` without allocating a
+/// separate compositor canvas or sub-frame scratch buffer.
 pub(crate) fn decode_first_frame_into(
-    canvas_w: u32,
-    canvas_h: u32,
-    background: [u8; 4],
+    canvas: FirstFrameSpec,
     body: &[u8],
     limits: DecodeLimits,
     mut budget: ChunkBudget,
-    alpha_mode: AlphaMode,
     dst: &mut [u8],
 ) -> Result<(), WebpError> {
     let mut iter = ChunkIter::new(body);
-    let (info, payload) = pull_next_anmf_from(&mut iter, canvas_w, canvas_h, limits, &mut budget)?
-        .ok_or(WebpError::MissingData)?;
-    let _ = limits.check_image_bytes(info.width, info.height, 4)?;
-    if info.x == 0 && info.y == 0 && info.width == canvas_w && info.height == canvas_h && info.blend == BlendOp::None {
-        decode_anmf_payload(payload, info.width, info.height, limits, &mut budget, dst)?;
-    } else {
-        let sub = decode_anmf_payload_alloc(payload, info.width, info.height, limits, &mut budget)?;
-        fill_rgba(dst, background);
-        composite_rect(dst, canvas_w, info, &sub);
+    let (info, payload) =
+        pull_next_anmf_from(&mut iter, canvas.width, canvas.height, limits, &mut budget)?
+            .ok_or(WebpError::MissingData)?;
+    let frame_len = limits.check_image_bytes(info.width, info.height, 4)?;
+    decode_anmf_payload(payload, info.width, info.height, limits, &mut budget, &mut dst[..frame_len])?;
+    let full_canvas =
+        info.x == 0 && info.y == 0 && info.width == canvas.width && info.height == canvas.height;
+    if !full_canvas || info.blend == BlendOp::Alpha {
+        scatter_first_frame_in_place(dst, canvas.width, canvas.height, info, canvas.background);
     }
-    if alpha_mode == AlphaMode::Premultiplied {
+    if canvas.alpha_mode == AlphaMode::Premultiplied {
         premultiply_rgba8(dst);
     }
     Ok(())
 }
 
-/// Decodes and composites only the first `ANMF` frame into a newly allocated `RGBA8` buffer,
-/// deferring the canvas allocation until the sub-frame payload decodes.
+/// Decodes and composites only the first `ANMF` frame into a single `RGBA8` buffer, deferring the
+/// full-canvas reservation until the first sub-frame payload decodes and scattering sub-canvas
+/// frames in place.
 pub(crate) fn decode_first_frame_alloc(
-    canvas_w: u32,
-    canvas_h: u32,
-    background: [u8; 4],
+    canvas: FirstFrameSpec,
     body: &[u8],
     limits: DecodeLimits,
     mut budget: ChunkBudget,
-    alpha_mode: AlphaMode,
 ) -> Result<Vec<u8>, WebpError> {
-    let canvas_len = limits.check_image_bytes(canvas_w, canvas_h, 4)?;
+    let canvas_len = limits.check_image_bytes(canvas.width, canvas.height, 4)?;
     let mut iter = ChunkIter::new(body);
-    let (info, payload) = pull_next_anmf_from(&mut iter, canvas_w, canvas_h, limits, &mut budget)?
-        .ok_or(WebpError::MissingData)?;
-    let _ = limits.check_image_bytes(info.width, info.height, 4)?;
-    let sub = decode_anmf_payload_alloc(payload, info.width, info.height, limits, &mut budget)?;
-    let mut dst = if info.x == 0
-        && info.y == 0
-        && info.width == canvas_w
-        && info.height == canvas_h
-        && info.blend == BlendOp::None
-    {
-        sub
-    } else {
-        let mut canvas = try_alloc_filled(canvas_len, 0u8, limits.max_bytes)?;
-        fill_rgba(&mut canvas, background);
-        composite_rect(&mut canvas, canvas_w, info, &sub);
-        canvas
-    };
-    if alpha_mode == AlphaMode::Premultiplied {
+    let (info, payload) =
+        pull_next_anmf_from(&mut iter, canvas.width, canvas.height, limits, &mut budget)?
+            .ok_or(WebpError::MissingData)?;
+    limits.check_image_bytes(info.width, info.height, 4)?;
+    let mut dst = decode_anmf_payload_alloc(payload, info.width, info.height, limits, &mut budget)?;
+    let full_canvas =
+        info.x == 0 && info.y == 0 && info.width == canvas.width && info.height == canvas.height;
+    if !full_canvas {
+        dst.try_reserve_exact(canvas_len - dst.len()).map_err(|_| WebpError::OutOfMemory)?;
+        dst.resize(canvas_len, 0);
+    }
+    if !full_canvas || info.blend == BlendOp::Alpha {
+        scatter_first_frame_in_place(&mut dst, canvas.width, canvas.height, info, canvas.background);
+    }
+    if canvas.alpha_mode == AlphaMode::Premultiplied {
         premultiply_rgba8(&mut dst);
     }
     Ok(dst)
+}
+
+/// Moves a packed `info.width * info.height` `RGBA8` frame stored at the start of `dst` into its
+/// `(info.x, info.y)` canvas rectangle, compositing over `background` and filling exterior pixels.
+///
+/// Because `info.width <= canvas_w`, `(info.y + row) * canvas_w + info.x >= row * info.width` and
+/// all earlier source rows end at or before `row * info.width`, so reverse row and pixel traversal
+/// never overwrites an unread source pixel.
+fn scatter_first_frame_in_place(
+    dst: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    info: FrameInfo,
+    background: [u8; 4],
+) {
+    let cw = canvas_w as usize;
+    let ch = canvas_h as usize;
+    let fx = info.x as usize;
+    let fy = info.y as usize;
+    let fw = info.width as usize;
+    let fh = info.height as usize;
+
+    for row in (0..fh).rev() {
+        let src_px = row * fw;
+        let dst_px = (fy + row) * cw + fx;
+        match info.blend {
+            BlendOp::None => {
+                if dst_px != src_px {
+                    dst.copy_within(src_px * 4..(src_px + fw) * 4, dst_px * 4);
+                }
+            }
+            BlendOp::Alpha => {
+                let pixels = dst.as_chunks_mut::<4>().0;
+                for x in (0..fw).rev() {
+                    let src = pixels[src_px + x];
+                    let mut out = background;
+                    blend_over(&mut out, &src);
+                    pixels[dst_px + x] = out;
+                }
+            }
+        }
+    }
+
+    if fy > 0 {
+        fill_rgba(&mut dst[..fy * cw * 4], background);
+    }
+    if fy + fh < ch {
+        fill_rgba(&mut dst[(fy + fh) * cw * 4..ch * cw * 4], background);
+    }
+    if fx > 0 || fx + fw < cw {
+        for y in fy..fy + fh {
+            let row_start = y * cw * 4;
+            if fx > 0 {
+                fill_rgba(&mut dst[row_start..row_start + fx * 4], background);
+            }
+            if fx + fw < cw {
+                fill_rgba(&mut dst[row_start + (fx + fw) * 4..row_start + cw * 4], background);
+            }
+        }
+    }
 }
 
 fn pull_next_anmf_from<'a>(
@@ -479,7 +561,35 @@ fn decode_anmf_payload_alloc(
     decode_bitstream_rgba8_alloc(bs, width, height, limits)
 }
 
+fn push_filled_rgba(dst: &mut Vec<u8>, len: usize, color: [u8; 4]) {
+    if color == [0, 0, 0, 0] {
+        dst.resize(dst.len() + len, 0);
+        return;
+    }
+    let mut tile = [0u8; RGBA_TILE_BYTES];
+    fill_rgba(&mut tile[..len.min(RGBA_TILE_BYTES)], color);
+    let mut rem = len;
+    while rem > 0 {
+        let take = rem.min(RGBA_TILE_BYTES);
+        dst.extend_from_slice(&tile[..take]);
+        rem -= take;
+    }
+}
+
+fn push_premultiplied_rgba8(src: &[u8], dst: &mut Vec<u8>) {
+    let mut tile = [0u8; RGBA_TILE_BYTES];
+    for chunk in src.chunks(RGBA_TILE_BYTES) {
+        let len = chunk.len() & !3;
+        premultiply_rgba8_into(&chunk[..len], &mut tile[..len]);
+        dst.extend_from_slice(&tile[..len]);
+    }
+}
+
 fn fill_rgba(buf: &mut [u8], color: [u8; 4]) {
+    if color == [0, 0, 0, 0] {
+        buf.fill(0);
+        return;
+    }
     for px in buf.chunks_exact_mut(4) {
         px.copy_from_slice(&color);
     }
@@ -497,23 +607,43 @@ fn fill_rect(canvas: &mut [u8], canvas_w: u32, rect: FrameRect, color: [u8; 4]) 
     }
 }
 
-fn composite_rect(canvas: &mut [u8], canvas_w: u32, info: FrameInfo, src: &[u8]) {
+pub(crate) fn composite_rect(canvas: &mut [u8], canvas_w: u32, info: FrameInfo, src: &[u8]) {
     let cw = canvas_w as usize;
     let fx = info.x as usize;
     let fy = info.y as usize;
     let fw = info.width as usize;
     let fh = info.height as usize;
+    let row_bytes = fw * 4;
 
     for row in 0..fh {
         let dst_start = ((fy + row) * cw + fx) * 4;
-        let src_start = row * fw * 4;
-        let dst_row = &mut canvas[dst_start..dst_start + fw * 4];
-        let src_row = &src[src_start..src_start + fw * 4];
+        let src_start = row * row_bytes;
+        let dst_row = &mut canvas[dst_start..dst_start + row_bytes];
+        let src_row = &src[src_start..src_start + row_bytes];
         match info.blend {
             BlendOp::None => dst_row.copy_from_slice(src_row),
             BlendOp::Alpha => {
-                for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-                    blend_over(d, s);
+                let (d_blocks, d_tail) = dst_row.as_chunks_mut::<16>();
+                let (s_blocks, s_tail) = src_row.as_chunks::<16>();
+                for (dc, sc) in d_blocks.iter_mut().zip(s_blocks) {
+                    let (w0, w1) = load_u64_pair_le(sc);
+                    if ((w0 | w1) & ALPHA_MASK_U64) == 0 {
+                        continue;
+                    }
+                    if (w0 & w1 & ALPHA_MASK_U64) == ALPHA_MASK_U64 {
+                        dc.copy_from_slice(sc);
+                        continue;
+                    }
+                    for (dp, sp) in
+                        dc.as_chunks_mut::<4>().0.iter_mut().zip(sc.as_chunks::<4>().0)
+                    {
+                        blend_over(dp, sp);
+                    }
+                }
+                for (dp, sp) in
+                    d_tail.as_chunks_mut::<4>().0.iter_mut().zip(s_tail.as_chunks::<4>().0)
+                {
+                    blend_over(dp, sp);
                 }
             }
         }
@@ -522,25 +652,34 @@ fn composite_rect(canvas: &mut [u8], canvas_w: u32, info: FrameInfo, src: &[u8])
 
 /// Non-premultiplied Porter-Duff source-over blending (RFC 9649 Section 2.7.1.2).
 #[inline]
-fn blend_over(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn blend_over(dst: &mut [u8; 4], src: &[u8; 4]) {
     let sa = u32::from(src[3]);
     if sa == 0 {
         return;
     }
     if sa == 255 {
-        dst.copy_from_slice(src);
+        *dst = *src;
         return;
     }
     let da = u32::from(dst[3]);
     if da == 0 {
-        dst.copy_from_slice(src);
+        *dst = *src;
         return;
     }
-    let da_eff = da * (255 - sa);
-    let out_a_255 = sa * 255 + da_eff;
+    let sa_255 = sa * 255;
+    let inv_sa = 255 - sa;
+    if da == 255 {
+        let da_eff = 255 * inv_sa;
+        dst[0] = ((u32::from(src[0]) * sa_255 + u32::from(dst[0]) * da_eff + 32_512) / 65_025) as u8;
+        dst[1] = ((u32::from(src[1]) * sa_255 + u32::from(dst[1]) * da_eff + 32_512) / 65_025) as u8;
+        dst[2] = ((u32::from(src[2]) * sa_255 + u32::from(dst[2]) * da_eff + 32_512) / 65_025) as u8;
+        dst[3] = 255;
+        return;
+    }
+    let da_eff = da * inv_sa;
+    let out_a_255 = sa_255 + da_eff;
     let out_a = (out_a_255 + 127) / 255;
     let half = out_a_255 / 2;
-    let sa_255 = sa * 255;
     dst[0] = ((u32::from(src[0]) * sa_255 + u32::from(dst[0]) * da_eff + half) / out_a_255) as u8;
     dst[1] = ((u32::from(src[1]) * sa_255 + u32::from(dst[1]) * da_eff + half) / out_a_255) as u8;
     dst[2] = ((u32::from(src[2]) * sa_255 + u32::from(dst[2]) * da_eff + half) / out_a_255) as u8;

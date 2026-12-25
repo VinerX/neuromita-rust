@@ -1,11 +1,11 @@
 //! Edge chevrons over a sideways scroll viewport ([`rune::El::scroll_x`]).
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use rune::{Anim, Color, Curve, El, Live, ScrollPos, ScrollSource, Spring, Tx, TxHandler, el, icon, row};
+use rune_core::FxHashMap;
 
 use crate::Kit;
 
@@ -27,7 +27,7 @@ struct Edges {
 }
 
 #[derive(Default)]
-struct EdgeMap(HashMap<String, Rc<Edges>>);
+struct EdgeMap(FxHashMap<String, Rc<Edges>>);
 
 fn kept(path: &str) -> Rc<Edges> {
     let slot = rune::runtime_slot(EdgeMap::default, None);
@@ -165,7 +165,7 @@ impl ScrollOverflow {
     pub fn build(self, k: &Kit) -> El {
         let look = Look::from_kit(k, self.fill);
         let key = self.key;
-        let viewport = self.viewport.key(key.clone()).shrink().min_w(0.0).bind_path(|path, patch| {
+        let viewport = self.viewport.key(key.as_str()).shrink().min_w(0.0).bind_path(|path, patch| {
             let area = path.rsplit_once('/').map_or("", |(p, _)| p);
             let edges = kept(area);
             patch.on_scroll_offset(move |at| edges.follow(at));
@@ -216,6 +216,8 @@ fn chevron(look: &Look, edges: &Rc<Edges>, end: bool, target: String) -> El {
         .w(w)
         .center()
         .hover_group()
+        .focusable(false)
+        .no_focus_ring()
         .a11y_hidden()
         .live_opacity(edges.shown[usize::from(end)].smooth_with(FADE));
     backing = if look.solid {

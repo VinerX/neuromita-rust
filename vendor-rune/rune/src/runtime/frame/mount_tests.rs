@@ -197,7 +197,7 @@ fn remount_during_exit_transition_refires_for_element_and_descendant() {
     rt.frame(1.0 / 60.0);
 
     // Panel must still be in tree.nodes as Exiting, yet cleared from mounted_seen.
-    let panel_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).expect("exiting panel stays in nodes");
+    let panel_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("panel")).expect("exiting panel stays in nodes");
     assert!(rt.core().subtree_exiting(panel_idx), "panel is mid-exit transition");
     assert!(rt.commit.mounted_seen_empty(), "exiting element and its descendant are cleared from mounted_seen");
 
@@ -491,7 +491,7 @@ fn unmount_fires_on_removal_for_typed_handler_and_any_without_size_growth() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
         assert!(std::mem::size_of::<crate::el::Handlers>() <= 128, "Handlers <= 128 B");
     }
 
@@ -590,7 +590,7 @@ fn logical_unmount_on_exiting_and_strict_pairing_across_mid_exit_remount() {
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
 
-    let panel_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).unwrap();
+    let panel_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("panel")).unwrap();
     assert!(rt.core().subtree_exiting(panel_idx), "panel is mid-exit transition");
     assert!(rt.commit.mounted_seen_empty() && rt.commit.unmount_armed_empty());
     assert_eq!(rt.state.log, vec!["+panel", "+inner", "-inner", "-panel"]);

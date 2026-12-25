@@ -48,6 +48,9 @@ path = "tests/alloc.rs"
 name = "integration"
 path = "tests/integration/main.rs"
 
+[dependencies.rune-alloc]
+path = '..\rune-alloc'
+
 [dependencies.serde]
 version = "1"
 features = ["derive"]

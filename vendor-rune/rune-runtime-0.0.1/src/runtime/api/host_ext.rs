@@ -10,10 +10,10 @@ use rune_el::QuitReason;
 use rune_el::haptics::Haptic;
 use rune_el::look_up::{LookUpAnchor, LookUpRequest, PendingLookUp};
 #[cfg(feature = "desktop-shell")]
-use rune_el::open_path::OpenPathError;
-use rune_el::open_path::{OpenWithRequest, PathRequest};
+use rune_el::open_path::{OpenPathError, OpenWithCallback, OpenWithReply, OpenWithRequest};
+use rune_el::open_path::{OpenWithCall, PathRequest, TrashCall, TrashError};
 use rune_el::runtime_pods::app::CloseResponse;
-use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitResponse};
+use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitKeyEvent, QuitKeyResponse, QuitResponse};
 use rune_el::runtime_pods::system_material::MaterialDraw;
 use rune_el::web_image::WebImageDraw;
 
@@ -21,8 +21,8 @@ use super::*;
 use crate::runtime::driver::{HeadlessLifecycleDriver, HeadlessSharedDriver};
 
 #[inline(never)]
-fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<rune_render::EffectSlot<'_>> {
-    rune_render::effect_slots_in(instances).find(|slot| slot.mark == mark)
+fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<rune_render_core::EffectSlot<'_>> {
+    rune_render_core::effect_slots_in(instances).find(|slot| slot.mark == mark)
 }
 
 #[cfg(feature = "desktop-shell")]
@@ -49,26 +49,27 @@ impl HostState {
         }
     }
 
-    #[doc(hidden)] pub fn open_paths_with(&mut self, requests: Vec<OpenWithRequest>) {
-        self.dispatch_open_with(requests, crate::runtime::host_hooks::open_with_path_native);
+    #[doc(hidden)] pub fn quick_look_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.dispatch_quick_look_paths(paths, crate::runtime::host_hooks::quick_look_path_native);
     }
 
-    #[doc(hidden)] pub fn dispatch_open_with(
+    #[doc(hidden)] pub fn dispatch_quick_look_paths(
         &mut self,
-        requests: Vec<OpenWithRequest>,
-        mut launch: impl FnMut(OpenWithRequest) -> Result<(), OpenPathError>,
+        paths: Vec<std::path::PathBuf>,
+        mut launch: impl FnMut(std::path::PathBuf) -> Result<(), OpenPathError>,
     ) {
-        for request in requests {
+        for path in paths {
             if self.open_urls_natively {
-                let app = request.application.display().to_string();
-                if let Err(e) = launch(request) {
-                    eprintln!("rune: open_paths_with({app}): {e}");
+                let display = path.display().to_string();
+                if let Err(e) = launch(path) {
+                    eprintln!("rune: quick_look_path({display}): {e}");
                 }
             } else {
-                self.push_open_with_request(request);
+                self.push_quick_look_request(path);
             }
         }
     }
+
 }
 
 impl RuntimeCore {
@@ -122,16 +123,155 @@ impl RuntimeCore {
 
     #[cfg(feature = "desktop-shell")]
     #[inline]
-    #[doc(hidden)] pub fn open_paths_with(&mut self, requests: Vec<OpenWithRequest>) {
+    #[doc(hidden)] pub fn quick_look_paths(&mut self, paths: Vec<std::path::PathBuf>) {
         if rune_core::offscreen_latch::offscreen_dialogs_suppressed() {
             return;
         }
-        self.host.open_paths_with(requests);
+        self.host.quick_look_paths(paths);
     }
 
     #[cfg(not(feature = "desktop-shell"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn open_paths_with(&mut self, _requests: Vec<OpenWithRequest>) {}
+    #[doc(hidden)] pub fn quick_look_paths(&mut self, _paths: Vec<std::path::PathBuf>) {}
+
+    #[cfg(feature = "desktop-shell")]
+    #[inline]
+    #[doc(hidden)] pub fn open_paths_with(&mut self, calls: Vec<OpenWithCall>) {
+        if rune_core::offscreen_latch::offscreen_dialogs_suppressed() {
+            for call in calls {
+                if let Some(f) = call.on_result.as_ref().and_then(OpenWithCallback::take) {
+                    self.open_with_done(
+                        f,
+                        Err(OpenPathError::Failed(
+                            "offscreen input cannot launch external applications".into(),
+                        )),
+                    );
+                }
+            }
+            return;
+        }
+        self.dispatch_open_with(calls, crate::runtime::host_hooks::open_with_path_native);
+    }
+
+    #[cfg(feature = "desktop-shell")]
+    #[doc(hidden)] pub fn dispatch_open_with(
+        &mut self,
+        calls: Vec<OpenWithCall>,
+        mut launch: impl FnMut(OpenWithRequest, Option<OpenWithReply>) -> Result<(), OpenPathError>,
+    ) {
+        for call in calls {
+            let callback = call.on_result.as_ref().and_then(OpenWithCallback::take);
+            let request = call.request;
+            if self.host.open_urls_natively {
+                let app = request.application.display().to_string();
+                let (id, reply) = match callback {
+                    Some(f) => {
+                        let (id, reply) = self.host.open_with_pending_mut().register(f);
+                        (Some(id), Some(reply))
+                    }
+                    None => (None, None),
+                };
+                if let Err(e) = launch(request, reply) {
+                    eprintln!("rune: open_paths_with({app}): {e}");
+                    if let Some(id) = id
+                        && let Some(f) = self.host.open_with_pending_mut().cancel(id)
+                    {
+                        self.open_with_done(f, Err(e));
+                    }
+                }
+            } else {
+                let result = self.host.headless_open_with_result();
+                self.host.push_open_with_request(request);
+                if let Some(f) = callback {
+                    self.open_with_done(f, result);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "desktop-shell"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn open_paths_with(&mut self, _calls: Vec<OpenWithCall>) {}
+
+    /// Whether an off-thread `Tx::open_paths_with_then` / `Tx::open_with` result awaits draining.
+    #[inline]
+    #[doc(hidden)] pub fn has_open_with_results(&self) -> bool {
+        self.host.has_open_with_results()
+    }
+
+    /// Moves completed off-thread `open_paths_with` outcomes into the frame action queue.
+    #[doc(hidden)] pub fn take_open_with_results(&mut self) -> bool {
+        let queue = &mut self.frame.queue;
+        self.host.open_with_pending_mut().drain_completed(|f, result| {
+            queue.push(crate::runtime::input::action::Action::OpenWithDone(f, result));
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn trash_paths(&mut self, requests: Vec<TrashCall>) {
+        if rune_core::offscreen_latch::offscreen_dialogs_suppressed() {
+            for call in requests {
+                if let Some(done) = call.done.take() {
+                    self.frame.queue.push(crate::runtime::input::action::Action::Trashed(
+                        done,
+                        Err(TrashError::Failed(
+                            "trashing paths is disabled while rendering offscreen".into(),
+                        )),
+                    ));
+                }
+            }
+            return;
+        }
+        for call in requests {
+            let Some(done) = call.done.take() else {
+                continue;
+            };
+            let (id, reply) = self.host.trash.alloc(done);
+            if self.host.open_urls_natively {
+                #[cfg(feature = "desktop-shell")]
+                if let Err(err) = crate::runtime::host_hooks::trash_paths_native(call.paths, reply)
+                {
+                    let _ = self.complete_trash(id, Err(err));
+                }
+                #[cfg(not(feature = "desktop-shell"))]
+                {
+                    reply.disarm();
+                    let _ = call.paths;
+                    let _ = self.complete_trash(id, Err(TrashError::Unsupported));
+                }
+            } else {
+                reply.disarm();
+                self.host.trash.push_pending(id, call.paths);
+            }
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn has_trash_answers(&self) -> bool {
+        self.host.trash.has_answers()
+    }
+
+    #[doc(hidden)] pub fn take_trash_answers(&mut self) -> bool {
+        let queue = &mut self.frame.queue;
+        self.host.trash.take_answers(|done, result| {
+            queue.push(crate::runtime::input::action::Action::Trashed(done, result));
+        })
+    }
+
+    #[doc(hidden)] pub fn complete_trash(
+        &mut self,
+        id: u64,
+        result: Result<(), TrashError>,
+    ) -> bool {
+        let Some(done) = self.host.trash.complete(id) else {
+            return false;
+        };
+        self.frame
+            .queue
+            .push(crate::runtime::input::action::Action::Trashed(done, result));
+        true
+    }
 
     /// Virtual wall-clock override snapshot, exposed for `app::shared_runtime`.
     #[inline(always)]
@@ -225,12 +365,12 @@ impl<S: 'static> Runtime<S> {
     }
 
     #[inline]
-    pub fn effect_slots(&self) -> impl Iterator<Item = rune_render::EffectSlot<'_>> {
-        rune_render::effect_slots_in(&self.instances)
+    pub fn effect_slots(&self) -> impl Iterator<Item = rune_render_core::EffectSlot<'_>> {
+        rune_render_core::effect_slots_in(&self.instances)
     }
 
     #[inline]
-    pub fn effect_slot(&self, mark: u32) -> Option<rune_render::EffectSlot<'_>> {
+    pub fn effect_slot(&self, mark: u32) -> Option<rune_render_core::EffectSlot<'_>> {
         find_effect_slot(&self.instances, mark)
     }
 
@@ -363,6 +503,19 @@ impl<S: 'static> Runtime<S> {
             self.core_mut().sync_network_status(status)
         } else {
             self.with_scoped_driver(|core, app| core.set_network_status(app, status))
+        }
+    }
+
+    /// Broadcasts [`Runtime::notify_network_path_change`] across the primary runtime and every
+    /// attached headless secondary window.
+    #[inline(always)]
+    #[doc(hidden)] pub fn notify_network_path_change_all(&mut self) {
+        if let Some(shared) = self.hooks.shared_windows.take() {
+            shared.notify_network_path_change_all(self);
+            return;
+        }
+        if !self.window_closed() {
+            self.with_scoped_driver(|core, app| core.notify_network_path_change_with_driver(app));
         }
     }
 
@@ -529,6 +682,23 @@ impl<S: 'static> Runtime<S> {
         lifecycle.request_quit(self, reason)
     }
 
+    /// Runs `App::on_quit_key` for a synthetic macOS pre-menu `⌘Q` event in a headless runtime.
+    ///
+    /// Returns [`QuitKeyResponse::PassThrough`] when no hook is registered, after the runtime has
+    /// quitted, or on a lent secondary window.
+    #[inline(always)]
+    pub fn quit_key(&mut self, event: QuitKeyEvent) -> QuitKeyResponse {
+        if self.hooks.shared_windows.as_deref().is_some_and(|s| s.is_secondary()) {
+            return QuitKeyResponse::PassThrough;
+        }
+        let lifecycle: Box<dyn HeadlessLifecycleDriver<S>> =
+            match self.hooks.headless_lifecycle.take() {
+                Some(lifecycle) => lifecycle,
+                None => Box::<StandaloneHeadlessLifecycle>::default(),
+            };
+        lifecycle.quit_key(self, event)
+    }
+
     /// Returns the active virtual-clock deadline for an in-progress headless
     /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) phase, or `None` when idle/done.
     #[inline(always)]
@@ -640,6 +810,11 @@ impl<S: 'static> HeadlessLifecycleDriver<S> for StandaloneHeadlessLifecycle {
         wind_down_standalone_runtime(rt);
         rt.drain_headless_shared_windows();
         CloseResponse::Close
+    }
+
+    fn quit_key(self: Box<Self>, rt: &mut Runtime<S>, _event: QuitKeyEvent) -> QuitKeyResponse {
+        rt.hooks.headless_lifecycle = Some(self);
+        QuitKeyResponse::PassThrough
     }
 
     fn request_quit(self: Box<Self>, rt: &mut Runtime<S>, reason: QuitReason) -> QuitResponse {

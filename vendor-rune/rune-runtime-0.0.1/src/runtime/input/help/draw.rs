@@ -34,6 +34,11 @@ impl RuntimeCore {
     /// (window points, x y w h); it draws at `d.alpha`, scaled by `d.scale` about the middle
     /// of the edge that faces its box.
     #[doc(hidden)] pub fn draw_tooltip(&mut self, d: &Drawn) -> [f32; 4] {
+        self.draw_tooltip_pose(d, d.alpha, d.scale)
+    }
+
+    /// Like [`Self::draw_tooltip`], overriding `d.alpha` and `d.scale` without cloning `d`.
+    #[doc(hidden)] pub fn draw_tooltip_pose(&mut self, d: &Drawn, alpha: f32, scale: f32) -> [f32; 4] {
         let e = d.anchor;
         debug_assert!(e[2] > e[0] || e[3] > e[1], "draw_tooltip called with empty anchor rect {e:?}");
         let s = self.env.scale;
@@ -117,7 +122,7 @@ impl RuntimeCore {
         let y = y.clamp(margin, (vh - h - margin).max(margin));
         let full = [x * s, y * s, w * s, h * s].map(|v| v.round());
         // Scales about the middle of the edge facing the element (Kobalte's transform origin).
-        let (k, alpha) = (d.scale, d.alpha);
+        let k = scale;
         let pivot = if x >= e[2] {
             [full[0], ((e[1] + e[3]) * 0.5 * s).clamp(full[1], full[1] + full[3])]
         } else if x + w <= e[0] {
@@ -142,12 +147,12 @@ impl RuntimeCore {
         }
         let srgb = self.paint.srgb_blend;
         let radii = [look.radius * s * k; 4];
-        let cast = super::super::shadow_paint::Caster {
+        let cast = crate::runtime::paint::state::Caster {
             rect: r, radii, shape: radii, k_px: s, opacity: alpha, srgb, clip: NO_CLIP, fade: [0.0; 4], hole: None,
             opaque: look.fill.a >= 1.0,
         };
         for sh in look.shadows.iter().flatten().filter(|sh| sh.color.a > 0.0) {
-            super::super::shadow_paint::push_shadow(&mut self.instances, sh, sh.color, &cast);
+            crate::runtime::hooks::paint::push_shadow(&mut self.instances, sh, sh.color, &cast);
         }
         let (ring_w, ring) = look.ring.map_or((0.0, Color::TRANSPARENT), |(rw, c)| ((rw * s).max(1.0), c));
         let fill = premul(look.fill, alpha, srgb);
@@ -294,7 +299,7 @@ impl RuntimeCore {
                     radii: [0.0; 4],
                     fill: [0.0, 0.0, 0.0, premul(ink, alpha, srgb)[3]],
                     border: [0.0; 4],
-                    params: [image.page as f32, KIND_IMAGE, crate::runtime::paint::helpers::placed_image_flags(&image) as f32, 1.0],
+                    params: [image.page as f32, KIND_IMAGE, crate::runtime::paint::blend::placed_image_flags(&image) as f32, 1.0],
                     uv: image.rect.map(|v| v as f32),
                     clip: NO_CLIP,
                     fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),

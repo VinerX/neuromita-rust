@@ -47,12 +47,18 @@ doctest = false
 [dependencies.procwatch]
 path = '..\procwatch'
 
+[dependencies.rune-brotli]
+path = '..\rune-brotli'
+optional = true
+default-features = false
+
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
 
 [dependencies.rune-font]
 path = '..\rune-font'
+default-features = false
 
 [dependencies.rune-text-types]
 path = '..\rune-text-types'
@@ -60,18 +66,9 @@ path = '..\rune-text-types'
 [dependencies.rune-unicode]
 path = '..\rune-unicode'
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.rune-brotli]
-path = '..\rune-brotli'
-default-features = false
-
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
 optional = true
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.rune-brotli]
-path = '..\rune-brotli'
-optional = true
-default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.rune-deflate]
 path = '..\rune-deflate'

@@ -1,11 +1,13 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+use std::mem::size_of;
 use crate::el::InputSpec;
 use crate::tooling::test_alloc::{ReleaseCheck, allocs, peak_delta, watch_release};
 use crate::{Cx, El, Env, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit, TextStyle, col, el, memo, text, text_input};
 
 fn editor_node_text<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a String {
     &rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("input node mounted")
         .input
@@ -356,7 +358,7 @@ fn large_docs_ping_pong_steady_typing_pastes_and_undo_bursts_with_zero_misses() 
         assert_eq!(InputSpec::pool_len(), 1);
         assert_eq!(
             InputSpec::pool_leased_bytes(),
-            std::mem::size_of::<InputSpec>() + cap_a,
+            size_of::<InputSpec>() + size_of::<TextEdit>() + 2 * size_of::<usize>() + cap_a,
             "size={size}: pool lease must account for parked buffer capacity",
         );
 
@@ -533,7 +535,7 @@ fn two_tier_pool_isolates_large_slot_replaces_single_large_and_bypasses_over_64_
     assert_eq!(InputSpec::pool_len(), 1, "at most 1 large slot may remain pooled");
     assert_eq!(
         InputSpec::pool_leased_bytes(),
-        std::mem::size_of::<InputSpec>() + cap_b0,
+        size_of::<InputSpec>() + size_of::<TextEdit>() + 2 * size_of::<usize>() + cap_b0,
         "leased bytes must reflect only the single surviving large slot",
     );
 
@@ -571,6 +573,17 @@ fn full_volatile_wipe_and_zero_lease_on_grow_shrink_secure_unmount_trim_rest_and
         edit.refresh_view_snapshot_into(&mut snap);
     });
     assert_eq!(grow_check, ReleaseCheck::Zeroed, "grow realloc must volatile-zero old capacity first");
+
+    // 1b. Cleared pooled 1 MiB buffer growing by 1 B wipes spare capacity before `realloc` and
+    //     avoids a second full 1 MiB simultaneous allocation peak.
+    let mut big = TextEdit::new(make_ascii_doc(1024 * 1024));
+    let mut pooled = big.view_snapshot();
+    assert!(pooled.reset_for_non_secure_pool() && pooled.text == big.text);
+    let (bp, bc) = (pooled.text.as_ptr(), pooled.text.capacity());
+    big.insert("Q");
+    let (big_peak, big_chk) = watch_release(bp, bc, || peak_delta(|| big.refresh_view_snapshot_into(&mut pooled)).1);
+    assert_eq!(big_chk, ReleaseCheck::Zeroed, "cleared 1 MiB grow must wipe full spare capacity before realloc");
+    assert!(big_peak < 256 * 1024, "small-shortfall grow must use realloc, got peak={big_peak}");
 
     // 2. End-to-end Select-All + Delete shrinks pooled 1 MiB buffer to 0 with full volatile wipe.
     let mut doc = TextEdit::new(make_ascii_doc(1024 * 1024));
@@ -742,7 +755,7 @@ fn retained_sibling_view(s: &RetainedSiblingState, _: &mut Cx<RetainedSiblingSta
 }
 
 fn editor_layout_addr<S>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .and_then(|n| n.text_layout()).expect("editor layout present").address()
 }
 
@@ -752,7 +765,7 @@ fn drain_text_fill<S: 'static>(rt: &mut Runtime<S>) {
     }
     // Force one post-drain paint pass so both `PaintKeep` twin instance buffers are warmed
     // before `peak_delta` measures steady-state sibling commits (without triggering a commit).
-    rt.core_mut().paint.fast.clear_idle_stamp();
+    if let Some(fast) = rt.core_mut().paint.fast_mut() { fast.clear_idle_stamp(); }
     rt.frame(1.0 / 60.0);
 }
 
@@ -924,7 +937,7 @@ fn acquire_snapshot_and_into_text_input_reuse_pool_with_zero_misses_and_evict_se
         assert_eq!(InputSpec::pool_len(), 1);
         assert_eq!(
             InputSpec::pool_leased_bytes(),
-            std::mem::size_of::<InputSpec>() + cap_a,
+            size_of::<InputSpec>() + size_of::<TextEdit>() + 2 * size_of::<usize>() + cap_a,
         );
 
         // Steady Key::Text, Ime::Commit, paste, and Cmd+Z undo ping-pong with zero pool misses.

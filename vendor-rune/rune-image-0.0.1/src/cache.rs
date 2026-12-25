@@ -3,6 +3,10 @@
 
 mod fetch;
 mod load;
+mod persistent;
+pub(crate) mod svg_fonts;
+
+pub(crate) use svg_fonts::SvgFontSnapshot;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -276,6 +280,7 @@ pub struct ImageCache {
     pub(crate) entries: Arc<Mutex<CacheEntries>>,
     waker: rune_core::Waker,
     default_limits: ImageLimits,
+    persistent: Option<crate::PersistentCache>,
     #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
     test_gpu_epoch: u64,
 }
@@ -287,6 +292,7 @@ impl ImageCache {
             entries: Arc::new(Mutex::new(CacheEntries::new())),
             waker,
             default_limits: ImageLimits::new(),
+            persistent: None,
             #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
             test_gpu_epoch: crate::gpu_upload::test_scope::current_thread_epoch(),
         }
@@ -318,6 +324,17 @@ impl ImageCache {
     /// per-load limits are passed.
     pub fn default_limits(&self) -> ImageLimits {
         self.default_limits
+    }
+
+    /// Attaches an opt-in persistent cache used by [`Self::fetch_persistent`] and its variants.
+    pub fn with_persistent_cache(mut self, cache: crate::PersistentCache) -> Self {
+        self.persistent = Some(cache);
+        self
+    }
+
+    /// Returns the attached persistent cache, if configured.
+    pub fn persistent_cache(&self) -> Option<&crate::PersistentCache> {
+        self.persistent.as_ref()
     }
 
     /// Removes the cached entry for `id` (as returned by [`Image::id`]) so a subsequent request
@@ -358,6 +375,28 @@ impl ImageCache {
         crate::residency::gpu_stats()
     }
 
+    /// Sets the process-wide isolated font set used for SVG `<text>` decoded by any
+    /// [`ImageCache`] and [`crate::svg_rgba_cover`], pre-validating once instead of per decode.
+    /// Pass options with no font bytes to clear; never reads host OS fonts.
+    pub fn set_default_svg_fonts(options: &crate::SvgRasterOptions) -> Result<(), ImageError> {
+        #[cfg(feature = "svg")]
+        { crate::svg::set_default_svg_fonts(options) }
+        #[cfg(not(feature = "svg"))]
+        { let _ = options; Err(ImageError("SVG images need rune's `svg` feature".into())) }
+    }
+
+    #[cfg(feature = "svg-text")]
+    #[doc(hidden)]
+    pub fn set_default_svg_fonts_if_unset(options: &crate::SvgRasterOptions) -> Result<bool, ImageError> {
+        crate::svg::set_default_svg_fonts_if_unset(options)
+    }
+
+    #[cfg(feature = "svg-text")]
+    #[doc(hidden)]
+    pub fn seed_default_svg_fonts_if_unset(fonts: &[&'static [u8]], fallback_family: &str) -> bool {
+        crate::svg::seed_default_svg_fonts_if_unset(fonts, fallback_family)
+    }
+
     /// Straight-alpha sRGB RGBA8. Validation, premultiplication and mips happen off-thread.
     #[inline]
     pub fn rgba(&self, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) -> Image {
@@ -371,7 +410,7 @@ impl ImageCache {
         hash.update(&width.to_le_bytes());
         hash.update(&height.to_le_bytes());
         hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::Rgba(width, height, bytes))
+        self.request(*hash.finalize().as_bytes(), SvgFontSnapshot::empty(), Input::Rgba(width, height, bytes))
     }
 
     /// Populates an existing [`Pixels`] handle with linear-premultiplied mipmaps built from
@@ -454,7 +493,7 @@ impl ImageCache {
         {
             let input = Input::Rgba(width, height, bytes);
             if u64::from(width) * u64::from(height) <= INLINE_RGBA_PIXELS {
-                match input.decode_caught(&|| true) {
+                match input.decode_caught(&SvgFontSnapshot::empty(), &|| true) {
                     Some(Ok(decoded)) => {
                         if target.store_mips_if_current(ticket, Arc::new(decoded)) {
                             (self.waker)();
@@ -476,6 +515,7 @@ impl ImageCache {
             if !decode_later(Job {
                 target: JobTarget::Pixels { target: target.downgrade(), ticket },
                 input,
+                svg_fonts: SvgFontSnapshot::empty(),
                 waker: self.waker.clone(),
                 ktx2_register: None,
             }) {
@@ -509,7 +549,7 @@ impl ImageCache {
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
         {
             let weak = target.downgrade();
-            match Input::Rgba(width, height, bytes).decode(&|| weak.is_current(ticket)) {
+            match Input::Rgba(width, height, bytes).decode(&SvgFontSnapshot::empty(), &|| weak.is_current(ticket)) {
                 Some(Ok(decoded)) => {
                     if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
                         (self.waker)();
@@ -546,6 +586,7 @@ impl ImageCache {
         assert!(decode_later(Job {
             target: JobTarget::Pixels { target: target.downgrade(), ticket },
             input,
+            svg_fonts: SvgFontSnapshot::empty(),
             waker: self.waker.clone(),
             ktx2_register: None,
         }));
@@ -555,7 +596,7 @@ impl ImageCache {
     /// Looks up `id` under `self.entries` before invoking `make_input`, so pre-keyed cache hits
     /// avoid allocating or copying `bytes`. On a miss, `make_input` runs outside the cache lock
     /// and `request_set` re-checks `self.entries` so concurrent misses still share one `State`.
-    fn request_lazy(&self, id: ImageId, make_input: impl FnOnce() -> Input) -> Image {
+    fn request_lazy(&self, id: ImageId, svg_fonts: SvgFontSnapshot, make_input: impl FnOnce() -> Input) -> Image {
         {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
@@ -564,12 +605,13 @@ impl ImageCache {
                 return Image::new(state);
             }
         }
-        self.request(id, make_input())
+        self.request(id, svg_fonts, make_input())
     }
 
-    pub(crate) fn request(&self, id: ImageId, input: Input) -> Image {
+    pub(crate) fn request(&self, id: ImageId, svg_fonts: SvgFontSnapshot, input: Input) -> Image {
         self.request_set_inner(
             id,
+            svg_fonts,
             input,
             None,
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -583,10 +625,11 @@ impl ImageCache {
     pub(crate) fn request_with_ktx2(
         &self,
         id: ImageId,
+        svg_fonts: SvgFontSnapshot,
         input: Input,
         ktx2_register: Option<crate::decode::Ktx2LevelRegister>,
     ) -> Image {
-        self.request_set_inner(id, input, None, ktx2_register, None)
+        self.request_set_inner(id, svg_fonts, input, None, ktx2_register, None)
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -598,12 +641,13 @@ impl ImageCache {
         header: crate::ktx2::Ktx2FileHeader,
         ktx2_register: Option<crate::decode::Ktx2LevelRegister>,
     ) -> Image {
-        self.request_set_inner(id, input, None, ktx2_register, Some((path, header)))
+        self.request_set_inner(id, SvgFontSnapshot::empty(), input, None, ktx2_register, Some((path, header)))
     }
 
-    pub(crate) fn request_set(&self, id: ImageId, input: Input, srcset: Option<Arc<str>>) -> Image {
+    pub(crate) fn request_set(&self, id: ImageId, svg_fonts: SvgFontSnapshot, input: Input, srcset: Option<Arc<str>>) -> Image {
         self.request_set_inner(
             id,
+            svg_fonts,
             input,
             srcset,
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -616,6 +660,7 @@ impl ImageCache {
     fn request_set_inner(
         &self,
         id: ImageId,
+        svg_fonts: SvgFontSnapshot,
         input: Input,
         srcset: Option<Arc<str>>,
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -641,7 +686,7 @@ impl ImageCache {
         if let Input::Blocks(_) = &input {
             drop(entries);
             let image = Image::new(self.new_state(id, Pixels::from_url(None, srcset), None));
-            let defer_tail = input.decode(&|| true).is_some_and(|d| image.finish_sync_for_cache(d));
+            let defer_tail = input.decode(&svg_fonts, &|| true).is_some_and(|d| image.finish_sync_for_cache(d));
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
                 return Image::new(state);
@@ -661,7 +706,7 @@ impl ImageCache {
         {
             drop(entries);
             let image = Image::new(self.new_state(id, Pixels::from_url(None, srcset), None));
-            let defer_tail = input.decode_caught(&|| true).is_some_and(|d| image.finish_sync_for_cache(d));
+            let defer_tail = input.decode_caught(&svg_fonts, &|| true).is_some_and(|d| image.finish_sync_for_cache(d));
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
                 return Image::new(state);
@@ -694,7 +739,7 @@ impl ImageCache {
             _ => None,
         };
         let reload = crate::gpu_only::ReloadInput::from_input(&input)
-            .map(|input| ReloadSpec { input, waker: self.waker.clone() });
+            .map(|input| ReloadSpec { input, svg_fonts: svg_fonts.clone(), waker: self.waker.clone() });
         let image = Image::new(self.new_state(id, Pixels::from_url(url, srcset), reload));
         entries.insert(id, Arc::downgrade(image.state()));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -703,7 +748,7 @@ impl ImageCache {
         }
         drop(entries);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone(), ktx2_register }) {
+        if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, svg_fonts, waker: self.waker.clone(), ktx2_register }) {
             image.finish(Err(ImageError("image worker stopped".into())));
         }
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
@@ -717,7 +762,7 @@ impl ImageCache {
             rune_core::web_promise::spawn_local(async move {
                 let alive = || wanted(&weak);
                 if !alive() { return; }
-                let Some(decoded) = decode_input_web(input, &weak, &alive).await else { return };
+                let Some(decoded) = decode_input_web(input, svg_fonts, &weak, &alive).await else { return };
                 let Some(state) = weak.upgrade() else { return };
                 Image::new(state).finish(decoded);
                 wake();
@@ -725,7 +770,7 @@ impl ImageCache {
         }
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
         {
-            if let Some(decoded) = input.decode(&|| true) {
+            if let Some(decoded) = input.decode(&svg_fonts, &|| true) {
                 image.finish(decoded);
                 (self.waker)();
             }

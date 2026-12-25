@@ -1,6 +1,10 @@
 //! Selection range boxes, pill inline-box iteration, and visual caret stepping.
 
 use crate::*;
+use rune_core::SmallVec;
+
+pub(super) const INLINE_INTERVALS: usize = 16;
+pub(super) const INLINE_STOPS: usize = 32;
 
 use super::{
     font_newline_width, line_for_cursor, line_is_rtl, line_vertical_bounds,
@@ -139,6 +143,19 @@ pub fn range_boxes(layout: &BrokenParagraph, a: usize, b: usize, pill_boxes: boo
     rects
 }
 
+/// Like [`range_boxes`], writing into caller-owned `rects` and reusing `intervals` scratch.
+pub(crate) fn range_boxes_into(
+    layout: &BrokenParagraph,
+    a: usize,
+    b: usize,
+    pill_boxes: bool,
+    rects: &mut Vec<(BoundingBox, usize)>,
+    intervals: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    range_boxes_unclamped_into(layout, a, b, pill_boxes, rects, intervals);
+    clamp_adjacent_line_overlaps(layout, rects);
+}
+
 /// Binary-searches the first line with `line.text_range().end > a` (probing past `usize::MAX..0`
 /// inline-only lines).
 fn first_line_after(layout: &BrokenParagraph, a: usize) -> usize {
@@ -179,38 +196,59 @@ fn for_each_line_run_with_x<'a>(
     }
 }
 
+enum IntervalScratch<'a> { Inline(SmallVec<(f64, f64, f64, f64), INLINE_INTERVALS>), Borrowed(&'a mut Vec<(f64, f64, f64, f64)>) }
+impl IntervalScratch<'_> {
+    #[inline] fn clear(&mut self) { match self { Self::Inline(v) => v.clear(), Self::Borrowed(v) => v.clear() } }
+    #[inline] fn push(&mut self, item: (f64, f64, f64, f64)) { match self { Self::Inline(v) => v.push(item), Self::Borrowed(v) => v.push(item) } }
+    #[inline] fn as_mut_slice(&mut self) -> &mut [(f64, f64, f64, f64)] { match self { Self::Inline(v) => v.as_mut_slice(), Self::Borrowed(v) => v.as_mut_slice() } }
+}
+
 #[inline]
-fn finish_line_intervals(
-    intervals: &mut Vec<(f64, f64, f64, f64)>,
-    line_ix: usize,
-    rects: &mut Vec<(BoundingBox, usize)>,
-) {
-    // Unstable is exact here: intervals with bit-equal `x0` merge into one by commutative
-    // max/min whichever comes first, so their relative order never changes the boxes.
-    rune_core::sort::small_sort_unstable_by(intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
-    // Merge in place: `dedup_by` hands each interval with the last one kept, which absorbs it.
-    intervals.dedup_by(|&mut (x0, x1, y0, y1), last| {
-        let touches = x0 <= last.1 + 0.5;
-        if touches {
-            last.1 = last.1.max(x1);
-            last.2 = last.2.min(y0);
-            last.3 = last.3.max(y1);
-        }
-        touches
-    });
-    for &(x0, x1, y0, y1) in intervals.iter() {
-        if x1 > x0 { rects.push((BoundingBox::new(x0 as f32, y0 as f32, x1 as f32, y1 as f32), line_ix)); }
+pub(super) fn finish_line_intervals(intervals: &mut [(f64, f64, f64, f64)], line_ix: usize, rects: &mut Vec<(BoundingBox, usize)>) {
+    if intervals.is_empty() { return; }
+    // `small_sort_unstable_by` uses stable insertion sort for `<= 20` and unstable heapsort above,
+    // so require strictly increasing `x0` past 20 to preserve exact permutation on equal `x0` keys.
+    let strict = intervals.len() > 20;
+    if !intervals.is_sorted_by(|p, q| {
+        let ord = p.0.total_cmp(&q.0);
+        !p.0.is_nan() && !q.0.is_nan() && if strict { ord.is_lt() } else { ord.is_le() }
+    }) {
+        rune_core::sort::small_sort_unstable_by(intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
     }
+    let mut cur = intervals[0];
+    let mut emit = |(x0, x1, y0, y1): (f64, f64, f64, f64)| {
+        if x1 > x0 { rects.push((BoundingBox::new(x0 as f32, y0 as f32, x1 as f32, y1 as f32), line_ix)); }
+    };
+    for &(x0, x1, y0, y1) in &intervals[1..] {
+        if x0 <= cur.1 + 0.5 {
+            cur.1 = cur.1.max(x1); cur.2 = cur.2.min(y0); cur.3 = cur.3.max(y1);
+        } else {
+            emit(cur);
+            cur = (x0, x1, y0, y1);
+        }
+    }
+    emit(cur);
 }
 
 pub(crate) fn range_boxes_unclamped(layout: &BrokenParagraph, a: usize, b: usize, pill_boxes: bool) -> Vec<(BoundingBox, usize)> {
+    if a >= b || layout.is_empty() { return Vec::new(); }
+    let (mut rects, mut intervals) = (Vec::new(), IntervalScratch::Inline(SmallVec::new()));
+    range_boxes_unclamped_with(layout, a, b, pill_boxes, &mut rects, &mut intervals);
+    rects
+}
 
+/// Like [`range_boxes_unclamped`], writing into caller-owned `rects` and reusing `intervals` scratch.
+pub(crate) fn range_boxes_unclamped_into(layout: &BrokenParagraph, a: usize, b: usize, pill_boxes: bool, rects: &mut Vec<(BoundingBox, usize)>, intervals: &mut Vec<(f64, f64, f64, f64)>) {
+    range_boxes_unclamped_with(layout, a, b, pill_boxes, rects, &mut IntervalScratch::Borrowed(intervals));
+}
+
+fn range_boxes_unclamped_with(layout: &BrokenParagraph, a: usize, b: usize, pill_boxes: bool, rects: &mut Vec<(BoundingBox, usize)>, intervals: &mut IntervalScratch<'_>) {
+    rects.clear();
+    intervals.clear();
     let n = layout.len();
-    if a >= b || n == 0 { return Vec::new(); }
+    if a >= b || n == 0 { return; }
     let (range, plain, justified) = (a..b, layout.inline_boxes().next().is_none(), layout.alignment() == Alignment::Justify);
-    let (mut pill_lookup, mut inline_lookup, mut rects) = (None, None, Vec::new());
-    // One interval scratch for every line, merged in place, instead of two fresh `Vec`s per line.
-    let mut intervals: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let (mut pill_lookup, mut inline_lookup) = (None, None);
     let lo = first_line_after(layout, a);
 
     for line_ix in lo..n {
@@ -275,9 +313,8 @@ pub(crate) fn range_boxes_unclamped(layout: &BrokenParagraph, a: usize, b: usize
         if newline_ws > 0.0 {
             intervals.push(if newline_rtl { (start - newline_ws, start, line_min, line_max) } else { (end, end + newline_ws, line_min, line_max) });
         }
-        finish_line_intervals(&mut intervals, line_ix, &mut rects);
+        finish_line_intervals(intervals.as_mut_slice(), line_ix, rects);
     }
-    rects
 }
 
 struct CachedBoxLine {
@@ -354,7 +391,9 @@ impl CachedBoxLine {
             }
         });
         if replaced_images.len() > 1 {
-            rune_core::sort::small_sort_unstable_by(&mut replaced_images, |a, b| a.0 < b.0);
+            if !replaced_images.is_sorted_by_key(|a| a.0) {
+                rune_core::sort::small_sort_unstable_by(&mut replaced_images, |a, b| a.0 < b.0);
+            }
             let mut max_end = 0usize;
             for img in &mut replaced_images {
                 max_end = max_end.max(img.1);
@@ -372,10 +411,37 @@ impl CachedBoxLine {
 pub(crate) struct RangeBoxCache {
     lines: FxHashMap<(usize, usize), CachedBoxLine>,
     pill_lookups: FxHashMap<usize, Option<PillBoxLookup>>,
-    intervals: Vec<(f64, f64, f64, f64)>,
+    intervals: SmallVec<(f64, f64, f64, f64), INLINE_INTERVALS>,
 }
 
 impl RangeBoxCache {
+    /// Clears all cached lines, pill lookups, and interval scratch, shrinking or dropping
+    /// backing allocations that exceed `max_entries`.
+    pub(crate) fn clear_and_cap(&mut self, max_entries: usize) {
+        let usable = crate::hash_usable_cap(max_entries);
+        self.lines.clear();
+        if self.lines.capacity() > usable {
+            self.lines.shrink_to(max_entries);
+        }
+        self.pill_lookups.clear();
+        if self.pill_lookups.capacity() > usable {
+            self.pill_lookups.shrink_to(max_entries);
+        }
+        self.intervals.clear();
+        if self.intervals.spilled() && self.intervals.capacity() > max_entries {
+            self.intervals = SmallVec::new();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> ([usize; 3], [usize; 3], bool) {
+        (
+            [self.lines.len(), self.pill_lookups.len(), self.intervals.len()],
+            [self.lines.capacity(), self.pill_lookups.capacity(), self.intervals.capacity()],
+            self.intervals.spilled(),
+        )
+    }
+
     pub(crate) fn range_boxes(
         &mut self,
         layout: &BrokenParagraph,
@@ -383,24 +449,38 @@ impl RangeBoxCache {
         a: usize,
         b: usize,
     ) -> Vec<(BoundingBox, usize)> {
-        let mut rects = self.range_boxes_unclamped(layout, para_idx, a, b);
-        clamp_adjacent_line_overlaps(layout, &mut rects);
+        let mut rects = Vec::new();
+        self.range_boxes_into(layout, para_idx, a, b, &mut rects);
         rects
     }
 
-    fn range_boxes_unclamped(
+    pub(crate) fn range_boxes_into(
         &mut self,
         layout: &BrokenParagraph,
         para_idx: usize,
         a: usize,
         b: usize,
-    ) -> Vec<(BoundingBox, usize)> {
+        rects: &mut Vec<(BoundingBox, usize)>,
+    ) {
+        self.range_boxes_unclamped_into(layout, para_idx, a, b, rects);
+        clamp_adjacent_line_overlaps(layout, rects);
+    }
+
+    fn range_boxes_unclamped_into(
+        &mut self,
+        layout: &BrokenParagraph,
+        para_idx: usize,
+        a: usize,
+        b: usize,
+        rects: &mut Vec<(BoundingBox, usize)>,
+    ) {
+        rects.clear();
+        self.intervals.clear();
         let n = layout.len();
-        if a >= b || n == 0 { return Vec::new(); }
+        if a >= b || n == 0 { return; }
         let plain = layout.inline_boxes().next().is_none();
         let justified = layout.alignment() == Alignment::Justify;
         let lo = first_line_after(layout, a);
-        let mut rects = Vec::new();
 
         for line_ix in lo..n {
             count_range_box_line_visit();
@@ -460,16 +540,15 @@ impl RangeBoxCache {
                     self.intervals.push((nx0, nx1, cached.line_min, cached.line_max));
                 }
             }
-            finish_line_intervals(&mut self.intervals, line_ix, &mut rects);
+            finish_line_intervals(&mut self.intervals, line_ix, rects);
         }
-        rects
     }
 }
 
 /// One visual step left (`!right`) or right (`right`), by cluster or `word`, across the line
 /// holding `(at, side)`. Returns `None` at the line's visual edge that way.
-pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> Vec<(usize, f32)> {
-    #[derive(Clone, Copy)]
+pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> SmallVec<(usize, f32), INLINE_STOPS> {
+    #[derive(Clone, Copy, Default)]
     struct ClusterStop {
         vis_idx: usize,
         start: usize,
@@ -479,7 +558,7 @@ pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> Vec<(usize, f32
         rtl: bool,
     }
 
-    let mut clusters = Vec::new();
+    let mut clusters = SmallVec::<ClusterStop, INLINE_STOPS>::new();
     let mut first_x0: Option<f32> = None;
     let mut last_x1 = 0.0_f32;
     for vc in line.visual_clusters() {
@@ -503,8 +582,9 @@ pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> Vec<(usize, f32
         });
     }
     let Some(first_x0) = first_x0 else {
-        let m = line.metrics();
-        return vec![(line.text_range().start, m.inline_min_coord + m.offset)];
+        let mut out = SmallVec::new();
+        out.push((line.text_range().start, line.metrics().inline_min_coord + line.metrics().offset));
+        return out;
     };
 
     // One logical-order pass (`(start, vis_idx)`) — skipped when already sorted (LTR lines) —
@@ -514,21 +594,21 @@ pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> Vec<(usize, f32
     }
     let has_overlap = clusters.windows(2).any(|w| w[0].end > w[1].start);
 
-    let mut stops: Vec<(usize, f32)> = if has_overlap {
-        let mut bytes = Vec::with_capacity(clusters.len() * 2);
-        for c in &clusters {
-            bytes.push(c.start);
-            bytes.push(c.end);
-        }
+    let mut stops: SmallVec<(usize, f32), INLINE_STOPS> = if has_overlap {
+        let mut bytes: SmallVec<usize, { INLINE_STOPS * 2 }> = SmallVec::with_capacity(clusters.len() * 2);
+        for c in &clusters { bytes.push(c.start); bytes.push(c.end); }
         rune_core::sort::sort_usize(&mut bytes);
-        bytes.dedup();
-        bytes.into_iter().map(|b| (b, primary_x_on_line(line, base_rtl, b))).collect()
+        let (mut out, mut prev) = (SmallVec::with_capacity(clusters.len() + 1), None);
+        for &b in &bytes {
+            if prev != Some(b) { prev = Some(b); out.push((b, primary_x_on_line(line, base_rtl, b))); }
+        }
+        out
     } else {
         let fallback_x = line.metrics().inline_min_coord + line.metrics().offset;
         let (mut p_cur, mut n_cur) = (0usize, 0usize);
         let mut best_prev: Option<ClusterStop> = None;
         let mut last_byte: Option<usize> = None;
-        let mut out = Vec::with_capacity(clusters.len() + 1);
+        let mut out = SmallVec::with_capacity(clusters.len() + 1);
         let mut emit_stop = |b: usize| {
             if last_byte == Some(b) {
                 return;
@@ -596,13 +676,13 @@ pub fn visual_step(layout: &BrokenParagraph, at: usize, side: crate::Affinity, r
         let x = primary_x_on_line(&line, rtl, snapped);
         stops.iter().enumerate().min_by(|(_, a), (_, b)| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |(i, _)| i)
     });
-    let word_flags: Vec<(bool, bool, bool)> = if word {
+    let word_flags: SmallVec<(bool, bool, bool), INLINE_STOPS> = if word {
         line.visual_clusters()
             .filter(|vc| !vc.cluster.is_hard_line_break())
             .map(|vc| (vc.cluster.is_rtl(), vc.cluster.is_word_boundary(), vc.cluster.is_space_or_nbsp()))
             .collect()
     } else {
-        Vec::new()
+        SmallVec::new()
     };
     if !right {
         if pos == 0 { return None; }
@@ -662,4 +742,73 @@ pub fn space_ahead(layout: &BrokenParagraph, at: usize, side: crate::Affinity, r
         pos.checked_sub(1).and_then(|i| nth_visual_cluster(&line, i))
     };
     adj.is_some_and(|vc| vc.cluster.is_space_or_nbsp() && vc.cluster.is_rtl() != right)
+}
+
+/// Whether `at` sits at or after a non-bare `PILL_BOX` trailing edge on `line`, with only
+/// whitespace between that pill's end and `at`.
+fn is_after_pill_on_line(layout: &BrokenParagraph, line: &LineView<'_>, at: usize) -> bool {
+    let Some(trail_idx) = line
+        .items()
+        .filter_map(|it| match it {
+            PositionedItem::InlineBox(b)
+                if b.id & PILL_BOX != 0 && b.id & PILL_BARE == 0 && b.id & 1 == 1 =>
+            {
+                layout.inline_boxes().find(|ib| ib.id == b.id).map(|ib| ib.index)
+            }
+            _ => None,
+        })
+        .max()
+    else {
+        return false;
+    };
+    if at < trail_idx {
+        return false;
+    }
+    !line.runs().any(|run| {
+        let r = run.text_range();
+        r.start < at
+            && trail_idx < r.end
+            && run.clusters().any(|c| {
+                let cr = c.text_range();
+                cr.start >= trail_idx && cr.end <= at && c.advance() > 0.0 && !c.is_space_or_nbsp()
+            })
+    })
+}
+
+/// Clamps a post-pill caret (for example after the trailing space inserted following a wrapped
+/// pill) back inside a bounded line box so `caret_rect_in_clip` (`rect[0] < clip[2]`) and
+/// `finish_endpoint_rects` keep it visible even after integer pixel rounding. Leaves plain text
+/// without pills (and lines whose non-hanging content itself overflows, or unbounded lines)
+/// untouched so trailing-space caret positions in plain text stay distinct.
+pub(super) fn clamp_post_pill_caret_x(
+    layout: &BrokenParagraph,
+    line: &LineView<'_>,
+    at: usize,
+    x: f32,
+    caret_w: f32,
+    m: &LineMetrics,
+) -> f32 {
+    if layout.max_width.is_none()
+        || !m.inline_max_coord.is_finite()
+        || m.inline_max_coord >= f32::MAX * 0.5
+        || !is_after_pill_on_line(layout, line, at)
+    {
+        return x;
+    }
+    let wrap_anywhere = layout.shaped.span_overflow_wrap(0);
+    if line_is_rtl(layout, line) {
+        if (wrap_anywhere || m.min_coord + m.hanging_advance >= m.inline_min_coord - 0.5)
+            && x < m.inline_min_coord
+        {
+            return m.inline_min_coord;
+        }
+    } else if wrap_anywhere || m.min_coord + m.advance - m.hanging_advance <= m.inline_max_coord + 0.5 {
+        // Reserve at least 1 px (or `caret_w` when wider) so `caret_pixel_rect`'s `.round()` at
+        // scale 1.0 stays strictly `< clip[2]`, satisfying `caret_rect_in_clip`.
+        let max_x = (m.inline_max_coord - caret_w.max(1.0)).max(m.inline_min_coord);
+        if x > max_x {
+            return max_x;
+        }
+    }
+    x
 }

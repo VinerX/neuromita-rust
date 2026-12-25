@@ -143,31 +143,49 @@ impl Measurement<'_> {
 
             let state = self.app.states_ref();
             let cues = self.keyboard_cues;
-            let ((mut child, child_cx), region_replayed) =
+            let menubar = self.has_native_menubar;
+            let ((mut child, mut child_cx), region_replayed) =
                 crate::memo::in_retained_region_reads(spec.id, || {
                     crate::runtime::with_provided(spec.provided.as_ref(), || {
                         input::focus::access_keys::with_keyboard_cues(cues, || {
-                            (spec.builder)(state, sub_cx)
+                            input::focus::access_keys::with_native_menubar(menubar, || {
+                                (spec.builder)(state, sub_cx)
+                            })
                         })
                     })
                 });
             let region_reads = crate::memo::RetainedRegionReads {
                 window_size: child_cx.window_size_read.get(),
                 window_focused: child_cx.window_focused_read.get(),
+                system_screen_reader: child_cx.system_screen_reader_read.get(),
                 clock_generation: child_cx.clock_generation_read.get(),
+                keyboard_inset: child_cx.keyboard_inset_read.get(),
+                blur_allowed: child_cx.blur_allowed_read.get(),
                 wall_wake: child_cx.wall_wake.get(),
+                keyboard_shift: None,
             }
             .merge(region_replayed);
+            if let Some(policy) = region_reads.keyboard_shift {
+                child_cx.defaults.keyboard_shift = policy;
+                crate::memo::record_keyboard_shift(policy);
+            } else {
+                child_cx.defaults.keyboard_shift = cx_out.defaults.keyboard_shift;
+            }
             child_cx.window_size_read.set(cx::WindowSizeRead::NONE);
             child_cx.window_focused_read.set(false);
+            child_cx.system_screen_reader_read.set(false);
             child_cx.clock_generation_read.set(false);
+            child_cx.keyboard_inset_read.set(false);
+            child_cx.blur_allowed_read.set(false);
             child_cx.wall_wake.set(None);
             let child_path = node_path(&path, child.key.as_deref(), el.children.len());
             repair_child_keys(&mut child, &child_path, self.key_diagnostics);
             #[cfg(debug_assertions)]
             let snapshot = {
                 let mut out = Vec::new();
-                crate::memo::print_el(&child, "", &mut out);
+                if crate::memo::verify::region_verify_enabled() {
+                    crate::memo::print_el(&child, "", &mut out);
+                }
                 out
             };
             if child_cx.caption_color.is_some() {

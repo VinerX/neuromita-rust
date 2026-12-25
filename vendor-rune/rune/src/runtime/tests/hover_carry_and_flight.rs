@@ -13,8 +13,7 @@ fn info<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 
 fn id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key}"))
         .id
@@ -283,6 +282,6 @@ fn matched_flight_crossing_still_pointer_still_holds_hover() {
 fn el_node_tx_sizes_unchanged() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136);
+    assert!(std::mem::size_of::<Node>() <= 104);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

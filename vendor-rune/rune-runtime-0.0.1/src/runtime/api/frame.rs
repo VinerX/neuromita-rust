@@ -2,39 +2,56 @@
 
 use super::*;
 
+struct OuterFrameGuard<'a, S: 'static> {
+    rt: &'a mut Runtime<S>,
+    owned: bool,
+}
+
+impl<S: 'static> Drop for OuterFrameGuard<'_, S> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.owned {
+            end_outer_frame_outlined(self.rt.core_mut());
+        }
+    }
+}
+
+#[inline(never)]
+fn end_outer_frame_outlined(core: &mut RuntimeCore) {
+    core.end_outer_frame_scope();
+}
+
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
-    #[inline]
-    fn with_outer_frame<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        struct Guard<'a, S: 'static> {
-            rt: &'a mut Runtime<S>,
-            owned: bool,
-        }
-        impl<S: 'static> Drop for Guard<'_, S> {
-            fn drop(&mut self) {
-                if self.owned {
-                    self.rt.core_mut().end_outer_frame_scope();
-                }
-            }
-        }
+    #[inline(never)]
+    fn run_frame_step(&mut self, step: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         let owned = self.core_mut().begin_outer_frame_scope();
-        let guard = Guard { rt: self, owned };
-        f(&mut *guard.rt)
+        let guard = OuterFrameGuard { rt: self, owned };
+        guard.rt.drain_headless_handle_updates();
+        guard.rt.with_scoped_driver(|core, app| step(core, app));
+        if guard.rt.hooks.shared_windows.is_some() || guard.rt.hooks.headless_lifecycle.is_some() {
+            guard.rt.finish_headless_frame_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_headless_frame_cold(&mut self) {
+        self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
     }
 
     /// Advances animation time by `dt` real seconds, runs queued handlers, re-runs the view only
     /// if state changed, steps `Scene`, growth, scroll and reveals, and builds this frame's
     /// instances.
-    #[inline(always)]
+    ///
+    /// Returns [`Self::animating`] (whether motion is still active after the frame), not whether a
+    /// pending `poll` wake is scheduled; inspect [`Self::next_wake`] or [`Self::wake_deadline`].
     pub fn frame(&mut self, dt: f64) -> bool {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let out = rt.with_scoped_driver(|core, app| core.frame(app, dt));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            out
-        })
+        let mut out = false;
+        self.run_frame_step(&mut |core, app| out = core.frame(app, dt));
+        out
     }
 
     /// Advances one frame identically to [`Self::frame`], returning the final resolved
@@ -43,36 +60,34 @@ impl<S: 'static> Runtime<S> {
     ///
     /// GPU instance and atlas suppression is strictly scoped to this call; retained paint caches
     /// are invalidated so a subsequent [`Self::frame`] rebuilds GPU instances cleanly.
-    #[inline(always)]
     pub fn frame_snapshot(&mut self, dt: f64) -> crate::SnapshotFrame {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let out = rt.with_scoped_driver(|core, app| hooks::paint::frame_snapshot(core, app, dt));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            out
-        })
+        let mut out = None;
+        self.run_frame_step(&mut |core, app| {
+            out = Some(hooks::paint::frame_snapshot(core, app, dt));
+        });
+        out.expect("frame_snapshot step runs once")
     }
 
     /// Advances one frame without emitting GPU `Instance`s, `SnapshotFrame` commands, or
-    /// rasterizing into the glyph / image atlases, returning whether anything changed or another
-    /// frame is requested.
+    /// rasterizing into the glyph / image atlases, returning `true` when the frame changed state,
+    /// layout, or visuals, or another immediate frame is requested (active motion, pending work,
+    /// or a wake already due at [`Self::clock`], i.e. `next_wake() == Some(Duration::ZERO)`).
+    /// Returns `false` when resting, even if a future wake (`> Duration::ZERO`) is scheduled;
+    /// inspect [`Self::next_wake`] or [`Self::wake_deadline`] for later deadlines.
     ///
     /// Runs the full frame pipeline—clock, timers, polls, input dispatch, view commits, layout,
     /// motion, scroll, hit-testing, hover, `ime_area`, `keep_on_screen`, `on_drawn_layout`,
     /// and `on_visible`—so headless and TUI hosts can step cheaply and only call
     /// [`Self::frame_snapshot`] when `step_headless` returns `true`.
-    #[inline(always)]
     pub fn step_headless(&mut self, dt: f64) -> bool {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let changed = rt.with_scoped_driver(|core, app| hooks::paint::step_headless(core, app, dt));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            changed
-        })
+        let mut changed = false;
+        self.run_frame_step(&mut |core, app| {
+            changed = hooks::paint::step_headless(core, app, dt);
+        });
+        changed
+            || self.core().stale()
+            || self.core().has_immediate_wake_pending()
+            || self.wake_deadline().is_some_and(|due| due <= self.clock())
     }
 
     /// Advances one frame `gap` seconds after the previous frame using the same
@@ -80,28 +95,17 @@ impl<S: 'static> Runtime<S> {
     /// covered gaps: the logical app clock advances by the full `gap`, while animation time
     /// advances by at most `250 ms` (charging `catch_up` to running motion before commits and
     /// `dt` to all motion after).
-    #[inline(always)]
     pub fn frame_after_gap(&mut self, gap: f64) -> bool {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let out = rt.with_scoped_driver(|core, app| core.frame_after_gap(app, gap));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            out
-        })
+        let mut out = false;
+        self.run_frame_step(&mut |core, app| out = core.frame_after_gap(app, gap));
+        out
     }
 
-    #[inline(always)]
-    #[doc(hidden)] pub fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let out = rt.with_scoped_driver(|core, app| core.frame_split(app, catch_up, dt));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            out
-        })
+    #[doc(hidden)]
+    pub fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
+        let mut out = false;
+        self.run_frame_step(&mut |core, app| out = core.frame_split(app, catch_up, dt));
+        out
     }
 
     #[inline(always)]
@@ -178,6 +182,15 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().recover_panic();
     }
 
+    /// Clears a tripped [`panic_boundary`](crate::panic_boundary) keyed `key` on this window so
+    /// the next frame retries building its subtree (same as [`Tx::recover_panic_at`]).
+    ///
+    /// Has no effect when no boundary keyed `key` is currently latched.
+    #[inline(always)]
+    pub fn recover_panic_at(&mut self, key: &str) {
+        self.core_mut().recover_panic_boundary(key);
+    }
+
     /// Custom element shaders emitted for the current frame's `instances`.
     #[inline(always)]
     #[doc(hidden)] pub fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
@@ -228,7 +241,10 @@ impl<S: 'static> Runtime<S> {
     ///
     /// Re-runs each mounted region's builder under paused tracked reads without committing or
     /// incrementing `stats.commits` / `stats.rebuilds`, returning one warning per region whose
-    /// freshly built subtree differs from its last committed snapshot. Always empty in release.
+    /// freshly built subtree differs from its last committed snapshot. Snapshots are captured only
+    /// when debug verification is enabled (`Runtime::verify_memos`, `set_verify_mode`, or
+    /// `RUNE_VERIFY_REGION` / `RUNE_VERIFY_MEMO` / `RUNE_MEMO_AUDIT`); regions without a captured
+    /// snapshot (and all regions in release builds) are skipped cleanly.
     pub fn verify_retained_regions(&mut self) -> Vec<String> {
         self.with_scoped_driver(|core, app| core.verify_retained_regions(app))
     }

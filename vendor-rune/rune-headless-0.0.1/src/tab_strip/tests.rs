@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Orientation, Runtime, row, text};
+use rune::{Cx, Drag, El, Env, Key, KeyEvent, Mods, Orientation, Phase, Runtime, row, text};
 
 use super::*;
 
@@ -676,5 +676,187 @@ fn tab_strip_chains_caller_on_press_with_on_select() {
         rt.state.events,
         vec![("press", 1), ("select", 1)],
         "TabStrip must chain caller on_press before on_select instead of overwriting it"
+    );
+}
+
+#[test]
+fn tab_strip_chains_close_button_press_and_tablist_key() {
+    #[derive(Default)]
+    struct App {
+        active: usize,
+        events: Vec<(&'static str, usize)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        TabStrip::new("chain")
+            .selected(s.active)
+            .sibling_close(true)
+            .tablist(row().size(240.0, 32.0).on_key(|a: &mut App, ev, _| {
+                if ev.key == Key::Right {
+                    a.events.push(("caller-key", 0));
+                }
+                false
+            }))
+            .tab(TabStripItem::new("a", "Alpha").closable(true))
+            .tab(TabStripItem::new("b", "Beta").closable(true))
+            .render_tab(|st| row().size(80.0, 28.0).child(text(st.label)))
+            .render_close(|st| {
+                let idx = st.index;
+                row()
+                    .size(20.0, 20.0)
+                    .on_press(move |a: &mut App| a.events.push(("caller-close", idx)))
+                    .child(text("x"))
+            })
+            .on_select(|a: &mut App, i, _| {
+                a.active = i;
+                a.events.push(("select", i));
+            })
+            .on_close(|a: &mut App, i, _| a.events.push(("builder-close", i)))
+            .build()
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (260.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let rc = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("chain-close-0"))
+        .expect("close 0")
+        .rect;
+    let (cx, cy) = (rc[0] + rc[2] * 0.5, rc[1] + rc[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.events, [("caller-close", 0), ("builder-close", 0)]);
+
+    rt.state.events.clear();
+    rt.update(|_, tx| tx.focus("chain-tab-0", true));
+    rt.frame(0.016);
+    let mut t = 0.032;
+    send_key(&mut rt, Key::Right, Mods::default(), &mut t);
+    assert_eq!(rt.state.active, 1);
+    assert_eq!(rt.state.events, [("caller-key", 0), ("select", 1)]);
+}
+
+#[test]
+fn tab_strip_item_pitch_ignores_non_finite_and_disabled_close_button_is_disabled() {
+    assert_eq!(TabStripItem::new("a", "A").pitch(80.0).pitch, Some(80.0));
+    assert_eq!(TabStripItem::new("a", "A").pitch(0.0).pitch, Some(1.0));
+    assert_eq!(TabStripItem::new("a", "A").pitch(-10.0).pitch, Some(1.0));
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        assert_eq!(TabStripItem::new("a", "A").pitch(bad).pitch, None);
+        assert_eq!(TabStripItem::new("a", "A").pitch(80.0).pitch(bad).pitch, None);
+    }
+
+    #[derive(Default)]
+    struct App {
+        closes: usize,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        TabStrip::new("dis")
+            .close_tab_stop(true)
+            .tab(TabStripItem::new("a", "Alpha").closable(true).disabled(true))
+            .tab(TabStripItem::new("b", "Beta").closable(true))
+            .render_tab(|st| row().size(80.0, 28.0).child(text(st.label)))
+            .render_close(|_| row().size(20.0, 20.0).child(text("x")))
+            .on_close(|a: &mut App, _, _| a.closes += 1)
+            .build()
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (200.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let close_0 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("dis-close-0"))
+        .expect("disabled close button");
+    assert!(close_0.disabled);
+    let close_1 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("dis-close-1"))
+        .expect("enabled close button");
+    assert!(!close_1.disabled);
+
+    let tree = rt.accessibility_json();
+    let a11y_0 = find_a11y(&tree, "dis-close-0").expect("disabled close a11y");
+    assert!(a11y_0["states"].as_array().is_some_and(|s| s.iter().any(|v| v == "disabled")));
+
+    let r = close_0.rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.closes, 0);
+}
+
+#[test]
+fn tab_strip_chains_caller_on_drag_with_reorder() {
+    #[derive(Default)]
+    struct App {
+        drag: TabDragState,
+        events: Vec<&'static str>,
+        reorders: Vec<(usize, usize)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        TabStrip::new("drag")
+            .selected(0)
+            .default_pitch(80.0)
+            .drag_state(&s.drag, |a: &mut App| &mut a.drag)
+            .tab(TabStripItem::new("a", "Alpha"))
+            .tab(TabStripItem::new("b", "Beta"))
+            .render_tab(|st| {
+                row()
+                    .size(80.0, 28.0)
+                    .on_drag(|a: &mut App, d: &mut Drag, _| {
+                        let tag = match d.phase {
+                            Phase::Down => "caller-down",
+                            Phase::Move if !a.drag.is_dragging() => "caller-move-before-builder",
+                            Phase::Move => "caller-move",
+                            Phase::Up => "caller-up",
+                        };
+                        a.events.push(tag);
+                    })
+                    .child(text(st.label))
+            })
+            .on_reorder(|a: &mut App, from, to| {
+                a.reorders.push((from, to));
+                a.events.push("builder-reorder");
+            })
+            .build()
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (240.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let r0 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("drag-tab-0"))
+        .expect("tab 0")
+        .rect;
+    let (cx, cy) = (r0[0] + r0[2] * 0.5, r0[1] + r0[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.frame(0.016);
+    rt.pointer_down(cx, cy);
+    rt.frame(0.032);
+    rt.pointer_move(cx + 60.0, cy);
+    rt.frame(0.048);
+    assert!(rt.state.drag.is_dragging());
+    assert_eq!(rt.state.drag.target_index(), Some(1));
+    rt.pointer_up(cx + 60.0, cy);
+    rt.frame(0.064);
+    assert_eq!(rt.state.reorders, [(0, 1)]);
+    assert_eq!(
+        rt.state.events,
+        [
+            "caller-down",
+            "caller-move-before-builder",
+            "caller-up",
+            "builder-reorder"
+        ]
     );
 }

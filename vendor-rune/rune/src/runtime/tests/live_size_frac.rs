@@ -10,7 +10,6 @@ use std::time::Duration;
 use super::*;
 use crate::color::Color;
 use crate::el::{col, el, row};
-use crate::render::KIND_LAYER_END;
 use crate::render::cpu_boot::{self, Scene as CpuScene, Target};
 use crate::{Anim, Curve, Easing, Env, Live, Spring, Transition, Tween};
 
@@ -18,7 +17,7 @@ const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0]).srgb_blend(true);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0]).srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -127,7 +126,7 @@ fn live_h_frac_and_live_w_frac_origins_clamping_and_zero_commits() {
     assert_eq!(builds.load(Ordering::Relaxed), builds0, "live frac must not rebuild view");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     assert_eq!(
-        rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER_END).count(),
+        rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::LayerEnd)).count(),
         0,
         "live frac must not allocate offscreen layers"
     );
@@ -547,7 +546,7 @@ fn element_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<crate::ElementIn
 #[test]
 fn exiting_live_w_frac_and_h_frac_preserve_fraction_and_ignore_post_exit_writes() {
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", std::mem::size_of::<Tx>());

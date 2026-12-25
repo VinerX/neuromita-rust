@@ -1,9 +1,6 @@
 use crate::el::Visual;
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{
-    Gpu, Instance, KIND_INSET, KIND_SHADOW, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen,
-    Renderer,
-};
+use crate::render::{Gpu, Instance, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::Node;
 use crate::runtime::commit::memo_reuse::same_visual;
 use crate::{Color, Cx, El, Env, Runtime, Shadow, col, el};
@@ -23,7 +20,7 @@ const DROP: Shadow = Shadow {
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [1.0; 4]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [1.0; 4]).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -83,7 +80,7 @@ fn sd_continuous(px: f32, py: f32, rect: [f32; 4], r: f32) -> f32 {
 fn first_shadow(instances: &[Instance]) -> Instance {
     *instances
         .iter()
-        .find(|i| i.params[1] == KIND_SHADOW)
+        .find(|i| i.kind() == Some(crate::render::Kind::Shadow))
         .expect("expected a KIND_SHADOW instance")
 }
 
@@ -91,7 +88,7 @@ fn first_shadow(instances: &[Instance]) -> Instance {
 fn size_invariants_and_cold_allocation() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert_eq!(std::mem::size_of::<Visual>(), 32, "Visual must remain 32 bytes");
     assert!(el().vis.cold.is_empty(), "plain el() must not allocate VisualCold");
     assert!(!el().vis.shadow_outside, "shadow_outside defaults to false");
@@ -417,7 +414,7 @@ fn crisp_offset_inset_gradient_opaque_slant_and_stuck_shadow_edges() {
     rt_inset.frame(0.0);
     assert_eq!(first_shadow(&rt_inset.instances).uv, [0.0, -8.0, 100.0, 60.0]);
     assert!(
-        rt_inset.instances.iter().any(|i| i.params[1] == KIND_INSET),
+        rt_inset.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Inset)),
         "inset shadow must still be emitted",
     );
 

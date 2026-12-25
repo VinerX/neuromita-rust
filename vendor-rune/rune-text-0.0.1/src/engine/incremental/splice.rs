@@ -6,11 +6,58 @@
 use std::sync::Arc;
 
 use super::super::shaped::{
-    L1Class, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, LogicalItem, ShapedCluster, ShapedFace,
-    ShapedParagraph, ShapedParagraphBuilder, ShapedRun,
+    L1Class, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, ShapedCluster, ShapedFace,
+    ShapedParagraph, ShapedParagraphBuilder, ShapedRare, ShapedRun,
 };
 use super::super::unicode::Whitespace;
 use super::super::FontMetrics;
+
+/// Stack-backed deduplicated list of run indices whose `advance` must be recomputed after splicing.
+/// Most splices dirty at most 4 seam runs (avoiding a heap allocation); larger bursts spill to a
+/// `Vec` while preserving insertion order and deduplication.
+pub(super) enum DirtyAdvances {
+    Inline { buf: [usize; 4], len: u8 },
+    Heap(Vec<usize>),
+}
+
+impl DirtyAdvances {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self::Inline {
+            buf: [0; 4],
+            len: 0,
+        }
+    }
+
+    /// Appends `idx` if not already present, preserving insertion order.
+    #[inline]
+    pub(super) fn push(&mut self, idx: usize) {
+        if self.as_slice().contains(&idx) {
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } if (*len as usize) < buf.len() => {
+                buf[*len as usize] = idx;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut heap = Vec::with_capacity((*len as usize) + 4);
+                heap.extend_from_slice(&buf[..*len as usize]);
+                heap.push(idx);
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(heap) => heap.push(idx),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(heap) => heap.as_slice(),
+        }
+    }
+}
 
 /// Lossless byte length of cluster `ci` inside a [`ShapedParagraphBuilder`].
 #[inline]
@@ -356,17 +403,18 @@ pub(super) fn splice_shaped_paragraph(
     let mid_cluster_delta = left_seam as isize - win_left_seam as isize;
     let cluster_delta = total_clusters as isize - old.clusters.len() as isize;
 
+    let old_large_glyph_lens = old.large_cluster_glyph_lens();
     let old_prefix_glyph_end = prefix_glyph_end(
         &old.runs,
         &old.clusters,
-        &old.large_cluster_glyph_lens,
+        old_large_glyph_lens,
         old.glyphs.len(),
         left_seam,
     );
     let old_suffix_glyph_start = suffix_glyph_start(
         &old.runs,
         &old.clusters,
-        &old.large_cluster_glyph_lens,
+        old_large_glyph_lens,
         old.glyphs.len(),
         old_right_seam,
     );
@@ -422,27 +470,29 @@ pub(super) fn splice_shaped_paragraph(
         clusters.push(nc);
     }
 
-    // 3. Check window `.notdef` in O(window_glyphs).
+    // 3. Check window `.notdef` in O(window_glyphs) only when `win` may contain one.
     let mut window_has_notdef = false;
-    'notdef: for run in &win.runs {
-        let rs = (run.cluster_start as usize).max(win_left_seam);
-        let re = (run.cluster_end as usize).min(win_right_seam);
-        if rs >= re || crate::is_hidden_size(run.font_size) {
-            continue;
-        }
-        for ci in rs..re {
-            let c = win.clusters[ci];
-            if c.is_inline_glyph() {
-                if c.glyph_data == 0 {
-                    window_has_notdef = true;
-                    break 'notdef;
-                }
-            } else {
-                let gl = win_cluster_glyph_len(win, ci);
-                let gs = c.glyph_data as usize;
-                if win.glyphs[gs..gs + gl].iter().any(|g| g.id == 0) {
-                    window_has_notdef = true;
-                    break 'notdef;
+    if win.has_notdef {
+        'notdef: for run in &win.runs {
+            let rs = (run.cluster_start as usize).max(win_left_seam);
+            let re = (run.cluster_end as usize).min(win_right_seam);
+            if rs >= re || crate::is_hidden_size(run.font_size) {
+                continue;
+            }
+            for ci in rs..re {
+                let c = win.clusters[ci];
+                if c.is_inline_glyph() {
+                    if c.glyph_data == 0 {
+                        window_has_notdef = true;
+                        break 'notdef;
+                    }
+                } else {
+                    let gl = win_cluster_glyph_len(win, ci);
+                    let gs = c.glyph_data as usize;
+                    if win.glyphs[gs..gs + gl].iter().any(|g| g.id == 0) {
+                        window_has_notdef = true;
+                        break 'notdef;
+                    }
                 }
             }
         }
@@ -453,12 +503,7 @@ pub(super) fn splice_shaped_paragraph(
     //    `advance`; every split or coalesced run is recorded in `dirty_advances` and recomputed
     //    left-to-right once the spliced `ligature_advances` table is ready for 0-ULP parity.
     let mut emitter = RunEmitter::from_old(old, old.runs.len() + win.runs.len());
-    let mut dirty_advances: Vec<usize> = Vec::with_capacity(4);
-    let mark_dirty = |list: &mut Vec<usize>, idx: usize| {
-        if !list.contains(&idx) {
-            list.push(idx);
-        }
-    };
+    let mut dirty_advances = DirtyAdvances::new();
     let start_ri = old.runs.partition_point(|r| (r.cluster_end as usize) <= old_right_seam);
 
     // 4a. Prefix runs overlapping 0..left_seam (strictly verbatim; no prefix coalescing).
@@ -481,7 +526,7 @@ pub(super) fn splice_shaped_paragraph(
             split.glyph_end = old_prefix_glyph_end as u32;
             let idx = emitter.runs.len();
             emitter.push_verbatim(split, style_idx, coords);
-            mark_dirty(&mut dirty_advances, idx);
+            dirty_advances.push(idx);
             break;
         }
     }
@@ -525,13 +570,13 @@ pub(super) fn splice_shaped_paragraph(
             if let Some((idx, coalesced)) = emitter.push_or_coalesce(nr, default_style_idx, coords)
                 && (coalesced || is_split)
             {
-                mark_dirty(&mut dirty_advances, idx);
+                dirty_advances.push(idx);
             }
         } else {
             let idx = emitter.runs.len();
             emitter.push_verbatim(nr, default_style_idx, coords);
             if is_split {
-                mark_dirty(&mut dirty_advances, idx);
+                dirty_advances.push(idx);
             }
         }
         is_first_mid = false;
@@ -563,7 +608,7 @@ pub(super) fn splice_shaped_paragraph(
             nr.glyph_start = shift_u32(old_suffix_glyph_start as u32, suffix_glyph_delta)?;
             nr.glyph_end = shift_u32(run.glyph_end, suffix_glyph_delta)?;
             if let Some((idx, _)) = emitter.push_or_coalesce(nr, style_idx, coords) {
-                mark_dirty(&mut dirty_advances, idx);
+                dirty_advances.push(idx);
             }
         }
         if old_first_suffix_ri.is_none() {
@@ -580,20 +625,21 @@ pub(super) fn splice_shaped_paragraph(
     }
 
     // 5. Splice cluster_style_indices (empty if old had none).
-    let cluster_style_indices: Box<[u32]> = if old.cluster_style_indices.is_empty() {
-        Box::new([])
+    let old_csi = old.cluster_style_indices();
+    let cluster_style_indices: Vec<u32> = if old_csi.is_empty() {
+        Vec::new()
     } else {
         let mut csi = Vec::with_capacity(total_clusters);
-        csi.extend_from_slice(&old.cluster_style_indices[..left_seam]);
+        csi.extend_from_slice(&old_csi[..left_seam]);
         csi.resize(left_seam + mid_clusters_len, default_style_idx);
-        csi.extend_from_slice(&old.cluster_style_indices[old_right_seam..]);
-        csi.into_boxed_slice()
+        csi.extend_from_slice(&old_csi[old_right_seam..]);
+        csi
     };
 
     // 6. Splice sparse sorted tables (`ligature_advances`, `large_cluster_byte_lens`,
     //    `large_cluster_glyph_lens`, `l1_resettable_clusters`).
     let ligature_advances = splice_pair_table(
-        &old.ligature_advances,
+        old.ligature_advances(),
         &win.ligature_advances,
         left_seam as u32,
         old_right_seam as u32,
@@ -603,7 +649,7 @@ pub(super) fn splice_shaped_paragraph(
         cluster_delta,
     )?;
     let large_cluster_byte_lens = splice_pair_table(
-        &old.large_cluster_byte_lens,
+        old.large_cluster_byte_lens(),
         &win.large_cluster_byte_lens,
         left_seam as u32,
         old_right_seam as u32,
@@ -613,7 +659,7 @@ pub(super) fn splice_shaped_paragraph(
         cluster_delta,
     )?;
     let large_cluster_glyph_lens = splice_pair_table(
-        &old.large_cluster_glyph_lens,
+        old_large_glyph_lens,
         &win.large_cluster_glyph_lens,
         left_seam as u32,
         old_right_seam as u32,
@@ -623,7 +669,7 @@ pub(super) fn splice_shaped_paragraph(
         cluster_delta,
     )?;
     let l1_resettable_clusters = splice_l1_table(
-        &old.l1_resettable_clusters,
+        old.l1_resettable_clusters(),
         &win.l1_resettable_clusters,
         left_seam as u32,
         old_right_seam as u32,
@@ -636,7 +682,7 @@ pub(super) fn splice_shaped_paragraph(
     // Recompute every split/coalesced run's advance in exact left-to-right `Shaper` order
     // (0-ULP parity with `emit_harfrust_slice` / `emit_clean_ascii_slice`); untouched runs retain
     // their original `advance` verbatim.
-    for idx in dirty_advances {
+    for &idx in dirty_advances.as_slice() {
         let r = &mut emitter.runs[idx];
         r.advance = sum_cluster_advances(
             &clusters,
@@ -646,34 +692,34 @@ pub(super) fn splice_shaped_paragraph(
         );
     }
 
-    let logical_items: Box<[LogicalItem]> = (0..emitter.runs.len() as u32)
-        .map(LogicalItem::TextRun)
-        .collect();
-
     let shaped = Arc::new(ShapedParagraph {
         text_len: new_text_len_u32,
         base_level: old.base_level,
         quantize: old.quantize,
-        runs: emitter.runs.into_boxed_slice(),
-        clusters: clusters.into_boxed_slice(),
-        glyphs: glyphs.into_boxed_slice(),
-        faces: emitter.faces.into_boxed_slice(),
-        font_metrics: emitter.font_metrics.into_boxed_slice(),
-        normalized_coords: emitter.normalized_coords.into_boxed_slice(),
+        has_notdef: old.has_notdef || win.has_notdef,
+        runs: emitter.runs,
+        clusters,
+        glyphs,
+        faces: emitter.faces,
+        font_metrics: emitter.font_metrics,
+        normalized_coords: emitter.normalized_coords,
         span_metrics: old.span_metrics.clone(),
         span_flags: old.span_flags.clone(),
         style_span_ids: old.style_span_ids.clone(),
-        run_style_indices: emitter.run_style_indices.into_boxed_slice(),
-        cluster_style_indices,
-        ligature_advances,
-        large_cluster_byte_lens,
-        large_cluster_glyph_lens,
-        large_run_coords: emitter.large_run_coords.into_boxed_slice(),
-        para_base_levels: Box::new([]),
+        run_style_indices: emitter.run_style_indices,
+        para_base_levels: Vec::new(),
+        isolate_events: Vec::new(),
+        inline_boxes: Vec::new(),
         l1_resettable_clusters,
-        isolate_events: Box::new([]),
-        inline_boxes: Box::new([]),
-        logical_items,
+        rare: ShapedRare {
+            cluster_style_indices,
+            ligature_advances,
+            large_cluster_byte_lens,
+            large_cluster_glyph_lens,
+            large_run_coords: emitter.large_run_coords,
+            logical_items: Vec::new(),
+        }
+        .into_non_empty_box(),
     });
 
     Some((shaped, run_delta, cluster_delta, window_has_notdef))
@@ -689,9 +735,9 @@ fn splice_pair_table<T: Copy>(
     win_right_seam: u32,
     mid_delta: isize,
     suffix_delta: isize,
-) -> Option<Box<[(u32, T)]>> {
+) -> Option<Vec<(u32, T)>> {
     if old.is_empty() && win.is_empty() {
-        return Some(Box::new([]));
+        return Some(Vec::new());
     }
     let old_pre = old.partition_point(|&(c, _)| c < left_seam);
     let old_suf = old.partition_point(|&(c, _)| c < old_right_seam);
@@ -705,7 +751,7 @@ fn splice_pair_table<T: Copy>(
     for &(c, v) in &old[old_suf..] {
         out.push((shift_u32(c, suffix_delta)?, v));
     }
-    Some(out.into_boxed_slice())
+    Some(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -718,9 +764,9 @@ fn splice_l1_table(
     win_right_seam: u32,
     mid_delta: isize,
     suffix_delta: isize,
-) -> Option<Box<[u32]>> {
+) -> Option<Vec<u32>> {
     if old.is_empty() && win.is_empty() {
-        return Some(Box::new([]));
+        return Some(Vec::new());
     }
     let idx_of = |e: u32| e & L1_ENTRY_INDEX_MASK;
     let old_pre = old.partition_point(|&e| idx_of(e) < left_seam);
@@ -743,5 +789,5 @@ fn splice_l1_table(
         }
         out.push(shifted | (e & L1_ENTRY_X9_BIT));
     }
-    Some(out.into_boxed_slice())
+    Some(out)
 }

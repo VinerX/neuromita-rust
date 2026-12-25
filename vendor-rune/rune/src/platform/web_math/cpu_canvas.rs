@@ -7,10 +7,25 @@ use crate::window::WebStart;
 
 use super::draw_mode::{CpuReason, WebDrawMode};
 
+mod swizzle;
+
+pub(crate) use swizzle::swizzle_bgra_strip_to_rgba;
+
 /// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip held by
-/// `CpuCanvas`. At `1290 px` width (3x phone viewport), `1290 * 256 * 4 = 1.26 MiB` instead of
-/// `13.76 MiB` for a full `1290 x 2796` viewport `ImageData`.
+/// `CpuCanvas` on mobile/tablet (and unknown) hosts. At `1290 px` width (3x phone viewport),
+/// `1290 * 256 * 4 = 1.26 MiB` instead of `13.76 MiB` for a full `1290 x 2796` viewport
+/// `ImageData`.
 pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 256;
+
+/// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip on desktop hosts,
+/// still bounded by [`CPU_IMAGE_STRIP_MAX_BYTES`] so wide viewports never exceed 4 MiB while
+/// cutting `putImageData` calls (e.g. `485` rows / 3 strips instead of 6 at `2160 x 1290`).
+pub(crate) const CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS: u32 = 512;
+
+/// Maximum byte size of a single reusable `CpuCanvas` RGBA strip (`ImageData` and Wasm
+/// `rgba_strip` each stay `<= 4 MiB` when `canvas_w * 4 <= 4 MiB`), preserving bounded mobile and
+/// high-resolution memory usage.
+pub(crate) const CPU_IMAGE_STRIP_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum device-pixel ratio used for a temporary `CpuReason::PendingGpu` boot canvas backing
 /// buffer. High-DPR displays (such as `2x`/`3x` phones, tablets, or Retina screens) keep CSS
@@ -25,19 +40,19 @@ pub(crate) const CPU_BOOT_MAX_DPR: f32 = 1.25;
 /// hands over or permanent CPU fallback upgrades to its steady-state backing cap.
 pub(crate) const CPU_BOOT_MAX_PIXELS: u64 = 2_000_000;
 
-/// Maximum device-pixel ratio used for permanent or recovery CPU canvas backing buffers. Caps
-/// `3x` mobile viewports at `2.0x` (~56% fewer pixels per frame) while keeping `1x` and `2x`
-/// Retina displays crisp.
-pub(crate) const CPU_PERMANENT_MAX_DPR: f32 = 2.0;
+/// Maximum device-pixel ratio used for permanent or recovery CPU canvas backing buffers. Allows
+/// `2.625x`–`4.0x` mobile viewports to render at native 1:1 sharpness while the unchanged `8.3M`
+/// pixel caps bound total backing memory and upload cost on larger screens.
+pub(crate) const CPU_PERMANENT_MAX_DPR: f32 = 4.0;
 
 /// Soft physical pixel area target for permanent or recovery CPU canvas backing buffers
-/// (`6,000,000` px; keeps `3024 x 1964` 14" MacBook Pro at full `2.0x`). High-DPR displays above
-/// this area scale down toward `min(native_scale, 1.0)` so `1x` desktop monitors such as `4K @ 1x`
-/// stay crisp at `1.0x`.
-pub(crate) const CPU_PERMANENT_SOFT_MAX_PIXELS: u64 = 6_000_000;
+/// (`8,300,000` px, matching [`CPU_PERMANENT_HARD_MAX_PIXELS`]; covers `4K` = `8,294,400` px at
+/// `1x`–`2x` DPR and `3456 x 2234` 16" MacBook Pro at `2.0x`). High-DPR displays above this area
+/// scale down toward `min(native_scale, 1.0)` before applying the hard ceiling.
+pub(crate) const CPU_PERMANENT_SOFT_MAX_PIXELS: u64 = 8_300_000;
 
 /// Hard physical pixel area ceiling for permanent or recovery CPU canvas backing buffers
-/// (`8,300,000` px, covering `4K @ 1x` = `8,294,400` px) so `5K`/`8K` viewports never blow up
+/// (`8,300,000` px, covering full `4K` = `8,294,400` px) so `5K`/`8K` viewports never blow up
 /// Wasm linear memory or software frame upload latency.
 pub(crate) const CPU_PERMANENT_HARD_MAX_PIXELS: u64 = 8_300_000;
 
@@ -46,7 +61,7 @@ pub(crate) const CPU_PERMANENT_HARD_MAX_PIXELS: u64 = 8_300_000;
 pub(crate) enum CpuBackingCap {
     /// Temporary `CpuReason::PendingGpu` boot surface (`<= 1.25x` DPR, `<= 2.0M` px).
     Boot,
-    /// Permanent or recovery CPU surface (`<= 2.0x` DPR, `<= 6.0M` soft px floored at
+    /// Permanent or recovery CPU surface (`<= 4.0x` DPR, `<= 8.3M` soft px floored at
     /// `min(native_scale, 1.0)`, `<= 8.3M` hard px).
     Permanent,
     /// Uncapped native physical resolution (used when a CPU compositor or visible in-canvas
@@ -148,9 +163,9 @@ fn fit_scale_to_max_pixels(
 ///
 /// - [`CpuBackingCap::Boot`]: enforces `<= 1.25x` DPR and `<= 2.0M` physical pixels so Frame 0
 ///   never permanently inflates `WebAssembly.Memory` before WebGPU hand-over.
-/// - [`CpuBackingCap::Permanent`]: enforces `<= 2.0x` DPR and `<= 6.0M` soft pixels (floored at
-///   `min(native_scale, 1.0)` so `4K @ 1x` stays crisp at `1.0x`), then caps extreme `5K`/`8K`
-///   viewports at `<= 8.3M` hard pixels.
+/// - [`CpuBackingCap::Permanent`]: enforces `<= 4.0x` DPR and `<= 8.3M` soft pixels (floored at
+///   `min(native_scale, 1.0)`, matching the `8.3M` hard ceiling so `3x`–`4x` phones, full `4K` at
+///   `1x`–`2x`, and 16" MacBook Pro stay native 1:1), then caps `5K`/`8K` viewports at `<= 8.3M` hard pixels.
 /// - [`CpuBackingCap::Native`]: returns `native_scale` unchanged.
 pub(crate) fn cpu_backing_scale_for_size(
     native_size: (u32, u32),
@@ -251,12 +266,39 @@ pub(crate) fn cpu_needs_backing_resize(
     cpu_size != target_size
 }
 
-/// Reusable strip `ImageData` height for a canvas of height `canvas_h`: `min(canvas_h, 256)`.
-pub(crate) const fn cpu_strip_height(canvas_h: u32) -> u32 {
-    if canvas_h < CPU_IMAGE_STRIP_MAX_ROWS {
+/// Maximum strip height (in rows) for a canvas of width `canvas_w`, bounded by
+/// [`CPU_IMAGE_STRIP_MAX_ROWS`] (`256`) when `is_mobile` is `true` or
+/// [`CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS`] (`512`) on desktop, and by
+/// [`CPU_IMAGE_STRIP_MAX_BYTES`] (always at least `1` row so an ultra-wide canvas still makes
+/// forward progress).
+pub(crate) const fn strip_max_rows(canvas_w: u32, is_mobile: bool) -> u32 {
+    let cap = if is_mobile {
+        CPU_IMAGE_STRIP_MAX_ROWS
+    } else {
+        CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS
+    };
+    let row_bytes = (canvas_w as u64) * 4;
+    if row_bytes == 0 {
+        return cap;
+    }
+    let by_bytes = (CPU_IMAGE_STRIP_MAX_BYTES as u64) / row_bytes;
+    if by_bytes <= 1 {
+        1
+    } else if by_bytes >= cap as u64 {
+        cap
+    } else {
+        by_bytes as u32
+    }
+}
+
+/// Reusable strip `ImageData` height for a `canvas_w x canvas_h` canvas:
+/// `min(canvas_h, strip_max_rows(canvas_w, is_mobile))`.
+pub(crate) const fn cpu_strip_height(canvas_w: u32, canvas_h: u32, is_mobile: bool) -> u32 {
+    let max_rows = strip_max_rows(canvas_w, is_mobile);
+    if canvas_h < max_rows {
         canvas_h
     } else {
-        CPU_IMAGE_STRIP_MAX_ROWS
+        max_rows
     }
 }
 
@@ -518,166 +560,6 @@ pub(crate) fn dirty_rect_strip_slices(
     }
 }
 
-fn swizzle_opaque_row(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    debug_assert_eq!(src.len() % 4, 0);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let (src, dst) = {
-        use core::arch::wasm32::{u8x16, u8x16_swizzle, v128, v128_load, v128_store};
-        let mask = u8x16(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
-        let simd_bytes = src.len() & !15;
-        let (s_head, s_tail) = src.split_at(simd_bytes);
-        let (d_head, d_tail) = dst.split_at_mut(simd_bytes);
-        for (sc, dc) in s_head.chunks_exact(16).zip(d_head.chunks_exact_mut(16)) {
-            #[allow(unsafe_code)]
-            // SAFETY: `chunks_exact(16)` and `chunks_exact_mut(16)` guarantee 16 readable/writable
-            // bytes; `v128_load`/`v128_store` perform unaligned loads/stores on wasm32.
-            unsafe {
-                let v = v128_load(sc.as_ptr().cast::<v128>());
-                v128_store(dc.as_mut_ptr().cast::<v128>(), u8x16_swizzle(v, mask));
-            }
-        }
-        (s_tail, d_tail)
-    };
-    let swar_bytes = src.len() & !7;
-    let (s_head, s_tail) = src.split_at(swar_bytes);
-    let (d_head, d_tail) = dst.split_at_mut(swar_bytes);
-    for (sc, dc) in s_head.chunks_exact(8).zip(d_head.chunks_exact_mut(8)) {
-        let w = u64::from_le_bytes([sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7]]);
-        let swapped = (w & 0xff00_ff00_ff00_ff00)
-            | ((w >> 16) & 0x0000_00ff_0000_00ff)
-            | ((w & 0x0000_00ff_0000_00ff) << 16);
-        dc.copy_from_slice(&swapped.to_le_bytes());
-    }
-    for (sc, dc) in s_tail.chunks_exact(4).zip(d_tail.chunks_exact_mut(4)) {
-        dc[0] = sc[2];
-        dc[1] = sc[1];
-        dc[2] = sc[0];
-        dc[3] = sc[3];
-    }
-}
-
-#[inline]
-fn swizzle_premul_pixel(sc: &[u8], dc: &mut [u8]) {
-    let a = sc[3];
-    if a == 255 {
-        dc[0] = sc[2];
-        dc[1] = sc[1];
-        dc[2] = sc[0];
-        dc[3] = 255;
-    } else if a == 0 {
-        dc[0] = 0;
-        dc[1] = 0;
-        dc[2] = 0;
-        dc[3] = 0;
-    } else {
-        let a32 = u32::from(a);
-        let half = a32 >> 1;
-        dc[0] = ((u32::from(sc[2]) * 255 + half) / a32).min(255) as u8;
-        dc[1] = ((u32::from(sc[1]) * 255 + half) / a32).min(255) as u8;
-        dc[2] = ((u32::from(sc[0]) * 255 + half) / a32).min(255) as u8;
-        dc[3] = a;
-    }
-}
-
-fn swizzle_transparent_row(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    debug_assert_eq!(src.len() % 4, 0);
-    let swar_bytes = src.len() & !7;
-    let (s_head, s_tail) = src.split_at(swar_bytes);
-    let (d_head, d_tail) = dst.split_at_mut(swar_bytes);
-    for (sc, dc) in s_head.chunks_exact(8).zip(d_head.chunks_exact_mut(8)) {
-        let w = u64::from_le_bytes([sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7]]);
-        let alphas = w & 0xff00_0000_ff00_0000;
-        if alphas == 0xff00_0000_ff00_0000 {
-            let swapped = (w & 0xff00_ff00_ff00_ff00)
-                | ((w >> 16) & 0x0000_00ff_0000_00ff)
-                | ((w & 0x0000_00ff_0000_00ff) << 16);
-            dc.copy_from_slice(&swapped.to_le_bytes());
-        } else if alphas == 0 {
-            dc.fill(0);
-        } else {
-            swizzle_premul_pixel(&sc[0..4], &mut dc[0..4]);
-            swizzle_premul_pixel(&sc[4..8], &mut dc[4..8]);
-        }
-    }
-    for (sc, dc) in s_tail.chunks_exact(4).zip(d_tail.chunks_exact_mut(4)) {
-        swizzle_premul_pixel(sc, dc);
-    }
-}
-
-/// Swizzles dirty strip `[x0, x0 + rw) x [0, rh)` from row-aligned BGRA bytes (`bgra_rows`,
-/// covering `rh` rows at `canvas_w` pixels per row) into tightly packed RGBA bytes in `out_rgba`
-/// (`rw * rh * 4` bytes).
-///
-/// When `transparent` is `true`, unpremultiplies translucent pixels (`0 < a < 255`) from
-/// `CpuPainter`'s premultiplied sRGB BGRA into HTML Canvas 2D `ImageData`'s straight sRGB RGBA.
-/// Returns `false` (leaving `out_rgba` empty) when bounds or slice lengths are invalid.
-pub(crate) fn swizzle_bgra_strip_to_rgba(
-    bgra_rows: &[u8],
-    canvas_w: u32,
-    x0: u32,
-    rw: u32,
-    rh: u32,
-    transparent: bool,
-    out_rgba: &mut Vec<u8>,
-) -> bool {
-    let Some(x1) = x0.checked_add(rw) else {
-        out_rgba.clear();
-        return false;
-    };
-    if canvas_w == 0 || rw == 0 || rh == 0 || x1 > canvas_w {
-        out_rgba.clear();
-        return false;
-    }
-    let Some(src_row_bytes) = (canvas_w as usize).checked_mul(4) else {
-        out_rgba.clear();
-        return false;
-    };
-    let Some(need_src) = (rh as usize).checked_mul(src_row_bytes) else {
-        out_rgba.clear();
-        return false;
-    };
-    let Some(dst_row_bytes) = (rw as usize).checked_mul(4) else {
-        out_rgba.clear();
-        return false;
-    };
-    let Some(out_len) = (rh as usize).checked_mul(dst_row_bytes) else {
-        out_rgba.clear();
-        return false;
-    };
-    if bgra_rows.len() < need_src {
-        out_rgba.clear();
-        return false;
-    }
-    out_rgba.resize(out_len, 0);
-    if x0 == 0 && rw == canvas_w {
-        if transparent {
-            swizzle_transparent_row(&bgra_rows[..out_len], &mut out_rgba[..out_len]);
-        } else {
-            swizzle_opaque_row(&bgra_rows[..out_len], &mut out_rgba[..out_len]);
-        }
-    } else {
-        let x0_bytes = (x0 as usize) * 4;
-        for row in 0..rh as usize {
-            let s0 = row * src_row_bytes + x0_bytes;
-            let d0 = row * dst_row_bytes;
-            if transparent {
-                swizzle_transparent_row(
-                    &bgra_rows[s0..s0 + dst_row_bytes],
-                    &mut out_rgba[d0..d0 + dst_row_bytes],
-                );
-            } else {
-                swizzle_opaque_row(
-                    &bgra_rows[s0..s0 + dst_row_bytes],
-                    &mut out_rgba[d0..d0 + dst_row_bytes],
-                );
-            }
-        }
-    }
-    true
-}
-
 /// How the web CPU 2D canvas responds when an exact `CpuPainter::paint` fails with `NeedsGpu`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WebCpuNeedsGpuAction {
@@ -770,6 +652,85 @@ pub(crate) const fn can_take_pending_gpu(
     webgl_restoring: bool,
 ) -> bool {
     mode.can_take_pending_gpu(presented, cpu_blocked_on_gpu, start, webgl_restoring)
+}
+
+/// Whether a `CpuCanvas::paint` `Err(NeedsGpu)` before Frame 0 must surface as a fatal error
+/// instead of waiting silently for a GPU backend that will never arrive.
+///
+/// Waits while initial GPU startup (`PendingGpu`), bounded WebGPU recovery (`WebGpuRecovering`),
+/// or WebGL2 context restore (`WebGlLost`) is still active, and skips once presented or while the
+/// canvas is suspended, covered, or zero-sized (waiting for `ResizeObserver` or reveal).
+#[inline]
+pub(crate) const fn should_fail_cpu_pre_present(
+    presented: bool,
+    suspended: bool,
+    covered: bool,
+    size: (u32, u32),
+    reason: super::draw_mode::CpuReason,
+) -> bool {
+    use super::draw_mode::CpuReason;
+    !presented
+        && !suspended
+        && !covered
+        && size.0 > 0
+        && size.1 > 0
+        && matches!(
+            reason,
+            CpuReason::CpuOnly
+                | CpuReason::InitFailed
+                | CpuReason::ShaderFailed
+                | CpuReason::HandoverTimedOut
+                | CpuReason::WebGpuExhausted
+        )
+}
+
+/// Whether a fatal pre-Frame-0 `CpuCanvas::paint` error should emit `runegpufallback` /
+/// `App::on_gpu_fallback` for `reason`.
+///
+/// Always `false`: `CpuOnly` explicitly excludes GPU fallback notifications, and every permanent
+/// fallback reason (`InitFailed`, `ShaderFailed`, `HandoverTimedOut`, `WebGpuExhausted`) already
+/// emitted `runegpufallback` when transitioning onto the CPU canvas.
+#[inline]
+pub(crate) const fn cpu_fatal_notifies_gpu_fallback(reason: super::draw_mode::CpuReason) -> bool {
+    use super::draw_mode::CpuReason;
+    match reason {
+        CpuReason::CpuOnly
+        | CpuReason::InitFailed
+        | CpuReason::ShaderFailed
+        | CpuReason::HandoverTimedOut
+        | CpuReason::WebGpuExhausted
+        | CpuReason::PendingGpu
+        | CpuReason::WebGpuRecovering
+        | CpuReason::WebGlLost => false,
+    }
+}
+
+/// Whether a canvas's live DOM layout box has collapsed to zero physical pixels before Frame 0.
+///
+/// Matches `surface.rs::resize_surface_changed` (`resolve_web_surface_geometry`) and
+/// `ResizeObserver`'s rounded physical-pixel threshold: a fractional CSS box whose rounded
+/// `rect * dpr` is `>= 1` physical pixel (for example `0.4px` at DPR `3`, even when integer
+/// `clientWidth` rounds to `0`) clears `suspended` in `surface.rs` and is therefore NOT collapsed.
+///
+/// Pure visual transforms such as `transform: scale(0)` with `clientWidth > 0 && clientHeight > 0`
+/// are also NOT treated as collapsed: `CpuCanvas::paint` targets the untransformed backing store,
+/// and neither `ResizeObserver` nor `IntersectionObserver` is guaranteed to fire when returning to
+/// `scale(1)`.
+#[inline]
+pub(crate) fn canvas_live_box_collapsed(
+    hidden_or_detached: bool,
+    client: (i32, i32),
+    bounding: (f64, f64),
+    dpr: f64,
+) -> bool {
+    if hidden_or_detached {
+        return true;
+    }
+    let scale = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+    let axis_collapsed = |client_px: i32, rect_css: f64| {
+        client_px <= 0 && (!rect_css.is_finite() || (rect_css * scale).round() < 1.0)
+    };
+    axis_collapsed(client.0, bounding.0) || axis_collapsed(client.1, bounding.1)
 }
 
 #[cfg(test)]

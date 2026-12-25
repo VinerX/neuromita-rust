@@ -11,8 +11,8 @@ use crate::LiveRegion;
     Button,
     /// Decorative icon: `Role::Image` when labelled or keyed, omitted otherwise.
     Icon,
-    /// Separator: `Role::Splitter` when pressable, focusable, labelled, or keyed; omitted when
-    /// bare so purely decorative unlabelled hairlines stay out of the tree.
+    /// Optional separator grip (such as `sidebar-grip`): `Role::Splitter` when pressable,
+    /// focusable, labelled, or keyed; omitted when bare.
     Separator,
     /// Wrapper around a text field: kept as a group when keyed, omitted otherwise.
     TextBoxWrapper,
@@ -103,11 +103,10 @@ impl RoleSpec {
     }
 }
 
-/// Every known Rune role and its metadata.
-///
-/// `el::rare::RoleTag` indexes directly into this table (with frequent roles at the front), and
-/// `index`, `spec`, and `intern_role` look up into a compile-time hash table derived from it.
-#[doc(hidden)] pub const ROLES: &[RoleSpec] = &[
+pub(super) const ROLES_LEN: usize = 90;
+
+/// Compile-time source of [`ROLES`] for `const fn` table generation inside `roles.rs`.
+pub(super) const ROLES_DATA: [RoleSpec; ROLES_LEN] = [
     RoleSpec::new("group", AkRole::Group),
     RoleSpec::role("text", Role::Label),
     RoleSpec::new("button", AkRole::Button)
@@ -129,7 +128,7 @@ impl RoleSpec {
     RoleSpec::role("alert", Role::Alert).live(LiveRegion::Assertive),
     RoleSpec::role("mark", Role::Label),
     RoleSpec::role("switch", Role::Switch).control(),
-    RoleSpec::role("link", Role::Link).warn_nameless().pointer(),
+    RoleSpec::role("link", Role::Link).control(),
     RoleSpec::role("menuitem", Role::MenuItem).control(),
     RoleSpec::role("radio", Role::RadioButton).control(),
     RoleSpec::role("menu", Role::Menu).aria_container(),
@@ -144,12 +143,12 @@ impl RoleSpec {
     RoleSpec::role("toolbar", Role::Toolbar).aria_container(),
     RoleSpec::role("radiogroup", Role::RadioGroup).aria_container(),
     RoleSpec::role("progressbar", Role::ProgressIndicator),
-    RoleSpec::role("note", Role::Note),
+    RoleSpec::role("note", Role::Note).aria_container(),
     RoleSpec::role("combobox", Role::ComboBox).control(),
     RoleSpec::role("gridcell", Role::GridCell).aria_container(),
-    RoleSpec::role("code", Role::Code),
+    RoleSpec::role("code", Role::Code).aria_container(),
     RoleSpec::role("columnheader", Role::ColumnHeader).aria_container(),
-    RoleSpec::new("separator", AkRole::Separator),
+    RoleSpec::role("separator", Role::Splitter).aria_container(),
     RoleSpec::role("tablist", Role::TabList).aria_container(),
     RoleSpec::role("segment", Role::RadioButton).warn_nameless(),
     RoleSpec::role("window", Role::Window),
@@ -159,13 +158,13 @@ impl RoleSpec {
     RoleSpec::role("img", Role::Image),
     RoleSpec::role("tooltip", Role::Tooltip),
     RoleSpec::role("canvas", Role::Canvas),
-    RoleSpec::role("document", Role::Document),
+    RoleSpec::role("document", Role::Document).aria_container(),
     RoleSpec::role("figure", Role::Figure).container("figure"),
     RoleSpec::role("table", Role::Table).aria_container(),
     RoleSpec::role("search", Role::Search).aria_container(),
     RoleSpec::new("searchbox", AkRole::TextBoxWrapper).pointer(),
     RoleSpec::role("complementary", Role::Complementary).container("aside"),
-    RoleSpec::role("blockquote", Role::Blockquote),
+    RoleSpec::role("blockquote", Role::Blockquote).container("blockquote"),
     RoleSpec::role("menuitemcheckbox", Role::MenuItemCheckBox).control(),
     RoleSpec::role("menuitemradio", Role::MenuItemRadio).control(),
     RoleSpec::role("scrollbar", Role::ScrollBar).control(),
@@ -187,7 +186,7 @@ impl RoleSpec {
     RoleSpec::role("section-header", Role::Heading),
     RoleSpec::role("label", Role::Label),
     RoleSpec::role("paragraph", Role::Paragraph),
-    RoleSpec::role("sidebar-list", Role::List),
+    RoleSpec::role("sidebar-list", Role::List).container("ul"),
     RoleSpec::role("treegrid", Role::TreeGrid).aria_container(),
     RoleSpec::role("rowgroup", Role::RowGroup).aria_container(),
     RoleSpec::role("cell", Role::Cell).aria_container(),
@@ -200,4 +199,15 @@ impl RoleSpec {
     RoleSpec::role("definition", Role::Definition).container("dd"),
     RoleSpec::new("sidebar-grip", AkRole::Separator),
     RoleSpec::new("presentation", AkRole::Omit),
+    RoleSpec::role("application", Role::Application).aria_container(),
+    RoleSpec::role("pane", Role::Pane),
+    RoleSpec::role("root_web_area", Role::RootWebArea),
 ];
+
+static ROLES_TABLE: [RoleSpec; ROLES_LEN] = ROLES_DATA;
+
+/// Every known Rune role and its metadata.
+///
+/// `el::rare::RoleTag` indexes directly into this table (with frequent roles at the front), and
+/// `index`, `spec`, and `intern_role` look up into a compile-time hash table derived from it.
+#[doc(hidden)] pub const ROLES: &[RoleSpec] = &ROLES_TABLE;

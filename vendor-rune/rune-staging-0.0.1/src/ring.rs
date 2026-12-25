@@ -4,7 +4,7 @@
 //! `KEEP_BYTES` (2 MiB) across `KEEP_CHUNKS` (8) chunks so recurring 1-2 MiB uploads allocate
 //! nothing. After `ACTIVE_SMALL_FLUSHES` (600) consecutive small flushes (`<= 512 KiB` staged
 //! per flush, ~3.6 s at 165 Hz / 5 s at 120 Hz), or on an explicit trim (`TrimAll` / `SoftTrim`),
-//! retention tightens to `ACTIVE_SMALL_KEEP_BYTES` (1 MiB, `2 × 512 KiB` double-buffered chunks)
+//! retention tightens to `ACTIVE_SMALL_KEEP_BYTES` (1.5 MiB, `3 × 512 KiB` triple-buffered chunks)
 //! with per-chunk cap `SMALL_ACTIVE_CHUNK_MAX` (512 KiB), dropping `> 512 KiB` burst chunks while
 //! keeping `IDLE_KEEP_BYTES` (128 KiB) for idle `trim_oversized()` / rest calls.
 
@@ -17,14 +17,16 @@ pub(crate) const SMALL_ACTIVE_CHUNK_MAX: u64 = 512 << 10;
 /// `SmallActive` without entering `Burst` or churning kernel buffers.
 pub(crate) const ACTIVE_SMALL_FLUSH_BYTES: u64 = SMALL_ACTIVE_CHUNK_MAX;
 /// Consecutive `<= 512 KiB` flushes before tightening normal-ring retention from `KEEP_BYTES`
-/// (2 MiB) down to `ACTIVE_SMALL_KEEP_BYTES` (1 MiB): ~3.6 s at 165 Hz (~5 s at 120 Hz, 10 s at
+/// (2 MiB) down to `ACTIVE_SMALL_KEEP_BYTES` (1.5 MiB): ~3.6 s at 165 Hz (~5 s at 120 Hz, 10 s at
 /// 60 Hz), avoiding `CreateCommittedResource`/`Release` thrash under periodic 4 Hz / 1 Hz ticks
 /// while still reclaiming burst headroom during sustained quiet activity.
 pub(crate) const ACTIVE_SMALL_FLUSHES: u32 = 600;
-/// Retained normal-ring byte ceiling during sustained small active frames (1 MiB = 2 × 512 KiB).
-pub(crate) const ACTIVE_SMALL_KEEP_BYTES: u64 = 1 << 20;
+/// Retained normal-ring byte ceiling during sustained small active frames
+/// (1,536 KiB = 1.5 MiB = `3 × 512 KiB`) so triple-buffered swap chains (`frameLatency = 2`,
+/// two frames in flight while recording a third) keep three `512 KiB` chunks warm.
+pub(crate) const ACTIVE_SMALL_KEEP_BYTES: u64 = 3 * SMALL_ACTIVE_CHUNK_MAX;
 /// Minimum normal chunk size (`512 KiB`) whose promotion or return evicts obsolete smaller
-/// (`128 KiB` / `256 KiB`) stepping-stone free chunks so the ring converges to `1–2` chunks.
+/// (`128 KiB` / `256 KiB`) stepping-stone free chunks so the ring converges to `1–3` chunks.
 pub(crate) const CONSOLIDATE_MIN_CHUNK_BYTES: u64 = SMALL_ACTIVE_CHUNK_MAX;
 
 const _: () = assert!(ACTIVE_SMALL_FLUSHES >= 2);
@@ -45,7 +47,7 @@ pub(crate) enum State {
     /// Counting consecutive small flushes (`<= ACTIVE_SMALL_FLUSH_BYTES`) before tightening.
     QuietCounting { small_flushes: u32 },
     /// Sustained small active frames (`>= ACTIVE_SMALL_FLUSHES` consecutive small flushes) or
-    /// post-trim; retain at most `ACTIVE_SMALL_KEEP_BYTES` (1 MiB) of chunks `<= SMALL_ACTIVE_CHUNK_MAX`
+    /// post-trim; retain at most `ACTIVE_SMALL_KEEP_BYTES` (1.5 MiB) of chunks `<= SMALL_ACTIVE_CHUNK_MAX`
     /// (512 KiB), preferring smallest chunks first.
     SmallActive,
 }
@@ -89,7 +91,7 @@ pub(crate) enum Event {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
-    /// Tighten retained normal free chunks down to `ACTIVE_SMALL_KEEP_BYTES` (1 MiB) /
+    /// Tighten retained normal free chunks down to `ACTIVE_SMALL_KEEP_BYTES` (1.5 MiB) /
     /// `SMALL_ACTIVE_CHUNK_MAX` (512 KiB) and invalidate in-flight `> SMALL_ACTIVE_CHUNK_MAX` burst returns.
     TrimToSmallActive,
     /// Invalidate in-flight `> IDLE_KEEP_BYTES` (256 KiB–2 MiB) returns so they drop on completion.
@@ -133,7 +135,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Option<Effect> {
 /// [`CONSOLIDATE_MIN_CHUNK_BYTES`] (`< 512 KiB`, i.e. `128/256 KiB`) into `retired`,
 /// preserving at most `max_small` (`0` or `1`) smallest companion chunk so alternating mixed
 /// frames (`[512 KiB, 4 KiB]` / `[512 KiB]`) avoid per-frame allocations while still converging
-/// to `1–2` chunks.
+/// to `1–3` chunks.
 pub(crate) fn consolidate_small_chunks(
     free: &mut Vec<Chunk>,
     retired: &mut Vec<Chunk>,
@@ -166,7 +168,7 @@ pub(crate) fn consolidate_small_chunks(
 /// When accepting a `>= CONSOLIDATE_MIN_CHUNK_BYTES` (`>= 512 KiB`) chunk, consolidates obsolete
 /// `128/256 KiB` stepping-stone chunks (preserving at most one smallest companion chunk when this
 /// is the sole `>= 512 KiB` chunk, and evicting all small chunks once two `>= 512 KiB` chunks are
-/// resident) so the ring converges to `1–2` chunks without churning on alternating mixed frames.
+/// resident) so the ring converges to `1–3` chunks without churning on alternating mixed frames.
 /// In `SmallActive` state (`ACTIVE_SMALL_KEEP_BYTES` / `SMALL_ACTIVE_CHUNK_MAX`), rejects
 /// `> 512 KiB` burst chunks up front before any eviction and evicts larger existing chunks when a
 /// smaller chunk returns.
@@ -225,7 +227,7 @@ pub(crate) fn trim_free(free: &mut Vec<Chunk>, max_chunks: usize, max_bytes: u64
     {
         return;
     }
-    free.sort_unstable_by_key(|c| c.buffer.size());
+    rune_core::sort::small_sort_unstable_by(free, |a, b| a.buffer.size() < b.buffer.size());
     let mut kept_bytes = 0u64;
     let mut keep_len = 0usize;
     for c in &*free {
@@ -251,7 +253,7 @@ pub(crate) fn trim_active_free(
     keep_chunk_max: u64,
     retired: &mut Vec<Chunk>,
 ) {
-    free.sort_unstable_by_key(|c| c.buffer.size());
+    rune_core::sort::small_sort_unstable_by(free, |a, b| a.buffer.size() < b.buffer.size());
     let mut active_order: Vec<(u64, usize)> = Vec::with_capacity(active.len());
     for (i, c) in active.iter_mut().enumerate() {
         let size = c.buffer.size();
@@ -264,7 +266,7 @@ pub(crate) fn trim_active_free(
             c.recyclable = false;
         }
     }
-    active_order.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut active_order, |a, b| a < b);
 
     let (mut fi, mut ai) = (0usize, 0usize);
     let (mut kept_chunks, mut kept_bytes) = (0usize, 0u64);

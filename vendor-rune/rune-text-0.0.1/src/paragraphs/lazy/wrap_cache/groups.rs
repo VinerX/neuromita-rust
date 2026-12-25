@@ -23,23 +23,27 @@ pub(super) const MAX_ROW_GROUP_WORDS: usize = 1023;
 /// Value-based stamp key distinguishing exact break-group width encodings.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum BreakGroupPlanKey {
-    Proportional { table_addr: usize, unit_px_bits: u32, space_unit: u16, max_exact_units: u32 },
+    Proportional { table_addr: usize, unit_px_bits: u32, space_unit: u16, max_exact_units: u32, wrap_anywhere: bool },
     FixedCell { cell_bits: u32 },
 }
 
 /// Exact integer-unit scaling plan for 0-ULP cross-width break-group measurement.
 #[derive(Copy, Clone, Debug)]
 pub(in crate::paragraphs) enum BreakGroupPlan {
-    Proportional { table_addr: usize, unit_px: f32, unit_px_bits: u32, space_unit: u16, max_exact_units: u32 },
+    Proportional { table_addr: usize, unit_px: f32, unit_px_bits: u32, space_unit: u16, max_exact_units: u32, wrap_anywhere: bool },
     FixedCell { cell: f32, cell_bits: u32 },
 }
 
 impl BreakGroupPlan {
     /// Returns the exact 0-ULP break-group plan for `(ascii, fw)`, or `None` when the
     /// configuration cannot guarantee bit-exact integer-unit accumulation.
+    ///
+    /// Proportional `wrap_anywhere` is eligible because `measure_break_groups` returns `None`
+    /// whenever any group's non-space width exceeds `avail` (falling back to ordinary byte-level
+    /// emergency-break measurement) and folds the widest non-space group width into `w_lo`.
     #[inline]
     pub(in crate::paragraphs) fn from_ascii_cfg(ascii: &AsciiLine, fw: FixedWrapCfg) -> Option<Self> {
-        if fw.wrap_anywhere || !ascii.all_positive { return None; }
+        if !ascii.all_positive || fw.hang.is_some() { return None; }
         if fw.proportional {
             let plan = ascii.shape_plan.as_ref()?;
             if plan.letter_spacing != 0.0 || plan.word_spacing != 0.0 { return None; }
@@ -54,9 +58,9 @@ impl BreakGroupPlan {
             let raw_space = plan.table.base_x_advance(b' ');
             if raw_space <= 0 { return None; }
             let space_unit = u16::try_from(raw_space).ok()?;
-            Some(Self::Proportional { table_addr: Arc::as_ptr(&plan.table).addr(), unit_px, unit_px_bits, space_unit, max_exact_units })
+            Some(Self::Proportional { table_addr: Arc::as_ptr(&plan.table).addr(), unit_px, unit_px_bits, space_unit, max_exact_units, wrap_anywhere: fw.wrap_anywhere })
         } else {
-            if !ascii.fixed_pitch || ascii.kern.is_some() { return None; }
+            if fw.wrap_anywhere || !ascii.fixed_pitch || ascii.kern.is_some() { return None; }
             let cell = ascii.advance[0];
             if !(cell.is_finite() && cell > 0.0) { return None; }
             let cell_bits = cell.to_bits();
@@ -67,8 +71,8 @@ impl BreakGroupPlan {
     #[inline]
     pub(super) const fn key(self) -> BreakGroupPlanKey {
         match self {
-            Self::Proportional { table_addr, unit_px_bits, space_unit, max_exact_units, .. } => {
-                BreakGroupPlanKey::Proportional { table_addr, unit_px_bits, space_unit, max_exact_units }
+            Self::Proportional { table_addr, unit_px_bits, space_unit, max_exact_units, wrap_anywhere, .. } => {
+                BreakGroupPlanKey::Proportional { table_addr, unit_px_bits, space_unit, max_exact_units, wrap_anywhere }
             }
             Self::FixedCell { cell_bits, .. } => BreakGroupPlanKey::FixedCell { cell_bits },
         }
@@ -128,6 +132,51 @@ fn push_group_token(non_ws: u32, ws: u32, space_unit: u16, out: &mut Vec<u16>) -
     Some(())
 }
 
+/// Compile-time soft-wrap decision table for printable ASCII pairs `(bytes[i - 1], bytes[i])` in
+/// `0x20..0x7f`: `0` = no break, `1` = break, `2` = depends on `bytes[i - 2]` (fall back to
+/// `is_soft_wrap_before`). Probes `None` against `b'Z'`, `b'0'`, `b' '`, and `b'-'`; the
+/// exhaustive 857,375-triple test in `groups_tests.rs` guards against future
+/// `chromium_break_override` rules depending on another `before_before` class.
+static PLAIN: [[u8; 95]; 95] = {
+    const PROBES: [u8; 4] = [b'Z', b'0', b' ', b'-'];
+    let mut t = [[0u8; 95]; 95];
+    let mut a = 0usize;
+    while a < 95 {
+        let mut b = 0usize;
+        while b < 95 {
+            let (left, right) = (a as u8 + 0x20, b as u8 + 0x20);
+            let base = is_soft_wrap_before(&[left, right], 1);
+            let mut varies = false;
+            let mut p = 0usize;
+            while p < PROBES.len() {
+                if is_soft_wrap_before(&[PROBES[p], left, right], 2) != base {
+                    varies = true;
+                    break;
+                }
+                p += 1;
+            }
+            t[a][b] = if varies { 2 } else { base as u8 };
+            b += 1;
+        }
+        a += 1;
+    }
+    t
+};
+
+/// Fast printable-ASCII soft-wrap check equivalent to `is_soft_wrap_before(bytes, i)` when
+/// `i > 0` and both `bytes[i - 1]` and `bytes[i]` lie in `0x20..0x7f`.
+#[inline]
+pub(super) fn pair_break(bytes: &[u8], i: usize) -> bool {
+    debug_assert!(
+        i > 0
+            && i < bytes.len()
+            && (0x20..0x7f).contains(&bytes[i - 1])
+            && (0x20..0x7f).contains(&bytes[i])
+    );
+    let code = PLAIN[(bytes[i - 1] - 0x20) as usize][(bytes[i] - 0x20) as usize];
+    code == 1 || (code == 2 && is_soft_wrap_before(bytes, i))
+}
+
 /// Encodes one eligible LTR printable-ASCII tab-free source row into compact `u16` break-group
 /// tokens in `out`, returning `false` (and clearing `out`) fail-closed if any invariant fails.
 #[allow(clippy::too_many_arguments)]
@@ -139,16 +188,16 @@ pub(in crate::paragraphs) fn encode_break_groups(
     if bytes.len() < GROUP_MIN_BYTES
         || bytes.len() > FIXED_WRAP_ROW_MAX_BYTES
         || (fw.proportional && bytes.len() > PROP_WRAP_MAX_BYTES)
-        || flow != Flow::Ltr || fw.wrap_anywhere || has_tab || !ascii.all_positive
+        || flow != Flow::Ltr || has_tab || !ascii.all_positive
         || (!validated && !fw.can_defer_printable(ascii, bytes))
     {
         return false;
     }
     let shape_plan = match plan {
-        BreakGroupPlan::Proportional { table_addr, .. } if fw.proportional => {
+        BreakGroupPlan::Proportional { table_addr, wrap_anywhere, .. } if fw.proportional && wrap_anywhere == fw.wrap_anywhere => {
             ascii.shape_plan.as_ref().filter(|sp| Arc::as_ptr(&sp.table).addr() == table_addr)
         }
-        BreakGroupPlan::FixedCell { cell_bits, .. } if !fw.proportional && ascii.advance[0].to_bits() == cell_bits => None,
+        BreakGroupPlan::FixedCell { cell_bits, .. } if !fw.proportional && !fw.wrap_anywhere && ascii.advance[0].to_bits() == cell_bits => None,
         _ => return false,
     };
     if fw.proportional && shape_plan.is_none() { return false; }
@@ -157,7 +206,7 @@ pub(in crate::paragraphs) fn encode_break_groups(
     let (mut non_ws, mut ws, mut seen_ws) = (0u32, 0u32, false);
     for (i, &b) in bytes.iter().enumerate() {
         if !(0x20..0x7f).contains(&b) { out.clear(); return false; }
-        if i > 0 && is_soft_wrap_before(bytes, i) {
+        if i > 0 && pair_break(bytes, i) {
             if push_group_token(non_ws, ws, space_unit, out).is_none() { out.clear(); return false; }
             (non_ws, ws, seen_ws) = (0, 0, false);
         }
@@ -213,6 +262,7 @@ pub(in crate::paragraphs) fn measure_break_groups(
     plan: BreakGroupPlan, words: &[u16], avail: f32, line_h: f32, mono_sums: &mut MonoCellSums,
 ) -> Option<FixedWrapMetrics> {
     if words.is_empty() || !(avail.is_finite() && avail > 0.0) { return None; }
+    let wrap_anywhere = matches!(plan, BreakGroupPlan::Proportional { wrap_anywhere: true, .. });
     let space_unit = u32::from(plan.space_unit());
     let (mut width, mut full_width, mut lines) = (0.0_f32, 0.0_f32, 0u32);
     let (mut w_lo, mut w_hi, mut valid) = (0.0_f32, f32::INFINITY, true);
@@ -232,6 +282,11 @@ pub(in crate::paragraphs) fn measure_break_groups(
         if non_ws == 0 && ws == 0 { return None; }
         let word_end = line_units.checked_add(non_ws)?;
         let word_end_px = units_to_px(plan, word_end, mono_sums)?;
+        if wrap_anywhere && non_ws > 0 {
+            let non_ws_px = if has_group { units_to_px(plan, non_ws, mono_sums)? } else { word_end_px };
+            if non_ws_px > avail { return None; }
+            w_lo = w_lo.max(non_ws_px);
+        }
         if has_group && non_ws > 0 && word_end_px > avail {
             w_lo = w_lo.max(cur_fit_req);
             w_hi = w_hi.min(word_end_px);

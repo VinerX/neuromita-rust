@@ -3,6 +3,8 @@
 //! full `Tx` parity (`focus*`, `blur`, `scroll_into_view`, `announce`), shared-state fan-out,
 //! pre-mount FIFO queueing, and unmount / mount-failure / foreign-app queue purging.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Weak, atomic::{AtomicUsize, Ordering}};
@@ -130,7 +132,7 @@ fn build_harness() -> MultiHarness {
         web_automation: false,
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let primary = SharedIslandRuntime::from_primary(
@@ -490,7 +492,7 @@ fn pre_mount_fifo_queue_drains_in_order_on_mount() {
         web_automation: false,
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut primary = SharedIslandRuntime::from_primary(
@@ -558,7 +560,7 @@ fn multiple_sibling_islands_isolate_targeted_queues() {
         web_automation: false,
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let primary = SharedIslandRuntime::from_primary(

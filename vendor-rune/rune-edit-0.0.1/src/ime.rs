@@ -270,10 +270,13 @@ pub(super) fn step<'a>(composition: &mut Composition, event: Event<'a>) -> Effec
         (Composition::Idle, Event::Ime(Ime::Select(range))) => {
             Effects::one(Effect::Select(range.clone()))
         }
-        // Mid-composition the input method converts what it already has.
-        (old @ Composition::Composing(_), Event::Ime(Ime::Select(_))) => {
+        // Mid-composition reconversion (such as Windows `IMR_CONFIRMRECONVERTSTRING` arriving
+        // while a composition is already open) moves the underlying replacement range while
+        // keeping the active composition intact and dropping its cached preedit display map.
+        (mut old @ Composition::Composing(_), Event::Ime(Ime::Select(range))) => {
+            old.forget_display_map();
             *composition = old;
-            Effects::none()
+            Effects::one(Effect::Select(range.clone()))
         }
         (old, Event::Ime(Ime::Enabled | Ime::Disabled)) => {
             *composition = old;
@@ -293,6 +296,9 @@ fn wipe(composition: &mut Composition) {
         crate::wipe(&mut state.text);
     }
 }
+
+/// Maximum bytes of context returned on each side of the selection by [`TextEdit::ime_text`].
+pub(super) const IME_TEXT_CONTEXT_BYTES: usize = 1024;
 
 /// Default UTF-8 byte budget for a multi-line platform IME window (4 KiB).
 #[doc(hidden)]
@@ -397,13 +403,17 @@ impl crate::TextEdit {
     /// document feed); none for a secret or mid-composition.
     #[doc(hidden)]
     pub fn ime_text(&self) -> Option<ImeText> {
-        if self.secure || self.is_composing() { return None; }
+        if self.secure || self.is_composing() {
+            return None;
+        }
         let (a, b) = self.range();
         let t = &self.text;
-        let mut start = t[..a].rfind('\n').map_or(0, |i| i + 1).max(a.saturating_sub(1024));
-        while !t.is_char_boundary(start) { start += 1; }
-        let mut end = t[b..].find('\n').map_or(t.len(), |i| b + i).min(b + 1024);
-        while !t.is_char_boundary(end) { end -= 1; }
+        // Clamp to the 1 KiB context window on UTF-8 boundaries before searching for LF so long
+        // paragraphs scan at most 1 KiB on each side while preserving exact boundary behavior.
+        let lo = t.ceil_char_boundary(a.saturating_sub(IME_TEXT_CONTEXT_BYTES));
+        let start = t[lo..a].rfind('\n').map_or(lo, |i| lo + i + 1);
+        let hi = t.floor_char_boundary(b.saturating_add(IME_TEXT_CONTEXT_BYTES).min(t.len()));
+        let end = t[b..hi].find('\n').map_or(hi, |i| b + i);
         Some(ImeText::slice(t, start, end, a, b))
     }
 

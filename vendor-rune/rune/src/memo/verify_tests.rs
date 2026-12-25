@@ -6,10 +6,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 #[cfg(debug_assertions)]
-use crate::{Color, GrowthSpec, LiveText, Shape, TextEdit, TextStyle, Tracked, col, el, text_input};
-use crate::{Cx, El, Env, Runtime, Tx, memo, text};
+use crate::{Color, GrowthSpec, LiveText, Shape, TextEdit, TextStyle, Tracked, el, text_input};
+use crate::{Cx, El, Env, Runtime, Tx, col, memo, text};
 
-use super::MemoVerifyMode;
+use super::{MemoVerifyMode, memo_unverified};
 
 #[cfg(debug_assertions)]
 use super::verify::parse_env_mode;
@@ -665,4 +665,262 @@ fn thread_local_verify_mode_and_env_parser_work() {
 
     clear_verify_mode();
     clear_stale_memo_reuses();
+}
+
+#[test]
+fn region_with_and_retained_region_verification_are_gated_by_opt_in() {
+    use crate::{RetainedRegion, region_with};
+    use super::region_warnings;
+
+    struct State {
+        key: u32,
+        label: &'static str,
+        tick: u32,
+        region_id: &'static str,
+        calls: Rc<Cell<usize>>,
+        retained: RetainedRegion,
+        retained_calls: Rc<Cell<usize>>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let _ = s.tick;
+        let label = s.label;
+        let calls = s.calls.clone();
+        let ret_calls = s.retained_calls.clone();
+        col().size(240.0, 80.0).children([
+            region_with(s.region_id, s.key, || {
+                calls.set(calls.get() + 1);
+                text(label)
+            }),
+            s.retained
+                .view("ret-gate", move |st: &State, _: &mut Cx<State>| {
+                    ret_calls.set(ret_calls.get() + 1);
+                    text(st.label).key("ret-gate-label").size(240.0, 30.0)
+                })
+                .size(240.0, 30.0),
+        ])
+    }
+
+    // 1. Default (Off): region_with cache hit must not re-run closure and must not warn;
+    //    RetainedRegion skips snapshot capture so verify_retained_regions() stays empty without
+    //    false-positive mismatches even after an uninvalidated mutation or splice.
+    let off_calls = Rc::new(Cell::new(0));
+    let off_ret_calls = Rc::new(Cell::new(0));
+    let mut rt_off = Runtime::new(
+        State {
+            key: 1,
+            label: "v1",
+            tick: 0,
+            region_id: "region-gate-off",
+            calls: off_calls.clone(),
+            retained: RetainedRegion::new(),
+            retained_calls: off_ret_calls.clone(),
+        },
+        view,
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt_off.frame(0.0);
+    assert_eq!(off_calls.get(), 1);
+    assert_eq!(off_ret_calls.get(), 1);
+
+    rt_off.update(|s, _| {
+        s.label = "stale-off";
+        s.tick += 1;
+    });
+    rt_off.frame(1.0 / 60.0);
+    assert_eq!(
+        off_calls.get(),
+        1,
+        "region_with verification off by default must not re-run closure on cache hit",
+    );
+    assert!(!region_warnings().iter().any(|w| w.contains("\"region-gate-off\"")));
+    rt_off.state.label = "stale-retained-off";
+    rt_off.frame(2.0 / 60.0);
+    assert!(
+        rt_off.verify_retained_regions().is_empty(),
+        "un-snapshotted RetainedRegion must not emit false-positive warnings when verify is off",
+    );
+
+    // 2. Opt-in (MemoVerifyMode::WARN): stale region_with and RetainedRegion are caught in debug.
+    let on_calls = Rc::new(Cell::new(0));
+    let on_ret_calls = Rc::new(Cell::new(0));
+    let mut rt_on = Runtime::new(
+        State {
+            key: 1,
+            label: "v1",
+            tick: 0,
+            region_id: "region-gate-on",
+            calls: on_calls.clone(),
+            retained: RetainedRegion::new(),
+            retained_calls: on_ret_calls.clone(),
+        },
+        view,
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt_on.verify_memos(MemoVerifyMode::WARN);
+    rt_on.frame(0.0);
+    assert_eq!(on_calls.get(), 1);
+    assert_eq!(on_ret_calls.get(), 1);
+
+    rt_on.update(|s, _| {
+        s.label = "stale-on";
+        s.tick += 1;
+    });
+    rt_on.frame(1.0 / 60.0);
+    let ret_builds_after_update = on_ret_calls.get();
+    // Mutate state directly without `update()` / `invalidate()` so the committed retained snapshot
+    // is not refreshed before `verify_retained_regions()` checks it.
+    rt_on.state.label = "stale-retained-on";
+    rt_on.frame(2.0 / 60.0);
+    assert_eq!(on_ret_calls.get(), ret_builds_after_update);
+    let ret_warnings = rt_on.verify_retained_regions();
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(
+            on_calls.get(),
+            2,
+            "region_with verification must re-run closure on hit when WARN is enabled",
+        );
+        assert!(
+            region_warnings().iter().any(|w| w.contains("\"region-gate-on\"")),
+            "expected stale region_with warning, got {:?}",
+            region_warnings(),
+        );
+        assert_eq!(ret_warnings.len(), 1, "expected 1 stale retained warning, got {ret_warnings:?}");
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        assert_eq!(on_calls.get(), 1);
+        assert!(ret_warnings.is_empty());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn stale_warning_reports_call_site_and_field_details() {
+    struct State {
+        step: u8,
+        changed: bool,
+        line: Rc<Cell<u32>>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let (step, changed) = (s.step, s.changed);
+        s.line.set(line!() + 1);
+        memo("row", 0, || match step {
+            0 => el().role("button").label("Open").expanded(changed),
+            1 => if changed { el().description("Details") } else { el() },
+            2 => el().busy(changed),
+            3 => el().secure().a11y_value(if changed { "secret-two" } else { "secret-one" }),
+            4 => if changed { el().hover_alone() } else { el() },
+            5 => if changed { el().matched_crop_centered() } else { el().matched_crop() },
+            6 => if changed { el().unmirrored() } else { el() },
+            7 => if changed { el().press_on_down() } else { el() },
+            8 => if changed { el().wheel_passes_below() } else { el() },
+            _ => if changed { el().click_slop(8.0) } else { el() },
+        })
+    }
+    let check = |step: u8| -> (String, u32) {
+        let line = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            State { step, changed: false, line: line.clone() },
+            view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.verify_memos(MemoVerifyMode::WARN);
+        rt.frame(0.0);
+        rt.update(|s, _| s.changed = true);
+        rt.frame(1.0 / 60.0);
+        let warnings = rt.stale_memo_reuses();
+        assert_eq!(warnings.len(), 1, "step {step}: {warnings:?}");
+        (warnings[0].clone(), line.get())
+    };
+
+    let (w0, line) = check(0);
+    let site = format!("[{}:{line}]", file!());
+    assert!(
+        w0.contains(&format!("(a11y: expanded false -> true) {site}:")),
+        "missing a11y detail or call site {site}: {w0}",
+    );
+    let cases = [
+        (1, "(a11y: description none -> \"Details\")"),
+        (2, "(a11y: busy false -> true)"),
+        (3, "(a11y: value [redacted] -> [redacted])"),
+        (4, "(visuals: hover_alone false -> true)"),
+        (5, "(visuals: flight_fit CropLeading -> CropCentered)"),
+        (6, "(element properties: unmirrored false -> true)"),
+        (7, "(handler options: press_on_down false -> true)"),
+        (8, "(handler options: wheel_passes_below false -> true)"),
+        (9, "(handler options: click_slop none -> 8.0)"),
+    ];
+    for (step, expected) in cases {
+        let (w, _) = check(step);
+        assert!(w.contains(expected), "step {step}: expected {expected} in {w}");
+        if step == 3 {
+            assert!(!w.contains("secret-one") && !w.contains("secret-two"), "leaked: {w}");
+        }
+    }
+    clear_stale_memo_reuses();
+}
+
+#[test]
+fn memo_unverified_skips_rerun_reports_and_sample_counter() {
+    struct State {
+        label: &'static str,
+        tick: u32,
+        unverified_calls: Rc<Cell<usize>>,
+        verified_calls: Rc<Cell<usize>>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let _ = s.tick;
+        let label = s.label;
+        let (u, v) = (s.unverified_calls.clone(), s.verified_calls.clone());
+        col().children([
+            memo_unverified("live", 0, || {
+                u.set(u.get() + 1);
+                text(label)
+            }),
+            memo("checked", 0, || {
+                v.set(v.get() + 1);
+                text("static")
+            }),
+        ])
+    }
+
+    let (u, v) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let mut rt = Runtime::new(
+        State { label: "v0", tick: 0, unverified_calls: u.clone(), verified_calls: v.clone() },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.verify_memos(MemoVerifyMode::STRICT);
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.label = "v1";
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(u.get(), 1, "memo_unverified must never re-run on cache hit");
+    assert!(rt.stale_memo_reuses().is_empty());
+
+    let (su, sv) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let mut sampled = Runtime::new(
+        State { label: "v0", tick: 0, unverified_calls: su.clone(), verified_calls: sv.clone() },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    sampled.verify_memos(MemoVerifyMode::warn_every(2));
+    sampled.frame(0.0);
+    for _ in 0..2 {
+        sampled.update(|s, _| s.tick += 1);
+        sampled.frame(1.0 / 60.0);
+    }
+    assert_eq!(su.get(), 1);
+    #[cfg(debug_assertions)]
+    assert_eq!(sv.get(), 2, "memo_unverified must not advance verify_hits sample counter");
+    #[cfg(not(debug_assertions))]
+    assert_eq!(sv.get(), 1);
 }

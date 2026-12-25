@@ -510,7 +510,7 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
         assert_eq!(el["secure"], true, "{key} must set secure: true: {el}");
         for field in [
             "text", "value", "label", "help", "description", "selected", "textSize", "textCut",
-            "baseline", "caret", "selection",
+            "baseline", "inkBounds", "caret", "selection",
         ] {
             assert!(el.get(field).is_none(), "{key} leaked {field:?} in tree: {el}");
         }
@@ -602,7 +602,7 @@ fn window_options_inspect_deny_input_survives_apply_pending_extra_and_size_invar
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 136);
+        assert!(std::mem::size_of::<Node>() <= 104);
         assert!(std::mem::size_of::<Tx>() <= 400);
         assert!(std::mem::size_of::<WindowOptions>() <= 64);
     }

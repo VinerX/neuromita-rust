@@ -151,7 +151,7 @@ pub mod foreground {
         requests: Vec<ForegroundRequest>,
     }
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static CAPTURE: RefCell<CaptureSlot> = const {
             RefCell::new(CaptureSlot {
                 #[cfg(any(test, feature = "test-support"))]
@@ -625,6 +625,31 @@ pub mod quit {
         /// last-window close, or update handoff.
         #[allow(non_upper_case_globals)]
         pub const Allow: Self = Self::Quit;
+    }
+
+    /// Phase of a macOS pre-menu `⌘Q` gesture delivered to `App::on_quit_key` and
+    /// `WindowSpec::on_quit_key`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum QuitKeyEvent {
+        /// Initial `⌘Q` key press while a Rune window is key. Key repeats while held are swallowed
+        /// automatically when `Pressed` returned [`QuitKeyResponse::Consume`].
+        Pressed,
+        /// The user released `Q` while `⌘` was still held after a consumed press.
+        Released,
+        /// The held gesture ended without a clean release (`⌘` lifted before `Q`, focus loss, app
+        /// deactivation, a native modal or menu tracking session, or another key press).
+        Cancelled,
+    }
+
+    /// Whether `App::on_quit_key` / `WindowSpec::on_quit_key` consumes a macOS `⌘Q` press before
+    /// AppKit invokes the Quit menu item (`terminate:` / `App::on_quit_request`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum QuitKeyResponse {
+        /// Swallow the `⌘Q` press (and subsequent repeats) without flashing the app menu.
+        Consume,
+        /// Leave the `⌘Q` event unhandled so AppKit proceeds to the Quit menu item /
+        /// `App::on_quit_request`.
+        PassThrough,
     }
 }
 

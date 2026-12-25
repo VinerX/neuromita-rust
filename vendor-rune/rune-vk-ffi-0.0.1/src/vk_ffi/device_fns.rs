@@ -136,6 +136,8 @@ pub struct Device {
     get_memory_fd_properties_khr: Option<unsafe extern "system" fn(DeviceHandle, ExternalMemoryHandleTypeFlags, c_int, *mut MemoryFdPropertiesKHR) -> Result>,
     import_semaphore_fd_khr: Option<unsafe extern "system" fn(DeviceHandle, *const ImportSemaphoreFdInfoKHR) -> Result>,
     get_android_hardware_buffer_properties_android: Option<unsafe extern "system" fn(DeviceHandle, *const AHardwareBuffer, *mut AndroidHardwareBufferPropertiesANDROID) -> Result>,
+    get_refresh_cycle_duration_google: Option<unsafe extern "system" fn(DeviceHandle, SwapchainKHR, *mut RefreshCycleDurationGOOGLE) -> Result>,
+    get_past_presentation_timing_google: Option<unsafe extern "system" fn(DeviceHandle, SwapchainKHR, *mut u32, *mut PastPresentationTimingGOOGLE) -> Result>,
 }
 
 macro_rules! vk_create {
@@ -278,12 +280,17 @@ impl Device {
             get_memory_fd_properties_khr: load_dev_opt!(gdpa, h, exts.khr_external_memory_fd, c"vkGetMemoryFdPropertiesKHR", _),
             import_semaphore_fd_khr: load_dev_opt!(gdpa, h, exts.khr_external_semaphore_fd, c"vkImportSemaphoreFdKHR", _),
             get_android_hardware_buffer_properties_android: load_dev_opt!(gdpa, h, exts.android_external_memory_ahb, c"vkGetAndroidHardwareBufferPropertiesANDROID", _),
+            get_refresh_cycle_duration_google: load_dev_opt!(gdpa, h, exts.google_display_timing, c"vkGetRefreshCycleDurationGOOGLE", _),
+            get_past_presentation_timing_google: load_dev_opt!(gdpa, h, exts.google_display_timing, c"vkGetPastPresentationTimingGOOGLE", _),
         })
     }
 
     #[inline] #[must_use] pub const fn handle(&self) -> DeviceHandle { self.handle }
     #[inline] #[must_use] pub const fn has_timeline_semaphore(&self) -> bool {
         self.get_semaphore_counter_value.is_some() && self.wait_semaphores.is_some()
+    }
+    #[inline] #[must_use] pub const fn has_display_timing(&self) -> bool {
+        self.get_refresh_cycle_duration_google.is_some() && self.get_past_presentation_timing_google.is_some()
     }
     #[cfg(test)]
     #[must_use]
@@ -402,10 +409,16 @@ impl Device {
             // SAFETY: two-call query on live `cache`.
             vk_ok(unsafe { (self.get_pipeline_cache_data)(self.handle, cache, &mut len, ptr::null_mut()) })?;
             if len == 0 { return Ok(Vec::new()); }
-            let mut out = vec![0u8; len];
-            // SAFETY: `out` has capacity `len`.
+            let cap = len;
+            let mut out = Vec::<u8>::with_capacity(cap);
+            // SAFETY: `out` has `cap` writable uninitialized bytes (`cap == len > 0`) on live `cache`.
             let res = unsafe { (self.get_pipeline_cache_data)(self.handle, cache, &mut len, out.as_mut_ptr().cast()) };
-            if res == Result::SUCCESS { out.truncate(len); return Ok(out); }
+            if res == Result::SUCCESS {
+                if len > cap { return Err(Result::ERROR_UNKNOWN); }
+                // SAFETY: `vkGetPipelineCacheData` returned `SUCCESS` and initialized `len <= cap` bytes.
+                unsafe { out.set_len(len); }
+                return Ok(out);
+            }
             if res != Result::INCOMPLETE { return Err(res); }
         }
     }
@@ -445,10 +458,16 @@ impl Device {
     vk_destroy!(destroy_descriptor_set_layout, destroy_descriptor_set_layout, DescriptorSetLayout);
     vk_create!(create_descriptor_pool, create_descriptor_pool, DescriptorPoolCreateInfo, DescriptorPool);
     vk_destroy!(destroy_descriptor_pool, destroy_descriptor_pool, DescriptorPool);
+    pub unsafe fn allocate_descriptor_sets_into(&self, info: &DescriptorSetAllocateInfo, out: &mut [DescriptorSet]) -> VkResult<()> {
+        assert_eq!(out.len(), info.descriptor_set_count as usize, "out length must match descriptor_set_count");
+        if out.is_empty() { return Ok(()); }
+        // SAFETY: `out.len()` equals `info.descriptor_set_count` and caller upholds Vulkan VUIDs.
+        vk_ok(unsafe { (self.allocate_descriptor_sets)(self.handle, info, out.as_mut_ptr()) })
+    }
     pub unsafe fn allocate_descriptor_sets(&self, info: &DescriptorSetAllocateInfo) -> VkResult<Vec<DescriptorSet>> {
         let mut out = vec![DescriptorSet::null(); info.descriptor_set_count as usize];
-        // SAFETY: `out` matches `info.descriptor_set_count`.
-        vk_ok(unsafe { (self.allocate_descriptor_sets)(self.handle, info, out.as_mut_ptr()) })?;
+        // SAFETY: `out.len()` equals `info.descriptor_set_count` and caller upholds Vulkan VUIDs.
+        unsafe { self.allocate_descriptor_sets_into(info, &mut out) }?;
         Ok(out)
     }
     pub unsafe fn free_descriptor_sets(&self, pool: DescriptorPool, sets: &[DescriptorSet]) -> VkResult<()> {
@@ -472,10 +491,16 @@ impl Device {
             unsafe { f(self.handle, pool, flags) };
         }
     }
+    pub unsafe fn allocate_command_buffers_into(&self, info: &CommandBufferAllocateInfo, out: &mut [CommandBuffer]) -> VkResult<()> {
+        assert_eq!(out.len(), info.command_buffer_count as usize, "out length must match command_buffer_count");
+        if out.is_empty() { return Ok(()); }
+        // SAFETY: `out.len()` equals `info.command_buffer_count` and caller upholds Vulkan VUIDs.
+        vk_ok(unsafe { (self.allocate_command_buffers)(self.handle, info, out.as_mut_ptr()) })
+    }
     pub unsafe fn allocate_command_buffers(&self, info: &CommandBufferAllocateInfo) -> VkResult<Vec<CommandBuffer>> {
         let mut out = vec![CommandBuffer::null(); info.command_buffer_count as usize];
-        // SAFETY: `out` matches `info.command_buffer_count`.
-        vk_ok(unsafe { (self.allocate_command_buffers)(self.handle, info, out.as_mut_ptr()) })?;
+        // SAFETY: `out.len()` equals `info.command_buffer_count` and caller upholds Vulkan VUIDs.
+        unsafe { self.allocate_command_buffers_into(info, &mut out) }?;
         Ok(out)
     }
     pub unsafe fn free_command_buffers(&self, pool: CommandPool, bufs: &[CommandBuffer]) {
@@ -726,5 +751,119 @@ impl Device {
         let Some(f) = self.get_android_hardware_buffer_properties_android else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
         // SAFETY: `buffer` is a valid live `AHardwareBuffer*` and `out` has a valid `p_next` chain.
         vk_ok(unsafe { f(self.handle, buffer, out) })
+    }
+    pub unsafe fn get_refresh_cycle_duration_google(&self, sc: SwapchainKHR) -> VkResult<u64> {
+        let Some(f) = self.get_refresh_cycle_duration_google else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
+        let mut props = RefreshCycleDurationGOOGLE::default();
+        // SAFETY: `sc` is live on `self.handle` and `props` is valid writable storage.
+        vk_ok(unsafe { f(self.handle, sc, &mut props) })?;
+        Ok(props.refresh_duration)
+    }
+    pub unsafe fn drain_past_presentation_timing_google(
+        &self,
+        sc: SwapchainKHR,
+        buf: &mut [PastPresentationTimingGOOGLE],
+    ) -> VkResult<(usize, bool)> {
+        let Some(f) = self.get_past_presentation_timing_google else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
+        if buf.is_empty() { return Ok((0, false)); }
+        let mut count = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `sc` is live on `self.handle` and `buf` holds `count` writable entries.
+        match unsafe { f(self.handle, sc, &mut count, buf.as_mut_ptr()) } {
+            Result::SUCCESS => Ok(((count as usize).min(buf.len()), false)),
+            Result::INCOMPLETE => Ok(((count as usize).min(buf.len()), true)),
+            err => Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn dummy_dev() -> Device {
+        unsafe extern "system" fn nop() {}
+        unsafe extern "system" fn gdpa(_: DeviceHandle, _: *const core::ffi::c_char) -> PFN_vkVoidFunction { Some(nop) }
+        // SAFETY: `nop` is never invoked; tests exit via empty-slice fast path or mismatch panic.
+        unsafe { Device::load(Arc::new(DynLib::open_self()), gdpa, DeviceHandle::from_raw(1), API_VERSION_1_0, DeviceExtensions::default()) }.unwrap()
+    }
+    #[test]
+    fn allocate_into_handles_empty_and_rejects_len_mismatch() {
+        let dev = dummy_dev();
+        // SAFETY: zero-length slice returns `Ok(())` before calling FFI.
+        let ds_empty = unsafe { dev.allocate_descriptor_sets_into(&DescriptorSetAllocateInfo::default(), &mut []) };
+        // SAFETY: zero-length slice returns `Ok(())` before calling FFI.
+        let cb_empty = unsafe { dev.allocate_command_buffers_into(&CommandBufferAllocateInfo::default(), &mut []) };
+        let ds_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: mismatched length panics before calling FFI.
+            unsafe { dev.allocate_descriptor_sets_into(&DescriptorSetAllocateInfo { descriptor_set_count: 1, ..Default::default() }, &mut [DescriptorSet::null(); 2]) }
+        }));
+        let cb_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: mismatched length panics before calling FFI.
+            unsafe { dev.allocate_command_buffers_into(&CommandBufferAllocateInfo { command_buffer_count: 2, ..Default::default() }, &mut [CommandBuffer::null(); 1]) }
+        }));
+        assert!(ds_empty.is_ok() && cb_empty.is_ok() && ds_err.is_err() && cb_err.is_err());
+    }
+    #[test]
+    fn get_pipeline_cache_data_handles_empty_shrink_incomplete_overflow_and_error() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static RETRIES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn fake_get(
+            _: DeviceHandle,
+            cache: PipelineCache,
+            size: *mut usize,
+            data: *mut c_void,
+        ) -> Result {
+            if data.is_null() {
+                let n = match cache.as_raw() {
+                    0 => 0,
+                    1 => 5,
+                    2 => 8,
+                    3 => if RETRIES.load(Ordering::Relaxed) == 0 { 3 } else { 6 },
+                    4 => 4,
+                    5 => 4,
+                    _ => return Result::ERROR_DEVICE_LOST,
+                };
+                // SAFETY: caller passes a valid writable `size` out-pointer.
+                unsafe { *size = n; }
+                return Result::SUCCESS;
+            }
+            // SAFETY: caller passes `size` initialized to `data`'s writable byte capacity.
+            let cap = unsafe { *size };
+            let src: &[u8] = match cache.as_raw() {
+                1 => b"abcde",
+                2 => b"xyz",
+                3 => {
+                    if RETRIES.fetch_add(1, Ordering::Relaxed) == 0 { return Result::INCOMPLETE; }
+                    b"123456"
+                }
+                4 => {
+                    // SAFETY: `size` is a valid writable out-pointer; simulate buggy `len > cap`.
+                    unsafe { *size = cap + 1; }
+                    return Result::SUCCESS;
+                }
+                5 => return Result::ERROR_OUT_OF_HOST_MEMORY,
+                _ => return Result::ERROR_DEVICE_LOST,
+            };
+            if cap < src.len() { return Result::ERROR_INITIALIZATION_FAILED; }
+            // SAFETY: `data` points to `cap >= src.len()` writable bytes disjoint from `src`.
+            unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr(), data.cast::<u8>(), src.len());
+                *size = src.len();
+            }
+            Result::SUCCESS
+        }
+        RETRIES.store(0, Ordering::Relaxed);
+        let mut dev = dummy_dev();
+        dev.get_pipeline_cache_data = fake_get;
+        // SAFETY: `fake_get` implements the two-call `vkGetPipelineCacheData` contract for modes 0..=6.
+        unsafe {
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(0)), Ok(Vec::new()));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(1)), Ok(b"abcde".to_vec()));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(2)), Ok(b"xyz".to_vec()));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(3)), Ok(b"123456".to_vec()));
+            assert_eq!(RETRIES.load(Ordering::Relaxed), 2);
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(4)), Err(Result::ERROR_UNKNOWN));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(5)), Err(Result::ERROR_OUT_OF_HOST_MEMORY));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(6)), Err(Result::ERROR_DEVICE_LOST));
+        }
     }
 }

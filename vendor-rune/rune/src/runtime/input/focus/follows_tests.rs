@@ -499,10 +499,10 @@ fn focus_follows_override_order_and_size_invariants() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     }
     assert!(
-        std::mem::size_of::<El>() <= 160 && std::mem::size_of::<Node>() <= 136,
+        std::mem::size_of::<El>() <= 160 && std::mem::size_of::<Node>() <= 104,
         "El ({}) and Node ({}) must stay within 64-bit size budgets",
         std::mem::size_of::<El>(),
         std::mem::size_of::<Node>(),
@@ -532,8 +532,7 @@ fn focus_follows_override_order_and_size_invariants() {
     let epoch_of = |rt: &Runtime<bool>| -> u32 {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("tabs"))
             .map(|n| n.epoch)
             .expect("tabs node")

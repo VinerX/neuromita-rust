@@ -78,7 +78,7 @@ const SEEDS: [Seed; 6] = [Seed::None, Seed::Char, Seed::Word, Seed::Paragraph, S
 fn view(_: &(), _: &mut Cx<()>) -> El {
     col().key("root").w(300.0).h(VIEW_H as f32).child(
         col().key("scroll").w_full().h(VIEW_H as f32).scroll(ScrollSpec { stick_bottom: false }).child(
-            col().key("list").w_full().growth(GrowthSpec::default()).selection_group(true).virtual_rows(
+            col().key("list").w_full().growth(GrowthSpec::default()).selection_group(true).virtual_overscan(0.5, 0.25).virtual_rows(
                 ROWS,
                 ROW_H as f32,
                 |_: &(), i| format!("r{i}").into(),
@@ -262,6 +262,7 @@ impl Walk {
     fn new() -> Self {
         let mut rt = Runtime::new((), view, (300.0, VIEW_H as f32), Env::new(true, 1.0));
         rt.double_click_interval = 0.3;
+        rt.set_text_drag_and_drop(false);
         let mut walk = Self { rt, dev: Dev::new(), frames: 0 };
         walk.settle();
         walk
@@ -272,7 +273,6 @@ impl Walk {
             if !self.rt.frame(FRAME) { break; }
         }
         self.rt.clock = 0.0;
-        self.rt.present_shutdown();
         self.rt.frame(0.0);
     }
 
@@ -309,7 +309,6 @@ impl Walk {
             self.settle();
         }
         self.rt.clock = 0.0;
-        self.rt.present_shutdown();
         self.rt.frame(0.0);
         self.dev = Dev::new();
         match seed {

@@ -87,6 +87,7 @@ impl MarkdownStyle {
         let t = &mut self.task;
         (t.size, t.radius, t.left, t.top) = (size.max(0.0), radius.max(0.0), Some(left.max(0.0)), top);
         (t.fill_on, t.border_on, t.mark, t.fill_off, t.border_off) = (fill_on, fill_on, mark, fill_off, border_off);
+        self.invalidate_digest();
         self
     }
 
@@ -95,6 +96,7 @@ impl MarkdownStyle {
     /// unchecked fill.
     pub fn task_active(mut self, mark: TaskActiveMark, ink: Color, fill: Color, border: Color) -> Self {
         self.task.active = Some(TaskActive { mark, ink, fill, border });
+        self.invalidate_digest();
         self
     }
 
@@ -143,7 +145,10 @@ pub(super) fn active_mark(look: TaskActive, size: f32) -> El {
             let d = side(size * 0.4);
             el().size(d, d).radius(d * 0.5).fill(look.ink)
         }
-        TaskActiveMark::Dash => el().size(side(size * 0.55), 2.0).radius(1.0).fill(look.ink),
+        TaskActiveMark::Dash => {
+            let h = side(2.0);
+            el().size(side(size * 0.55), h).radius(h * 0.5).fill(look.ink)
+        }
         TaskActiveMark::Ring => {
             let d = side(size * 0.55);
             el().size(d, d).radius(d * 0.5).border(1.5, look.ink)

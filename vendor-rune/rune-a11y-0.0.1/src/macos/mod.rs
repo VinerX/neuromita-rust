@@ -16,8 +16,11 @@ mod roles;
 mod table;
 mod text_change;
 
+#[cfg(test)]
+mod shortcut_tests;
+
 pub use adapter::{Adapter, DeactivatedContext, QueryContext, in_internal_notification};
-pub use event::QueuedEvents;
+pub use event::{MacEventDiff, MacEventSpec, MacNotificationKind, QueuedEvents};
 pub use rune_objc::Retained;
 pub use rune_objc::app_kit::NSView;
 pub use rune_objc::foundation::{NSArray, NSObject, NSPoint};

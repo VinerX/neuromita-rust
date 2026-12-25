@@ -7,6 +7,8 @@
 //! so Tibetan and similar scripts render at full legible optical size beside Latin UI text.
 
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
+use std::collections::HashMap;
+#[cfg(any(windows, any(test, feature = "test-hooks")))]
 use std::ops::ControlFlow;
 use std::ops::Range;
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
@@ -37,18 +39,54 @@ const MAX_BLOB_CACHE: usize = 512;
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
 static HAS_SCALES: AtomicBool = AtomicBool::new(false);
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
-static FAMILY_SCALES: OnceLock<RwLock<FxHashMap<String, f32>>> = OnceLock::new();
+static FAMILY_SCALES: OnceLock<RwLock<HashMap<String, f32>>> = OnceLock::new();
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
 static BLOB_SCALES: OnceLock<RwLock<FxHashMap<(u64, u32), Option<(f32, Box<str>)>>>> = OnceLock::new();
 
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
-fn family_scales() -> &'static RwLock<FxHashMap<String, f32>> {
-    FAMILY_SCALES.get_or_init(|| RwLock::new(FxHashMap::default()))
+fn family_scales() -> &'static RwLock<HashMap<String, f32>> {
+    FAMILY_SCALES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
 fn blob_scales() -> &'static RwLock<FxHashMap<(u64, u32), Option<(f32, Box<str>)>>> {
     BLOB_SCALES.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+/// Whether any platform optical scale factor has been recorded in this process.
+#[inline]
+pub fn has_any() -> bool {
+    #[cfg(any(windows, any(test, feature = "test-hooks")))]
+    {
+        HAS_SCALES.load(Ordering::Acquire)
+    }
+    #[cfg(not(any(windows, any(test, feature = "test-hooks"))))]
+    {
+        false
+    }
+}
+
+/// Releases the memoized `(blob_id, face_index)` optical-scale lookup table on idle rest while
+/// keeping recorded per-family scale factors intact so already-registered fallback fonts retain
+/// their DirectWrite scale without re-running `MapCharacters`.
+pub fn rest() {
+    #[cfg(any(windows, any(test, feature = "test-hooks")))]
+    {
+        let Some(cache) = BLOB_SCALES.get() else {
+            return;
+        };
+        let mut guard = match cache.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        if guard.is_empty() && guard.capacity() == 0 {
+            return;
+        }
+        let retired = std::mem::take(&mut *guard);
+        drop(guard);
+        drop(retired);
+    }
 }
 
 /// Validates and clamps a platform fallback `scale` out-parameter.
@@ -401,3 +439,7 @@ impl super::FontState {
         false
     }
 }
+
+#[cfg(test)]
+#[path = "optical_scale_tests.rs"]
+mod tests;

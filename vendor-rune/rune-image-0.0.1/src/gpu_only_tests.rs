@@ -1,9 +1,10 @@
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::pixels::{Backing, ImageAtlas};
 use crate::place::ImageFilter;
-use crate::{ColorGamut, ImageCache, ImageLimits};
+use crate::{ColorGamut, Image, ImageCache, ImageLimits, Pixels, State};
 
 fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
     crate::test_fixtures::encode_png_solid(w, h, rgba)
@@ -30,7 +31,7 @@ fn wait_for_wake(rx: &mpsc::Receiver<()>, label: &str) {
 fn with_mips_false_skips_sub_mips_above_lazy_threshold_and_clamps_atlas_to_level_zero() {
     let cache = ImageCache::new(Arc::new(|| {}));
 
-    // > 1024x1024 (LAZY_MIP_MAX_PIXELS): default builds eager full chain, with_mips(false) builds level 0 only.
+    // > 512x512: both default and with_mips(false) decode mip 0 only; default keeps full mip_count() lazily, while with_mips(false) clamps to 1.
     let big_png = encode_solid_png(1025, 1025, [12, 34, 56, 255]);
     let mip0_bytes = 1025 * 1025 * 4;
     let no_mips = cache.load_with_limits(big_png.clone(), ImageLimits::new().with_mips(false));
@@ -46,7 +47,9 @@ fn with_mips_false_skips_sub_mips_above_lazy_threshold_and_clamps_atlas_to_level
     assert_eq!(no_mips.with_mip(0, |w, h, b| (w, h, b.len())), Some((1025, 1025, mip0_bytes)));
     assert_eq!(no_mips.with_mip(1, |w, h, _| (w, h)), None);
     assert_eq!(no_mips.mip_to_rgba(1), None);
-    assert!(with_mips.decoded_bytes() > mip0_bytes, "default >1024x1024 still builds eager sub-mips");
+    assert_eq!(with_mips.mip_count(), crate::mips::mip_count_for(1025, 1025));
+    assert_eq!(with_mips.decoded_bytes(), mip0_bytes, "default >512x512 keeps opaque sub-mips lazy");
+    assert!(!with_mips.decoded().unwrap().unwrap().mips.has_sub_mips());
     drop(with_mips);
     drop(no_mips);
 
@@ -479,4 +482,300 @@ fn read_page_rgba_triggers_reload_for_released_gpu_only_slot() {
     // Subsequent CPU readback sees the reloaded pixels without switching backing.
     let second = atlas.read_page_rgba(placed.page);
     assert_eq!(&second[off..off + 4], &color);
+}
+
+#[test]
+fn finish_reload_restores_pixels_before_exposing_decoded_bytes() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let color = [180, 70, 220, 255];
+    let png = encode_solid_png(16, 16, color);
+    let img = cache.load_with_limits(png, ImageLimits::new().with_mips(false).with_gpu_only(true));
+    assert_eq!(img.wait(), Ok([16, 16]));
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let placed = atlas.place(img.pixels(), [16.0, 16.0]).unwrap();
+    atlas.drain_page_uploads(placed.page, false, |_, _, _, _, _| {});
+    assert_eq!(img.decoded_bytes(), 0);
+
+    let Some(Ok(crate::DecodedSlot::GpuOnly(handle))) = img.decoded_slot() else {
+        panic!("expected gpu_only decoded slot");
+    };
+    let handle = Arc::clone(handle);
+    let reloaded = Arc::new(
+        crate::mips::mip_chain_with_options(
+            16,
+            16,
+            &color.repeat(16 * 16),
+            None,
+            ColorGamut::Srgb,
+            false,
+        )
+        .expect("build reloaded mip0"),
+    );
+    let expected_bytes = 16 * 16 * 4;
+
+    // Hold the frame lock on this thread and probe `decoded_bytes()` from a separate thread so we
+    // observe any early publish without breaking the `current -> frame` lock order.
+    let frame_guard = img.pixels().hold_frame();
+    let (started_tx, started_rx) = mpsc::channel();
+    let reload_thread = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        handle.finish_reload(reloaded);
+    });
+    let started = started_rx.recv_timeout(Duration::from_secs(5));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let probe_stop = Arc::clone(&stop);
+    let probe = img.clone();
+    let (bytes_tx, bytes_rx) = mpsc::channel();
+    let probe_thread = std::thread::spawn(move || {
+        while !probe_stop.load(Ordering::Acquire) {
+            let bytes = probe.decoded_bytes();
+            if bytes > 0 {
+                bytes_tx.send(bytes).unwrap();
+                return;
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    let early = if started.is_ok() {
+        bytes_rx.recv_timeout(Duration::from_millis(50))
+    } else {
+        Err(mpsc::RecvTimeoutError::Timeout)
+    };
+    drop(frame_guard);
+    let reload_res = reload_thread.join();
+    let observed = if early.is_ok() {
+        early
+    } else {
+        bytes_rx.recv_timeout(Duration::from_secs(5))
+    };
+    stop.store(true, Ordering::Release);
+    probe_thread.join().unwrap();
+    drop(bytes_rx);
+
+    started.expect("reload thread started");
+    reload_res.expect("reload thread finished");
+    assert!(
+        matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+        "decoded_bytes() became {early:?} before Pixels::frame was restored"
+    );
+    assert_eq!(observed, Ok(expected_bytes));
+    let off = (placed.rect[1] as usize * atlas.pages[placed.page].width as usize
+        + placed.rect[0] as usize)
+        * 4;
+    assert_eq!(&atlas.read_page_rgba(placed.page)[off..off + 4], &color);
+}
+
+struct TestSignal {
+    flag: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl TestSignal {
+    fn new() -> Self {
+        Self { flag: AtomicBool::new(false), lock: Mutex::new(()), cv: Condvar::new() }
+    }
+
+    fn set(&self) {
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.flag.store(true, Ordering::Release);
+        drop(guard);
+        self.cv.notify_all();
+    }
+
+    fn wait_for(&self, timeout: Duration) -> bool {
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _timeout) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |_| !self.flag.load(Ordering::Acquire))
+            .unwrap_or_else(|e| e.into_inner());
+        drop(guard);
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
+struct PauseOutcome {
+    held: bool,
+    started: bool,
+    early: bool,
+    first: std::thread::Result<()>,
+    second: std::thread::Result<()>,
+}
+
+struct SetOnDrop(Arc<TestSignal>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.set();
+    }
+}
+
+fn wait_for_current_held(handle: &crate::GpuOnlyImage, expected_extras: usize) -> bool {
+    let gate = Mutex::new(());
+    let cv = Condvar::new();
+    for _ in 0..5_000 {
+        if handle.is_current_locked() && handle.try_extra_states_len() == Some(expected_extras) {
+            return true;
+        }
+        let guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _timeout) =
+            cv.wait_timeout(guard, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+        drop(guard);
+    }
+    handle.is_current_locked() && handle.try_extra_states_len() == Some(expected_extras)
+}
+
+fn run_while_frame_paused(
+    label: &str,
+    handle: &crate::GpuOnlyImage,
+    expected_extras: usize,
+    paused_pixels: &Pixels,
+    first: impl FnOnce() + Send + 'static,
+    second: impl FnOnce() + Send + 'static,
+) -> PauseOutcome {
+    let frame_guard = paused_pixels.hold_frame();
+    let first_done_sig = Arc::new(TestSignal::new());
+    let first_done_bg = Arc::clone(&first_done_sig);
+    let first_thread = std::thread::spawn(move || {
+        let _done = SetOnDrop(first_done_bg);
+        first();
+    });
+    let held = wait_for_current_held(handle, expected_extras);
+    let (started, early, second) = if held {
+        let started_sig = Arc::new(TestSignal::new());
+        let done_sig = Arc::new(TestSignal::new());
+        let started_bg = Arc::clone(&started_sig);
+        let done_bg = Arc::clone(&done_sig);
+        let second_thread = std::thread::spawn(move || {
+            let _done = SetOnDrop(done_bg);
+            started_bg.set();
+            second();
+        });
+        let started_ok = started_sig.wait_for(Duration::from_secs(5));
+        let early_ok = done_sig.wait_for(Duration::from_millis(20));
+        drop(frame_guard);
+        let first_done = first_done_sig.wait_for(Duration::from_secs(5));
+        assert!(first_done, "{label}: first worker timed out after releasing frame lock");
+        let second_done = done_sig.wait_for(Duration::from_secs(5));
+        assert!(second_done, "{label}: second worker timed out after releasing frame lock");
+        (started_ok, early_ok, second_thread.join())
+    } else {
+        drop(frame_guard);
+        let first_done = first_done_sig.wait_for(Duration::from_secs(5));
+        assert!(first_done, "{label}: first worker timed out after releasing frame lock");
+        (false, false, Ok(()))
+    };
+    let first = first_thread.join();
+    PauseOutcome { held, started, early, first, second }
+}
+
+fn solid_decoded(color: [u8; 4]) -> Arc<crate::Decoded> {
+    Arc::new(
+        crate::mips::mip_chain_with_options(16, 16, &color.repeat(16 * 16), None, ColorGamut::Srgb, false)
+            .expect("build solid 16x16 mip0"),
+    )
+}
+
+#[test]
+fn follower_attach_syncs_atomically_with_finish_reload_and_release_cpu() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let color = [180, 70, 220, 255];
+    let img = cache.load_with_limits(
+        encode_solid_png(16, 16, color),
+        ImageLimits::new().with_mips(false).with_gpu_only(true),
+    );
+    assert_eq!(img.wait(), Ok([16, 16]));
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let placed = atlas.place(img.pixels(), [16.0, 16.0]).unwrap();
+    atlas.drain_page_uploads(placed.page, false, |_, _, _, _, _| {});
+    assert_eq!(img.decoded_bytes(), 0);
+
+    let Some(Ok(crate::DecodedSlot::GpuOnly(handle))) = img.decoded_slot() else {
+        panic!("expected gpu_only decoded slot");
+    };
+    let handle = Arc::clone(handle);
+    let canonical = Arc::clone(img.state());
+    let expected_bytes = 16 * 16 * 4;
+
+    // 1. Follower attach paused on follower.frame while current is None: concurrent finish_reload
+    // must serialize behind `current` and leave follower pixels restored (never stale None).
+    let follower1 = Image::new(Arc::new(State::new([0xF1; 32], Pixels::new())));
+    let reloaded = solid_decoded(color);
+    let (f1_bg, c1_bg, h1_bg, r1_bg) =
+        (follower1.clone(), Arc::clone(&canonical), Arc::clone(&handle), Arc::clone(&reloaded));
+    let out1 = run_while_frame_paused(
+        "attach-vs-reload",
+        &handle,
+        1,
+        follower1.pixels(),
+        move || f1_bg.finish_from_canonical(&c1_bg, None),
+        move || h1_bg.finish_reload(r1_bg),
+    );
+    assert!(out1.held, "attach must hold current and release extra_states before locking frame");
+    assert!(out1.started, "finish_reload thread did not start");
+    assert!(!out1.early, "finish_reload bypassed current while attach held frame lock");
+    out1.first.expect("attach thread panicked");
+    out1.second.expect("finish_reload thread panicked");
+    let expected_rgba = img.pixels().to_rgba().expect("primary pixels restored");
+    assert_eq!((expected_rgba.0, expected_rgba.1), (16, 16));
+    assert_eq!(follower1.pixels().to_rgba(), Some(expected_rgba));
+    assert_eq!(follower1.decoded_bytes(), expected_bytes);
+    assert!(handle.snapshot().as_ref().is_some_and(|d| Arc::ptr_eq(d, &reloaded)));
+
+    // 2. Follower attach paused on follower.frame while current holds `reloaded`: concurrent
+    // release_cpu must serialize behind `current` and clear follower2 too (never stale Some).
+    let follower2 = Image::new(Arc::new(State::new([0xF2; 32], Pixels::new())));
+    let (f2_bg, c2_bg, h2_bg, r2_bg) =
+        (follower2.clone(), Arc::clone(&canonical), Arc::clone(&handle), Arc::clone(&reloaded));
+    let out2 = run_while_frame_paused(
+        "attach-vs-release",
+        &handle,
+        2,
+        follower2.pixels(),
+        move || f2_bg.finish_from_canonical(&c2_bg, None),
+        move || h2_bg.release_cpu(&r2_bg),
+    );
+    assert!(out2.held, "attach must hold current and release extra_states before locking frame");
+    assert!(out2.started, "release_cpu thread did not start");
+    assert!(!out2.early, "release_cpu bypassed current while attach held frame lock");
+    out2.first.expect("attach thread panicked");
+    out2.second.expect("release_cpu thread panicked");
+    assert!(handle.snapshot().is_none());
+    assert_eq!(img.decoded_bytes(), 0);
+    assert_eq!(follower2.decoded_bytes(), 0);
+    assert_eq!(follower1.pixels().to_rgba(), None);
+    assert_eq!(follower2.pixels().to_rgba(), None);
+    assert_eq!(follower2.pixels().size(), (16, 16));
+    assert_eq!(Arc::strong_count(&reloaded), 1, "follower frame must not retain released decoded");
+
+    // 3. Symmetric: finish_reload paused on primary.frame while current is None: concurrent
+    // follower attach must serialize behind `current` and observe the newly reloaded pixels.
+    let follower3 = Image::new(Arc::new(State::new([0xF3; 32], Pixels::new())));
+    let reloaded2 = solid_decoded([30, 210, 120, 255]);
+    let (h3_bg, r3_bg, f3_bg, c3_bg) =
+        (Arc::clone(&handle), Arc::clone(&reloaded2), follower3.clone(), Arc::clone(&canonical));
+    let out3 = run_while_frame_paused(
+        "reload-vs-attach",
+        &handle,
+        2,
+        img.pixels(),
+        move || h3_bg.finish_reload(r3_bg),
+        move || f3_bg.finish_from_canonical(&c3_bg, None),
+    );
+    assert!(out3.held, "finish_reload must hold current and release extra_states before frame lock");
+    assert!(out3.started, "follower attach thread did not start");
+    assert!(!out3.early, "follower attach bypassed current while finish_reload held frame lock");
+    out3.first.expect("finish_reload thread panicked");
+    out3.second.expect("attach thread panicked");
+    let expected_rgba2 = img.pixels().to_rgba().expect("primary pixels restored on second reload");
+    assert_eq!(follower3.pixels().to_rgba(), Some(expected_rgba2));
+    assert_eq!(follower3.decoded_bytes(), expected_bytes);
+    assert!(handle.snapshot().as_ref().is_some_and(|d| Arc::ptr_eq(d, &reloaded2)));
+    assert_eq!(handle.try_extra_states_len(), Some(3));
 }

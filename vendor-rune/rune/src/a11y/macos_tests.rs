@@ -13,7 +13,7 @@ const MACOS_NODE_TEXT_RS: &str = include_str!("../../../rune-a11y/src/macos/node
 const MACOS_TABLE_RS: &str = include_str!("../../../rune-a11y/src/macos/table.rs");
 const RUNE_WINDOW_MACOS_A11Y_RS: &str = include_str!("../../../rune-window/src/macos/a11y.rs");
 const RUNE_WINDOW_MACOS_VIEW_RS: &str = include_str!("../../../rune-window/src/macos/view.rs");
-const SYSTEM_MATERIAL_MACOS_RS: &str = include_str!("../system_material/macos.rs");
+const SYSTEM_MATERIAL_MACOS_RS: &str = include_str!("../../../rune-shell/src/system_material/macos.rs");
 
 #[path = "../a11y_host/macos/roles_tests.rs"]
 mod roles_tests;
@@ -174,7 +174,7 @@ fn macos_material_host_hides_backdrop_views_from_accessibility() {
     ] {
         assert!(
             SYSTEM_MATERIAL_MACOS_RS.contains(selector),
-            "RuneMaterialHost in crates/rune/src/system_material/macos.rs must override {selector} so native backdrop views stay invisible to VoiceOver and hit tests"
+            "RuneMaterialHost in crates/rune-shell/src/system_material/macos.rs must override {selector} so native backdrop views stay invisible to VoiceOver and hit tests"
         );
     }
 }
@@ -395,11 +395,11 @@ fn macos_app_ax_state_machine_handles_manual_enhanced_and_workspace_at() {
 
     // Once workspace reports no active AT client, deactivation fires and returns to Lazy.
     assert_eq!(
-        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: true }),
+        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: true, voiceover_active: false }),
         None
     );
     assert_eq!(
-        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: false }),
+        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: false, voiceover_active: false }),
         Some(AppAxEffect::DeactivateUnpinned)
     );
     assert_eq!(mode, AppAxMode::Lazy);
@@ -498,16 +498,16 @@ fn macos_app_ax_registry_activates_open_and_new_windows_and_respects_direct_view
     assert!(link_c.service(&mut rt_c, "WinC").is_none());
     assert!(!rt_c.core().a11y_active(), "WinC must deactivate");
 
-    // Workspace AT active defers deactivation until workspace_changed(false).
+    // Workspace AT active defers deactivation until workspace_changed(false, false).
     registry.set_attr(AppAxAttr::EnhancedUserInterface, true, true);
     assert!(link_b.service(&mut rt_b, "WinB").is_some());
     assert!(rt_b.core().a11y_active());
     registry.set_attr(AppAxAttr::EnhancedUserInterface, false, true);
     assert!(link_b.service(&mut rt_b, "WinB").is_none());
     assert!(rt_b.core().a11y_active(), "workspace AT must hold WinB active");
-    registry.workspace_changed(false);
+    registry.workspace_changed(false, false);
     assert!(link_b.service(&mut rt_b, "WinB").is_none());
-    assert!(!rt_b.core().a11y_active(), "workspace_changed(false) must deactivate WinB");
+    assert!(!rt_b.core().a11y_active(), "workspace_changed(false, false) must deactivate WinB");
 
     // Dropping registrations cleans up the registry.
     drop((reg_a, reg_b, reg_c));
@@ -923,4 +923,33 @@ fn rune_a11y_macos_gates_click_selection_and_exposes_disclosure_relations() {
             "crates/rune-a11y/src/macos/table.rs must include {snippet}"
         );
     }
+}
+
+#[test]
+fn shortcut_hint_trims_skips_blank_and_wires_macos_ax_attributes() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(240.0, 120.0)
+            .child(el().key("save").role("menuitem").label("Save").shortcut_hint("  ⌘S  ").size(120.0, 24.0))
+            .child(el().key("blank").role("button").label("Blank").shortcut_hint("   \t ").size(120.0, 24.0))
+            .child(el().key("empty").role("button").label("Empty").shortcut_hint("").size(120.0, 24.0))
+            .child(el().key("plain").role("button").label("Plain").size(120.0, 24.0))
+    }
+    let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let by_key = |k: &str| tree.nodes.iter().find(|(_, n)| n.author_id() == Some(k)).map(|(_, n)| n).unwrap();
+    assert_eq!(by_key("save").keyboard_shortcut(), Some("⌘S"));
+    assert_eq!(by_key("blank").keyboard_shortcut(), None);
+    assert_eq!(by_key("empty").keyboard_shortcut(), None);
+    assert_eq!(by_key("plain").keyboard_shortcut(), None);
+    for snippet in [
+        "AX_MENU_ITEM_CMD_CHAR",
+        "AX_MENU_ITEM_CMD_MODIFIERS",
+        "AX_MENU_ITEM_CMD_GLYPH",
+        "AX_KEY_SHORTCUTS_VALUE",
+    ] {
+        assert!(MACOS_ROLES_RS.contains(snippet), "macos/roles.rs missing {snippet}");
+    }
+    assert!(MACOS_NODE_CLASS_RS.contains("sel!(accessibilityAttributeNames)"));
+    assert!(MACOS_NODE_ACTIONS_RS.contains("node.keyboard_shortcut().is_some()"));
 }

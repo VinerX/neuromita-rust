@@ -1,5 +1,5 @@
 use rune::runtime::ElementInfo;
-use rune::{Color, Cx, Env, Runtime, col};
+use rune::{Color, Cx, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::table::{auto_layout, widest_first_widths};
 use super::*;
@@ -167,9 +167,15 @@ fn row_hover_paints_body_rows_only_and_never_header() {
     assert!(has_hover_rect(&rt, r0), "body row r0 must paint hover overlay");
     assert!(!has_hover_rect(&rt, r1), "unhovered body row r1 must not paint hover overlay");
 
-    // Move pointer over last body row r1: r1 paints hover with bottom corner clip matching outline inset.
+    // Move pointer over last body row r1: r1 inherits the outlined frame's snapped 1 px inner clip
+    // (`6.0 - 1.0 = 5.0` at 1x) without opening a nested rounded-clip layer; its top stays clear.
     rt.pointer_move(r1[0] + 10.0, r1[1] + r1[3] * 0.5);
     rt.frame(3.0 / 60.0);
+    assert_eq!(
+        rt.instances.iter().filter(|i| i.kind() == Some(rune::render::Kind::Layer)).count(),
+        0,
+        "outlined table hover must not open a Kind::Layer"
+    );
     let r1_inst = rt
         .instances
         .iter()
@@ -181,8 +187,14 @@ fn row_hover_paints_body_rows_only_and_never_header() {
         .expect("last body row r1 must paint hover overlay");
     assert_eq!(
         rune::render::unpack_clip_radii(r1_inst.fade[3]),
-        [0.0, 0.0, 5.5, 5.5],
-        "last body row hover stays inside the outlined frame's rounded bottom corners"
+        [5.0; 4],
+        "last body row hover inherits the outlined frame's snapped inner clip radii"
+    );
+    assert!(
+        r1_inst.rect[1] >= r1_inst.clip[1] + 5.0 && r1_inst.rect[1] + r1_inst.rect[3] >= r1_inst.clip[3],
+        "last body row stays clear of top corners and reaches bottom frame clip: rect={:?} clip={:?}",
+        r1_inst.rect,
+        r1_inst.clip
     );
 
     // Moving pointer off the table clears hover after the exit fade.
@@ -721,13 +733,13 @@ fn prose_center_without_prose_width_leaves_tables_start_aligned() {
 }
 
 #[test]
-fn prose_center_with_content_width_tables_sizes_to_content_and_centres() {
+fn prose_center_with_content_width_tables_sizes_to_content_and_starts_at_the_measure() {
     let natural = table_cards(&run_table(NARROW_TABLE, MarkdownStyle::neutral(true), 4000.0, false))[0][2];
     assert!(natural < 400.0, "the narrow table's natural width {natural} fits the measure");
     let style = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(true).table_full_width(false);
     let card = table_cards(&run_table(NARROW_TABLE, style, 1200.0, true))[0];
     assert!((card[2] - natural).abs() < 0.5, "sized to content, got {card:?} vs {natural}");
-    assert!((card[0] - (1200.0 - natural) / 2.0).abs() < 0.5, "centred in the column, got {card:?}");
+    assert!((card[0] - 252.0).abs() < 0.5, "starts at the centred measure's edge, got {card:?}");
     let plain = MarkdownStyle::neutral(true).prose_width(480.0).prose_center(true).table_full_width(false);
     let card = table_cards(&run_table(NARROW_TABLE, plain, 800.0, false))[0];
     assert!((card[2] - natural).abs() < 0.5 && (card[0] - (800.0 - natural) / 2.0).abs() < 0.5, "plain path too, got {card:?}");
@@ -817,4 +829,123 @@ fn uncentred_content_width_outline_and_framed_tables_hug_content_and_clamp_when_
     let card = table_cards(&rt_no_tw)[0];
     let vp = rect_of(&rt_no_tw, "b0");
     assert!((card[2] - natural_outline).abs() < 0.5 && (vp[2] - natural_outline).abs() < 0.5, "no text_width: card={card:?} vp={vp:?}");
+}
+
+#[test]
+fn start_at_measure_hugs_the_measure_edge_while_narrower_and_centres_once_wider() {
+    use super::table::start_at_measure;
+    // A 1,200 pt column with a 696 pt measure centred in it, starting at x=252.
+    let left = |card: f32| 600.0 - card.min(1200.0) / 2.0 + start_at_measure(1200.0, 696.0, card, 0.0);
+    // Narrower than the measure: flush with its start edge.
+    assert!((left(300.0) - 252.0).abs() < 1e-3);
+    assert!((left(695.0) - 252.0).abs() < 1e-3);
+    // As wide or wider: centred, breaking out evenly on both sides.
+    assert!((left(696.0) - 252.0).abs() < 1e-3);
+    assert!((left(900.0) - 150.0).abs() < 1e-3);
+    // As wide as the column or wider (it scrolls): it fills the column.
+    assert!(left(1200.0).abs() < 1e-3);
+    assert!(left(5000.0).abs() < 1e-3);
+    // Hanging moves only a narrower table, and never past the column's start.
+    let hung = |card: f32, hang: f32| 600.0 - card / 2.0 + start_at_measure(1200.0, 696.0, card, hang);
+    assert!((hung(300.0, 14.0) - 238.0).abs() < 1e-3);
+    assert!(hung(300.0, 400.0).abs() < 1e-3);
+    assert!((hung(900.0, 14.0) - 150.0).abs() < 1e-3);
+    // A measure wider than the column caps at the column.
+    assert!((start_at_measure(500.0, 800.0, 400.0, 0.0) + 50.0).abs() < 1e-3);
+}
+
+#[test]
+fn table_hang_text_lines_up_a_narrow_table_s_first_column_text_with_the_prose() {
+    let base = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(true).table_full_width(false);
+    let border = table_cards(&run_table(NARROW_TABLE, base.clone(), 1200.0, true))[0];
+    assert!((border[0] - 252.0).abs() < 0.5, "off by default, the border lines up: {border:?}");
+    let hung = table_cards(&run_table(NARROW_TABLE, base.clone().table_hang_text(true), 1200.0, true))[0];
+    let want = 252.0 - base.table_pad[0] - 0.5;
+    assert!((hung[0] - want).abs() < 0.5, "the cell text lines up at x=252, so the card starts at {want}: {hung:?}");
+    assert!((hung[2] - border[2]).abs() < 0.5, "hanging keeps the width: {hung:?} vs {border:?}");
+}
+
+#[test]
+fn prose_text_width_wraps_prose_from_the_start_of_the_centred_measure() {
+    const INTRO: &str = "Intro prose long enough to wrap at either width, so its rect shows which one capped it and not how wide the words happen to be.";
+    const RTL_INTRO: &str = "فقرة عربية طويلة تختبر محاذاة النص من اليمين إلى اليسار مع تحديد عرض الفقرات داخل عمود أوسع حتى يلتف النص على أكثر من سطر واحد في كل الأحوال.";
+    let style = MarkdownStyle::neutral(true)
+        .text_width(1200.0)
+        .prose_width(696.0)
+        .prose_center(true)
+        .prose_text_width(560.0);
+    // A 696 pt measure centred in 1,200 pt spans x 252..948.
+    let [heading, item, quote] = ["Heading", "Item", "Quote"].map(|s| format!("{s}: {INTRO}"));
+    let mut doc = format!("{INTRO}\n\n# {heading}\n\n- {item}\n\n> {quote}\n\n```rust\nlet x = 1;\n```\n\n{NARROW_TABLE}\n{PROSE_TABLE}");
+    let rt = run_table(&doc, style.clone(), 1200.0, true);
+    let prose = by_text(&rt, INTRO).rect;
+    assert!((prose[0] - 252.0).abs() < 0.5 && (prose[2] - 560.0).abs() < 0.5, "prose wraps at 560 pt from x=252, got {prose:?}");
+    for text in [&heading, &item, &quote] {
+        let r = by_text(&rt, text).rect;
+        assert!((r[0] + r[2] - 812.0).abs() < 0.5, "{text:?} wraps at x=812 like the prose, got {r:?}");
+    }
+    let code = rect_of(&rt, "b4");
+    assert!((code[0] - 252.0).abs() < 0.5 && (code[2] - 696.0).abs() < 0.5, "code fills the measure, got {code:?}");
+    let cards = table_cards(&rt);
+    assert!((cards[0][0] - 252.0).abs() < 0.5, "a narrow table starts with the prose, got {:?}", cards[0]);
+    assert!(cards[1][2] > 696.0, "a wide table breaks out, got {:?}", cards[1]);
+    assert!((cards[1][0] + cards[1][2] / 2.0 - 600.0).abs() < 0.5, "a wide table stays centred, got {:?}", cards[1]);
+
+    // A table inside a quote stays inside the width that caps the quote.
+    let quoted: String = PROSE_TABLE.lines().map(|l| format!("> {l}\n")).collect();
+    let note = PROSE_TABLE.lines().nth(2).and_then(|l| l.split(" | ").nth(2)).unwrap().trim_end_matches(" |");
+    let last = by_text(&run_table(&quoted, style.clone(), 1200.0, true), note).rect;
+    assert!(last[0] + last[2] < 812.5, "a quoted table's last column ends by x=812, got {last:?}");
+
+    // Right to left, prose starts from the measure's right edge.
+    let rtl = by_text(&run_table(RTL_INTRO, style.clone(), 1200.0, true), RTL_INTRO).rect;
+    assert!((rtl[0] - 388.0).abs() < 0.5 && (rtl[2] - 560.0).abs() < 0.5, "RTL prose spans x 388..948, got {rtl:?}");
+
+    // A document long enough to window its blocks lays them out the same.
+    doc.push_str(&"\nMore prose.\n".repeat(40));
+    let mut windowed = Runtime::new(
+        (doc, style),
+        |(d, st): &(String, MarkdownStyle), _: &mut Cx<(String, MarkdownStyle)>| {
+            col().size(1200.0, 800.0).child(Markdown::new(d.as_str()).scroll_wide(true).windowed(true).render(st).key("md"))
+        },
+        (1200.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    windowed.frame(0.0);
+    assert!(windowed.elements().iter().any(|e| e.key.as_deref() == Some("vblocks")), "the document windows its blocks");
+    for needle in [INTRO, heading.as_str(), item.as_str(), quote.as_str(), "let x = 1;", "Ada"] {
+        let (flat, win) = (by_text(&rt, needle).rect, by_text(&windowed, needle).rect);
+        assert!((flat[0] - win[0]).abs() < 0.5 && (flat[2] - win[2]).abs() < 0.5, "{needle:?}: {flat:?} vs windowed {win:?}");
+    }
+}
+
+#[test]
+fn prose_text_width_keeps_list_item_source_when_copied() {
+    let style = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(true).prose_text_width(560.0);
+    let mut doc = String::from("- **one**\n- **two**\n\n> - **three**\n> - **four**\n");
+    doc.push_str(&"\nMore prose.\n".repeat(40));
+    for (streaming, windowed) in [(false, false), (true, false), (false, true)] {
+        for (item, source) in [("two", "- **two**"), ("four", "> - **four**")] {
+            let mut rt = Runtime::new(
+                (doc.clone(), style.clone(), streaming, windowed),
+                |(d, st, live, win): &(String, MarkdownStyle, bool, bool), _: &mut Cx<(String, MarkdownStyle, bool, bool)>| {
+                    let md = Markdown::new(d.as_str()).selectable(true).copy_source(true).streaming(*live).windowed(*win);
+                    col().size(1200.0, 800.0).child(md.render(st).key("md"))
+                },
+                (1200.0, 800.0),
+                Env::new(true, 1.0),
+            );
+            let clipboard = rune::clipboard::memory();
+            rt.use_clipboard(&clipboard);
+            rt.frame(0.0);
+            let [x, y, w, h] = by_text(&rt, item).rect;
+            rt.pointer_down(x + 0.2, y + h / 2.0);
+            rt.pointer_move(x + w - 0.2, y + h / 2.0);
+            rt.pointer_up(x + w - 0.2, y + h / 2.0);
+            rt.frame(0.016);
+            rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+            rt.frame(0.032);
+            assert_eq!(clipboard.text().expect("copied text").as_str(), source, "streaming={streaming} windowed={windowed}");
+        }
+    }
 }

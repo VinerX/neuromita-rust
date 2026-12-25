@@ -108,10 +108,26 @@ impl<S: 'static> Runtime<S> {
     /// timeout. Any HTML in `content` is sanitised as external clipboard data, matching
     /// [`Self::paste_content`]. Unknown, cancelled, evicted, or duplicate `id`s are safely
     /// ignored. Returns `true` when any paste or buffered input was queued for the next
-    /// [`Self::frame`].
+    /// [`Self::frame`]. Use [`Self::try_complete_paste`] to distinguish an unmatched `id` from a
+    /// matched empty reply or a reply waiting behind an earlier pending paste.
     #[inline(always)]
     pub fn complete_paste(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool {
         self.core_mut().complete_paste(id, content)
+    }
+
+    /// Like [`Self::complete_paste`], returning a [`PasteCompletion`] that distinguishes an
+    /// unknown, duplicate, cancelled, or evicted `id` ([`PasteCompletion::Unmatched`]) from a
+    /// matched reply that queued no frame work ([`PasteCompletion::ResolvedIdle`]), a reply held
+    /// behind an earlier unresolved paste ([`PasteCompletion::BufferedBehindBarrier`]), and a
+    /// reply that queued paste or buffered input for the next [`Self::frame`]
+    /// ([`PasteCompletion::Queued`]).
+    #[inline(always)]
+    pub fn try_complete_paste(
+        &mut self,
+        id: u64,
+        content: Option<crate::ClipboardContent>,
+    ) -> PasteCompletion {
+        self.core_mut().try_complete_paste(id, content)
     }
 
     /// Whether any interactive paste request is still waiting for a clipboard reply behind the
@@ -237,5 +253,164 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn complete_clipboard_read_empty(&mut self, id: u64) -> bool {
         self.core_mut().complete_clipboard_read_empty(id)
+    }
+}
+
+/// Lazy in-memory clipboard flushing, registered directly by [`RuntimeCore::use_clipboard`] so a
+/// [`rune_transfer::clipboard::MemoryClipboard`] created via `rune_transfer::clipboard::memory()`
+/// still flushes without pulling in native OS clipboard hooks or pinning `MemoryClipboard` on
+/// builds that never call `use_clipboard`.
+#[doc(hidden)]
+pub mod memory {
+    use std::sync::{Arc, OnceLock, mpsc};
+
+    use rune_el::clipboard::requests::ClipboardReadKind;
+    use rune_transfer::clipboard::{CopyReply, MemoryClipboard, Purpose, Reply, Request, Route};
+
+    use crate::runtime::{PasteRequest, RuntimeCore};
+
+    static FLUSH_HOOK: OnceLock<fn(&mut RuntimeCore)> = OnceLock::new();
+
+    #[inline]
+    pub fn register() {
+        if FLUSH_HOOK.get().is_none() {
+            register_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn register_cold() {
+        FLUSH_HOOK.set(flush_impl).ok();
+    }
+
+    #[inline(always)]
+    pub fn is_registered() -> bool {
+        FLUSH_HOOK.get().is_some()
+    }
+
+    #[inline]
+    pub fn flush(rt: &mut RuntimeCore) {
+        if let Some(flush) = FLUSH_HOOK.get() {
+            flush(rt);
+        }
+    }
+
+    pub fn paste_purpose(rt: &RuntimeCore, target: Option<String>) -> Purpose {
+        let forms = rt.paste_forms(target.as_deref());
+        Purpose::Paste(target, forms)
+    }
+
+    pub fn paste_queued_purpose(rt: &RuntimeCore, req: PasteRequest) -> Purpose {
+        let forms = rt.paste_forms(req.target.as_deref());
+        Purpose::PasteQueued { id: req.id, forms }
+    }
+
+    pub fn deliver(rt: &mut RuntimeCore, reply: Reply) -> bool {
+        match reply {
+            Reply::Content {
+                purpose: Purpose::Paste(target, _),
+                content,
+            } => {
+                rt.paste_result(target, content);
+                true
+            }
+            Reply::Content {
+                purpose: Purpose::PasteQueued { id, .. },
+                content,
+            } => rt.paste_result_queued(id, Some(content)),
+            Reply::PasteEmpty { id } => rt.paste_result_queued(id, None),
+            Reply::Content {
+                purpose: Purpose::Read(id),
+                content,
+            } => rt.read_result(id, content),
+            Reply::PrimaryText { id, text } => rt.primary_read_result(id, text),
+            Reply::CopyImage { id, result } => rt.copy_image_result(id, result),
+            Reply::Formats { id, formats } => rt.formats_result(id, formats),
+            Reply::FormatData { id, data } => rt.format_read_result(id, data),
+        }
+    }
+
+    pub fn flush_impl(rt: &mut RuntimeCore) {
+        let Some(m) = rt.memory_clipboard().cloned() else {
+            return;
+        };
+        flush_to(rt, &m);
+    }
+
+    pub fn flush_to(rt: &mut RuntimeCore, m: &MemoryClipboard) {
+        let pending = rt.take_clipboard_requests();
+        if pending.clear_secret {
+            m.handle(Request::Clear(None));
+        }
+        if let Some(mut copy) = rt.copy_request.take() {
+            copy.bind(Route::Memory(m.clone()));
+            let copy_rx = copy.copy_image_id().map(|id| {
+                let (tx, rx) = mpsc::channel();
+                copy.attach_copy_reply(CopyReply {
+                    id,
+                    sender: tx,
+                    wake: Arc::new(|| {}),
+                });
+                rx
+            });
+            m.handle(Request::Write(copy, None));
+            if let Some(rx) = copy_rx {
+                for reply in rx.try_iter() {
+                    let _ = deliver(rt, reply);
+                }
+            }
+        }
+        for paste in pending.pastes {
+            if let Some(reply) = m.answer(paste_queued_purpose(rt, paste)) {
+                let _ = deliver(rt, reply);
+            }
+        }
+        for req in pending.reads {
+            match req.kind {
+                ClipboardReadKind::Content => {
+                    if let Some(reply) = m.answer(Purpose::Read(req.id)) {
+                        let _ = deliver(rt, reply);
+                    }
+                }
+                ClipboardReadKind::Formats => {
+                    let _ = deliver(
+                        rt,
+                        Reply::Formats {
+                            id: req.id,
+                            formats: m.available_formats(),
+                        },
+                    );
+                }
+                ClipboardReadKind::Format { mime } => {
+                    let _ = deliver(
+                        rt,
+                        Reply::FormatData {
+                            id: req.id,
+                            data: m.read_format(&mime),
+                        },
+                    );
+                }
+                ClipboardReadKind::PrimarySelection => {
+                    let _ = deliver(
+                        rt,
+                        Reply::PrimaryText {
+                            id: req.id,
+                            text: m.primary_text(),
+                        },
+                    );
+                }
+                ClipboardReadKind::PrimarySelectionFormat { mime } => {
+                    let _ = deliver(
+                        rt,
+                        Reply::FormatData {
+                            id: req.id,
+                            data: m.read_primary_format(&mime),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 }

@@ -6,8 +6,9 @@
 //!   from `<base_url>ratex-math.wasm.deflate` and `<base_url>katex-fonts.pack.deflate` (default
 //!   `"math/"`, configurable via [`super::set_web_math_base_url`]) via [`super::web_assets`].
 //! - Uses the browser's own `WebAssembly.instantiate` inside a dedicated `Worker` created from an
-//!   inline `Blob` URL once both assets are ready, falling back cleanly to plain-text math
-//!   rendering if offline, 404, timed out, oversized, or corrupt.
+//!   inline `Blob` URL once both assets pass SHA-256 verification against `wasm_hash.rs`, falling
+//!   back cleanly to plain-text math rendering if offline, 404, timed out, oversized, corrupt, or
+//!   digest-mismatched.
 //! - Hard host limits: 16 KiB input cap, 250 ms `setTimeout` watchdog that calls
 //!   `worker.terminate()` on hangs or stalls, a 5 s deadline for the worker to come up,
 //!   `onerror` recovery with restarts that back off when crashes repeat, and full host `RM01`
@@ -16,14 +17,15 @@
 //! - The lifecycles are [`super::web_assets`] and [`super::worker_machine`]; this file carries
 //!   their effects out.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use js_sys::{Array, ArrayBuffer, Object, Reflect, Uint8Array};
-use rune::Color;
+use rune::{Color, Pixels};
 use rune::machine::Attempt;
+use rune_core::time::web_timers::{self, WebTimerCancel};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
@@ -31,11 +33,11 @@ use web_sys::{
     RequestInit, Response, Url, Worker,
 };
 
-use super::cache::MATH_GAUGE;
+use super::cache::{self, MATH_GAUGE};
 use super::raster;
 use super::web_assets::{
     ASSET_FETCH_TIMEOUT_MS, AssetEffect, AssetEvent, AssetMachine, BundleStatus, MAX_ASSET_FETCH_BYTES, MathAsset,
-    normalize_base_url,
+    normalize_base_url, verify_asset_sha256,
 };
 use super::wire::{self, MAX_WIRE_BYTES};
 use super::worker_machine::{Effect, Event, MAX_QUEUED, Machine};
@@ -85,6 +87,7 @@ struct Job {
     em_pt: f32,
     ink: Color,
     scale: f32,
+    reload: Option<(Pixels, u8)>,
 }
 
 /// A started worker and the handlers it calls.
@@ -195,8 +198,9 @@ fn declared_content_length(headers: &Headers) -> Option<u64> {
 
 struct FetchGuard {
     controller: Option<AbortController>,
-    timeout_handle: Option<i32>,
-    _timeout_cb: Option<Closure<dyn FnMut()>>,
+    active: Rc<Cell<bool>>,
+    timeout_handle: Option<WebTimerCancel>,
+    timeout_cb: Option<Closure<dyn FnMut()>>,
 }
 
 impl FetchGuard {
@@ -207,32 +211,23 @@ impl FetchGuard {
         asset: MathAsset,
         attempt: Attempt,
     ) -> Option<Self> {
-        let abort_ctrl = controller.clone();
+        let active = Rc::new(Cell::new(true));
+        let (cb_active, abort_ctrl) = (Rc::clone(&active), controller.clone());
         let cb = Closure::<dyn FnMut()>::new(move || {
-            if let Some(ctrl) = abort_ctrl.as_ref() {
-                ctrl.abort();
-            }
+            if !cb_active.replace(false) { return; }
+            if let Some(ctrl) = abort_ctrl.as_ref() { ctrl.abort(); }
             let tracked = cell.borrow_mut().take_in_flight(asset, attempt);
-            if let Some(g) = tracked {
-                drop(g.borrow_mut().take());
-            }
+            if let Some(g) = tracked { drop(g.borrow_mut().take()); }
             drive_assets(&cell, AssetEvent::Fetched { asset, attempt, bytes: None });
         });
-        let Ok(handle) = win
-            .set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), ASSET_FETCH_TIMEOUT_MS)
-        else {
-            return None;
-        };
-        Some(Self { controller, timeout_handle: Some(handle), _timeout_cb: Some(cb) })
+        let handle = web_timers::set_timeout(win.as_ref(), cb.as_ref(), ASSET_FETCH_TIMEOUT_MS)?;
+        Some(Self { controller, active, timeout_handle: Some(handle), timeout_cb: Some(cb) })
     }
 
     fn cancel(&mut self) {
-        if let Some(handle) = self.timeout_handle.take()
-            && let Some(win) = web_sys::window()
-        {
-            win.clear_timeout_with_handle(handle);
-        }
-        self._timeout_cb = None;
+        let was_active = self.active.replace(false);
+        let cancelled = self.timeout_handle.take().is_none_or(|h| !was_active || h.cancel());
+        if let Some(cb) = self.timeout_cb.take() { web_timers::drop_or_disarm_closure(cancelled, cb); }
     }
 
     fn abort(&mut self) {
@@ -310,7 +305,8 @@ fn read_stream_bounded(
                 reader_ok.release_lock();
                 finish_fetch_slot(&cell_ok, &guard_ok, asset, attempt, false);
                 let data = std::mem::take(&mut *buf.borrow_mut());
-                drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes: Some(Arc::<[u8]>::from(data)) });
+                let bytes = verify_asset_sha256(asset, &data).then(|| Arc::<[u8]>::from(data));
+                drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes });
                 return;
             }
             let value = Reflect::get(&chunk_obj, &JsValue::from_str("value")).ok();
@@ -443,7 +439,9 @@ fn start_fetch(cell: &Rc<RefCell<WebSandbox>>, asset: MathAsset, attempt: Attemp
                         .dyn_into::<ArrayBuffer>()
                         .ok()
                         .filter(|ab| (ab.byte_length() as usize) <= MAX_ASSET_FETCH_BYTES)
-                        .map(|ab| Arc::<[u8]>::from(Uint8Array::new(&ab).to_vec()));
+                        .map(|ab| Uint8Array::new(&ab).to_vec())
+                        .filter(|data| verify_asset_sha256(asset, data))
+                        .map(Arc::<[u8]>::from);
                     finish_fetch_slot(&cell_buf_ok, &guard_buf_ok, asset, attempt, bytes.is_none());
                     drive_assets(&cell_buf_ok, AssetEvent::Fetched { asset, attempt, bytes });
                 },
@@ -499,7 +497,7 @@ fn drive_assets(cell: &Rc<RefCell<WebSandbox>>, first: AssetEvent) {
                     } else {
                         for job in pending {
                             if cell.borrow().assets.is_failed() {
-                                finish_job(job.key, None);
+                                finish(job, None);
                             } else {
                                 drive(cell, Event::Enqueue { job, now: now() });
                             }
@@ -521,7 +519,7 @@ fn drive_assets(cell: &Rc<RefCell<WebSandbox>>, first: AssetEvent) {
                         abort_guard(&g);
                     }
                     for job in pending {
-                        finish_job(job.key, None);
+                        finish(job, None);
                     }
                     fail_waiting();
                 }
@@ -569,13 +567,7 @@ fn drive(cell: &Rc<RefCell<WebSandbox>>, first: Event<Job>) {
                         arm_timer(cell, attempt, due);
                     }
                 }
-                Effect::Finish { job, bytes } => {
-                    let rendered = bytes
-                        .as_deref()
-                        .and_then(wire::decode)
-                        .and_then(|dl| raster::rasterize(&dl, job.em_pt, job.ink, job.scale));
-                    finish_job(job.key, rendered);
-                }
+                Effect::Finish { job, bytes } => finish(job, bytes.as_deref()),
             }
         }
         if trigger_wasm_decode_failed {
@@ -750,7 +742,23 @@ pub(super) fn set_base_url(base_url: &str) -> SetBaseUrlOutcome {
     })
 }
 
-pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
+fn finish(job: Job, bytes: Option<&[u8]>) {
+    if let Some((target, retries)) = job.reload {
+        if !cache::reload_needed(&target) { cache::finish_reload(job.key, target, None, retries); return; }
+        let Some((key, target)) = cache::defer_reload_if_resting(job.key, target, retries) else { return };
+        let rendered = bytes.and_then(wire::decode).and_then(|d| raster::rasterize_bytes_for_key(&d, &key));
+        cache::finish_reload(key, target, rendered, retries);
+        return;
+    }
+    let key = if bytes.is_some() { let Some(k) = cache::discard_if_resting(job.key) else { return }; k } else { job.key };
+    let rendered = bytes.and_then(wire::decode).and_then(|d| raster::rasterize_with_reload(&d, job.em_pt, job.ink, job.scale, &key));
+    finish_job(key, rendered);
+}
+
+pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool { enqueue_job(Job { key, em_pt, ink, scale, reload: None }) }
+pub(super) fn enqueue_reload(key: MathKey, target: Pixels, retries: u8) -> bool { enqueue_job(Job { key, em_pt: 0.0, ink: Color::BLACK, scale: 1.0, reload: Some((target, retries)) }) }
+
+fn enqueue_job(job: Job) -> bool {
     SANDBOX.with(|cell| {
         let status = {
             let st = cell.borrow();
@@ -761,7 +769,6 @@ pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool 
                 _ => status,
             }
         };
-        let job = Job { key, em_pt, ink, scale };
         match status {
             BundleStatus::Ready => {
                 drive(cell, Event::Enqueue { job, now: now() });
@@ -777,7 +784,7 @@ pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool 
                 true
             }
             BundleStatus::Failed => {
-                finish_job(job.key, None);
+                finish(job, None);
                 true
             }
         }

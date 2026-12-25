@@ -11,26 +11,25 @@ impl RuntimeCore {
         if scope.is_empty() {
             return None;
         }
-        let nodes = &self.tree.nodes;
-        let len = nodes.len();
+        let len = self.tree.live_len();
         let has_slash = scope.contains('/');
         let live_match = |j: usize| {
-            j < len
-                && !nodes[j].hidden()
-                && !nodes[j].inert()
+            self.tree.is_alive(j)
+                && !self.tree.node(j).hidden()
+                && !self.tree.node(j).inert()
                 && !self.subtree_exiting(j)
                 && !self.subtree_unmounted(j)
-                && matches_scope_key(&nodes[j], scope, has_slash)
+                && matches_scope_key(self.tree.node(j), scope, has_slash)
         };
         let is_exiting = |j: usize| self.subtree_exiting(j);
         let is_unmounted = |j: usize| self.subtree_unmounted(j);
 
         let walk_from = |start: usize| {
-            std::iter::successors(Some(start).filter(|&k| k < len), |&j| {
+            std::iter::successors(Some(start).filter(|&k| self.tree.is_alive(k)), |&j| {
                 crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                    .or_else(|| nodes.get(j)?.parent())
-                    .or_else(|| portal_owner_in(nodes, j, &is_exiting, &is_unmounted))
-                    .filter(|&p| p < len)
+                    .or_else(|| self.tree.parent_of(j))
+                    .or_else(|| portal_owner_in(&self.tree, j, &is_exiting, &is_unmounted))
+                    .filter(|&p| self.tree.is_alive(p))
             })
             .take(len)
             .find(|&j| live_match(j) && self.allowed(j))
@@ -56,9 +55,10 @@ impl RuntimeCore {
                 }
             }
         }
-        (0..len)
+        self.tree
+            .walk_present()
             .find(|&j| live_match(j) && self.allowed(j))
-            .or_else(|| (0..len).find(|&j| live_match(j)))
+            .or_else(|| self.tree.walk_present().find(|&j| live_match(j)))
     }
 
     /// Executes a pending `Tx::focus_next_in` / `Tx::focus_previous_in` against the newly
@@ -77,23 +77,23 @@ impl RuntimeCore {
                     .and_then(|mp| self.live(mp))
                     .filter(|&m| self.is_active_modal(m))
             {
-                let modal_path = self.tree.nodes[m].path.to_string();
+                let modal_path = self.tree.node(m).path.to_string();
                 return self.set_focus_notifying_with_select(app, Some(modal_path), ring, false).1;
             }
             return false;
         };
-        let scope_path = self.tree.nodes[scope].path.to_string();
+        let scope_path = self.tree.node(scope).path.to_string();
         let focused = self.focused_index();
         let focused_strictly_inside = focused
-            .is_some_and(|fi| fi != scope && node_in_subtree(&self.tree.nodes, fi, scope));
+            .is_some_and(|fi| fi != scope && self.tree.contains_descendant(scope, fi));
 
         // Inline links inside a focused text element strictly inside `scope`: step link-by-link
         // before leaving the text element, updating ring modality per `ring`.
         if focused_strictly_inside
             && let Some(fi) = focused
-            && self.edit.link_tab(&self.tree.nodes[fi], backward)
+            && self.edit.link_tab(self.tree.node(fi), backward)
         {
-            let cur_path = self.tree.nodes[fi].path.to_string();
+            let cur_path = self.tree.node(fi).path.to_string();
             self.kbd.focus.step(focus_machine::FocusEvent::Set {
                 path: Some(cur_path),
                 keyboard: ring,
@@ -103,6 +103,7 @@ impl RuntimeCore {
             if let Some((dirty, cb_shared, mut cb_tx)) = self.notify_link_focus_change(app, None) {
                 if dirty {
                     self.commit.dirty = true;
+                    self.commit.note_state_mutated();
                     cb_dirty = true;
                 }
                 if cb_shared {
@@ -122,11 +123,11 @@ impl RuntimeCore {
             self.focus_inside_layer(l)
                 || lost_layer
                     .as_deref()
-                    .is_some_and(|lp| self.tree.nodes[l].path == lp)
+                    .is_some_and(|lp| self.tree.node(l).path == lp)
         });
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
-            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
-            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            trap_modal_path: trap_modal.map(|m| self.tree.node(m).path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.node(l).path.to_string()),
             clamp_scope_path: Some(scope_path),
             option_tab: false,
             ring,
@@ -140,11 +141,11 @@ impl RuntimeCore {
             && let Some(fi) = focused
             && self.caret_row_stops_host_of(fi).is_some_and(|h| {
                 h != scope
-                    && node_in_subtree(&self.tree.nodes, h, scope)
-                    && layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l))
+                    && self.tree.contains_descendant(scope, h)
+                    && layer_scope.is_none_or(|l| path_inside(&self.tree, h, l))
             })
         {
-            let before_is_input = self.tree.nodes[fi].input.is_some();
+            let before_is_input = self.tree.node(fi).input.is_some();
             let before_dirty = self.commit.dirty;
             self.commit.dirty = false;
             match self.caret_row_tab(app, backward, &tab_ctx, &mut step_tx) {
@@ -153,7 +154,7 @@ impl RuntimeCore {
                     self.commit.dirty |= before_dirty;
                     let after_is_input = self
                         .focused_index()
-                        .is_some_and(|ni| self.tree.nodes[ni].input.is_some());
+                        .is_some_and(|ni| self.tree.node(ni).input.is_some());
                     let dirty = cb_dirty
                         || (!step_tx.local_only && !step_tx.live_only)
                         || before_is_input
@@ -178,7 +179,7 @@ impl RuntimeCore {
             if core.focused_index().is_some() {
                 return false;
             }
-            let modal_path = core.tree.nodes[m].path.to_string();
+            let modal_path = core.tree.node(m).path.to_string();
             core.set_focus_notifying_with_select(app, Some(modal_path), ring, false).1
         };
 
@@ -187,51 +188,58 @@ impl RuntimeCore {
             return rescue_lost_modal(self, app);
         }
 
-        let current = order
+        let mut current = order
             .iter()
-            .position(|&i| self.kbd.focus.is(&self.tree.nodes[i].path));
+            .position(|&i| self.kbd.focus.is(&self.tree.node(i).path));
+        let mut virtual_key = None;
+        if current.is_none() {
+            match self.virtual_tab_anchor(&order, Some(scope)) {
+                Ok(pos) => current = Some(pos),
+                Err(key) => virtual_key = key,
+            }
+        }
 
         // When focus sits on a `tab_index(-1)` strict descendant of `scope` (or was just lost
         // from one in the same commit, e.g. control became disabled), step from its Tab sort
         // position inside `scope` without jumping back to the start or double-stepping.
-        let strict_from = if current.is_some() {
+        let strict_from = if current.is_some() || virtual_key.is_some() {
             None
         } else {
             focused
-                .filter(|&fi| fi != scope && node_in_subtree(&self.tree.nodes, fi, scope))
+                .filter(|&fi| fi != scope && self.tree.contains_descendant(scope, fi))
                 .or_else(|| {
                     lost_from.as_deref().and_then(|p| {
                         self.tree
                             .find_path(p, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
-                            .filter(|&k| k != scope && node_in_subtree(&self.tree.nodes, k, scope))
+                            .filter(|&k| k != scope && self.tree.contains_descendant(scope, k))
                     })
                 })
         };
 
-        let next = match (current, strict_from) {
-            (Some(i), _) if backward => i.checked_sub(1),
-            (Some(i), _) => (i + 1 < order.len()).then_some(i + 1),
-            (None, Some(k)) if backward => {
-                let key = tab_sort_key(&self.tree.nodes, k);
-                order
-                    .iter()
-                    .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
-            }
-            (None, Some(k)) => {
-                let key = tab_sort_key(&self.tree.nodes, k);
-                order
-                    .iter()
-                    .position(|&j| tab_sort_key(&self.tree.nodes, j) > key)
-            }
-            (None, None) if backward => Some(order.len() - 1),
-            (None, None) => Some(0),
+        let next = match (current, strict_from, virtual_key) {
+            (Some(i), _, _) if backward => i.checked_sub(1),
+            (Some(i), _, _) => (i + 1 < order.len()).then_some(i + 1),
+            (None, Some(k), _) if backward => order
+                .iter()
+                .rposition(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Less),
+            (None, Some(k), _) => order
+                .iter()
+                .position(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Greater),
+            (None, None, Some(key)) if backward => order
+                .iter()
+                .rposition(|&j| key.follows(&self.tree, j)),
+            (None, None, Some(key)) => order
+                .iter()
+                .position(|&j| !key.follows(&self.tree, j)),
+            (None, None, None) if backward => Some(order.len() - 1),
+            (None, None, None) => Some(0),
         };
         let Some(next) = next else {
             return rescue_lost_modal(self, app);
         };
 
         let target = if self.commit.defaults.tab_into_view {
-            let from_view = current.map(|c| order[c]).or(strict_from);
+            let from_view = current.map(|c| order[c]).or(strict_from).or_else(|| self.active_virtual_focus_host());
             self.tab_into_view(&order, next, from_view, backward, &tab_ctx)
         } else {
             order[next]
@@ -239,17 +247,17 @@ impl RuntimeCore {
 
         let prev_is_input = self
             .focused_index()
-            .is_some_and(|fi| self.tree.nodes[fi].input.is_some())
+            .is_some_and(|fi| self.tree.node(fi).input.is_some())
             || self
                 .kbd
                 .focus
                 .path()
                 .is_some_and(|p| self.commit.virtual_inputs.contains_key(p));
-        let target_is_input = self.tree.nodes[target].input.is_some();
+        let target_is_input = self.tree.node(target).input.is_some();
         let cb_changed = if let Some(host) = self.caret_row_stops_host_of(target).filter(|&h| {
             h != scope
-                && node_in_subtree(&self.tree.nodes, h, scope)
-                && layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l))
+                && self.tree.contains_descendant(scope, h)
+                && layer_scope.is_none_or(|l| path_inside(&self.tree, h, l))
         }) {
             let before_dirty = self.commit.dirty;
             self.commit.dirty = false;
@@ -258,7 +266,7 @@ impl RuntimeCore {
             self.commit.dirty |= before_dirty;
             let after_is_input = self
                 .focused_index()
-                .is_some_and(|ni| self.tree.nodes[ni].input.is_some());
+                .is_some_and(|ni| self.tree.node(ni).input.is_some());
             cb_dirty || (!step_tx.local_only && !step_tx.live_only) || prev_is_input || after_is_input
         } else {
             self.kbd

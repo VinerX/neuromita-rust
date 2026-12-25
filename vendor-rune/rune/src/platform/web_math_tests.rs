@@ -260,7 +260,6 @@ fn rtl_scroll_x_normalizes_all_browser_models_and_round_trips() {
 fn web_runtime_tracks_marks_only_when_compositor_is_attached() {
     use std::sync::Arc;
     use crate::compose::{Compositor, Frame};
-    use crate::render::KIND_EFFECT;
     use crate::{App, AppSpec, Cx, El, Env, col, effect};
 
     struct NoopCompositor;
@@ -290,7 +289,7 @@ fn web_runtime_tracks_marks_only_when_compositor_is_attached() {
         .instances
         .iter()
         .enumerate()
-        .filter(|(_, inst)| inst.params[1] == KIND_EFFECT)
+        .filter(|(_, inst)| inst.kind() == Some(crate::render::Kind::Effect))
         .map(|(i, _)| rt_with.marks[i])
         .collect();
     assert_eq!(effect_marks, [42]);
@@ -542,7 +541,7 @@ fn start_web_runtime_honors_window_options_transparent() {
     assert_eq!(opaque.clear_color()[3], 1.0, "opaque web runtime clears with alpha 1");
 
     let via_options = start(
-        crate::App::new(spec()).window_options(crate::WindowOptions { transparent: true, ..Default::default() }),
+        crate::App::new(spec()).window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o }),
     );
     assert!(via_options.core().transparent, "WindowOptions::transparent propagates to web runtime");
     assert_eq!(via_options.clear_color(), [0.0; 4], "transparent web runtime clears to transparent black");
@@ -650,7 +649,7 @@ fn drain_web_startup_updates_applies_pre_start_state_and_latches_wake_after_befo
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false, inhibit_shortcuts: false,
-        cpu_first: crate::CpuFirst::Auto, web_idle_surface_reconfigure: None, prewarm_effects: crate::PrewarmEffects::NONE,
+        cpu_first: crate::CpuFirst::Auto, web_idle_surface_reconfigure: None, whole_frames: false, prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut primary = islands::SharedIslandRuntime::from_primary(
         rt,
@@ -848,7 +847,7 @@ fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_
             test_id_attribute: None,
             web_automation: false,
             keep_awake: false, inhibit_shortcuts: false,
-            cpu_first: crate::CpuFirst::Auto, web_idle_surface_reconfigure: None, prewarm_effects: crate::PrewarmEffects::NONE,
+            cpu_first: crate::CpuFirst::Auto, web_idle_surface_reconfigure: None, whole_frames: false, prewarm_effects: crate::PrewarmEffects::NONE,
         };
         let mut primary = islands::SharedIslandRuntime::from_primary(
             rt,

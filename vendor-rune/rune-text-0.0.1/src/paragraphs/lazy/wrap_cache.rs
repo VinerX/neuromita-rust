@@ -16,6 +16,11 @@ mod groups;
 #[cfg(test)]
 mod groups_tests;
 mod mutate;
+#[cfg(test)]
+mod mutate_tests;
+#[cfg(test)]
+mod prefix_preflight_tests;
+#[cfg(test)] mod wrap_anywhere_tests;
 mod rebreak;
 mod rows;
 mod stage;
@@ -23,13 +28,17 @@ mod stage;
 pub(in crate::paragraphs) use groups::{
     BreakGroupPlan, GROUP_MIN_BYTES, MonoCellSums, encode_break_groups, measure_break_groups,
 };
-pub(in crate::paragraphs) use mutate::{finish_layout_wrap_cache, finish_spliced_wrap_cache};
+pub(in crate::paragraphs) use mutate::{finish_layout_wrap_cache, finish_spliced_wrap_cache_with_len};
+#[cfg(test)]
+pub(in crate::paragraphs) use mutate::finish_spliced_wrap_cache;
 pub(in crate::paragraphs) use rebreak::{WrapCacheLookup, try_rebreak_fixed_wrap_run};
 #[cfg(test)]
 pub(in crate::paragraphs) use rebreak::{
     take_wrap_cache_group_hits, take_wrap_cache_row_hits, take_wrap_cache_row_misses,
     take_wrap_cache_run_digest_hits, take_wrap_cache_run_rehashes,
 };
+#[cfg(test)]
+pub(in crate::paragraphs) use rows::take_row_chunk_allocs;
 #[cfg(test)]
 use stage::take_wrap_cache_merge_peak_bytes;
 
@@ -114,14 +123,25 @@ impl FixedWrapRow {
         Some(Self { raw_start, packed, w_lo: m.w_lo, w_hi: m.w_hi, width: m.widths[0], full_width: m.widths[1] })
     }
 
+    /// Placeholder slot preserving chunk alignment for a row that became non-ASCII (`lines == 0`,
+    /// empty width interval `[+inf, 0.0)`, no break groups); every lookup/cursor read misses it.
+    #[inline]
+    fn invalid(start: usize, byte_len: usize, crlf: bool) -> Option<Self> {
+        if byte_len == 0 || byte_len > FIXED_WRAP_ROW_MAX_BYTES { return None; }
+        let raw_start = u32::try_from(start).ok()?;
+        let packed = (byte_len as u32) | if crlf { ROW_CRLF } else { 0 };
+        Some(Self { raw_start, packed, w_lo: f32::INFINITY, w_hi: 0.0, width: 0.0, full_width: 0.0 })
+    }
+
     #[inline] const fn byte_len(self) -> usize { (self.packed & ROW_LEN_MASK) as usize }
     #[inline] const fn end_u32(self) -> u32 { self.raw_start.saturating_add(self.byte_len() as u32) }
     #[inline] const fn lines(self) -> u32 { (self.packed >> ROW_LINES_SHIFT) & ROW_LEN_MASK }
+    #[inline] const fn is_valid(self) -> bool { self.lines() != 0 }
     #[inline] const fn has_tab(self) -> bool { self.packed & ROW_HAS_TAB != 0 }
     #[inline] const fn has_letter(self) -> bool { self.packed & ROW_HAS_LETTER != 0 }
     #[inline] const fn crlf(self) -> bool { self.packed & ROW_CRLF != 0 }
     #[inline] const fn sep_len(self) -> usize { if self.crlf() { 2 } else { 1 } }
-    #[inline] fn hits(self, mw: f32) -> bool { self.w_lo <= mw && mw < self.w_hi }
+    #[inline] fn hits(self, mw: f32) -> bool { self.is_valid() && self.w_lo <= mw && mw < self.w_hi }
     #[inline] fn bits_eq(self, o: Self) -> bool {
         self.raw_start == o.raw_start && self.packed == o.packed
             && self.w_lo.to_bits() == o.w_lo.to_bits() && self.w_hi.to_bits() == o.w_hi.to_bits()
@@ -395,6 +415,7 @@ impl WrapCacheCursor {
     #[inline]
     fn current_row(&mut self, cache: &FixedWrapCache) -> Option<(usize, FixedWrapRow)> {
         let row = cache.rows.get(self.row_idx)?;
+        if !row.is_valid() { return None; }
         if !cache.shifts.is_empty() {
             self.sync_shift(&cache.shifts);
         }
@@ -579,10 +600,9 @@ impl FixedWrapCache {
         }
     }
 
-    pub(super) fn trim_idle(&mut self, _unpinned: bool) -> bool {
+    pub(super) fn trim_idle(&mut self, clear: bool) -> bool {
         let before = self.heap_bytes();
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        if _unpinned {
+        if clear {
             self.clear_all();
             return self.heap_bytes() != before;
         }
@@ -757,11 +777,11 @@ impl ParagraphLayout {
         Lazy::trim_idle_wrap_cache(&self.lazy, unpinned)
     }
 
-    /// Trims `wrap_cache` after the caller has proven all owners of its `Rc` are cache-only.
+    /// Trims `wrap_cache` in place via `try_borrow_mut`, skipping entries with an active borrow.
     #[inline]
-    pub(crate) fn trim_idle_wrap_cache_unchecked(&self, unpinned: bool) -> bool {
+    pub(crate) fn trim_idle_wrap_cache_unchecked(&self, clear: bool) -> bool {
         self.lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref())
-            .is_some_and(|wc| wc.try_borrow_mut().is_ok_and(|mut c| c.trim_idle(unpinned)))
+            .is_some_and(|wc| wc.try_borrow_mut().is_ok_and(|mut c| c.trim_idle(clear)))
     }
 
     /// Releases `Lazy::wrap_cache` to `None` when empty and this layout exclusively owns `Lazy`.
@@ -775,4 +795,5 @@ impl ParagraphLayout {
         }
         false
     }
+    #[cfg(test)] pub(crate) fn wrap_cache_metrics(&self) -> Option<[usize; 5]> { self.lazy.as_deref()?.wrap_cache.as_ref()?.try_borrow().ok().map(|c| [rc_box_bytes(), c.heap_bytes(), c.gauge_bytes(), c.row_capacity() + c.run_capacity() + c.shift_capacity(), c.row_count() + c.run_count() + c.shift_count()]) }
 }

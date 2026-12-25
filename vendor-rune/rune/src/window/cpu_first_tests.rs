@@ -341,44 +341,48 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
         }
     }
 
-    // 3. Hard degradable blockers (NativeSurface, LayerMask, ElementShader, Effect, LinearBlend):
-    // still escalate under Auto (SoftwareDeferred/Waiting/Building) AND Only; frame 1 waits so we
-    // never silently draw a blank browser/video/shader pane, while mid-session paints degraded live.
+    // 3. Hard degradable blockers: pending Auto (Waiting/Building) and NativeSurface escalate;
+    // on Windows, Auto + SoftwareDeferred keeps degradable non-NativeSurface blockers on CPU to
+    // avoid D3D12 WARP; Only + Automatic never escalates (Policy::Pinned still escalates).
     for reason in hard_degradable {
-        for (mode, state) in [
-            (CpuFirst::Auto, CpuGpuState::SoftwareDeferred),
-            (CpuFirst::Auto, CpuGpuState::Waiting),
-            (CpuFirst::Auto, CpuGpuState::Building),
-            (CpuFirst::Only, CpuGpuState::Waiting),
+        let is_native = matches!(reason, NeedsGpu::NativeSurface);
+        for (mode, state, policy) in [
+            (CpuFirst::Auto, CpuGpuState::Waiting, Policy::Automatic),
+            (CpuFirst::Auto, CpuGpuState::Building, Policy::Automatic),
+            (CpuFirst::Only, CpuGpuState::Waiting, Policy::Pinned),
+            (CpuFirst::Only, CpuGpuState::SoftwareDeferred, Policy::Pinned),
         ] {
-            assert_eq!(
-                mode.needs_gpu_policy(Policy::Automatic, state, false, reason),
-                NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware },
-                "{mode:?} {state:?} {reason:?} frame 1",
-            );
-            assert_eq!(
-                mode.needs_gpu_policy(Policy::Automatic, state, true, reason),
-                NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware },
-                "{mode:?} {state:?} {reason:?} mid-session",
-            );
+            assert_eq!(mode.needs_gpu_policy(policy, state, false, reason), NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware }, "{mode:?} {state:?} {policy:?} {reason:?} f1");
+            assert_eq!(mode.needs_gpu_policy(policy, state, true, reason), NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }, "{mode:?} {state:?} {policy:?} {reason:?} mid");
+        }
+        if cfg!(target_os = "windows") && !is_native {
+            for ready in [false, true] {
+                assert_eq!(CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, ready, reason), NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu }, "win deferred {reason:?} {ready}");
+            }
+        } else {
+            assert_eq!(CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, false, reason), NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware }, "deferred {reason:?} f1");
+            assert_eq!(CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, true, reason), NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }, "deferred {reason:?} mid");
+        }
+        for state in [CpuGpuState::Waiting, CpuGpuState::Building, CpuGpuState::SoftwareDeferred] {
+            let (f1, mid) = if is_native { (NeedsGpuPaint::Unavailable, NeedsGpuPaint::KeepPreviousFrame) } else { (NeedsGpuPaint::PaintDegraded, NeedsGpuPaint::PaintDegraded) };
+            assert_eq!(CpuFirst::Only.needs_gpu_policy(Policy::Automatic, state, false, reason), NeedsGpuPolicy { paint: f1, escalation: NeedsGpuEscalation::GpuUnavailable }, "only {state:?} {reason:?} f1");
+            assert_eq!(CpuFirst::Only.needs_gpu_policy(Policy::Automatic, state, true, reason), NeedsGpuPolicy { paint: mid, escalation: NeedsGpuEscalation::GpuUnavailable }, "only {state:?} {reason:?} mid");
         }
     }
 
-    // 4. Hard non-degradable blockers always escalate and hold previous frame mid-session.
+    // 4. Hard non-degradable blockers escalate under Auto (and Only + Pinned), never Only + Automatic.
     for reason in hard_non_degradable {
-        for (mode, state) in [
-            (CpuFirst::Auto, CpuGpuState::SoftwareDeferred),
-            (CpuFirst::Auto, CpuGpuState::Waiting),
-            (CpuFirst::Only, CpuGpuState::Waiting),
+        for (mode, state, policy) in [
+            (CpuFirst::Auto, CpuGpuState::SoftwareDeferred, Policy::Automatic),
+            (CpuFirst::Auto, CpuGpuState::Waiting, Policy::Automatic),
+            (CpuFirst::Only, CpuGpuState::Waiting, Policy::Pinned),
         ] {
-            assert_eq!(
-                mode.needs_gpu_policy(Policy::Automatic, state, false, reason),
-                NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware },
-            );
-            assert_eq!(
-                mode.needs_gpu_policy(Policy::Automatic, state, true, reason),
-                NeedsGpuPolicy { paint: NeedsGpuPaint::KeepPreviousFrame, escalation: NeedsGpuEscalation::EscalateAllowSoftware },
-            );
+            assert_eq!(mode.needs_gpu_policy(policy, state, false, reason), NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware });
+            assert_eq!(mode.needs_gpu_policy(policy, state, true, reason), NeedsGpuPolicy { paint: NeedsGpuPaint::KeepPreviousFrame, escalation: NeedsGpuEscalation::EscalateAllowSoftware });
+        }
+        for state in [CpuGpuState::Waiting, CpuGpuState::Building, CpuGpuState::SoftwareDeferred] {
+            assert_eq!(CpuFirst::Only.needs_gpu_policy(Policy::Automatic, state, false, reason), NeedsGpuPolicy { paint: NeedsGpuPaint::Unavailable, escalation: NeedsGpuEscalation::GpuUnavailable });
+            assert_eq!(CpuFirst::Only.needs_gpu_policy(Policy::Automatic, state, true, reason), NeedsGpuPolicy { paint: NeedsGpuPaint::KeepPreviousFrame, escalation: NeedsGpuEscalation::GpuUnavailable });
         }
     }
 
@@ -428,11 +432,13 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
         );
     }
     for reason in hard_degradable.into_iter().chain(hard_non_degradable) {
-        assert_eq!(
-            CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, true, reason).escalation,
-            NeedsGpuEscalation::EscalateAllowSoftware,
-            "CpuFirst::Gpu hard blocker {reason:?} must escalate from SoftwareDeferred",
-        );
+        for (mode, policy) in [
+            (CpuFirst::Gpu, Policy::Automatic),
+            (CpuFirst::Off, Policy::Automatic),
+            (CpuFirst::Auto, Policy::Pinned),
+        ] {
+            assert_eq!(mode.needs_gpu_policy(policy, CpuGpuState::SoftwareDeferred, true, reason).escalation, NeedsGpuEscalation::EscalateAllowSoftware, "{mode:?} {policy:?} hard blocker {reason:?} must escalate from SoftwareDeferred");
+        }
     }
 
     // 7. HandingOver keeps previous CPU frame (never flashes degraded right before DComp commit).
@@ -508,6 +514,14 @@ fn macos_opens_on_cpu_decision_matrix() {
             assert!(!CpuFirst::Off.macos_opens_on_cpu(policy, false, has_metal), "Off {policy:?} metal={has_metal}");
         }
     }
+    // Lazy probe runs only for Auto/Gpu + Automatic without a GPU, and falls back when Metal lacks MTLSharedEvent.
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu] {
+        assert!(mode.macos_opens_on_cpu_lazy(Policy::Automatic, false, || false));
+        assert!(!mode.macos_opens_on_cpu_lazy(Policy::Pinned, false, || panic!("pinned must skip probe")));
+        assert!(!mode.macos_opens_on_cpu_lazy(Policy::Automatic, true, || panic!("has_gpu must skip probe")));
+    }
+    assert!(CpuFirst::Only.macos_opens_on_cpu_lazy(Policy::Automatic, false, || panic!("Only must skip probe")));
+    assert!(!CpuFirst::Off.macos_opens_on_cpu_lazy(Policy::Automatic, false, || panic!("Off must skip probe")));
 
     // Degradable NeedsGpu reasons paint degraded on macOS CPU windows; non-degradable do not.
     for reason in [
@@ -845,4 +859,116 @@ fn linux_hidden_x11_transparent_gpu_fallback_decision_matrix() {
     for failure in pre_swapchain {
         assert!(!CpuFirst::Off.transparent_gpu_fallback(hidden_x11, true, Policy::Automatic, failure));
     }
+}
+
+#[test]
+fn missing_cpu_boot_warning_only_fires_for_explicit_non_off_requests() {
+    use super::format_missing_cpu_boot_warning;
+
+    for (configured, env) in [
+        (CpuFirst::Auto, None),
+        (CpuFirst::Auto, Some("")),
+        (CpuFirst::Auto, Some("unknown")),
+        (CpuFirst::Off, None),
+        (CpuFirst::Auto, Some("0")),
+        (CpuFirst::Only, Some("off")),
+        (CpuFirst::Gpu, Some(" OFF ")),
+    ] {
+        assert_eq!(
+            format_missing_cpu_boot_warning(configured, "RUNE_CPU_FIRST", env),
+            None,
+            "expected silence for ({configured:?}, {env:?})",
+        );
+    }
+
+    for (configured, env_name, env, needle) in [
+        (CpuFirst::Only, "RUNE_CPU_FIRST", None, "CpuFirst::Only"),
+        (CpuFirst::Gpu, "RUNE_CPU_FIRST", None, "CpuFirst::Gpu"),
+        (CpuFirst::Only, "RUNE_CPU_FIRST", Some("unknown"), "CpuFirst::Only"),
+        (CpuFirst::Auto, "RUNE_CPU_FIRST", Some("only"), "RUNE_CPU_FIRST=only"),
+        (CpuFirst::Off, "RUNE_CPU_FIRST", Some(" auto "), "RUNE_CPU_FIRST=auto"),
+        (
+            CpuFirst::Auto,
+            "globalThis.RUNE_CPU_FIRST",
+            Some("prefer-gpu"),
+            "globalThis.RUNE_CPU_FIRST=prefer-gpu",
+        ),
+    ] {
+        let msg = format_missing_cpu_boot_warning(configured, env_name, env)
+            .expect("expected missing cpu-boot warning");
+        assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+        assert!(msg.contains("cpu-boot"), "expected `cpu-boot` in {msg:?}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn warn_missing_cpu_boot_emits_diagnostic_and_mark_once() {
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+    use super::{warn_missing_cpu_boot, warn_missing_cpu_boot_with};
+
+    if cfg!(feature = "cpu-boot") {
+        assert_eq!(
+            warn_missing_cpu_boot(CpuFirst::Only, "RUNE_CPU_FIRST", Some("only")),
+            None,
+        );
+    }
+
+    let _marks = crate::marks::test_scope();
+    let tid = std::thread::current().id();
+    let diags = Arc::new(Mutex::new(Vec::<(rune_core::diagnostic::DiagnosticCode, String)>::new()));
+    let sink = Arc::clone(&diags);
+    let _tap = rune_core::diagnostic::tap_diagnostics(move |d| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push((d.code(), d.message().to_owned()));
+        }
+    });
+
+    let warned = AtomicBool::new(false);
+    // Silent combinations must neither warn nor arm the once-gate.
+    assert_eq!(warn_missing_cpu_boot_with(&warned, CpuFirst::Auto, "RUNE_CPU_FIRST", None), None);
+    assert_eq!(
+        warn_missing_cpu_boot_with(&warned, CpuFirst::Only, "RUNE_CPU_FIRST", Some("off")),
+        None,
+    );
+    assert!(diags.lock().unwrap().is_empty());
+
+    let first = warn_missing_cpu_boot_with(&warned, CpuFirst::Only, "RUNE_CPU_FIRST", None)
+        .expect("first explicit request must warn");
+    assert!(first.contains("CpuFirst::Only") && first.contains("cpu-boot"));
+
+    // Subsequent requests using the same once-gate stay silent.
+    assert_eq!(
+        warn_missing_cpu_boot_with(&warned, CpuFirst::Auto, "RUNE_CPU_FIRST", Some("only")),
+        None,
+    );
+
+    let recorded = diags.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback);
+    assert_eq!(recorded[0].1, first);
+    assert_eq!(
+        crate::marks::marks().iter().filter(|&&(k, _)| k == "cpu_first.feature_missing").count(),
+        1,
+    );
+    assert!(crate::marks::notes().contains(&("cpu_first.feature_missing", "cpu-boot")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn desktop_opens_on_cpu_with_pool_info_ignores_kepler_nvk_under_automatic() {
+    use crate::gpu::fallback::Policy;
+    use rune_gpu::{AdapterInfo, Backend, DeviceType, present_policy::NVIDIA_VENDOR_ID};
+
+    let kepler_nvk = AdapterInfo { name: "NVIDIA GeForce GTX 650 (NVK GK107)".into(), vendor: NVIDIA_VENDOR_ID, device: 0x0FC6, driver: "Vulkan".into(), ..AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Vulkan) };
+    let kepler_prop = AdapterInfo { name: "NVIDIA GeForce GTX 650".into(), vendor: NVIDIA_VENDOR_ID, device: 0x0FC6, driver: "NVIDIA".into(), ..AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Vulkan) };
+    let intel = AdapterInfo { name: "Intel Iris Xe".into(), vendor: 0x8086, device: 0x9A49, ..AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Vulkan) };
+
+    assert!(CpuFirst::Auto.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&kepler_nvk)));
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&kepler_nvk)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool_info(Policy::Pinned, false, false, Some(&kepler_nvk)));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&kepler_nvk)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&kepler_prop)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&intel)));
 }

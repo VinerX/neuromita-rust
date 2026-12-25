@@ -1,5 +1,4 @@
 use crate::el::{GrowthSpec, ScrollSpec};
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{
     Color, Cx, El, Env, FontSmoothing, GesturePhase, RendererKind, Runtime, Spring, TextStyle,
     WheelCurve, WheelEvent, col, el, text,
@@ -12,7 +11,7 @@ fn whole(v: f32) -> bool {
 fn fill_y_by_alpha<S: 'static>(rt: &Runtime<S>, alpha: f32) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - alpha).abs() < 0.02)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.fill[3] - alpha).abs() < 0.02)
         .unwrap_or_else(|| panic!("missing KIND_RECT with alpha ~ {alpha}"))
         .rect[1]
 }
@@ -27,6 +26,7 @@ fn el_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
 
 #[test]
 fn continuous_subpixel_scroll_glides_every_frame_and_lands_snapped() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -213,6 +213,7 @@ fn growth_track_climb_glides_continuously_with_zero_interline_desync_against_off
 
 #[test]
 fn windfoil_text_emits_unquantized_outline_pen_during_translation_and_lands_on_atlas() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -236,7 +237,7 @@ fn windfoil_text_emits_unquantized_outline_pen_during_translation_and_lands_on_a
     rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.frame(0.0);
 
-    let rest_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let rest_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!rest_glyphs.is_empty(), "text emits glyphs at rest");
     assert!(
         rest_glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -251,7 +252,7 @@ fn windfoil_text_emits_unquantized_outline_pen_during_translation_and_lands_on_a
         rt.wheel(100.0, 90.0, -0.22);
         rt.frame(1.0 / 160.0);
         let box_y = fill_y_by_alpha(&rt, 0.8);
-        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty());
         if (box_y - box_y.round()).abs() >= 1.0 / 256.0 {
             assert!(
@@ -286,7 +287,7 @@ fn windfoil_text_emits_unquantized_outline_pen_during_translation_and_lands_on_a
             break;
         }
     }
-    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!settled_glyphs.is_empty());
     assert!(
         settled_glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -318,13 +319,13 @@ fn classic_font_smoothing_stays_on_atlas_during_rigid_glide() {
     rt.set_system_reduced_motion(false);
     rt.set_font_smoothing(FontSmoothing::On);
     rt.frame(0.0);
-    let glyph_count = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+    let glyph_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
     let masks0 = rt.text.atlas.glyph_entries();
 
     for step in 1..=10 {
         rt.wheel(100.0, 90.0, -0.22);
         rt.frame(1.0 / 160.0);
-        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty());
         assert!(
             glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -346,6 +347,7 @@ fn classic_font_smoothing_stays_on_atlas_during_rigid_glide() {
 
 #[test]
 fn wheel_scroll_stays_continuous_mid_curve_and_lands_snapped() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -369,8 +371,8 @@ fn wheel_scroll_stays_continuous_mid_curve_and_lands_snapped() {
 
     rt.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 100.0).notch(true));
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
     let mut frac_offset_frames = 0usize;
     let mut frac_paint_frames = 0usize;
 
@@ -522,6 +524,7 @@ fn rigid_glide_new_moving_track_releases_from_snapped_grid_and_settle_eases() {
 
 #[test]
 fn windfoil_stays_on_outline_across_integer_pixel_crossing_mid_glide() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -550,7 +553,7 @@ fn windfoil_stays_on_outline_across_integer_pixel_crossing_mid_glide() {
         rt.wheel(100.0, 90.0, -0.5);
         rt.frame(1.0 / 120.0);
         let box_y = fill_y_by_alpha(&rt, 0.8);
-        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty());
         assert!(
             glyphs.iter().all(|g| g.radii[3] == 1.0),
@@ -567,7 +570,7 @@ fn windfoil_stays_on_outline_across_integer_pixel_crossing_mid_glide() {
             break;
         }
     }
-    let settled: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let settled: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!settled.is_empty());
     assert!(
         settled.iter().all(|g| g.radii[3] == 0.0),
@@ -578,6 +581,7 @@ fn windfoil_stays_on_outline_across_integer_pixel_crossing_mid_glide() {
 
 #[test]
 fn interrupting_in_bounds_coast_eases_subpixel_residual_without_snapping() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -627,79 +631,8 @@ fn interrupting_in_bounds_coast_eases_subpixel_residual_without_snapping() {
 }
 
 #[test]
-fn retained_fallback_atlas_and_easing_reject_rounded_slice_replay() {
-    use crate::present::{LayerTraits, RetainedLayerId, RetainedLayerSpec};
-
-    struct State {
-        ty: f32,
-    }
-    fn view(s: &State, _: &mut Cx<State>) -> El {
-        let spec = RetainedLayerSpec::new(RetainedLayerId(77))
-            .with_translation(rune_motion::Vec2::new(0.0, s.ty))
-            .with_traits(LayerTraits::SUPPORTED_2D.with_composing_ime());
-        el().w_full().h_full().child(
-            el().key("pane")
-                .absolute(10.0, 20.0)
-                .size(160.0, 40.0)
-                .fill(Color::WHITE.alpha(0.8))
-                .child(text("Fallback").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
-                .retained_layer(spec),
-        )
-    }
-
-    let mut rt = Runtime::new(State { ty: 0.49 }, view, (240.0, 120.0), Env::new(true, 1.0));
-    rt.set_system_reduced_motion(false);
-    rt.set_font_smoothing(FontSmoothing::Windfoil);
-    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
-    rt.frame(0.0);
-
-    let y0 = fill_y_by_alpha(&rt, 0.8);
-    assert!(whole(y0), "resting fallback frame must land crisp on whole pixel: {y0}");
-    let g0: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
-    assert!(!g0.is_empty());
-    assert!(g0.iter().all(|g| g.radii[3] == 0.0), "resting fallback text uses Emit::Atlas");
-
-    // Cross the half-pixel boundary (0.49 -> 0.51 px): fallback must reject rounded slice replay
-    // (which would step 1.0 px from 20 -> 21) and paint fresh with true RigidGlide-eased coords.
-    rt.state.ty = 0.51;
-    rt.invalidate();
-    let moving = rt.frame(1.0 / 120.0);
-    let y1 = fill_y_by_alpha(&rt, 0.8);
-    assert!(
-        (y1 - y0).abs() < 0.1,
-        "retained fallback 0.49 -> 0.51 px must ease smoothly without a 1 px step: y0={y0}, y1={y1}"
-    );
-    assert!(moving, "easing fallback must keep runtime clock awake until settled");
-    let g1: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
-    assert!(!g1.is_empty());
-    assert!(
-        g1.iter().all(|g| g.radii[3] == 1.0),
-        "fresh-painted Windfoil fallback must switch to Emit::Outline while easing"
-    );
-
-    let mut ys = vec![y1];
-    for _ in 0..45 {
-        let keep_going = rt.frame(1.0 / 120.0);
-        ys.push(fill_y_by_alpha(&rt, 0.8));
-        if !keep_going {
-            break;
-        }
-    }
-    assert!(
-        whole(*ys.last().unwrap()),
-        "retained fallback must land crisp on exact whole pixel at rest: {ys:?}"
-    );
-    let g_end: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
-    assert!(!g_end.is_empty());
-    assert!(
-        g_end.iter().all(|g| g.radii[3] == 0.0),
-        "settled fallback Windfoil text must return to Emit::Atlas"
-    );
-    assert_eq!(rt.paint_keep_mismatches(), 0);
-}
-
-#[test]
 fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
     use crate::text::outline::Support;
 
@@ -731,11 +664,11 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
         rt.frame(0.0);
         assert!(rt.text.atlas.has_pending_fills(), "{mode:?} on CPU must queue masks for fill_masks");
         assert!(painter.fill_masks(&mut rt.text.atlas).masks > 0);
-        let glyph_count = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        let glyph_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
         assert!(glyph_count > 0);
-        assert!(rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
+        assert!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).all(|g| g.radii[3] == 0.0));
         let masks0 = rt.text.atlas.glyph_entries();
-        let rest_scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
+        let rest_scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
         assert_eq!(rest_scene.needs_gpu(), None);
         painter.paint(&rest_scene, &mut Target::new(&mut buf, w, h)).expect("resting CPU Windfoil frame");
 
@@ -745,14 +678,14 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
             rt.wheel(100.0, 90.0, -4.0);
             rt.frame(1.0 / 120.0);
             max_kept = max_kept.max(rt.paint_keep_last_kept());
-            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty());
             assert!(
                 glyphs.iter().all(|g| g.radii[3] == 0.0),
                 "{mode:?} integer step={step}: CPU Windfoil scroll must stay on Emit::Atlas"
             );
             painter.fill_masks(&mut rt.text.atlas);
-            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
             assert_eq!(scene.needs_gpu(), None);
             painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU Windfoil scroll frame");
             assert_eq!(rt.paint_keep_mismatches(), 0, "{mode:?} integer step={step}: PaintKeep mismatch");
@@ -763,14 +696,14 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
         for step in 1..=6 {
             rt.wheel(100.0, 90.0, -0.22);
             rt.frame(1.0 / 160.0);
-            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty());
             assert!(
                 glyphs.iter().all(|g| g.radii[3] == 0.0),
                 "{mode:?} glide step={step}: CPU Windfoil glide must stay on Emit::Atlas"
             );
             painter.fill_masks(&mut rt.text.atlas);
-            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
             assert_eq!(scene.needs_gpu(), None);
             painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU Windfoil glide frame");
             assert_eq!(rt.paint_keep_mismatches(), 0, "{mode:?} glide step={step}: PaintKeep mismatch");
@@ -821,6 +754,7 @@ fn cpu_renderer_rigid_glide_unit_snaps_to_whole_pixels_without_easing() {
 
 #[test]
 fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitter_while_gpu_glides() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -882,7 +816,7 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
     rt_cpu.frame(0.0);
     assert!(painter.fill_masks(&mut rt_cpu.text.atlas).masks > 0);
     let masks0 = rt_cpu.text.atlas.glyph_entries();
-    let rest_scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color());
+    let rest_scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color()).spatial_nodes(rt_cpu.spatial_nodes());
     assert_eq!(rest_scene.needs_gpu(), None);
     painter.paint(&rest_scene, &mut Target::new(&mut buf, w, h)).expect("CPU resting scroll frame");
 
@@ -904,7 +838,7 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
             rt_cpu
                 .instances
                 .iter()
-                .filter(|i| i.params[1] == KIND_GLYPH)
+                .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
                 .all(|g| whole(g.rect[1]) && g.radii[3] == 0.0),
             "step={step}: CPU scroll glyphs must stay integer-positioned Emit::Atlas"
         );
@@ -918,7 +852,7 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
             masks0,
             "step={step}: CPU scroll must not populate extra GLIDE_PHASES glyph masks"
         );
-        let scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color());
+        let scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color()).spatial_nodes(rt_cpu.spatial_nodes());
         assert_eq!(scene.needs_gpu(), None);
         let painted = painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU scroll frame");
         if dy != 0.0 {

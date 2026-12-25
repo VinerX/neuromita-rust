@@ -128,7 +128,7 @@ fn break_groups_match_full_uncached_layout_0_ulp_across_styles_scales_and_edge_t
     ];
     let widths = [24.0_f32, 48.0, 72.0, 96.0, 128.0, 180.0, 240.0, 320.0, 387.0, 512.0, 760.0];
 
-    // Non-dyadic proportional scale (1.333) and wrap_anywhere must fail closed to None.
+    // Non-dyadic proportional scale (1.333) fails closed; proportional wrap_anywhere is eligible (#9674).
     let inter14 = TextStyle::new(14.0, 400.0).lh(20.0);
     let a_1333 = ts.ascii_line_with(inter14, 1.333, false, &[]).expect("inter 1.333");
     let fw_1333 = FixedWrapCfg::from_ascii(&a_1333, inter14.family, 1.333, Some(300.0), tab, false).unwrap();
@@ -136,7 +136,7 @@ fn break_groups_match_full_uncached_layout_0_ulp_across_styles_scales_and_edge_t
 
     let a_wa = ts.ascii_line_with(inter14, 1.0, true, &[]).expect("inter wa");
     let fw_wa = FixedWrapCfg::from_ascii(&a_wa, inter14.family, 1.0, Some(300.0), tab, true).unwrap();
-    assert!(BreakGroupPlan::from_ascii_cfg(&a_wa, fw_wa).is_none(), "wrap_anywhere must fail closed");
+    assert!(matches!(BreakGroupPlan::from_ascii_cfg(&a_wa, fw_wa), Some(BreakGroupPlan::Proportional { wrap_anywhere: true, .. })), "proportional wrap_anywhere must enable break groups");
 
     let configs: &[(&str, TextStyle, bool, &[f32])] = &[
         ("inter14", inter14, false, &[1.0, 1.25, 1.5, 1.75, 2.0]),
@@ -216,6 +216,10 @@ fn break_groups_match_full_uncached_layout_0_ulp_across_styles_scales_and_edge_t
             let pl0 = unwrap_pl(inc_ts.layout_text_owned(&spec, true, scale, Some(760.0 * scale), Alignment::Start, None));
             let pl1 = unwrap_pl(inc_ts.layout_text_owned(&spec, true, scale, Some(311.0 * scale), Alignment::Start, Some(TextLayout::Paragraphs(pl0))));
             let cold = unwrap_pl(cold_ts.layout_text(&spec, true, scale, Some(311.0 * scale), Alignment::Start, None));
+            let shaped_inc = pl1.paragraphs.iter().filter(|p| p.is_shaped()).count();
+            let shaped_cold = cold.paragraphs.iter().filter(|p| p.is_shaped()).count();
+            assert_eq!(shaped_inc, shaped_cold, "e2e-{name}@{scale}: resize shaped {shaped_inc} vs cold {shaped_cold}");
+            if name == "inter14" && scale == 1.0 { assert_eq!(shaped_inc, EAGER_START + EAGER_END); }
             assert_layout_bits_eq(&pl1, &cold, &format!("e2e-{name}@{scale}"));
             let (d_inc, d_cold) = (drain_clone(&pl1), drain_clone(&cold));
             assert_layout_bits_eq(&d_inc, &d_cold, &format!("e2e-drain-{name}@{scale}"));
@@ -301,9 +305,10 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
     assert_eq!(snap_wc.borrow().group_block_count(), expected_blocks);
 
     // 1. Edit middle deferred row 300 inside the unsplit 512-row packed run (changing length so tail
-    // rows shift). Line-aligned edit invalidation preserves all 600 cached rows (including the 4
-    // leading and 24 trailing rows that `key_paragraphs` eagerly shapes) and keeps the 18 untouched
-    // prefix GroupBlocks shared; return resize hits break groups on every remaining waiting row.
+    // rows shift). Line-aligned edit invalidation preserves all 600 cached rows and keeps the 18
+    // untouched prefix GroupBlocks shared; the splice keeps all `deferred - 1` untouched rows
+    // waiting (without re-shaping the leading/trailing eager windows), so return resize hits break
+    // groups on every waiting source row.
     let touched = EAGER_START + 296;
     lines[touched] = lines[touched].replace("alpha", "alpha-edited-extra");
     let doc1 = lines.join("\n");
@@ -318,20 +323,25 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
         assert_eq!(c.gauge_bytes(), c.heap_bytes());
     }
 
-    let expected_waiting = deferred - EAGER_START - EAGER_END;
+    let waiting_rows: usize = pl_ed
+        .resolved_paragraphs()
+        .filter(|p| !p.is_shaped())
+        .map(|p| doc1.as_bytes()[p.start_byte()..p.end_byte()].iter().filter(|&&b| b == b'\n').count() + 1)
+        .sum();
+    assert_eq!(waiting_rows, deferred - 1, "only the edited middle row should leave the waiting set");
     let _ = (layout::take_rebreak_run_rescans(), take_wrap_cache_group_hits());
     let pl_ret = unwrap_pl(ts.layout_text_owned(&editor_input(&doc1, style), true, 1.0, Some(760.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_ed))));
     assert_eq!(layout::take_rebreak_run_rescans(), 0);
-    assert_eq!(take_wrap_cache_group_hits(), expected_waiting, "every remaining waiting row must serve return resize from break groups");
+    assert_eq!(take_wrap_cache_group_hits(), waiting_rows, "every remaining waiting row must serve return resize from break groups");
     let mut cold_ts = local_text_system();
     let cold_ret = unwrap_pl(cold_ts.layout_text(&editor_input(&doc1, style), true, 1.0, Some(760.0), Alignment::Start, None));
     assert_eq!(pl_ret.height.to_bits(), cold_ret.height.to_bits());
     assert_eq!(pl_ret.total_visual_lines(), cold_ret.total_visual_lines());
     assert_layout_bits_eq(&drain_clone(&pl_ret), &drain_clone(&cold_ret), "middle-edit-return-760");
 
-    // 2. Edit row 300 after filling only that visible row (fast O(1) edit splice): invalidates only
-    // the touched row (599 cached rows), keeps 18 prefix GroupBlocks shared, and serves all 599
-    // surviving waiting rows from break groups on return resize.
+    // 2. Edit row 300 after filling only that visible row (fast O(1) edit splice): replaces the
+    // touched row in place (all 600 cached rows retained), keeps 18 prefix GroupBlocks shared, and
+    // serves all 599 surviving waiting rows from break groups on return resize.
     let mut ts_f = local_text_system();
     let mut pl_f = unwrap_pl(ts_f.layout_text_owned(&editor_input(&doc0, style), true, 1.0, Some(387.0), Alignment::Start, None));
     assert_eq!(pl_f.total_visual_lines(), total * 2);
@@ -343,7 +353,7 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
     {
         let ed_wc = wc_of(&pl_f_ed);
         let c = ed_wc.borrow();
-        assert_eq!(c.row_count(), deferred - 1, "only touched row should be invalidated on fast splice");
+        assert_eq!(c.row_count(), deferred, "in-place replacement should retain all cached rows on fast splice");
         assert!(snap_f_wc.borrow().shared_group_block_count(&c) >= 18, "untouched prefix GroupBlocks must stay shared");
         assert_eq!(c.gauge_bytes(), c.heap_bytes());
     }
@@ -695,7 +705,7 @@ fn with_shape_table(base: &AsciiLine, table: Arc<AsciiShapeTable>) -> AsciiLine 
         advance: base.advance, widest: base.widest, height: base.height,
         line_height: base.line_height, over: base.over, empty_line_height: base.empty_line_height,
         box_bounds: base.box_bounds, caret_bounds: base.caret_bounds, kern: None,
-        shape_plan: Some(AsciiShapePlan { table, px_scale: sp.px_scale, letter_spacing: 0.0, word_spacing: 0.0, has_kern }),
+        shape_plan: Some(AsciiShapePlan { table, px_scale: sp.px_scale, letter_spacing: 0.0, word_spacing: 0.0, has_kern, face: None, latin1: std::cell::OnceCell::new() }),
         fast_break: AsciiFastBreak::Ineligible, fixed_pitch: base.fixed_pitch,
         all_positive: base.all_positive, has_letter_spacing: base.has_letter_spacing,
         empty: Rc::clone(&base.empty),
@@ -969,5 +979,21 @@ fn unit_pair_table_first_layout_six_width_resize_and_teardown() {
     assert!(lineage_weak.upgrade().is_none(), "WrapLineage must drop after cache clear");
     if std::env::var_os("NEXTEST_RUN_ID").is_some() && procwatch::gauges_enabled() {
         assert_eq!(g_before - g_after, live_before as i64, "CACHES_GAUGE teardown delta");
+    }
+}
+
+#[test]
+fn printable_break_table_matches_every_printable_context() {
+    use super::super::fixed_wrap::is_soft_wrap_before;
+    use super::groups::pair_break;
+    for a in 0x20..0x7f_u8 {
+        for b in 0x20..0x7f_u8 {
+            let pair = [a, b];
+            assert_eq!(pair_break(&pair, 1), is_soft_wrap_before(&pair, 1), "{pair:?}");
+            for c in 0x20..0x7f_u8 {
+                let triple = [c, a, b];
+                assert_eq!(pair_break(&triple, 2), is_soft_wrap_before(&triple, 2), "{triple:?}");
+            }
+        }
     }
 }

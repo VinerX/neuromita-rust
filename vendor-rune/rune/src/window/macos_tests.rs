@@ -3,7 +3,8 @@ use std::time::Duration;
 use std::cell::Cell;
 
 use super::{
-    MacCpuPacing, frame_interval, next_cpu_pacing, should_skip_prewarm, should_skip_prewarm_lazy,
+    MacCpuPacing, defers_intel_macos, frame_interval, next_cpu_pacing, should_skip_prewarm,
+    should_skip_prewarm_lazy,
 };
 use crate::gpu::fallback::Policy;
 use crate::window::CpuFirst;
@@ -105,4 +106,98 @@ fn macos_gpu_surface_mode_exposes_no_cpu_painter() {
     let mut mode = super::SurfaceMode::Gpu;
     assert!(!mode.cpu_draws());
     assert!(mode.cpu_painter_mut().is_none());
+}
+
+#[test]
+fn macos_intel_deferral_only_applies_to_auto_mode() {
+    use crate::gpu::present_policy::{
+        defer_macos_intel_for, pick_preferred_macos_metal_index, should_prefer_cpu_for_macos_gpu,
+    };
+
+    assert!(defers_intel_macos(CpuFirst::Auto));
+    assert!(!defers_intel_macos(CpuFirst::Gpu));
+    assert!(!defers_intel_macos(CpuFirst::Off));
+    assert!(!defers_intel_macos(CpuFirst::Only));
+
+    // Intel-only Mac: Metal exists with MTLSharedEvent, deferred only on macOS >= 13 under Auto.
+    for major in [12, 13, 14, 15, 26] {
+        let intel_deferred =
+            should_prefer_cpu_for_macos_gpu(major, "Intel Iris Plus Graphics", false, true);
+        assert_eq!(intel_deferred, major >= 13, "major={major}");
+        let intel_only = |mode: CpuFirst| !(intel_deferred && defers_intel_macos(mode));
+        for (env, policy, expect_cpu) in [
+            (None, Policy::Automatic, major >= 13),
+            (Some("auto"), Policy::Automatic, major >= 13),
+            (None, Policy::Pinned, false),
+            (Some("gpu"), Policy::Automatic, false),
+            (Some("prefer-gpu"), Policy::Automatic, false),
+            (Some("off"), Policy::Automatic, false),
+            (Some("0"), Policy::Automatic, false),
+            (Some("only"), Policy::Automatic, true),
+        ] {
+            let resolved = CpuFirst::Auto.resolve(env);
+            assert_eq!(
+                resolved.macos_opens_on_cpu_lazy(policy, false, || intel_only(resolved)),
+                expect_cpu,
+                "opens_on_cpu major={major} env={env:?} policy={policy:?}",
+            );
+            assert_eq!(
+                should_skip_prewarm_lazy(resolved, policy, || intel_only(resolved)),
+                expect_cpu,
+                "skip_prewarm major={major} env={env:?} policy={policy:?}",
+            );
+        }
+
+        // Explicit CpuFirst::Gpu and CpuFirst::Off stay on Metal without env overrides.
+        for mode in [CpuFirst::Gpu, CpuFirst::Off] {
+            assert!(!mode.macos_opens_on_cpu_lazy(Policy::Automatic, false, || intel_only(mode)));
+            assert!(!should_skip_prewarm_lazy(mode, Policy::Automatic, || intel_only(mode)));
+        }
+
+        // Dual-GPU Mac (Intel + AMD Radeon Pro) keeps Metal and picks AMD on macOS >= 13 under Auto.
+        let amd_deferred =
+            should_prefer_cpu_for_macos_gpu(major, "AMD Radeon Pro 5500M", false, true);
+        assert!(!amd_deferred, "major={major}");
+        let dual_has_metal = !intel_deferred || !amd_deferred;
+        assert!(!CpuFirst::Auto.macos_opens_on_cpu_lazy(Policy::Automatic, false, || dual_has_metal));
+        assert!(!should_skip_prewarm_lazy(CpuFirst::Auto, Policy::Automatic, || dual_has_metal));
+        let expected_idx = if major >= 13 { Some(1) } else { Some(0) };
+        assert_eq!(
+            pick_preferred_macos_metal_index(
+                &[(true, intel_deferred), (false, amd_deferred)],
+                true,
+                defers_intel_macos(CpuFirst::Auto),
+            ),
+            expected_idx,
+            "dual-GPU low-power pick major={major}",
+        );
+
+        // Apple Silicon stays on Metal under Auto.
+        let apple_deferred = should_prefer_cpu_for_macos_gpu(major, "Apple M1", true, true);
+        assert!(!apple_deferred, "major={major}");
+        assert!(!CpuFirst::Auto.macos_opens_on_cpu_lazy(Policy::Automatic, false, || !apple_deferred));
+    }
+
+    // Keep rune-gpu's RUNE_CPU_FIRST override parser in lockstep with CpuFirst::resolve.
+    for configured in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Off, CpuFirst::Only] {
+        for env in [
+            None,
+            Some(""),
+            Some("auto"),
+            Some(" AUTO "),
+            Some("gpu"),
+            Some("prefer-gpu"),
+            Some("off"),
+            Some("0"),
+            Some("only"),
+            Some("1"),
+            Some("bogus"),
+        ] {
+            assert_eq!(
+                defer_macos_intel_for(defers_intel_macos(configured), env),
+                defers_intel_macos(configured.resolve(env)),
+                "configured={configured:?} env={env:?}",
+            );
+        }
+    }
 }

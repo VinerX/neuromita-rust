@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use rune_unicode::{BidiClass, BidiPairedBracketType, GeneralCategory, Script};
@@ -12,7 +13,7 @@ use crate::fonts::collection::FontCollection;
 use super::analyze::{Analysis, Analyzer, LineBreakConfig, dict_language};
 use super::bidi::needs_bidi_resolution;
 use super::shaped::{L1Class, ShapedParagraph, ShapedParagraphBuilder};
-use super::shaper::Shaper;
+use super::shaper::{AsciiCert, Shaper};
 use super::spans::SpanInput;
 use super::unicode::{
     UnicodeData, is_cjk_common_char, is_neutral_script, is_zero_width_format_control,
@@ -46,6 +47,7 @@ pub(crate) struct IncrementalShapeOutcome {
     pub(crate) cluster_delta: isize,
     pub(crate) run_delta: isize,
     pub(crate) window_has_notdef: bool,
+    pub(crate) certified_ascii_table: Option<NonZeroU64>,
 }
 
 /// Inputs for Stage-1 incremental shaping over an edited single paragraph.
@@ -65,6 +67,7 @@ pub(crate) struct IncrementalShapeParams<'a> {
     pub(crate) has_bidi: bool,
     pub(crate) has_brackets_or_explicit: bool,
     pub(crate) verified_faces: Option<&'a [VerifiedFace]>,
+    pub(crate) old_certified_ascii_table: Option<NonZeroU64>,
 }
 
 /// Returns whether `ch` is an explicit UAX #9 directional embedding/override/isolate control.
@@ -174,7 +177,7 @@ pub(crate) fn try_shape_incremental(
         || !old.para_base_levels.is_empty()
         || !old.isolate_events.is_empty()
         || !old.inline_boxes.is_empty()
-        || old.logical_items.len() != old.runs.len()
+        || old.logical_item_count() != old.runs.len()
     {
         return None;
     }
@@ -228,12 +231,12 @@ pub(crate) fn try_shape_incremental(
             break;
         }
     }
-    let require_ascii_table = if any_contextual_face {
+    let (require_ascii_table, certified_ascii_table) = if any_contextual_face {
         if !p.whole_text_is_plain_ascii || p.has_bidi || old.base_level.is_rtl() || old.faces.len() != 1 || old.runs.len() != 1 {
             return None;
         }
         let face = &old.faces[0];
-        if !shaper.ascii_table_certifies_texts(
+        let AsciiCert::Certified(cert_id) = shaper.ascii_table_certifies_texts(
             face.blob.id(),
             face.blob.data(),
             face.index,
@@ -241,12 +244,14 @@ pub(crate) fn try_shape_incremental(
             p.default_span,
             p.old_text,
             p.new_text,
-        ) {
+            Some((p.edit_start, p.old_edit_end, p.new_edit_end)),
+            p.old_certified_ascii_table,
+        ) else {
             return None;
-        }
-        true
+        };
+        (true, cert_id)
     } else {
-        false
+        (false, None)
     };
 
     let data = UnicodeData::new();
@@ -296,12 +301,10 @@ pub(crate) fn try_shape_incremental(
             return None;
         }
 
-        let mut win_builder = ShapedParagraphBuilder::new(
+        let Some(win_builder) = shaper.shape_window(
             p.new_text.len() as u32,
             old.base_level,
             old.quantize,
-        );
-        if !shaper.shape_window_into(
             p.new_text,
             win_start_byte..win_end_new_byte,
             analysis,
@@ -309,17 +312,16 @@ pub(crate) fn try_shape_incremental(
             collection,
             p.verified_faces,
             require_ascii_table,
-            &mut win_builder,
-        ) {
+        ) else {
             return None;
-        }
+        };
         if !win_builder.para_base_levels.is_empty() || !win_builder.isolate_events.is_empty() {
             return None;
         }
 
         let Some((left_seam, win_left_seam)) = verify_left_seam(
             old,
-            &win_builder,
+            win_builder,
             win_left_old_ci,
             core_left_ci,
             p.default_style_idx,
@@ -328,7 +330,7 @@ pub(crate) fn try_shape_incremental(
         };
         let Some((old_right_seam, win_right_seam)) = verify_right_seam(
             old,
-            &win_builder,
+            win_builder,
             win_right_old_ci,
             core_right_ci,
             byte_delta,
@@ -342,7 +344,7 @@ pub(crate) fn try_shape_incremental(
 
         let (shaped, run_delta, cluster_delta, window_has_notdef) = splice::splice_shaped_paragraph(
             old,
-            &win_builder,
+            win_builder,
             left_seam,
             old_right_seam,
             win_left_seam,
@@ -373,6 +375,7 @@ pub(crate) fn try_shape_incremental(
             cluster_delta,
             run_delta,
             window_has_notdef,
+            certified_ascii_table,
         });
     }
     None
@@ -611,10 +614,9 @@ fn window_uses_only_default_style(
     default_style_idx: u32,
     default_span_id: u32,
 ) -> bool {
-    if !old.cluster_style_indices.is_empty()
-        && old.cluster_style_indices[win_left..win_right]
-            .iter()
-            .any(|&si| si != default_style_idx)
+    let old_csi = old.cluster_style_indices();
+    if !old_csi.is_empty()
+        && old_csi[win_left..win_right].iter().any(|&si| si != default_style_idx)
     {
         return false;
     }
@@ -657,7 +659,7 @@ fn clusters_match_exact(
     {
         return false;
     }
-    let old_lig = splice::lookup_ligature_advance(&old.ligature_advances, old_ci).map(f32::to_bits);
+    let old_lig = splice::lookup_ligature_advance(old.ligature_advances(), old_ci).map(f32::to_bits);
     let win_lig = splice::lookup_ligature_advance(&win.ligature_advances, win_ci).map(f32::to_bits);
     if old_lig != win_lig {
         return false;

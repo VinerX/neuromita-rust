@@ -47,8 +47,8 @@ fn changed_width_falls_back_and_updates_the_subscriber() {
     while candidate.frame(DT) | reference.frame(DT) {}
 
     let width = |rt: &Runtime<()>, key: &str| {
-        let nodes = &rt.core().tree.nodes;
-        nodes[key_index::scan_first(nodes, key).unwrap()].local.w
+        let tree = &rt.core().tree;
+        rt.core().node_local(key_index::scan_first_tree(tree, key).unwrap()).w
     };
     let initial = width(&candidate, "rows");
     let before = candidate.stats.remount_cross_boundary_reasons.layout_read;
@@ -73,64 +73,85 @@ fn changed_width_falls_back_and_updates_the_subscriber() {
 fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
     let mut rt = make();
     rt.frame(0.0);
-    let mut nodes = rt.core().tree.nodes.clone();
-    let vp = key_index::scan_first(&nodes, "vp").unwrap();
-    let list = key_index::scan_first(&nodes, "rows").unwrap();
+    let vp = key_index::scan_first_tree(&rt.core().tree, "vp").unwrap();
+    let list = key_index::scan_first_tree(&rt.core().tree, "rows").unwrap();
     let mut seen = layout_read::LayoutRects::default();
     let mut reads = Vec::new();
     layout_read::note_read(&mut reads, "rows", Some(layout_read::Same::new(|r| r[2])));
     seen.insert("rows".into(), None);
-    assert_eq!(
-        validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list]).unwrap_err(),
-        LAYOUT_READ
-    );
-
-    for key in [
-        "vp".to_owned(),
-        "row-0".to_owned(),
-        layout_read::window_key("rows"),
-        layout_read::anchor_key("rows"),
-        layout_read::SELECTION.to_owned(),
-        layout_read::TOUCH_SELECTION.to_owned(),
-    ] {
-        let mut guarded = Vec::new();
-        layout_read::note_read(&mut guarded, &key, Some(layout_read::Same::new(|r| r[2])));
-        seen.insert(key, Some([0.0; 4]));
+    let (base_rect, proof) = {
+        let core = rt.core();
+        let tree = &core.tree;
         assert_eq!(
-            validate_layout_reads(&nodes, &guarded, &seen, vp, nodes.len(), &[list]).unwrap_err(),
+            validate_layout_reads(tree, &reads, &seen, vp, &[list]).unwrap_err(),
             LAYOUT_READ
         );
-    }
 
-    let width = nodes[list].local.w;
-    // The view observes width alone. Its previously seen height need not match.
-    seen.insert("rows".into(), Some([0.0, 0.0, width, 1.0]));
-    let proof = validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list]).unwrap();
-    assert_eq!(
-        proof.check_list_projections(&nodes, &[list], &reads, &seen),
-        Ok(())
+        for key in [
+            "vp".to_owned(),
+            "row-0".to_owned(),
+            layout_read::window_key("rows"),
+            layout_read::anchor_key("rows"),
+            layout_read::SELECTION.to_owned(),
+            layout_read::TOUCH_SELECTION.to_owned(),
+        ] {
+            let mut guarded = Vec::new();
+            layout_read::note_read(&mut guarded, &key, Some(layout_read::Same::new(|r| r[2])));
+            seen.insert(key, Some([0.0; 4]));
+            assert_eq!(
+                validate_layout_reads(tree, &guarded, &seen, vp, &[list]).unwrap_err(),
+                LAYOUT_READ
+            );
+        }
+
+        let base_geom = core.geom();
+        let base_rect = base_geom.local_tree(tree, list);
+        // The view observes width alone. Its previously seen height need not match.
+        seen.insert("rows".into(), Some([0.0, 0.0, base_rect.w, 1.0]));
+        let proof = validate_layout_reads(tree, &reads, &seen, vp, &[list]).unwrap();
+        assert_eq!(
+            proof.check_list_projections(tree, base_geom, &[list], &reads, &seen),
+            Ok(())
+        );
+        // A second projection shares the selector but still observes a changed height.
+        let mut both_reads = reads.clone();
+        layout_read::note_read(
+            &mut both_reads,
+            "rows",
+            Some(layout_read::Same::new(|r| r[3])),
+        );
+        let both = validate_layout_reads(tree, &both_reads, &seen, vp, &[list]).unwrap();
+        assert_eq!(
+            both.check_list_projections(tree, base_geom, &[list], &both_reads, &seen),
+            Err(LAYOUT_READ)
+        );
+        (base_rect, proof)
+    };
+    let width = base_rect.w;
+    let mut wide_ov = crate::runtime::HashMap::default();
+    let saved_ov = crate::runtime::types::save_and_override_local(
+        &mut wide_ov,
+        rt.core_mut().tree.node_mut(list),
+        crate::runtime::MRect::new(base_rect.x, base_rect.y, width + 1.0, base_rect.h),
     );
-    // A second projection shares the selector but still observes a changed height.
-    let mut both_reads = reads.clone();
-    layout_read::note_read(
-        &mut both_reads,
-        "rows",
-        Some(layout_read::Same::new(|r| r[3])),
+    {
+        let core = rt.core();
+        let wide_geom = crate::runtime::types::NodeGeom::with_overrides(&core.commit.layout, &wide_ov);
+        assert_eq!(
+            proof.check_list_projections(&core.tree, wide_geom, &[list], &reads, &seen),
+            Err(LAYOUT_READ)
+        );
+    }
+    crate::runtime::types::restore_local_override(
+        &mut wide_ov,
+        rt.core_mut().tree.node_mut(list),
+        saved_ov,
     );
-    let both = validate_layout_reads(&nodes, &both_reads, &seen, vp, nodes.len(), &[list]).unwrap();
+    let list_key = rt.core().tree.node(list).key.clone();
+    rt.core_mut().tree.node_mut(vp).key = list_key;
+    let core = rt.core();
     assert_eq!(
-        both.check_list_projections(&nodes, &[list], &both_reads, &seen),
-        Err(LAYOUT_READ)
-    );
-    nodes[list].local.w += 1.0;
-    assert_eq!(
-        proof.check_list_projections(&nodes, &[list], &reads, &seen),
-        Err(LAYOUT_READ)
-    );
-    nodes[list].local.w = width;
-    nodes[vp].key = nodes[list].key.clone();
-    assert_eq!(
-        proof.check_list_projections(&nodes, &[list], &reads, &seen),
+        proof.check_list_projections(&core.tree, core.geom(), &[list], &reads, &seen),
         Err(SHADOW_CHECK)
     );
 }

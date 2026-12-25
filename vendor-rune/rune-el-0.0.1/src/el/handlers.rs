@@ -15,6 +15,8 @@ mod pointer_tests;
 mod press_drag;
 mod selection_menu;
 mod setters;
+#[cfg(test)]
+mod setters_tests;
 mod system_context_menu;
 #[doc(hidden)] pub mod text;
 
@@ -25,8 +27,8 @@ pub use drag_drop::{
 };
 pub use handles::{
     A11yActionHandler, BackGestureHandler, BoolHandler, DragHandler, EditLens, KeyHandler,
-    LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, PointerLockHandler,
-    SecretEditLens, StepHandler, TxHandler, ValueHandler, WheelHandler,
+    LayoutHandler, MagicTapHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler,
+    PointerLockHandler, SecretEditLens, StepHandler, TxHandler, ValueHandler, WheelHandler,
 };
 pub use into_press::IntoPressHandler;
 #[doc(hidden)] pub use keymap::ActionFn;
@@ -299,7 +301,7 @@ impl Drag {
 }
 
 /// What a press on an element does to the window (`El::window_drag`, `El::window_drag_only`,
-/// `El::no_window_drag`, `El::window_resize`).
+/// `El::window_drag_thresholded`, `El::no_window_drag`, `El::window_resize`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub enum WindowDrag {
     /// Nothing of its own: a press goes to what's under it.
@@ -309,18 +311,28 @@ impl Drag {
     Drag,
     /// A press moves the window, and a double press does not zoom or minimise it.
     DragOnly,
-    /// A press stays here, inside a `Drag`, `DragOnly`, or `Resize` element, and does nothing to the window.
+    /// Like `Drag`, except Windows keeps the region in `HTCLIENT` so mouse drags wait for the
+    /// client-area `SM_CXDRAG` / `SM_CYDRAG` threshold instead of answering `HTCAPTION` at once.
+    Thresholded,
+    /// A press stays here, inside a `Drag`, `DragOnly`, `Thresholded`, or `Resize` element, and does nothing to the window.
     NoDrag,
     /// A press starts an OS/compositor-driven window resize from this edge or corner.
     Resize(crate::ResizeEdge),
 }
 
 impl WindowDrag {
-    /// Whether this element moves the window on press (`El::window_drag` or
-    /// `El::window_drag_only`).
+    /// Whether this element moves the window on press (`El::window_drag`,
+    /// `El::window_drag_only`, or `El::window_drag_thresholded`).
     #[inline(always)]
     #[doc(hidden)] pub const fn is_drag(self) -> bool {
-        matches!(self, Self::Drag | Self::DragOnly)
+        matches!(self, Self::Drag | Self::DragOnly | Self::Thresholded)
+    }
+
+    /// Whether a double press on this element zooms or minimises the window
+    /// (`El::window_drag` or `El::window_drag_thresholded`).
+    #[inline(always)]
+    #[doc(hidden)] pub const fn allows_double_click(self) -> bool {
+        matches!(self, Self::Drag | Self::Thresholded)
     }
 }
 
@@ -373,6 +385,8 @@ const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
 
 #[doc(hidden)] pub type A11yActionFn =
     Rc<dyn Fn(crate::states::States<'_>, &str, crate::a11y::Action, &mut Tx) -> bool>;
+#[doc(hidden)] pub type A11yTextActionFn =
+    Rc<dyn Fn(crate::states::States<'_>, crate::a11y::A11yTextAction, &mut Tx) -> bool>;
 #[doc(hidden)] pub type MagicTapFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx) -> bool>;
 pub type BackGestureFn = Rc<dyn Fn(crate::states::States<'_>, crate::BackGestureEvent, &mut Tx) -> bool>;
 #[doc(hidden)] pub type AnimCompleteFn = Rc<dyn Fn(crate::states::States<'_>, u64, bool, &mut Tx)>;
@@ -455,7 +469,7 @@ impl El {
     /// rt.key(KeyEvent::from(Key::Escape));
     /// assert!(!rt.pointer_locked());
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     pub fn pointer_lock<S: 'static>(
         self,
@@ -489,3 +503,7 @@ impl El {
         self
     }
 }
+
+pub(crate) mod zst_cache;
+#[cfg(test)]
+mod zst_cache_tests;

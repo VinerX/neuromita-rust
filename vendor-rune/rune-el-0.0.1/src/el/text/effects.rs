@@ -57,6 +57,7 @@ impl El {
         if self.cold.input.is_none()
             && let Some(spec) = &mut self.text
         {
+            crate::el::TextSpec::ensure_unsealed_isolates(spec);
             spec.cold.live = Some(value.clone());
             spec.cold.live_reflow = reflow;
             #[cfg(debug_assertions)]
@@ -111,6 +112,7 @@ impl El {
         if t.redacted {
             return self;
         }
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         let len = t.content.len();
         let mut added = false;
         for (r, case) in ranges {
@@ -177,12 +179,13 @@ impl El {
     #[inline]
     pub fn clear_text_shadows(&mut self) -> &mut Self {
         if let Some(t) = &mut self.text
-            && let Some(rare) = t
+            && let Some(extra) = t
                 .cold
                 .get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
         {
-            rare.text_shadows.clear();
+            extra.text_shadows.clear();
         }
         self
     }
@@ -211,12 +214,13 @@ impl El {
                 // Latch before storing so Thin LTO strips gradient glyph shading when unused.
                 crate::el::used::mark_text_gradient();
                 if t.cold.text_gradient != next { t.cold.text_gradient = next; }
-            } else if let Some(rare) = t
+            } else if let Some(extra) = t
                 .cold
                 .get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
             {
-                rare.text_gradient = None;
+                extra.text_gradient = None;
             }
         }
         self
@@ -243,6 +247,7 @@ impl El {
         }
         if let Some(t) = &mut self.text {
             if let Some(path) = path {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
                 rune_core::render_used::mark_layer_isolation();
                 t.selectable = false;
                 t.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false);
@@ -254,12 +259,13 @@ impl El {
                 if changed {
                     t.cold.text_path = next;
                 }
-            } else if let Some(rare) = t
+            } else if let Some(extra) = t
                 .cold
                 .get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
             {
-                rare.text_path = None;
+                extra.text_path = None;
             }
         }
         self

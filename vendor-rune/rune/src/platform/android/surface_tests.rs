@@ -507,9 +507,11 @@ fn android_choreographer_pacing_prefers_mailbox_without_tearing_fallback() {
 
 #[test]
 fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
-    use super::{can_offload_present, can_offload_surface_present};
+    use super::{can_offload_present, can_offload_present_with, can_offload_surface_present};
 
     assert!(can_offload_present(rune_gpu::Backend::Vulkan, true, false));
+    assert!(can_offload_present_with(rune_gpu::Backend::Vulkan, true, false, false));
+    assert!(!can_offload_present_with(rune_gpu::Backend::Vulkan, true, false, true), "RUNE_SYNC_PRESENT forces inline submit/present on Android");
     assert!(!can_offload_present(rune_gpu::Backend::Gl, true, false), "GLES stays inline to avoid EGL thread-context contention");
     assert!(!can_offload_present(rune_gpu::Backend::Vulkan, false, false), "non-plain submits with pending video waits stay inline");
     assert!(!can_offload_present(rune_gpu::Backend::Vulkan, true, true), "lost GPU devices stay inline");
@@ -522,38 +524,6 @@ fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
     assert!(!can_offload_surface_present(rune_gpu::Backend::Gl, true, false, true));
     assert!(!can_offload_surface_present(rune_gpu::Backend::Vulkan, false, false, true));
     assert!(!can_offload_surface_present(rune_gpu::Backend::Vulkan, true, true, true));
-}
-
-#[test]
-fn android_choreographer_lag_anchors_frame_target_within_bounds() {
-    use super::{MAX_CHOREOGRAPHER_LAG_NANOS, MAX_CHOREOGRAPHER_LEAD_NANOS, frame_target_from_lag_nanos};
-    use std::time::Duration;
-
-    let base = crate::time::now();
-    let now = base + Duration::from_secs(1);
-
-    assert_eq!(frame_target_from_lag_nanos(now, 0), None);
-    assert_eq!(
-        frame_target_from_lag_nanos(now, 1_500_000),
-        Some(now - Duration::from_nanos(1_500_000)),
-    );
-    assert_eq!(
-        frame_target_from_lag_nanos(now, MAX_CHOREOGRAPHER_LAG_NANOS),
-        Some(now - Duration::from_nanos(MAX_CHOREOGRAPHER_LAG_NANOS as u64)),
-    );
-    assert_eq!(frame_target_from_lag_nanos(now, MAX_CHOREOGRAPHER_LAG_NANOS + 1), None);
-
-    assert_eq!(
-        frame_target_from_lag_nanos(now, -2_000_000),
-        Some(now + Duration::from_nanos(2_000_000)),
-    );
-    assert_eq!(
-        frame_target_from_lag_nanos(now, -MAX_CHOREOGRAPHER_LEAD_NANOS),
-        Some(now + Duration::from_nanos(MAX_CHOREOGRAPHER_LEAD_NANOS as u64)),
-    );
-    assert_eq!(frame_target_from_lag_nanos(now, -MAX_CHOREOGRAPHER_LEAD_NANOS - 1), None);
-    assert_eq!(frame_target_from_lag_nanos(now, i64::MIN), None);
-    assert_eq!(frame_target_from_lag_nanos(now, i64::MAX), None);
 }
 
 #[test]

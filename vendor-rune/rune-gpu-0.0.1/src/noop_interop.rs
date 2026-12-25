@@ -8,12 +8,10 @@
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vulkan_stubs {
-    use std::time::Duration;
-
     use crate::vulkan::vk_ffi as vk;
 
     use crate::noop::command::NoopCommandEncoder;
-    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue, NoopSurface};
+    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue};
     use crate::noop::exports::{Texture, TextureDescriptor};
 
     impl NoopInstance {
@@ -88,11 +86,24 @@ mod vulkan_stubs {
             None
         }
     }
+}
+
+// Shared across non-Apple Unix (Linux, Android, FreeBSD, etc.); uses no Vulkan FFI types and
+// stays disjoint from dx12_stubs::set_present_rects(&[RECT]) on Windows.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod unix_surface_stubs {
+    use std::time::Duration;
+
+    use crate::noop::NoopSurface;
 
     impl NoopSurface<'_> {
         #[must_use] pub const fn presents_rects(&self) -> bool { false }
         pub fn set_present_rects(&self, _rects: &[[i32; 4]]) {}
         #[must_use] pub const fn set_next_acquire_timeout(&self, _timeout: Option<Duration>) -> bool { false }
+        #[must_use] pub const fn supports_display_timing(&self) -> bool { false }
+        pub fn set_next_present_id(&self, _id: u32) {}
+        #[must_use] pub const fn refresh_cycle_duration_ns(&self) -> Option<u64> { None }
+        pub fn take_past_presentation_timings(&self, _out: &mut Vec<crate::types::PastPresentationTiming>) {}
     }
 }
 
@@ -113,10 +124,18 @@ mod dx12_stubs {
         #[must_use] pub const fn is_current(&self) -> bool { true }
         #[must_use] pub const fn raw_factory(&self) -> Option<&IDXGIFactory4> { None }
         #[must_use] pub fn expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Option<NoopAdapter> { None }
+        #[allow(dead_code)]
+        pub(crate) fn try_expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Result<NoopAdapter, crate::dx12::Dx12Error> {
+            Err(crate::dx12::Dx12Error::MissingLibrary("DX12 noop instance"))
+        }
     }
 
     impl NoopAdapter {
         #[must_use] pub const fn luid(&self) -> LUID { LUID { LowPart: 0, HighPart: 0 } }
+        #[allow(dead_code)]
+        pub(crate) fn qualify_tier2(&self) -> Result<(), crate::dx12::Dx12Error> {
+            Err(crate::dx12::Dx12Error::MissingLibrary("DX12 noop adapter"))
+        }
     }
 
     impl NoopDevice {
@@ -170,9 +189,16 @@ mod dx12_stubs {
         #[must_use] pub const fn last_present_count(&self) -> Option<u32> { None }
         #[must_use] pub const fn frame_statistics(&self) -> Option<DXGI_FRAME_STATISTICS> { None }
         pub fn set_present_rects(&self, _rects: &[RECT]) {}
+        pub fn set_prefer_flip_discard(&self, _prefer: bool) {}
+        #[must_use] pub const fn take_present_count_untracked(&self) -> bool { false }
+        #[must_use] pub const fn uses_composition_swapchain(&self) -> bool { false }
     }
 
     impl NoopTexture {
+        #[must_use]
+        pub const fn raw_dx12(&self) -> Option<&crate::dx12::upload::Dx12Texture> {
+            None
+        }
         #[must_use] pub const fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool { false }
     }
 }

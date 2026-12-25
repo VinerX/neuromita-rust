@@ -211,6 +211,7 @@ impl TextSystem {
         true
     }
     pub fn text_epoch(&self) -> u64 { self.epoch }
+    pub fn take_measured_unresolved_fallback(&mut self) -> bool { false }
     pub fn sync_external_fonts(&mut self) {}
     pub fn families_behind(&self) -> bool { false }
     pub fn follow_chosen(&mut self) -> bool { false }
@@ -299,7 +300,18 @@ impl TextSystem {
     pub fn set_async_fallback_waker(&mut self, _waker: Option<Arc<dyn Fn() + Send + Sync>>) {}
     pub fn async_fallbacks_enabled(&self) -> bool { false }
     pub fn async_fallbacks_ready(&self) -> bool { false }
+    pub fn async_fallbacks_unresolved(&self) -> bool { false }
     pub fn follow_async_fallbacks(&mut self) -> bool { false }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn push_installed_family_for_test(
+        &mut self,
+        _name: String,
+        _entries: Vec<(std::path::PathBuf, super::fontdb::blob::FontBlob)>,
+    ) {}
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_defer_async_fallbacks_for_test(&mut self, _defer: bool) {}
 
     pub fn with_measurer(mut self, measurer: Rc<dyn TextMeasurer>) -> Self { self.measurer = Some(measurer); self }
     pub fn set_measurer(&mut self, measurer: Option<Rc<dyn TextMeasurer>>) { self.measurer = measurer; }
@@ -410,6 +422,9 @@ impl TextSystem {
     pub fn draws_outlines(&self) -> bool { false }
     pub fn keep_outline_moving(&mut self, _node: u64) {}
     pub fn begin_text(&mut self, _node: u64, _moving: bool) -> Effects<PathEffect> { Effects::none() }
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_landing_text(&self, _node: u64) -> bool { false }
     pub fn set_emit(&mut self, emit: Emit) { self.emit = emit; }
     pub fn emit(&self) -> Emit { self.emit }
     pub fn moving_emit(&self) -> Emit { Emit::Atlas }
@@ -417,6 +432,16 @@ impl TextSystem {
         self.atlas.copy_glyph_mask(quad, out)
     }
     pub fn gpu_fills_reconstructed(&self) -> (Vec<(u16, [u32; 4], Vec<u8>)>, usize) { (Vec::new(), 0) }
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn materialize_cpu_glyphs(
+        &mut self,
+        _instances: &mut [rune_paint::Instance],
+        _scratch_outlines: &mut super::outline::OutlineStore,
+    ) -> bool {
+        true
+    }
 
     pub fn supersede(&mut self, _shape: u64) {}
     pub fn forget_diff(&mut self) {}
@@ -436,6 +461,8 @@ impl TextSystem {
     pub fn cached_layout_bytes(&self) -> u64 { 0 }
     pub fn cached_elision_count(&self) -> usize { 0 }
     pub fn layout_id(&self, _layout: &Rc<BrokenParagraph>) -> Option<LayoutId> { None }
+    #[doc(hidden)]
+    pub fn ensure_layout_id(&self, _layout: &Rc<BrokenParagraph>) {}
     pub fn restamp_for_test(&mut self, _layout: &Rc<BrokenParagraph>) {}
     pub fn forget_stamp_for_test(&mut self, _layout: &Rc<BrokenParagraph>) {}
     pub fn tabular_template_count(&self) -> usize { 0 }
@@ -450,6 +477,8 @@ impl TextSystem {
     pub fn retire_text_layout(&mut self, _layout: TextLayout) {}
     #[doc(hidden)]
     pub fn park_culled_layout(&mut self, _layout: TextLayout) {}
+    #[doc(hidden)]
+    pub fn fits_cached_width(&self, _layout: &BrokenParagraph, _max_width: f32) -> bool { false }
     pub fn step_retired_paragraphs(&mut self, _budget: Duration) -> bool { false }
     pub fn flush_retired_paragraphs(&mut self) {}
 

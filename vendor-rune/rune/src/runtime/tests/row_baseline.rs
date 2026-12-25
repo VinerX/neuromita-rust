@@ -9,8 +9,7 @@ use crate::{Align, Env, LiveText, Span, TextEdit, TextStyle};
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node by key")
 }
@@ -32,7 +31,7 @@ fn painted_first_baseline<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
     let flow = n.text_layout().expect("text layout").view();
     let s = rt.env.scale;
     let th = crate::runtime::commit::text_layout::text_height(spec, flow, s) / s;
-    let ins = rt.tree.tables.node_inset(n);
+    let ins = rt.node_inset(n);
     let oy = crate::runtime::commit::text_layout::text_y(spec, r[1] + ins[1], r[1] + r[3] - ins[3], th);
     let base_px = flow.first_baseline().expect("first line baseline");
     oy + base_px / s
@@ -52,7 +51,7 @@ fn struct_sizes_unchanged() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136);
+    assert!(std::mem::size_of::<Node>() <= 104);
 }
 
 #[test]
@@ -312,7 +311,7 @@ fn truncated_single_line_text_matches_untruncated_baseline() {
 
         let full_n = node_by_key(&rt, "full");
         let trunc_n = node_by_key(&rt, "trunc");
-        assert!(trunc_n.text_cut(&rt.tree.tables, scale), "scale={scale}: expected text to be truncated");
+        assert!(trunc_n.text_cut(rt.geom(), scale), "scale={scale}: expected text to be truncated");
         assert_eq!(
             rt.commit.layout.first_baseline(full_n.taffy),
             rt.commit.layout.first_baseline(trunc_n.taffy),

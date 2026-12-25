@@ -24,7 +24,7 @@ use crate::platform::ios::drag_drop::DropSessionKind;
 use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::keys::MappedKey;
 use crate::platform::ios::picker::IosModalPick;
-use crate::platform::ios::text::session::SessionSnapshot;
+use crate::platform::ios::text::session::{ActiveSession, SessionSnapshot};
 use crate::platform::ios::trackpad::TrackpadOutput;
 
 /// Type-erased interface held by `RuneView` so Objective-C callbacks drive any `App<S>` without
@@ -40,6 +40,8 @@ pub(in crate::platform::ios) trait IosApp {
         dark: bool,
         safe_area: [f32; 4],
         keyboard_inset: f32,
+        visible: bool,
+        active: bool,
         wake: Waker,
     ) -> Result<(), String>;
     fn detach_layer(&mut self);
@@ -67,6 +69,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn take_keyboard_dismiss_request(&mut self) -> bool;
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool;
+    fn notify_network_path_change(&mut self);
     fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);
@@ -140,7 +143,8 @@ pub(in crate::platform::ios) trait IosApp {
     fn has_open_text_menu(&self) -> bool;
     fn open_selection_text_menu(&mut self) -> bool;
     fn resolve_text_menu(&mut self, picked: Option<&str>);
-    fn sample_text_session(&mut self) -> Option<SessionSnapshot>;
+    fn sample_text_session(&mut self, previous: Option<&ActiveSession>) -> Option<SessionSnapshot>;
+    fn rebind_text_session(&self, _sessions: &crate::platform::ios::text::session::SessionManager, _id: crate::platform::ios::text::session::SessionId) {}
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
     fn frame_at(&mut self, at: Instant) -> Option<FrameSummary>;

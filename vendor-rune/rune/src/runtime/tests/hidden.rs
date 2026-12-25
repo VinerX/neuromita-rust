@@ -2,6 +2,8 @@
 //! state (scroll offsets, memo caches, virtual list measurements, text fields) and exclusion from
 //! paint, loops, hit-testing, focus/Tab order, modals, AccessKit, web a11y mirror, and HTML export.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -12,7 +14,7 @@ use crate::memo::memo;
 use crate::{Color, Cycle, Key, KeyEvent, Mods, Spring, TextEdit, text, text_input};
 
 fn scroll_state<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a ScrollState {
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
+    let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
     rt.scroll.scrolls.get(&n.id).expect("scroll state")
 }
 
@@ -29,7 +31,7 @@ fn size_invariants_hold_with_hidden() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,
@@ -195,6 +197,7 @@ fn hidden_preserves_memo_caches_and_virtual_list_measurements() {
             .key("vlist")
             .w_full()
             .growth(GrowthSpec::default())
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 80,
                 30.0,
@@ -239,8 +242,8 @@ fn hidden_preserves_memo_caches_and_virtual_list_measurements() {
     assert!((saved_offset - 420.0).abs() < 1e-3);
     let vlist_path = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("vlist"))
         .unwrap()
         .path
@@ -514,7 +517,7 @@ fn hidden_clears_selection_and_suppresses_spurious_far_from_bottom_and_reveal() 
     }
 
     let txt_idx = |rt: &Runtime<State>| {
-        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("txt")).expect("text node")
+        rt.tree.find_slot(|n| n.key.as_deref() == Some("txt")).expect("text node")
     };
 
     let mut rt = Runtime::new(

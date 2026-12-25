@@ -516,6 +516,7 @@ impl Walk {
     fn new() -> Self {
         let mut rt = Runtime::new(Doc::default(), view, (320.0, 240.0), Env::new(true, 1.0));
         rt.double_click_interval = INTERVAL;
+        rt.set_text_drag_and_drop(false);
         rt.frame(0.0);
         Self { rt, dev: Dev::new(), doc: Doc::default(), now: 0.0, at: Spot::Blank }
     }
@@ -723,8 +724,8 @@ fn the_reference_knows_where_each_spot_lands() {
     walk.rt.frame(0.0);
     for t in [T::A, T::M, T::B, T::C] {
         let doc = Doc { remounted: true, ..Doc::default() };
-        assert!(walk.rt.tree.nodes.iter().any(|n| n.path == doc.path(t)), "{t:?} at {}", doc.path(t));
+        assert!(walk.rt.tree.find_slot(|n| n.path == doc.path(t)).is_some(), "{t:?} at {}", doc.path(t));
     }
-    assert!(walk.rt.tree.nodes.iter().any(|n| n.path == "root/#1" && n.selection_group()));
+    assert!(walk.rt.tree.find_slot(|n| n.path == "root/#1" && n.selection_group()).is_some());
 }
 

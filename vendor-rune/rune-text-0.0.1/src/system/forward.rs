@@ -430,7 +430,7 @@ impl TextSystem {
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(crate) fn request_on_demand_fonts(
+    pub(crate) fn request_on_demand_fonts<S: AsRef<[FontFamilyName<'static>]>>(
         &mut self,
         layout: &impl ShapedLayoutRuns,
         text: &str,
@@ -438,8 +438,8 @@ impl TextSystem {
         spans: &[Span],
         sans: &[FontFamilyName<'_>],
         mono: &[FontFamilyName<'_>],
-        span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
-        script_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
+        span_families: &[(Range<usize>, S)],
+        script_families: &[(Range<usize>, S)],
         routes: &[(Range<usize>, Route)],
     ) {
         self.font_state.request_on_demand_fonts(
@@ -590,6 +590,12 @@ impl TextSystem {
 
     #[doc(hidden)]
     #[inline]
+    pub fn async_fallbacks_unresolved(&self) -> bool {
+        self.font_state.async_fallbacks_unresolved()
+    }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn follow_async_fallbacks(&mut self) -> bool {
         let changed = self
             .font_state
@@ -728,15 +734,23 @@ impl TextSystem {
         out
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn push_installed_family_for_test(
+    pub fn push_installed_family_for_test(
         &mut self,
         name: String,
-        entries: Vec<PreloadedFont>,
+        entries: Vec<(std::path::PathBuf, crate::FontBlob)>,
     ) {
         self.font_state
             .push_installed_family_for_test(name, entries);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_defer_async_fallbacks_for_test(&mut self, defer: bool) {
+        self.font_state.set_defer_async_fallbacks_for_test(defer);
     }
 
     #[cfg(test)]

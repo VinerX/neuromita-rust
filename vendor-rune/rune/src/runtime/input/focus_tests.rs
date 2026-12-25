@@ -506,8 +506,8 @@ fn cx_press_on_return_activates_focused_controls_without_web_focus() {
     rt.frame(0.0);
 
     let tab_keys = |rt: &Runtime<ReturnApp>| -> Vec<String> {
-        let nodes = &rt.core().tree.nodes;
-        rt.core().tab_order().into_iter().filter_map(|i| nodes[i].key.as_deref().map(str::to_owned)).collect()
+        let tree = &rt.core().tree;
+        rt.core().tab_order().into_iter().filter_map(|i| tree.node(i).key.as_deref().map(str::to_owned)).collect()
     };
     let baseline_tabs = tab_keys(&rt);
     assert!(!baseline_tabs.iter().any(|k| k == "non-focusable"));
@@ -646,8 +646,8 @@ fn focus_entry_and_sync_scale_with_inputs_not_total_nodes() {
 
     // FocusPass::Settle on a 300+ node tree with 0 text inputs and 0 hover groups:
     // 0 node visits in set_focus_entry and 0 update_interaction passes.
-    let b1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b1")).unwrap().path.to_string();
-    let b2 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b2")).unwrap().path.to_string();
+    let b1 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("b1")).unwrap().path.to_string();
+    let b2 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("b2")).unwrap().path.to_string();
     let passes0 = rt.core().pointer.hover_hold().interaction_passes;
     let (_, settle_visits) = count_focus_input_visits(|| {
         rt.set_focus(Some(b1.clone()), true);
@@ -765,7 +765,7 @@ fn focus_entry_preserves_input_enter_leave_revealed_password_and_request_focus()
     rt.update(|s, _| { s.show_secret = true; s.tick = 3; });
     rt.frame(0.0);
     assert_eq!(rt.core().tree.input_indices.inputs.len(), 3);
-    let inp_a_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("inp-a")).unwrap().path.to_string();
+    let inp_a_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("inp-a")).unwrap().path.to_string();
     rt.core_mut().commit.set_has_revealed(false);
     let (_, rev_visits) = count_focus_input_visits(|| {
         rt.set_focus(Some(inp_a_path), true);
@@ -798,10 +798,10 @@ fn hover_group_flag_tracks_focus_entry_interaction_and_clears_on_unmount() {
     rt.frame(0.0);
     assert!(rt.core().tree.has_hover_group, "mounted hover_group sets TreeState::has_hover_group");
 
-    let grp_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("grp")).unwrap().id;
-    let in_grp = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("in-grp")).unwrap().path.to_string();
-    let out_a = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("out-a")).unwrap().path.to_string();
-    let out_b = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("out-b")).unwrap().path.to_string();
+    let grp_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("grp")).unwrap().id;
+    let in_grp = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("in-grp")).unwrap().path.to_string();
+    let out_a = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("out-a")).unwrap().path.to_string();
+    let out_b = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("out-b")).unwrap().path.to_string();
 
     // Entering and leaving the hover_group via keyboard focus runs update_interaction and flips P_HOVER.
     let passes_before = rt.core().pointer.hover_hold().interaction_passes;
@@ -857,7 +857,7 @@ fn tab_order_roving_focus_group_walks_ancestors_once_per_member() {
     let mut rt = Runtime::new(RovingState { selected: None }, roving_view, (400.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
     fn keys<'a>(rt: &'a Runtime<RovingState>, ids: &[usize]) -> Vec<&'a str> {
-        ids.iter().filter_map(|&i| rt.tree.nodes[i].key.as_deref()).collect()
+        ids.iter().filter_map(|&i| rt.tree.node(i).key.as_deref()).collect()
     }
 
     // Default (no focused/selected): picks first group member with linear ancestor walks.
@@ -873,16 +873,93 @@ fn tab_order_roving_focus_group_walks_ancestors_once_per_member() {
     assert!(walks_sel <= N + 16, "expected linear ancestor walks with selected, got {walks_sel}");
 
     // Focused member wins over selected.
-    let item42_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item-42")).unwrap().path.to_string();
+    let item42_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("item-42")).unwrap().path.to_string();
     rt.set_focus(Some(item42_path), true);
     let (order_foc, walks_foc) = query::count_focus_group_walks(|| rt.core().tab_order());
     assert_eq!(keys(&rt, &order_foc), vec!["before", "item-42", "after"]);
     assert!(walks_foc <= N + 16, "expected linear ancestor walks with focused, got {walks_foc}");
 
     // Focused `tab_index(-1)` member substitutes as the group's single Tab stop.
-    let neg_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("neg-item")).unwrap().path.to_string();
+    let neg_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("neg-item")).unwrap().path.to_string();
     rt.set_focus(Some(neg_path), true);
     let (order_neg, walks_neg) = query::count_focus_group_walks(|| rt.core().tab_order());
     assert_eq!(keys(&rt, &order_neg), vec!["before", "neg-item", "after"]);
     assert!(walks_neg <= N + 16, "expected linear ancestor walks with focused tab_index(-1), got {walks_neg}");
+}
+#[test]
+fn non_tab_nav_key_focus_ring_requires_movement_or_control_action() {
+    #[derive(Default)]
+    struct App { consumed: usize, open: bool, value: i32 }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut root = col().key("root").size(300.0, 300.0)
+            .child(button("consume").on_key(|s: &mut App, ev, _| {
+                if ev.key == Key::Down { s.consumed += 1; true } else { false }
+            }))
+            .child(button("move-true").on_key(|_: &mut App, ev, tx| {
+                if ev.key == Key::Down { tx.focus("other", true); true } else { false }
+            }))
+            .child(button("move-keys").on_key(|_: &mut App, ev, tx| {
+                if ev.key == Key::Down { tx.focus("other", tx.by_keys()); true } else { false }
+            }))
+            .child(button("other"))
+            .child(col().role("radiogroup").focus_group()
+                .child(button("r0").role("radio")).child(button("r1").role("radio")))
+            .child(button("combo").role("combobox").on_press(|s: &mut App| s.open = true))
+            .child(button("slider").role("slider")
+                .on_step(|s: &mut App, d, _| s.value += d)
+                .on_step_limit(|s: &mut App, end, _| s.value = if end { 10 } else { 0 }));
+        if s.open {
+            root = root.child(col().key("popup").absolute(120.0, 0.0).focus_return("combo")
+                .modal(true, |s: &mut App| s.open = false)
+                .child(col().role("listbox").focus_group()
+                    .child(button("opt0").role("option").focus_highlight(crate::Color::WHITE))
+                    .child(button("opt1").role("option").focus_highlight(crate::Color::WHITE))));
+        }
+        root
+    }
+    let click = |rt: &mut Runtime<App>, k: &str| {
+        let (x, y) = rt.find(k).unwrap();
+        rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
+    };
+    let ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let mut rt = Runtime::new(App::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    click(&mut rt, "consume");
+    press(&mut rt, Key::Down);
+    assert_eq!((rt.state.consumed, focused(&rt).as_str(), ring(&rt)), (1, "consume", false));
+
+    click(&mut rt, "move-true");
+    press(&mut rt, Key::Down);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("other", true));
+
+    click(&mut rt, "move-keys");
+    press(&mut rt, Key::Down);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("other", true));
+
+    click(&mut rt, "r0");
+    press(&mut rt, Key::Right);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("r1", true));
+
+    click(&mut rt, "consume");
+    press(&mut rt, Key::Tab);
+    assert!(ring(&rt));
+
+    click(&mut rt, "combo");
+    assert!((rt.state.open, focused(&rt).as_str(), ring(&rt)) == (true, "opt0", false));
+    press(&mut rt, Key::Down);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("opt0", true));
+    rt.pointer_down(290.0, 290.0); rt.pointer_up(290.0, 290.0); rt.frame(0.0);
+    assert_eq!((rt.state.open, focused(&rt).as_str(), ring(&rt)), (false, "combo", false));
+
+    press(&mut rt, Key::Down);
+    assert_eq!((rt.state.open, focused(&rt).as_str(), ring(&rt)), (true, "opt0", true));
+    rt.pointer_down(290.0, 290.0); rt.pointer_up(290.0, 290.0); rt.frame(0.0);
+
+    click(&mut rt, "slider");
+    press(&mut rt, Key::Right);
+    assert_eq!((rt.state.value, ring(&rt)), (1, true));
+    click(&mut rt, "slider");
+    press(&mut rt, Key::End);
+    assert_eq!((rt.state.value, ring(&rt)), (10, true));
 }

@@ -26,7 +26,7 @@ fn modified_press_preserves_el_and_node_sizes_and_cold_storage() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
     }
 
     // Empty Mods::NONE is a no-op and allocates neither Handlers nor HandlersRare.
@@ -304,7 +304,7 @@ fn child_button_occlusion_focus_and_press_paint_isolation() {
 
     // 1. Alt+click on the row body (outside the child button): fires row-alt, skips row-plain,
     //    keeps focus on anchor, and never triggers P_PRESS or P_PRESS_SCALE paint tracks.
-    let row_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
+    let row_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
     rt.physical_input(PhysicalInput::Modifiers(Mods::ALT));
     rt.pointer_move(140.0, 55.0);
     rt.pointer_down(140.0, 55.0);

@@ -104,7 +104,8 @@ pub use dirs::font_file_name;
 ///
 /// Does nothing when system fonts are disabled (`RUNE_SYSTEM_FONTS=off` or
 /// [`set_system_fonts`]`(false)`), or on platforms whose system font registry needs no eager
-/// process-wide build (Apple platforms, Windows, Android, and `wasm32`).
+/// process-wide build (Apple platforms, Android, and `wasm32`; Windows warms only the user
+/// locale's single primary CJK font file when running under a `zh`/`ja`/`ko` locale).
 pub fn prewarm_system_fonts() {
     if !system_fonts_enabled() {
         return;
@@ -112,10 +113,27 @@ pub fn prewarm_system_fonts() {
     platform::prewarm();
 }
 
-/// Releases process-wide idle platform font discovery state (e.g. Linux fontconfig `SYSTEM`).
+/// Releases idle process-wide and thread-local platform font caches: unreferenced system font
+/// blobs, memoized optical-scale face lookups, Linux fontconfig `SYSTEM`, Windows DirectWrite
+/// system font collections and fallback table, and Apple CoreText Chinese fallback cascades and
+/// hidden-family public-name lookups. Cleared caches repopulate lazily on next demand; held
+/// `FontBlob` handles and recorded per-family optical scales stay intact.
 pub fn rest_platform() {
+    blobs::rest();
+    super::optical_scale::rest();
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     fontconfig::rest();
+    #[cfg(windows)]
+    direct_write::rest();
+    #[cfg(target_vendor = "apple")]
+    core_text::rest();
+}
+
+#[cfg(test)]
+/// Serializes unit tests that invoke `rest_platform()` or assert against shared platform caches.
+pub(crate) fn lock_rest_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // Common-script symbols can inherit the script of adjacent letters. Put these families at
@@ -201,6 +219,9 @@ pub const CJK_FONT_FILES: [&str; 30] = [
     "applegothic",
 ];
 
+/// Cap on distinct `.notdef` code points tracked for cross-chunk synchronous fallback resolution.
+const MAX_UNRESOLVED_CHARS: usize = 64;
+
 /// What `TextSystem::load_fallbacks` has looked up, so each system font is looked for once.
 #[derive(Default)]
 pub struct Fallbacks {
@@ -233,6 +254,20 @@ pub struct Fallbacks {
     monospace_families: FxHashMap<FamilyId, bool>,
     /// Off-thread fallback loading state (live windows only; disabled in headless/test runs).
     pub async_load: async_load::AsyncFallbacks,
+    /// Defers `language::register` until `load_cold_fallbacks` finishes batching all locale loads.
+    pub cjk_register_deferred: bool,
+    pub cjk_register_dirty: bool,
+    /// Distinct non-control `.notdef` code points seen since the last full invalidation or arrival
+    /// (capped at `MAX_UNRESOLVED_CHARS`; `unresolved_overflow` marks conservative saturation).
+    pub unresolved_chars: Vec<char>,
+    pub unresolved_overflow: bool,
+    /// Bumped when a synchronous fallback load covers a tracked `.notdef` character or when
+    /// unresolved/pending fallback state has no exact recorded code points.
+    pub unresolved_resolved_epoch: u64,
+    /// Enables the browser `"Rune Platform"` emoji fallback path in non-browser tests.
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), any(test, feature = "test-hooks")))]
+    #[doc(hidden)]
+    pub platform_emoji_fallback: bool,
 }
 
 impl Fallbacks {
@@ -249,6 +284,33 @@ impl Fallbacks {
     pub fn clear_color_family_cache(&mut self) {
         self.color_families.clear();
         self.monospace_families.clear();
+    }
+
+    pub fn record_unresolved_char(&mut self, ch: char) {
+        if self.unresolved_overflow || self.unresolved_chars.contains(&ch) {
+            return;
+        }
+        if self.unresolved_chars.len() >= MAX_UNRESOLVED_CHARS {
+            self.unresolved_chars.clear();
+            self.unresolved_overflow = true;
+            return;
+        }
+        self.unresolved_chars.push(ch);
+    }
+
+    pub fn mark_unresolved_overflow(&mut self) {
+        self.unresolved_chars.clear();
+        self.unresolved_overflow = true;
+    }
+
+    pub fn clear_unresolved_chars(&mut self) {
+        self.unresolved_chars.clear();
+        self.unresolved_overflow = false;
+    }
+
+    pub fn bump_unresolved_resolved(&mut self) {
+        self.unresolved_resolved_epoch = self.unresolved_resolved_epoch.wrapping_add(1);
+        self.clear_unresolved_chars();
     }
 }
 
@@ -289,6 +351,47 @@ impl super::FontState {
     }
     pub fn present_font_families(&mut self, names: &[&'static str]) -> Vec<&'static str> {
         present_families(&self.fonts, &self.family_aliases, names)
+    }
+
+    /// Marks `has_unresolved_fallback` with conservative overflow when specific `.notdef` code
+    /// points are not tracked (such as an async-deferred lookup or plain-ASCII fast path).
+    #[inline]
+    pub fn mark_unresolved_fallback(&mut self) {
+        self.has_unresolved_fallback = true;
+        self.fallbacks.mark_unresolved_overflow();
+    }
+
+    /// Bumps `fallbacks.unresolved_resolved_epoch` when a synchronous fallback registration may
+    /// have resolved an earlier `.notdef` glyph or pending fallback, checking every registered
+    /// face (all weights/styles) in each loaded system-font family so styled-only coverage is not
+    /// missed. Returns immediately when no unresolved or tracked `.notdef` state is active.
+    pub fn note_sync_fallback_resolved(&mut self) {
+        if !self.has_unresolved_or_pending_fallback()
+            && self.fallbacks.unresolved_chars.is_empty()
+            && !self.fallbacks.unresolved_overflow
+        {
+            return;
+        }
+        let unknown = self.fallbacks.unresolved_overflow
+            || !self.pending_installed.is_empty()
+            || (self.has_unresolved_fallback && self.fallbacks.unresolved_chars.is_empty());
+        if unknown {
+            self.fallbacks.bump_unresolved_resolved();
+            return;
+        }
+        let ids = self.font_files.family_ids_arc();
+        let covered = ids.iter().any(|&id| {
+            self.fonts.family(id).is_some_and(|fam| {
+                fam.fonts().iter().any(|face| {
+                    face.charmap_index().charmap(face.blob().as_ref()).is_some_and(|map| {
+                        self.fallbacks.unresolved_chars.iter().any(|&ch| map.map(ch).is_some_and(|gid| gid != 0))
+                    })
+                })
+            })
+        });
+        if covered {
+            self.fallbacks.bump_unresolved_resolved();
+        }
     }
 
     /// Runs `f`, dropping unresolved shaped layouts when `f` reports a change or registers new

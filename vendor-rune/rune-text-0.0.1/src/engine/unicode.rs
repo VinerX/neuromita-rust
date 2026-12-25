@@ -220,34 +220,32 @@ pub const fn is_cjk_script(script: UnicodeScript) -> bool {
 /// `U+3099..=U+309A`) stay attached to their base script.
 #[inline]
 pub const fn is_cjk_common_char(ch: char, script: UnicodeScript) -> bool {
-    matches!(script, UnicodeScript::Common)
-        && matches!(
-            ch as u32,
-            0x2E80..=0x2FDF
-                | 0x2FF0..=0x303F
-                | 0x30A0
-                | 0x30FB..=0x30FC
-                | 0x3190..=0x319F
-                | 0x31C0..=0x31EF
-                | 0x3200..=0x33FF
-                | 0xFE30..=0xFE4F
-                | 0xFF01..=0xFF65
-                | 0xFFE0..=0xFFEF
-        )
+    crate::fonts::script_fonts::is_cjk_common_char(ch, script)
 }
 
-/// Whether a character contributes to font coverage / shaping (matching `parley_engine`).
+/// Whether a character contributes to font coverage / shaping.
+///
+/// Visible prepended `Cf` controls (`UAX #29` `Prepend`, including `U+06DD`, `U+0605`, and
+/// `U+08E2`) and Mongolian's format separator (`U+180E`) vote in font `cmap` coverage; invisible
+/// bidi and zero-width `Cf` controls (such as `U+061C`, `U+200B`, `U+2066`, `U+2069`) do not.
 #[inline]
-pub const fn contributes_to_shaping(gc: GeneralCategory, script: UnicodeScript) -> bool {
-    !matches!(
-        gc,
-        GeneralCategory::Format
-            | GeneralCategory::Control
-            | GeneralCategory::LineSeparator
-            | GeneralCategory::ParagraphSeparator
-            | GeneralCategory::Surrogate
-            | GeneralCategory::Unassigned
-    ) || matches!(script, UnicodeScript::Arabic | UnicodeScript::Syriac | UnicodeScript::Mongolian)
+pub const fn contributes_to_shaping(
+    gc: GeneralCategory,
+    script: UnicodeScript,
+    gcb: GraphemeClusterBreak,
+) -> bool {
+    match gc {
+        GeneralCategory::Format => {
+            matches!(gcb, GraphemeClusterBreak::Prepend)
+                || matches!(script, UnicodeScript::Mongolian)
+        }
+        GeneralCategory::Control
+        | GeneralCategory::LineSeparator
+        | GeneralCategory::ParagraphSeparator
+        | GeneralCategory::Surrogate
+        | GeneralCategory::Unassigned => false,
+        _ => true,
+    }
 }
 
 /// Whether a character should prefer composed normalization during cluster coverage matching.

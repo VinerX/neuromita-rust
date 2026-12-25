@@ -244,6 +244,7 @@ impl std::hash::Hash for TextEdit {
 }
 
 impl Drop for TextEdit {
+    #[inline(never)]
     fn drop(&mut self) {
         wipe(&mut self.text);
         self.composition.clear_for_drop();
@@ -282,22 +283,149 @@ pub(crate) fn non_secure_snapshot_capacity(len: usize) -> usize {
     target.checked_next_multiple_of(LARGE_SNAPSHOT_CAP_ALIGN).unwrap_or(target)
 }
 
+/// Copies `src` into empty `dst` (which already has `capacity() >= src.len()`) while computing its
+/// seed-0 `XXH64` fingerprint. Above 32 KiB, interleaves 16 KiB UTF-8-aligned copies and hash
+/// updates so each chunk stays hot in L1d instead of scanning a multi-megabyte snapshot twice.
+fn copy_and_hash_str(src: &str, dst: &mut String) -> u64 {
+    const CHUNK_BYTES: usize = 16 * 1024;
+    debug_assert!(dst.is_empty());
+    debug_assert!(dst.capacity() >= src.len());
+    if src.len() <= CHUNK_BYTES * 2 {
+        dst.push_str(src);
+        return secure::fx_hash_bytes(src.as_bytes());
+    }
+    let mut hasher = secure::TextHasher::new();
+    let mut pos = 0;
+    while pos < src.len() {
+        let end = src.floor_char_boundary((pos + CHUNK_BYTES).min(src.len()));
+        let chunk = &src[pos..end];
+        dst.push_str(chunk);
+        hasher.update(chunk.as_bytes());
+        pos = end;
+    }
+    hasher.finish()
+}
+
 impl TextEdit {
+    /// Recommended `String` capacity (in bytes) for a non-secure [`TextEdit`] holding `len` UTF-8
+    /// bytes of text.
+    ///
+    /// Below `64 KiB`, returns exact-fit `len`. At or above `64 KiB`, adds `max(len / 8, 16 KiB)`
+    /// and rounds up to a `4 KiB` page boundary using checked arithmetic. Whenever `len` fits in
+    /// `isize::MAX` (`String::with_capacity`'s allocation ceiling), the result is clamped to
+    /// `isize::MAX as usize` so spare headroom never recommends an unallocatable capacity; inputs
+    /// above `isize::MAX as usize` saturate at `usize::MAX` without wrapping or panicking.
+    ///
+    /// Callers loading a large document of known length can pre-size their `String` **before**
+    /// reading and pass it to [`TextEdit::new`] or [`TextEdit::replace_text`] with zero-copy
+    /// ownership transfer, avoiding a first-edit reallocation while keeping drop-time wiping
+    /// proportional to the document (`+1.25 MiB` on a `10 MiB` note instead of doubling to
+    /// `20 MiB`). Non-secure edits, undo/redo, and multi-caret rebuilds that must allocate use
+    /// the same sizing rule; secure models ([`Self::secure`]) and full-capacity wiping on
+    /// [`Drop`] are unchanged.
+    ///
+    /// ```
+    /// use rune_edit::TextEdit;
+    /// let cap = TextEdit::editing_capacity(128 * 1024);
+    /// let mut buf = String::with_capacity(cap);
+    /// buf.push_str(&"a".repeat(128 * 1024));
+    /// let edit = TextEdit::new(buf);
+    /// assert_eq!(edit.text.capacity(), cap);
+    /// ```
+    #[inline]
+    pub const fn editing_capacity(len: usize) -> usize {
+        if len < LARGE_SNAPSHOT_SLACK_MIN_LEN {
+            return len;
+        }
+        let eighth = len >> 3;
+        let slack = if eighth > LARGE_SNAPSHOT_SLACK_MIN_BYTES {
+            eighth
+        } else {
+            LARGE_SNAPSHOT_SLACK_MIN_BYTES
+        };
+        let target = len.saturating_add(slack);
+        let cap = match target.checked_next_multiple_of(LARGE_SNAPSHOT_CAP_ALIGN) {
+            Some(aligned) => aligned,
+            None => target,
+        };
+        if len <= isize::MAX as usize && cap > isize::MAX as usize {
+            isize::MAX as usize
+        } else {
+            cap
+        }
+    }
+
+    /// Internal alias for [`Self::editing_capacity`], which already clamps headroom to
+    /// `isize::MAX as usize` whenever `len` fits.
+    #[inline]
+    pub(crate) const fn bounded_editing_capacity(len: usize) -> usize {
+        Self::editing_capacity(len)
+    }
+
+    /// Target allocation capacity for a freshly allocated `self.text` buffer of `len` bytes:
+    /// exact-fit `len` for secure models, [`Self::bounded_editing_capacity`] for non-secure models.
+    #[inline]
+    pub(crate) fn text_alloc_capacity(&self, len: usize) -> usize {
+        if self.secure { len } else { Self::bounded_editing_capacity(len) }
+    }
+
+    /// Reserves proportional `1/8` editing headroom before growing a large non-secure `self.text`
+    /// buffer in place, leaving secure models and already-sufficient capacities untouched.
+    #[inline]
+    pub(crate) fn reserve_for_text_len(&mut self, new_len: usize) {
+        if !self.secure
+            && new_len > self.text.capacity()
+            && new_len >= LARGE_SNAPSHOT_SLACK_MIN_LEN
+            && new_len <= isize::MAX as usize
+        {
+            let target = Self::bounded_editing_capacity(new_len);
+            self.text.reserve_exact(target - self.text.len());
+        }
+    }
+
     /// Builds a read-only view snapshot for `InputSpec` / kit builders, cloning display and
     /// selection state while detaching `history` so `Arc::strong_count(&self.history)` stays `1`
     /// and subsequent edits mutate undo history in place with zero allocations.
     #[doc(hidden)]
     pub fn view_snapshot(&self) -> TextEdit {
-        let text = if self.secure
+        self.view_snapshot_inner(false)
+    }
+
+    /// Like [`Self::view_snapshot`], and when this field is a non-empty plain direct-display
+    /// field, fingerprints the live copied bytes during the copy so downstream view sync skips a
+    /// second full-text pass while still catching out-of-band `pub TextEdit.text` writes.
+    #[doc(hidden)]
+    pub fn view_snapshot_certified(&self) -> TextEdit {
+        self.view_snapshot_inner(true)
+    }
+
+    fn view_snapshot_inner(&self, certify: bool) -> TextEdit {
+        let should_certify = certify && self.is_direct_display() && !self.text.is_empty();
+        let (text, certified_hash) = if should_certify {
+            let cap = if !self.content_rev.reserve_slack()
+                || self.text.len() < LARGE_SNAPSHOT_SLACK_MIN_LEN
+            {
+                self.text.len()
+            } else {
+                non_secure_snapshot_capacity(self.text.len())
+            };
+            let mut buf = String::with_capacity(cap);
+            let hash = copy_and_hash_str(&self.text, &mut buf);
+            (buf, Some(hash))
+        } else if self.secure
             || !self.content_rev.reserve_slack()
             || self.text.len() < LARGE_SNAPSHOT_SLACK_MIN_LEN
         {
-            self.text.clone()
+            (self.text.clone(), None)
         } else {
             let mut buf = String::with_capacity(non_secure_snapshot_capacity(self.text.len()));
             buf.push_str(&self.text);
-            buf
+            (buf, None)
         };
+        let mut content_rev = self.content_rev.detached();
+        if let Some(hash) = certified_hash {
+            content_rev.set_certified_hash(text.as_ptr().addr(), text.capacity(), text.len(), hash);
+        }
         TextEdit {
             text,
             anchor: self.anchor,
@@ -322,7 +450,7 @@ impl TextEdit {
             allowed_marks: self.allowed_marks,
             allowed_blocks: self.allowed_blocks,
             edited_tag: self.edited_tag,
-            content_rev: self.content_rev.detached(),
+            content_rev,
             column: self.column,
             affinity: self.affinity,
             dir: self.dir,
@@ -345,10 +473,24 @@ impl TextEdit {
     /// `TextEdit::drop` runs full-capacity volatile zeroization on `dst`'s previous allocation.
     #[doc(hidden)]
     pub fn refresh_view_snapshot_into(&self, dst: &mut TextEdit) {
+        self.refresh_view_snapshot_inner(dst, false);
+    }
+
+    /// Like [`Self::refresh_view_snapshot_into`], and when this field is a non-empty plain
+    /// direct-display field (and `dst` is non-secure), fingerprints the live bytes during the
+    /// copy (or during a fused read-only equality check when `dst.text` already equals
+    /// `self.text`, skipping clearing and rewriting) while catching out-of-band `text` writes.
+    #[doc(hidden)]
+    pub fn refresh_view_snapshot_certified_into(&self, dst: &mut TextEdit) {
+        self.refresh_view_snapshot_inner(dst, true);
+    }
+
+    fn refresh_view_snapshot_inner(&self, dst: &mut TextEdit, certify: bool) {
         if self.secure || dst.secure {
             *dst = self.view_snapshot();
             return;
         }
+        let should_certify = certify && self.is_direct_display() && !self.text.is_empty();
         let Self {
             text,
             anchor,
@@ -386,10 +528,11 @@ impl TextEdit {
             quote_style,
             drag_anchor: _,
         } = self;
-        let should_shrink =
-            dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4);
-        let should_grow = dst.text.capacity() < text.len();
-        if should_shrink || should_grow {
+        let old_cap = dst.text.capacity();
+        let should_shrink = old_cap > 65_536 && old_cap > text.len().saturating_mul(4);
+        let should_grow = old_cap < text.len();
+        let certified_hash = if should_shrink || should_grow {
+            let grow_wiped = secure::can_grow_wiped_snapshot(should_grow, dst.text.is_empty() || dst.content_rev.is_pooled(), old_cap, text.len());
             wipe(&mut dst.text);
             let next_cap = if text.is_empty() {
                 0
@@ -400,13 +543,28 @@ impl TextEdit {
             } else {
                 text.len().saturating_mul(2).max(64)
             };
-            let mut next = String::with_capacity(next_cap);
-            next.push_str(text);
-            dst.text = next;
+            if grow_wiped {
+                dst.text.reserve_exact(next_cap);
+                if should_certify { Some(copy_and_hash_str(text, &mut dst.text)) } else { dst.text.push_str(text); None }
+            } else {
+                let mut next = String::with_capacity(next_cap);
+                let hash = if should_certify { Some(copy_and_hash_str(text, &mut next)) } else { next.push_str(text); None };
+                dst.text = next;
+                hash
+            }
+        } else if should_certify && let Some(hash) = secure::eq_and_hash_bytes(text.as_bytes(), dst.text.as_bytes()) {
+            Some(hash)
+        } else if !should_certify && dst.text.as_bytes() == text.as_bytes() {
+            None
         } else {
             dst.text.clear();
-            dst.text.push_str(text);
-        }
+            if should_certify {
+                Some(copy_and_hash_str(text, &mut dst.text))
+            } else {
+                dst.text.push_str(text);
+                None
+            }
+        };
         dst.anchor = *anchor;
         dst.focus = *focus;
         dst.secondary.clone_from(secondary);
@@ -430,6 +588,14 @@ impl TextEdit {
         dst.allowed_blocks = *allowed_blocks;
         dst.edited_tag = *edited_tag;
         dst.content_rev = content_rev.detached();
+        if let Some(hash) = certified_hash {
+            dst.content_rev.set_certified_hash(
+                dst.text.as_ptr().addr(),
+                dst.text.capacity(),
+                dst.text.len(),
+                hash,
+            );
+        }
         dst.column = *column;
         dst.affinity = *affinity;
         dst.dir = *dir;
@@ -443,9 +609,9 @@ impl TextEdit {
         dst.drag_anchor.clear();
     }
 
-    /// Clears every field of a non-secure detached snapshot for pooled reuse while retaining only
-    /// `self.text`'s heap capacity and `self.identity`. Returns `false` without modifying `self`
-    /// if `self.secure` is set so the caller drops and zeroizes it immediately.
+    /// Clears every non-text field of a non-secure detached snapshot (including any cached or
+    /// certified hash) while keeping `self.text` bytes, heap capacity, and `self.identity`.
+    /// Returns `false` unchanged if `self.secure` is set so the caller drops and zeroizes it.
     #[doc(hidden)]
     pub fn reset_for_non_secure_pool(&mut self) -> bool {
         if self.secure {
@@ -453,7 +619,7 @@ impl TextEdit {
         }
         self.cancel_composition();
         let Self {
-            text,
+            text: _,
             anchor,
             focus,
             secondary,
@@ -489,7 +655,7 @@ impl TextEdit {
             quote_style,
             drag_anchor,
         } = self;
-        text.clear();
+        // Keep `text` intact so matching refreshes skip clear/copy; drop and resize still wipe.
         *anchor = 0;
         *focus = 0;
         *secondary = Vec::new();
@@ -510,7 +676,7 @@ impl TextEdit {
         *allowed_marks = None;
         *allowed_blocks = None;
         *edited_tag = EditedTag(false);
-        content_rev.reset();
+        content_rev.reset_for_pool();
         *column = Column::Free;
         *affinity = Affinity::Downstream;
         *dir = FieldDir::default();

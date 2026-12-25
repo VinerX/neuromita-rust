@@ -270,6 +270,7 @@ impl caret::TextInputState {
         if self.input_click.dragging_path().is_some() { self.stop_edge_scroll(); }
         self.input_click.clear();
         self.text_drag.cancel();
+        self.pending_period_space = None;
     }
 
     /// Stops following a dragged text field and stops any edge scroll it was driving.
@@ -322,7 +323,7 @@ impl RuntimeCore {
             return self.selection_holder();
         }
         let path = self.edit.handle_drag.field_path().or_else(|| self.edit.input_click.dragging_path())?;
-        self.live(path).filter(|&i| self.tree.nodes[i].input.as_ref().is_some_and(|inp| !inp.single_line))
+        self.live(path).filter(|&i| self.tree.node(i).input.as_ref().is_some_and(|inp| !inp.single_line))
     }
 
     /// The held pointer moved to (`x`, `y`): step while it's at or past an edge the selection's
@@ -462,8 +463,8 @@ impl RuntimeCore {
             if let Some(gp) = host_group {
                 return self.host_edge_scroll_viewport(gp, horizontal);
             }
-            std::iter::successors(holder, |&p| self.tree.nodes[p].parent())
-                .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(horizontal))
+            std::iter::successors(holder, |&p| self.tree.node(p).parent())
+                .find(|&p| self.tree.node(p).scroll.is_some() && self.tree.node(p).scroll_axes.has(horizontal))
         };
         let v = innermost(false).and_then(|i| self.edge_of(i, false, y));
         if v.is_some_and(|e| e.moves()) { return v; }
@@ -475,9 +476,9 @@ impl RuntimeCore {
     /// Where `at` (a height, or across when `horizontal`) is against viewport `i`'s two edges on
     /// that axis, or `None` inside them.
     fn edge_of(&self, i: usize, horizontal: bool, at: f32) -> Option<Edge> {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         let st = self.scroll.scrolls.get(&id)?;
-        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent()).map(|v| v / self.env.scale);
+        let clip = self.presented_clip_for(i, self.screen_clip_of_parent(self.tree.node(i).parent()).map(|v| v / self.env.scale), false);
         let vis_h = if !horizontal && self.edit.handle_drag.is_active() {
             let kb = self.host.keyboard_inset();
             if kb > 0.0 { (self.viewport.1 - kb / self.host.zoom.k.max(1e-3)).max(0.0) } else { self.viewport.1 }

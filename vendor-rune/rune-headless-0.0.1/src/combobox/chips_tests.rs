@@ -632,3 +632,252 @@ fn custom_chip_renderers_receive_effective_read_only_and_remove_is_disabled() {
         );
     }
 }
+
+#[test]
+fn chip_backspace_delete_without_remove_handler_keeps_focus_and_is_silent() {
+    struct NoRemoveApp {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        selected: Vec<String>,
+    }
+    fn view(s: &NoRemoveApp, _cx: &mut Cx<NoRemoveApp>) -> El {
+        let mut layer = Vec::new();
+        let cb = Combobox::new("tags", &s.combo, &s.options, |s: &mut NoRemoveApp| &mut s.combo)
+            .label("Tags")
+            .multiple(true)
+            .selected(&s.selected);
+        root(cb.build(&mut layer), layer)
+    }
+
+    let app = NoRemoveApp {
+        combo: ComboboxState::default(),
+        options: vec![
+            ComboboxOption::new("alpha", "Alpha"),
+            ComboboxOption::new("beta", "Beta"),
+            ComboboxOption::new("gamma", "Gamma"),
+        ],
+        selected: vec!["alpha".into(), "beta".into(), "gamma".into()],
+    };
+    let mut rt = Runtime::new(app, view, (420.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+    press(&mut rt, Key::Left, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+
+    let before_ann = polite_announcements(&rt);
+    press(&mut rt, Key::Backspace, Mods::default());
+    press(&mut rt, Key::Delete, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+    assert_eq!(rt.state.selected, ["alpha", "beta", "gamma"]);
+    assert_eq!(polite_announcements(&rt), before_ann);
+
+    // Arrow/Home/End roving still works; leading chip also stays put on Backspace/Delete.
+    press(&mut rt, Key::Left, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-beta"));
+    press(&mut rt, Key::Home, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
+    press(&mut rt, Key::Backspace, Mods::default());
+    press(&mut rt, Key::Delete, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
+    assert_eq!(polite_announcements(&rt), before_ann);
+    press(&mut rt, Key::End, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+    press(&mut rt, Key::Right, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+}
+
+#[test]
+fn chip_remove_bind_chains_caller_on_press_with_and_without_remove_handler() {
+    struct App {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        selected: Vec<String>,
+        with_remove: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let mut cb = Combobox::new("tags", &s.combo, &s.options, |a: &mut App| &mut a.combo)
+            .label("Tags")
+            .multiple(true)
+            .selected(&s.selected)
+            .render_chip_with(|_, remove| {
+                row().size(96.0, 24.0).child(
+                    remove.bind(
+                        el().size(20.0, 20.0)
+                            .on_press(|a: &mut App| a.log.push("caller-remove"))
+                            .child(text("x").a11y_hidden()),
+                    ),
+                )
+            });
+        if s.with_remove {
+            cb = cb.on_remove(|a: &mut App, _, _| a.log.push("builder-remove"));
+        }
+        root(cb.build(&mut layer), layer)
+    }
+
+    let app = App {
+        combo: ComboboxState::default(),
+        options: vec![ComboboxOption::new("alpha", "Alpha")],
+        selected: vec!["alpha".into()],
+        with_remove: true,
+        log: Vec::new(),
+    };
+    let mut rt = Runtime::new(app, view, (420.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let r = find_el(&rt, "tags-chip-remove-alpha").rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.combo.is_open());
+    assert_eq!(rt.state.log, ["caller-remove", "builder-remove"]);
+
+    rt.update(|a, _| {
+        a.with_remove = false;
+        a.log.clear();
+    });
+    rt.frame(0.0);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.combo.is_open());
+    assert_eq!(rt.state.log, ["caller-remove"]);
+}
+
+#[test]
+fn multi_select_chips_expose_button_or_listitem_roles_and_copy_on_activate() {
+    use rune::a11y::Role;
+    use rune::{A11yAuditOptions, A11yAuditRule};
+
+    struct App {
+        combo: ComboboxState,
+        selected: Vec<String>,
+        read_only: bool,
+        disabled: bool,
+        custom_with: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let opts = [ComboboxOption::new("alpha", "Alpha"), ComboboxOption::new("beta", "Beta")];
+        let mut layer = Vec::new();
+        let mut cb = Combobox::new("tags", &s.combo, &opts, |s: &mut App| &mut s.combo)
+            .label("Tags")
+            // Give the unstyled headless trigger non-zero size when empty so it stays focusable.
+            .placeholder("Select tags")
+            .multiple(true)
+            .read_only(s.read_only)
+            .disabled(s.disabled)
+            .selected(&s.selected);
+        if s.custom_with {
+            cb = cb.render_chip_with(|st, remove| {
+                row()
+                    .size(96.0, 24.0)
+                    .child(text(st.label).a11y_hidden())
+                    .child(remove.bind(el().size(18.0, 18.0).child(text("x").a11y_hidden())))
+            });
+        }
+        root(col().w_full().h_full().child(cb.build(&mut layer)), layer)
+    }
+
+    fn has_nested_button(node: &Value, in_button: bool) -> bool {
+        let is_button = matches!(node["role"].as_str(), Some("button" | "default-button"));
+        if in_button && is_button {
+            return true;
+        }
+        node["children"]
+            .as_array()
+            .is_some_and(|kids| kids.iter().any(|c| has_nested_button(c, in_button || is_button)))
+    }
+
+    fn assert_no_focus_role_mismatch(rt: &Runtime<App>, label: &str) {
+        let issues: Vec<_> = rt
+            .a11y_audit_with(&A11yAuditOptions::all())
+            .into_iter()
+            .filter(|i| i.rule == A11yAuditRule::FocusRoleMismatch)
+            .collect();
+        assert!(issues.is_empty(), "{label}: unexpected FocusRoleMismatch: {issues:?}");
+    }
+
+    let role_of = |t: &rune::a11y::TreeUpdate, key: &str| {
+        t.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).map(|(_, n)| n.role())
+    };
+
+    let app = App {
+        combo: ComboboxState::default(),
+        selected: vec!["alpha".into(), "beta".into()],
+        read_only: true,
+        disabled: false,
+        custom_with: false,
+    };
+    let mut rt = Runtime::new(app, view, (420.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_tree();
+    assert_eq!(role_of(&tree, "tags-chip-alpha"), Some(Role::Button));
+    assert_eq!(role_of(&tree, "tags-chip-beta"), Some(Role::Button));
+    assert_ne!(role_of(&tree, "chips"), Some(Role::List));
+    assert!(!has_nested_button(&rt.accessibility_json(), false));
+    assert_no_focus_role_mismatch(&rt, "read-only");
+
+    rt.update(|_, tx| tx.focus("tags-chip-alpha", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.take_copy_request().expect("enter copies label").content().text(), "Alpha");
+    assert!(!rt.state.combo.is_open());
+
+    rt.update(|_, tx| tx.focus("tags-chip-beta", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Text(" ".into()), Mods::default());
+    assert_eq!(rt.take_copy_request().expect("space copies label").content().text(), "Beta");
+    assert!(!rt.state.combo.is_open());
+
+    let r = find_el(&rt, "tags-chip-alpha").rect;
+    rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_copy_request().expect("click copies label").content().text(), "Alpha");
+    assert!(!rt.state.combo.is_open());
+    assert_ne!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
+
+    for (label, read_only, disabled, custom_with) in [
+        ("editable", false, false, false),
+        ("read-only custom", true, false, true),
+        ("editable custom", false, false, true),
+        ("disabled read-only", true, true, false),
+    ] {
+        rt.update(|s, _| {
+            s.read_only = read_only;
+            s.disabled = disabled;
+            s.custom_with = custom_with;
+            s.combo.close();
+        });
+        rt.frame(0.0);
+        let tree = rt.accessibility_tree();
+        assert_eq!(role_of(&tree, "chips"), Some(Role::List), "{label}");
+        assert_eq!(role_of(&tree, "tags-chip-alpha"), Some(Role::ListItem), "{label}");
+        assert_eq!(role_of(&tree, "tags-chip-beta"), Some(Role::ListItem), "{label}");
+        let json = rt.accessibility_json();
+        let kids = find_a11y(&json, "chips").expect("chips")["children"].as_array().expect("children");
+        assert_eq!(kids.len(), 2, "{label}");
+        assert!(kids.iter().all(|c| c["role"] == "list-item"), "{label}: {kids:?}");
+        assert!(!has_nested_button(&json, false), "{label}: nested button in {json}");
+        assert_no_focus_role_mismatch(&rt, label);
+    }
+
+    rt.update(|s, _| {
+        s.read_only = false;
+        s.disabled = false;
+        s.custom_with = false;
+        s.selected.clear();
+    });
+    rt.frame(0.0);
+    assert_eq!(role_of(&rt.accessibility_tree(), "chips"), None);
+    assert_no_focus_role_mismatch(&rt, "empty");
+}

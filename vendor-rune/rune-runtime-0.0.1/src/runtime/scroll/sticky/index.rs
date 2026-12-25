@@ -17,27 +17,27 @@ use super::super::*;
 }
 
 impl StickyIndex {
+    /// Sparse-slot counterpart of [`Self::update`] scanning exiting slots via `tree`.
     #[inline]
-    #[doc(hidden)] pub fn update(
+    #[doc(hidden)] pub fn update_tree(
         &mut self,
         nodes_gen: u64,
-        nodes: &[Node],
+        tree: &types::TreeState,
         present_sticky: &[usize],
-        present_len: usize,
     ) {
         self.indices.clear();
         self.indices.extend_from_slice(present_sticky);
-        for (offset, n) in nodes[present_len..].iter().enumerate() {
-            if n.sticky.is_some() {
-                self.indices.push(present_len + offset);
+        for i in tree.exiting_slots() {
+            if tree.node(i).sticky.is_some() {
+                self.indices.push(i);
             }
         }
-        self.stamp = Some((nodes_gen, nodes.len(), nodes.as_ptr() as usize));
+        self.stamp = Some((nodes_gen, tree.slot_cap(), tree.storage_ptr()));
     }
 
     #[inline]
-    #[doc(hidden)] pub fn indices_for(&self, nodes_gen: u64, nodes: &[Node]) -> Option<&[usize]> {
-        (self.stamp == Some((nodes_gen, nodes.len(), nodes.as_ptr() as usize)))
+    #[doc(hidden)] pub fn indices_for(&self, nodes_gen: u64, tree: &types::TreeState) -> Option<&[usize]> {
+        (self.stamp == Some((nodes_gen, tree.slot_cap(), tree.storage_ptr())))
             .then_some(self.indices.as_slice())
     }
 
@@ -84,7 +84,7 @@ impl RuntimeCore {
             }
             return;
         }
-        for j in 0..self.tree.nodes.len() {
+        for (j, _) in self.tree.walk_nodes() {
             visit(j);
         }
     }
@@ -98,11 +98,11 @@ impl RuntimeCore {
         min_exclusive: Option<usize>,
         mut visit: impl FnMut(usize),
     ) {
-        let nodes = &self.tree.nodes;
-        if let Some(indices) = self.scroll.sticky_nodes.indices_for(self.tree.nodes_gen(), nodes) {
+        if let Some(indices) = self.scroll.sticky_nodes.indices_for(self.tree.nodes_gen(), &self.tree) {
+            let preorder = self.tree.fresh_input_indices().is_some_and(|idx| idx.preorder);
             let start = match min_exclusive {
-                Some(s) => indices.partition_point(|&j| j <= s),
-                None => 0,
+                Some(s) if preorder => indices.partition_point(|&j| j <= s),
+                _ => 0,
             };
             for &j in &indices[start..] {
                 visit(j);
@@ -111,7 +111,7 @@ impl RuntimeCore {
                 for keep in self.scroll.requests.keeps() {
                     if let Some(hold) = &keep.hold
                         && let Some(j) = self.tree.find_path(&hold.path, |_| true)
-                        && min_exclusive.is_none_or(|s| j > s)
+                        && min_exclusive.is_none_or(|s| j != s && self.tree.contains_descendant(s, j))
                     {
                         visit(j);
                     }
@@ -121,12 +121,19 @@ impl RuntimeCore {
         }
         match min_exclusive {
             Some(s) => {
-                for j in (s + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(s)) {
+                let s_present = self.tree.is_present(s);
+                let mut cur = self.tree.walk_preorder_skip(s);
+                cur.next();
+                while let Some(j) = cur.next() {
+                    if s_present && self.tree.is_exiting(j) {
+                        cur.skip_subtree(j);
+                        continue;
+                    }
                     visit(j);
                 }
             }
             None => {
-                for j in 0..nodes.len() {
+                for j in self.tree.walk_present().chain(self.tree.exiting_slots()) {
                     visit(j);
                 }
             }

@@ -1,3 +1,7 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 
 use crate::render::Instance;
@@ -57,7 +61,7 @@ fn cross_runtime_scalar_measure_reuses_shared_cache_with_zero_shaping_allocs() {
         Env::new(true, 1.0),
     );
     rt_warm.frame(0.0);
-    assert!(rt_warm.core().tree.nodes.len() >= 1000);
+    assert!(rt_warm.core().tree.live_len() >= 1000);
 
     let mut rt_second = Runtime::new(
         State { style, measure_allocs: Cell::new(usize::MAX) },
@@ -254,7 +258,7 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
     rt.set_paint_keep_strict(true);
     rt.set_paint_keep_copies(true);
     rt.frame(0.0);
-    assert!(rt.core().tree.nodes.len() >= 980);
+    assert!(rt.core().tree.live_len() >= 980);
     assert!(
         rt.core().paint.cleared_snap_parent_cold.is_some(),
         "framed leaf children should populate cleared_snap_parent_cold",
@@ -272,7 +276,7 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
 
     // Compare bit-for-bit against a brand-new fresh unkept Runtime in the same state.
     let mut fresh = Runtime::new(State { tick: 1 }, view, (640.0, 480.0), Env::new(true, 1.0));
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(0.0);
 
     assert_eq!(
@@ -283,8 +287,8 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
 
     let a_core = rt.core();
     let b_core = fresh.core();
-    assert_eq!(a_core.tree.nodes.len(), b_core.tree.nodes.len());
-    for i in 0..a_core.tree.nodes.len() {
+    assert_eq!(a_core.tree.live_len(), b_core.tree.live_len());
+    for (i, _) in a_core.tree.iter_slot_nodes() {
         assert_eq!(
             a_core.paint.drawn[i].map(f32::to_bits),
             b_core.paint.drawn[i].map(f32::to_bits),

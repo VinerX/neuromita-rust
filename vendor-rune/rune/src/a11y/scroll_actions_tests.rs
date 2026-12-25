@@ -269,8 +269,7 @@ fn set_scroll_offset_rejects_non_finite_and_clamps_negative_offsets() {
         let (core, mut app) = rt.split_mut();
         let path = core
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("board"))
             .expect("board node")
             .path
@@ -773,7 +772,7 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
         "fn supports_horizontal_scroll_action(&self) -> bool",
         "fn supports_vertical_scroll_action(&self) -> bool",
         "let scale = view.max(span);",
-        "context.do_actions(requests);",
+        "context.submit_actions(tree, requests);",
         "two_axis_scroll_dispatches_single_atomic_batch_via_batch_handler",
         "scroll_view_size_avoids_finite_overflow",
         "set_scroll_percent_partial_handler_leaves_noscroll_axis_untouched",
@@ -792,7 +791,8 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
     }
     for needle in [
         "pub struct PartialScrollOffset",
-        "pub(crate) fn do_actions(&self, requests: Vec<ActionRequest>)",
+        "pub(crate) fn submit_actions(&self, tree: RwLockReadGuard<'_, A11yTree>, requests: Vec<ActionRequest>)",
+        "fn do_actions(&self, requests: Vec<ActionRequest>)",
     ] {
         assert!(win_context.contains(needle), "crates/rune-a11y/src/windows/context.rs missing `{needle}`");
     }

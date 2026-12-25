@@ -83,7 +83,7 @@ fn a_link_shows_its_own_help_under_its_glyphs() {
     for k in [1.0, 1.6] {
         let mut rt = Runtime::new(k, linked, (400.0, 300.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
+        let i = rt.tree.find_slot(|n| n.text().is_some()).unwrap();
         let boxes = rt.link_boxes(i, rt.drawn_box(i));
         let b = boxes.iter().find(|(j, _)| *j == 1).unwrap().1;
         let a = boxes.iter().find(|(j, _)| *j == 0).unwrap().1;
@@ -172,10 +172,10 @@ fn link_tooltip_lays_out_only_hovered_link() {
     let mut rt = Runtime::new(Doc { body, links }, view, (320.0, 500.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).expect("text node");
+    let i = rt.tree.find_slot(|n| n.text().is_some()).expect("text node");
     let drawn_boxes = rt.link_boxes(i, rt.drawn_box(i));
     let link_index = |rt: &Runtime<Doc>, id: &str| {
-        rt.tree.nodes[i].text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
+        rt.tree.node(i).text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
     };
     let wrapped_k = link_index(&rt, "wrapped");
     let wrapped_boxes = drawn_boxes.iter().filter(|(j, _)| *j == wrapped_k).count();
@@ -273,20 +273,20 @@ fn link_help_hits_lay_out_only_links_with_help() {
     let mut rt = Runtime::new(Doc { body, links, plain_body, plain_links }, view, (340.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let doc_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("doc")).expect("doc text node");
-    let plain_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("no-help")).expect("plain text node");
-    let doc_id = rt.tree.nodes[doc_i].id;
+    let doc_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("doc")).expect("doc text node");
+    let plain_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("no-help")).expect("plain text node");
+    let doc_id = rt.tree.node(doc_i).id;
     let doc_rect = rt.drawn_box(doc_i);
     let plain_rect = rt.drawn_box(plain_i);
     let all_boxes = rt.link_boxes(doc_i, doc_rect);
 
-    let wrapped_k = rt.tree.nodes[doc_i].text().unwrap().cold.links.iter()
+    let wrapped_k = rt.tree.node(doc_i).text().unwrap().cold.links.iter()
         .position(|l| l.id == "wrapped").unwrap();
     let wrapped_boxes: Vec<[f32; 4]> = all_boxes.iter().filter(|(j, _)| *j == wrapped_k).map(|(_, r)| *r).collect();
     assert!(wrapped_boxes.len() >= 2, "expected wrapped link to span at least 2 line boxes, got {}", wrapped_boxes.len());
 
     // Expected help hits computed from laying out every link and filtering to those with help.
-    let has_help: Vec<bool> = rt.tree.nodes[doc_i].text().unwrap().cold.links.iter()
+    let has_help: Vec<bool> = rt.tree.node(doc_i).text().unwrap().cold.links.iter()
         .map(|l| l.help.is_some())
         .collect();
     let expected_for_clip = |clip: [f32; 4], seq: usize| -> Vec<(super::NodeId, [f32; 4], usize, Option<usize>)> {
@@ -383,7 +383,7 @@ fn focused_link_shows_its_help_under_its_glyphs_when_on_focus_is_enabled() {
 
     let mut rt = Runtime::new(true, view, (400.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("links")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("links")).unwrap();
     let boxes = rt.link_boxes(i, rt.drawn_box(i));
     let b1 = boxes.iter().find(|(j, _)| *j == 1).unwrap().1;
     let b2 = boxes.iter().find(|(j, _)| *j == 2).unwrap().1;
@@ -451,7 +451,7 @@ fn help_look_side_places_by_default_flips_and_is_overridden_by_el_help_side() {
     }
 
     let hover = |rt: &mut Runtime<Cfg>, key: &str| -> ([f32; 4], [f32; 4]) {
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
         let b = rt.drawn_box(i);
         rt.pointer_move(0.0, 0.0);
         rt.frame(1.0 / 60.0);
@@ -496,7 +496,6 @@ fn help_look_side_places_by_default_flips_and_is_overridden_by_el_help_side() {
 
 #[test]
 fn help_look_arrow_emits_triangle_facing_anchor_and_omits_when_disabled() {
-    use crate::render::{KIND_RECT, KIND_TRIANGLE};
     use crate::{Color, HelpLook, Side};
 
     struct Cfg {
@@ -522,7 +521,7 @@ fn help_look_arrow_emits_triangle_facing_anchor_and_omits_when_disabled() {
     let open_at = |cfg: Cfg, key: &str, scale: f32| {
         let mut rt = Runtime::new(cfg, view, (360.0, 320.0), Env::new(true, scale));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
         let b = rt.drawn_box(i);
         rt.pointer_move((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
         rt.frame(1.0 / 60.0);
@@ -534,7 +533,7 @@ fn help_look_arrow_emits_triangle_facing_anchor_and_omits_when_disabled() {
     for size in [0.0, -4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let (rt, _) = open_at(Cfg { side: Side::Top, arrow: size, gap: 4.0 }, "mid", 2.0);
         assert!(rt.help_tooltip().is_some());
-        let tris = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count();
+        let tris = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count();
         assert_eq!(tris, 0, "arrow({size}) must emit no KIND_TRIANGLE");
     }
 
@@ -544,11 +543,11 @@ fn help_look_arrow_emits_triangle_facing_anchor_and_omits_when_disabled() {
     for side in [Side::Top, Side::Bottom, Side::Left, Side::Right] {
         let (rt, b) = open_at(Cfg { side, arrow: 5.0, gap: 4.0 }, "mid", s);
         let (_, tip) = rt.help_tooltip().expect("tooltip open");
-        let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+        let tris: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).collect();
         assert_eq!(tris.len(), 1, "side {side:?}: expected 1 triangle");
         let tri = tris[0];
         assert_eq!(tri.params[0], 6.0, "side {side:?}: base hard, slanted legs AA");
-        let card = rt.instances.iter().rev().find(|i| i.params[1] == KIND_RECT && i.fill == tri.fill).expect("matching card rect");
+        let card = rt.instances.iter().rev().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == tri.fill).expect("matching card rect");
         assert_eq!(tri.fill, card.fill);
         let [ax, ay, bx, by] = tri.radii;
         let [cx, cy] = [tri.uv[0], tri.uv[1]];
@@ -583,13 +582,12 @@ fn help_look_arrow_emits_triangle_facing_anchor_and_omits_when_disabled() {
     let (rt, b) = open_at(Cfg { side: Side::Top, arrow: 5.0, gap: 4.0 }, "near_top", s);
     let (_, tip) = rt.help_tooltip().expect("flipped tooltip");
     assert!(tip[1] >= b[3], "flipped below anchor");
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("flipped arrow");
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("flipped arrow");
     assert!(tri.uv[1] < tri.radii[1], "flipped arrow points upward toward anchor");
 }
 
 #[test]
 fn help_look_arrow_clamps_inside_corner_radii_and_handles_edge_cases() {
-    use crate::render::{KIND_RECT, KIND_TRIANGLE};
     use crate::{HelpLook, Side};
 
     struct Cfg {
@@ -608,7 +606,7 @@ fn help_look_arrow_clamps_inside_corner_radii_and_handles_edge_cases() {
     let open = |cfg: Cfg| {
         let mut rt = Runtime::new(cfg, view, (320.0, 300.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("a")).unwrap();
         let b = rt.drawn_box(i);
         rt.pointer_move((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
         rt.frame(1.0 / 60.0);
@@ -619,15 +617,15 @@ fn help_look_arrow_clamps_inside_corner_radii_and_handles_edge_cases() {
     // Anchor pinned at the left window edge: card clamps to margin, arrow clamps inside
     // [card.x + radius, card.x + card.w - radius].
     let rt = open(Cfg { side: Side::Top, radius: 8.0, arrow: 5.0, anchor_x: 2.0 });
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("clamped arrow");
-    let card = rt.instances.iter().rev().find(|i| i.params[1] == KIND_RECT && i.fill == tri.fill).unwrap();
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("clamped arrow");
+    let card = rt.instances.iter().rev().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == tri.fill).unwrap();
     assert!(tri.radii[0] >= card.rect[0] + 8.0 - 0.01, "arrow left base stays clear of corner radius: {tri:?} vs {card:?}");
     assert!(tri.radii[2] <= card.rect[0] + card.rect[2] - 8.0 + 0.01, "arrow right base stays clear of corner radius");
 
     // Huge arrow clamps cleanly to the flat span between corner radii without panicking.
     let rt = open(Cfg { side: Side::Top, radius: 6.0, arrow: 500.0, anchor_x: 140.0 });
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("huge arrow clamped");
-    let card = rt.instances.iter().rev().find(|i| i.params[1] == KIND_RECT && i.fill == tri.fill).unwrap();
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("huge arrow clamped");
+    let card = rt.instances.iter().rev().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == tri.fill).unwrap();
     assert!(tri.radii.iter().chain(&tri.uv).all(|v| v.is_finite()));
     assert!(tri.radii[0] >= card.rect[0] + 6.0 - 0.01);
     assert!(tri.radii[2] <= card.rect[0] + card.rect[2] - 6.0 + 0.01);
@@ -635,12 +633,11 @@ fn help_look_arrow_clamps_inside_corner_radii_and_handles_edge_cases() {
     // Pill radius on a vertical edge leaves zero flat span: no degenerate triangle emitted.
     let rt = open(Cfg { side: Side::Right, radius: 40.0, arrow: 5.0, anchor_x: 40.0 });
     assert!(rt.help_tooltip().is_some());
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 0);
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count(), 0);
 }
 
 #[test]
 fn help_look_arrow_fades_scales_and_respects_reduced_motion() {
-    use crate::render::{KIND_RECT, KIND_TRIANGLE};
     use crate::{HelpLook, Side};
 
     fn view(reduced: &bool, cx: &mut Cx<bool>) -> El {
@@ -657,8 +654,8 @@ fn help_look_arrow_fades_scales_and_respects_reduced_motion() {
     rt.frame(1.0 / 60.0);
     rt.frame(rt.help_delay);
     rt.frame(0.05);
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("fading arrow");
-    let card = rt.instances.iter().rev().find(|i| i.params[1] == KIND_RECT && i.fill == tri.fill).expect("fading card");
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("fading arrow");
+    let card = rt.instances.iter().rev().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == tri.fill).expect("fading card");
     assert!(tri.fill[3] > 0.0 && tri.fill[3] < 1.0, "arrow fades in: alpha {}", tri.fill[3]);
     assert!((tri.radii[1] - (card.rect[1] + card.rect[3])).abs() < 0.01, "arrow base stays flush with scaled card edge");
     assert!(tri.rect[3] < 5.0, "arrow height scales down with fade_scale");
@@ -669,14 +666,13 @@ fn help_look_arrow_fades_scales_and_respects_reduced_motion() {
     rt.pointer_move(160.0, 150.0);
     rt.frame(1.0 / 60.0);
     rt.frame(rt.help_delay);
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("reduced motion arrow");
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("reduced motion arrow");
     assert!((tri.fill[3] - 1.0).abs() < 1e-4, "reduced motion opens at full alpha");
     assert!((tri.rect[3] - 5.0).abs() < 0.01, "reduced motion opens at full arrow scale");
 }
 
 #[test]
 fn help_look_side_and_arrow_update_a11y_tooltip_on_keyboard_focus() {
-    use crate::render::KIND_TRIANGLE;
     use crate::{HelpLook, Key, KeyEvent, Mods, Side};
 
     fn view(_: &(), cx: &mut Cx<()>) -> El {
@@ -694,7 +690,7 @@ fn help_look_side_and_arrow_update_a11y_tooltip_on_keyboard_focus() {
     rt.a11y_activate("test");
     rt.frame(0.0);
     let _ = rt.a11y_update();
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("save")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("save")).unwrap();
     let anchor = rt.drawn_box(i);
 
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
@@ -702,7 +698,7 @@ fn help_look_side_and_arrow_update_a11y_tooltip_on_keyboard_focus() {
     let (tip_text, tip_rect) = rt.help_tooltip().expect("keyboard focus opens tooltip");
     assert_eq!(tip_text, "Save changes");
     assert!(tip_rect[1] + tip_rect[3] <= anchor[1], "keyboard tooltip respects HelpLook::side(Side::Top)");
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 1);
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count(), 1);
 
     let update = rt.a11y_update().expect("a11y tree updated for tooltip");
     let tip_node = update.nodes.iter().find(|(_, n)| n.role() == rune_a11y::Role::Tooltip).expect("Tooltip role in a11y tree");
@@ -727,7 +723,7 @@ fn an_inline_icon_shows_its_own_help_under_its_square() {
     for k in [1.0, 1.6] {
         let mut rt = Runtime::new(k, iconed, (400.0, 300.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
+        let i = rt.tree.find_slot(|n| n.text().is_some()).unwrap();
         let boxes = rt.core().inline_icon_boxes(i, rt.drawn_box(i));
         assert_eq!(boxes.len(), 1, "zoom {k}: one icon with help: {boxes:?}");
         let (pill, b) = boxes[0];
@@ -748,7 +744,7 @@ fn an_inline_icon_shows_its_own_help_under_its_square() {
 fn an_inline_icons_help_is_its_own_over_its_elements() {
     let mut rt = Runtime::new(-1.0, iconed, (400.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
+    let i = rt.tree.find_slot(|n| n.text().is_some()).unwrap();
     let (b, e) = (rt.core().inline_icon_boxes(i, rt.drawn_box(i))[0].1, rt.drawn_box(i));
     let (text, _) = rest(&mut rt, (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5).expect("tip on the icon");
     assert_eq!(text, "From the terminal");
@@ -779,7 +775,7 @@ fn a_named_inline_icon_is_an_image_in_the_accessibility_tree_where_it_draws() {
     // It is its text's child, and sits where the icon draws inside it.
     let (_, quote) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("quote")).expect("the text's node");
     assert!(quote.children().contains(id), "the image is the text's child");
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("quote")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("quote")).unwrap();
     let (b, e) = (rt.core().inline_icon_boxes(i, rt.drawn_box(i))[0].1, rt.drawn_box(i));
     let (r, q) = (terminal.bounds().expect("the image's bounds"), quote.bounds().expect("the text's bounds"));
     assert!(((r.x0 - q.x0) - f64::from(b[0] - e[0])).abs() <= 1.0 && ((r.y0 - q.y0) - f64::from(b[1] - e[1])).abs() <= 1.0, "image {r:?} in text {q:?}; icon {b:?} in {e:?}");
@@ -803,7 +799,7 @@ fn el_help_delay_overrides_window_delay_slower_faster_and_leaves_default_unchang
     }
 
     let centre = |rt: &Runtime<Cfg>, key: &str| {
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
         let b = rt.drawn_box(i);
         ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5)
     };

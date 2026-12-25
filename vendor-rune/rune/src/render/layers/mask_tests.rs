@@ -7,8 +7,7 @@ use super::mask::{LAYER_MASK_PARAM, LayerMaskDraw, MAX_MASK_STOPS, MaskUniforms,
 use crate::color::srgb_decode;
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
-    Gpu, Instance, KIND_LAYER, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer,
-    pack_u64_f32,
+    Gpu, Instance, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, pack_u64_f32,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, Direction, El, Env, Runtime, el};
@@ -39,7 +38,7 @@ fn assert_rgba_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
 fn size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<MaskUniforms>(), 160, "MaskUniforms ABI must remain 160 bytes");
 }
@@ -92,7 +91,7 @@ fn noop_and_non_finite_masks_avoid_cold_alloc_and_layer() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.instances.iter().all(|q| q.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)));
     assert!(rt.layer_masks().is_empty());
 }
 
@@ -107,7 +106,7 @@ fn empty_masked_container_elides_layer_and_draw() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.instances.iter().all(|q| q.params[1] != KIND_LAYER), "empty masked container emits no layer");
+    assert!(rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)), "empty masked container emits no layer");
     assert!(rt.layer_masks().is_empty(), "empty masked container leaves no orphan LayerMaskDraw");
 }
 
@@ -126,7 +125,7 @@ fn uniform_alpha_folds_to_opacity_layer_without_mask_draw() {
         );
         rt.frame(0.0);
         assert!(rt.layer_masks().is_empty(), "uniform stops fold without LayerMaskDraw");
-        let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0; 4]);
+        let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0; 4]).spatial_nodes(rt.spatial_nodes());
         assert_eq!(scene.needs_gpu(), None, "uniform alpha mask renders natively on CpuPainter");
     }
 }
@@ -280,7 +279,7 @@ fn memo_reuse_and_keep_epoch_detect_mask_changes() {
     rt.frame(0.048);
     assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
     assert!(rt.layer_masks().is_empty());
-    assert!(rt.instances.iter().all(|q| q.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)));
 }
 
 #[test]
@@ -300,7 +299,7 @@ fn cpu_boot_reports_degradable_needs_gpu_and_paints_unmasked_fallback() {
     rt.frame(0.0);
     let mut painter = CpuPainter::new(1);
     let mut bgra = vec![0u8; 64 * 64 * 4];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt.spatial_nodes());
     assert!(NeedsGpu::LayerMask.is_degradable());
     assert_eq!(NeedsGpu::LayerMask.name(), "LayerMask");
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::LayerMask));

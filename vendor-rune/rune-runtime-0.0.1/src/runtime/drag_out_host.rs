@@ -24,6 +24,17 @@ impl RuntimeCore {
     /// none.
     #[doc(hidden)] pub fn set_os_drag(&mut self, supported: bool) { self.pointer.os_drag = supported; }
 
+    /// Whether built-in text drag-and-drop for `text_input` fields is enabled in this runtime
+    /// (default `true`; configured by `App::text_drag_and_drop` or `WindowOptions::text_drag_and_drop`).
+    #[inline]
+    pub fn text_drag_and_drop(&self) -> bool { self.pointer.text_drag_and_drop }
+
+    /// Enables or disables built-in text drag-and-drop for `text_input` fields in this runtime
+    /// (default `true`). When `false`, text fields neither start selection drags nor accept
+    /// built-in plain-text drops and do not count toward `has_drop_targets()` or `has_drag_out()`.
+    #[inline]
+    pub fn set_text_drag_and_drop(&mut self, on: bool) { self.pointer.text_drag_and_drop = on; }
+
     #[doc(hidden)] pub fn drags_out(&self, n: &Node) -> bool { self.pointer.os_drag && n.handlers.get().is_some_and(|h| h.drag_out.is_some()) }
 
     /// Whether the live, allowed view tree currently mounts any `El::drag_out` element while the
@@ -32,10 +43,10 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn has_drag_out(&self) -> bool {
         self.pointer.os_drag
-            && (0..self.tree.nodes.len()).any(|i| {
+            && self.tree.walk_nodes().any(|(i, n)| {
                 !self.subtree_exiting(i)
                     && self.allowed(i)
-                    && (self.tree.nodes[i].handlers.get().is_some_and(|h| h.drag_out.is_some())
+                    && (n.handlers.get().is_some_and(|h| h.drag_out.is_some())
                         || self.can_drag_selection_out(i))
             })
     }
@@ -68,7 +79,7 @@ impl RuntimeCore {
             if self.subtree_exiting(cursor) || !self.allowed(cursor) {
                 return None;
             }
-            let n = &self.tree.nodes[cursor];
+            let n = self.tree.node(cursor);
             if n.handlers.drag_out.is_some() {
                 break cursor;
             }
@@ -81,10 +92,11 @@ impl RuntimeCore {
             }
             cursor = n.parent()?;
         };
-        let f = self.tree.nodes[idx].handlers.drag_out.clone()?;
+        let f = self.tree.node(idx).handlers.drag_out.clone()?;
         let item = f(app.states_ref()).filter(|item| !item.is_empty())?;
-        let n = &self.tree.nodes[idx];
-        let path = n.path.to_string();
+        let n = self.tree.node(idx);
+        let node_path = n.path.clone();
+        let path = node_path.to_string();
         let r = self.offset_xywh_for_presented(
             idx,
             self.paint
@@ -108,7 +120,7 @@ impl RuntimeCore {
         let k = self.host.zoom();
         log_event!(self, "drag-out {path}");
         self.drop_drag_out_request();
-        self.frame.queue.push(Action::DragStart(path.clone()));
+        self.frame.queue.push(Action::DragStart(node_path));
         self.drop_press();
         self.pointer_leave();
         Some(crate::drag_out::DragOutStart {

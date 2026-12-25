@@ -20,16 +20,15 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 }
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a super::Node {
-    let present = rt.core().commit.memo.present_len.min(rt.core().tree.nodes.len());
-    rt.core().tree.nodes[..present]
-        .iter()
+    rt.core().tree
+        .iter_present_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing present node {key:?}"))
 }
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0]).srgb_blend(true);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0]).srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -50,15 +49,20 @@ fn paired_runtimes<S: 'static>(
 fn assert_live_size_parity<S: 'static>(rt_idx: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
     assert_eq!(rt_idx.stats.commits, rt_full.stats.commits, "{label}: commits");
     assert_eq!(rt_idx.stats.relayouts, rt_full.stats.relayouts, "{label}: relayouts");
-    let idx_present = rt_idx.core().commit.memo.present_len.min(rt_idx.core().tree.nodes.len());
-    let full_present = rt_full.core().commit.memo.present_len.min(rt_full.core().tree.nodes.len());
-    assert_eq!(idx_present, full_present, "{label}: present_len");
-    assert_eq!(rt_idx.core().tree.nodes.len(), rt_full.core().tree.nodes.len(), "{label}: total nodes");
-    for i in 0..idx_present {
-        let (a, b) = (&rt_idx.core().tree.nodes[i], &rt_full.core().tree.nodes[i]);
+    let idx_present = rt_idx.core().tree.present_count();
+    let full_present = rt_full.core().tree.present_count();
+    assert_eq!(idx_present, full_present, "{label}: present_count");
+    assert_eq!(rt_idx.core().tree.live_len(), rt_full.core().tree.live_len(), "{label}: total nodes");
+    for (i, ((ia, a), (ib, b))) in rt_idx
+        .core()
+        .tree
+        .walk_present_nodes()
+        .zip(rt_full.core().tree.walk_present_nodes())
+        .enumerate()
+    {
         assert_eq!(
-            (&a.key, a.local, a.target, rt_idx.core().tree.tables.node_inset(a), a.text_epoch()),
-            (&b.key, b.local, b.target, rt_full.core().tree.tables.node_inset(b), b.text_epoch()),
+            (&a.key, rt_idx.core().node_local_of(a), rt_idx.core().node_target(ia), rt_idx.core().node_inset(a), a.text_epoch()),
+            (&b.key, rt_full.core().node_local_of(b), rt_full.core().node_target(ib), rt_full.core().node_inset(b), b.text_epoch()),
             "{label}: node {i} ({:?})",
             a.key
         );
@@ -142,13 +146,36 @@ fn live_size_indexed_drag_matches_full_scan_with_text_wrap_aspect_fit_inline_and
     assert!(max_prose_h - min_prose_h > 10.0, "expected prose to rewrap across drag: {min_prose_h}..{max_prose_h}");
     assert!(max_fit_w - min_fit_w > 10.0, "expected aspect_fit to refit across drag: {min_fit_w}..{max_fit_w}");
     let sc = &rt_idx.core().frame.live_size_scratch;
-    assert!(sc.prev.is_empty() && sc.text_nodes.is_empty() && sc.aspect_fit_nodes.is_empty());
+    assert!(
+        !sc.text_nodes.is_empty() && !sc.aspect_fit_nodes.is_empty(),
+        "static indices stay cached for unchanged nodes_gen"
+    );
+    assert!(
+        sc.trailing_sizes.is_empty()
+            && sc.rows.is_empty()
+            && sc.resolved.is_empty()
+            && sc.place.deferred.is_empty()
+    );
+    assert!(sc.retained_bytes() > 0);
 
     #[cfg(not(target_arch = "wasm32"))]
     rt_idx.core_mut().trim_unused();
     rt_idx.core_mut().rest();
     let sc = &rt_idx.core().frame.live_size_scratch;
-    assert!(sc.prev.capacity() <= 64 && sc.text_nodes.capacity() <= 64 && sc.aspect_fit_nodes.capacity() <= 16);
+    assert!(
+        sc.prev.is_empty()
+            && sc.text_nodes.is_empty()
+            && sc.aspect_fit_nodes.is_empty()
+            && sc.scroll_nodes.is_empty()
+            && sc.trailing_nodes.is_empty()
+    );
+    assert!(
+        sc.prev.capacity() <= 64
+            && sc.text_nodes.capacity() <= 64
+            && sc.aspect_fit_nodes.capacity() <= 16
+            && sc.scroll_nodes.capacity() <= 16
+            && sc.trailing_nodes.capacity() <= 16
+    );
 }
 
 #[test]
@@ -179,7 +206,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     rt_full.update(|s, _| s.show_exiting = false);
     rt_idx.frame(1.0 / 60.0);
     rt_full.frame(1.0 / 60.0);
-    assert!(rt_idx.core().tree.nodes.len() > rt_idx.core().commit.memo.present_len, "expected exiting tail");
+    assert!(rt_idx.core().tree.has_exiting(), "expected exiting tail");
     let commits_exit = rt_idx.stats.commits;
 
     for w in [170.0_f32, 220.0, 270.0, 310.0] {
@@ -188,10 +215,10 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
         rt_idx.frame(1.0 / 165.0);
         rt_full.frame(1.0 / 165.0);
         assert_eq!(rt_idx.stats.commits, commits_exit, "exit drag w={w}: 0 commits");
-        let present_len = rt_idx.core().commit.memo.present_len;
-        assert!(rt_idx.core().tree.nodes.len() > present_len, "exit tail stays active");
-        for (i, n) in rt_idx.core().tree.nodes.iter().enumerate().skip(present_len) {
-            assert_eq!(rt_idx.core().tree.node_index.get(&n.id).copied(), Some(i), "exit tail node indexed");
+        assert!(rt_idx.core().tree.has_exiting(), "exit tail stays active");
+        for i in rt_idx.core().tree.exiting_slots() {
+            let n = rt_idx.core().tree.node(i);
+            assert_eq!(rt_idx.core().tree.slot_of_id(n.id), Some(i), "exit tail node indexed");
         }
         assert_live_size_parity(&rt_idx, &rt_full, &format!("during exit drag w={w}"));
     }
@@ -199,13 +226,13 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     for _ in 0..180 {
         rt_idx.frame(1.0 / 60.0);
         rt_full.frame(1.0 / 60.0);
-        if rt_idx.core().tree.nodes.len() == rt_idx.core().commit.memo.present_len
-            && rt_full.core().tree.nodes.len() == rt_full.core().commit.memo.present_len
+        if rt_idx.core().tree.live_len() == rt_idx.core().tree.present_count()
+            && rt_full.core().tree.live_len() == rt_full.core().tree.present_count()
         {
             break;
         }
     }
-    assert_eq!(rt_idx.core().tree.nodes.len(), rt_idx.core().commit.memo.present_len);
+    assert_eq!(rt_idx.core().tree.live_len(), rt_idx.core().tree.present_count());
 
     rt_idx.update(|s, _| s.add_new = true);
     rt_full.update(|s, _| s.add_new = true);
@@ -222,31 +249,38 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     }
 
     let commit_gen = rt_idx.core().commit.commit_gen();
-    let present = &rt_idx.core().tree.nodes[..rt_idx.core().commit.memo.present_len];
-    assert!(present.len() >= 3);
     let mut scratch = super::LiveSizeScratch::default();
-    scratch.snapshot(present, &rt_idx.core().tree.tables, commit_gen);
-    assert!(scratch.can_use_indices(present, commit_gen));
-    assert!(!scratch.can_use_indices(&present[..present.len() - 1], commit_gen));
-    assert!(!scratch.can_use_indices(present, commit_gen.wrapping_add(1)));
+    {
+        let tree = &rt_idx.core().tree;
+        let geom = rt_idx.core().geom();
+        assert!(tree.present_count() >= 3);
+        scratch.snapshot(tree, geom, commit_gen);
+        assert!(scratch.can_use_indices(tree, commit_gen));
+        assert!(!scratch.can_use_indices(tree, commit_gen.wrapping_add(1)));
+        assert!(!scratch.can_use_indices(&rt_full.core().tree, commit_gen));
 
-    // Same-length replacement with different boundary node IDs must also reject cached indices.
-    let head = &present[..present.len() - 1];
-    let tail = &present[1..];
-    assert_eq!(head.len(), tail.len());
-    scratch.snapshot(head, &rt_idx.core().tree.tables, commit_gen);
-    assert!(scratch.can_use_indices(head, commit_gen));
-    assert!(!scratch.can_use_indices(tail, commit_gen));
+        // Subtree stamp must reject shifted subroot, commit_gen bumps, and distinct backing trees.
+        let sub = tree.walk_present().nth(1).unwrap();
+        let alt = tree.walk_present().nth(2).unwrap();
+        scratch.snapshot_subtree(tree, geom, sub, commit_gen);
+        assert!(scratch.can_use_subtree_indices(tree, sub, commit_gen));
+        assert!(!scratch.can_use_subtree_indices(tree, alt, commit_gen));
+        assert!(!scratch.can_use_subtree_indices(tree, sub, commit_gen.wrapping_add(1)));
+        assert!(!scratch.can_use_subtree_indices(&rt_full.core().tree, sub, commit_gen));
+    }
 
-    // Subtree stamp must reject shifted subroot, commit_gen bumps, and same-length replacements.
-    let sub = &present[1..present.len() - 1];
-    let alt = &present[2..];
-    assert_eq!(sub.len(), alt.len());
-    scratch.snapshot_subtree(sub, &rt_idx.core().tree.tables, 1, commit_gen);
-    assert!(scratch.can_use_subtree_indices(sub, 1, commit_gen));
-    assert!(!scratch.can_use_subtree_indices(sub, 2, commit_gen));
-    assert!(!scratch.can_use_subtree_indices(sub, 1, commit_gen.wrapping_add(1)));
-    assert!(!scratch.can_use_subtree_indices(alt, 1, commit_gen));
+    // Same-buffer boundary node ID mutations and slot_cap changes must also reject cached indices.
+    scratch.snapshot(&rt_idx.core().tree, rt_idx.core().geom(), commit_gen);
+    let root = rt_idx.core().tree.root_slot().unwrap();
+    let orig_root_id = rt_idx.core().tree.node(root).id;
+    rt_idx.core_mut().tree.node_mut(root).id =
+        rune_motion::NodeId(orig_root_id.0.wrapping_add(1));
+    assert!(!scratch.can_use_indices(&rt_idx.core().tree, commit_gen));
+    rt_idx.core_mut().tree.node_mut(root).id = orig_root_id;
+    assert!(scratch.can_use_indices(&rt_idx.core().tree, commit_gen));
+    let new_cap = rt_idx.core().tree.slot_cap() - 1;
+    rt_idx.core_mut().tree.truncate_slots_for_test(new_cap);
+    assert!(!scratch.can_use_indices(&rt_idx.core().tree, commit_gen));
 }
 
 #[test]
@@ -286,16 +320,15 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         assert_eq!(rt_idx.stats.commits, commits0, "stale-epoch drag w={w}: 0 commits");
         assert_live_size_parity(&rt_idx, &rt_full, &format!("stale-epoch drag w={w}"));
     }
-    let idx_present = rt_idx.core().commit.memo.present_len;
-    let present = &rt_idx.core().tree.nodes[..idx_present];
-    for n in present {
+    let tree = &rt_idx.core().tree;
+    for n in tree.iter_present_nodes() {
         if n.has_text() {
             assert_eq!(n.text_epoch(), rt_idx.text.text_epoch(), "text node refreshed to current epoch");
         }
     }
     let mut sc = super::LiveSizeScratch::default();
-    sc.snapshot(present, &rt_idx.core().tree.tables, rt_idx.core().commit.commit_gen());
-    let both_idx = present.iter().position(|n| n.key.as_deref() == Some("text_and_fit")).unwrap();
+    sc.snapshot(tree, rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
+    let both_idx = tree.find_present_slot(|n| n.key.as_deref() == Some("text_and_fit")).unwrap();
     assert!(sc.aspect_fit_nodes.contains(&both_idx) && sc.text_nodes.contains(&both_idx));
 
     // Phase B: mid-pass font-epoch bump DURING `live_size` must execute the retry merge
@@ -304,7 +337,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
     let commits_before_retry = rt_idx.stats.commits;
     let both_before = node_by_key(&rt_idx, "text_and_fit");
     let both_paint_before = both_before.epoch;
-    let both_w_before = both_before.local.w;
+    let both_w_before = rt_idx.geom().w(both_before);
     let inline_paint_before = node_by_key(&rt_idx, "inline_txt").epoch;
     rt_idx.core_mut().frame.live_size_scratch.bump_epoch_once_in_relayout = true;
     rt_full.core_mut().frame.live_size_scratch.bump_epoch_once_in_relayout = true;
@@ -337,16 +370,17 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         both_after.epoch, both_paint_before,
         "shared text+aspect_fit node must relayout and bump paint epoch during retry"
     );
+    let both_after_local = rt_idx.node_local_of(both_after);
     assert!(
-        both_after.local.w > both_w_before + 10.0,
+        both_after_local.w > both_w_before + 10.0,
         "shared text+aspect_fit node must refit to wider room after retry reset: {} -> {}",
         both_w_before,
-        both_after.local.w
+        both_after_local.w
     );
     assert!(
-        (both_after.local.w - both_after.local.h * 2.0).abs() < 1e-2,
+        (both_after_local.w - both_after_local.h * 2.0).abs() < 1e-2,
         "shared text+aspect_fit node must preserve 2:1 aspect ratio after retry: {:?}",
-        both_after.local
+        both_after_local
     );
     let inline_after = node_by_key(&rt_idx, "inline_txt");
     assert_eq!(
@@ -358,7 +392,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         inline_after.epoch, inline_paint_before,
         "fixed-width inline text node must bump paint epoch during retry"
     );
-    for n in &rt_idx.core().tree.nodes[..rt_idx.core().commit.memo.present_len] {
+    for n in rt_idx.core().tree.iter_present_nodes() {
         if n.has_text() {
             assert_eq!(n.text_epoch(), rt_idx.text.text_epoch(), "all present text nodes refreshed after retry");
         }
@@ -377,18 +411,17 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
 
     // Directly verify the indexed merge resets fitted `aspect_fit` style on the shared
     // `text_and_fit` node identically to the full-tree fallback.
-    let present_len = rt_idx.core().commit.memo.present_len;
     let both_taffy_idx = node_by_key(&rt_idx, "text_and_fit").taffy;
     let both_taffy_full = node_by_key(&rt_full, "text_and_fit").taffy;
     assert_eq!(rt_idx.core().commit.layout.style(both_taffy_idx).flex_grow(), 0.0);
     assert_eq!(rt_full.core().commit.layout.style(both_taffy_full).flex_grow(), 0.0);
     let mut sc_merge = super::LiveSizeScratch::default();
-    sc_merge.snapshot(&rt_idx.core().tree.nodes[..present_len], &rt_idx.core().tree.tables, rt_idx.core().commit.commit_gen());
+    sc_merge.snapshot(&rt_idx.core().tree, rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
     {
         let core = rt_idx.core_mut();
         super::reset_aspect_fit_and_mark_text_dirty(
             &mut core.commit.layout,
-            &core.tree.nodes[..present_len],
+            &core.tree,
             Some((sc_merge.aspect_fit_nodes.as_slice(), sc_merge.text_nodes.as_slice())),
         );
     }
@@ -396,7 +429,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         let core = rt_full.core_mut();
         super::reset_aspect_fit_and_mark_text_dirty(
             &mut core.commit.layout,
-            &core.tree.nodes[..present_len],
+            &core.tree,
             None,
         );
     }
@@ -515,4 +548,448 @@ fn live_size_indexed_matches_full_scan_for_virtual_rows_growth_anchoring_and_win
         assert_live_size_parity(&rt_idx, &rt_full, &format!("post-remount drag w={w}"));
         assert_eq!(scroll_of(&rt_idx), scroll_of(&rt_full), "post-remount scroll w={w}");
     }
+}
+
+fn assert_bitwise_geometry_and_index<S: 'static>(
+    rt_a: &Runtime<S>,
+    rt_b: &Runtime<S>,
+    label: &str,
+) {
+    let (ca, cb) = (rt_a.core(), rt_b.core());
+    let pa = ca.tree.present_count();
+    let pb = cb.tree.present_count();
+    assert_eq!(pa, pb, "{label}: present_count");
+    assert_eq!(ca.tree.live_len(), cb.tree.live_len(), "{label}: total nodes");
+    for (i, ((ia, na), (ib, nb))) in ca
+        .tree
+        .walk_present_nodes()
+        .zip(cb.tree.walk_present_nodes())
+        .enumerate()
+    {
+        let (la, lb) = (ca.node_local_of(na), cb.node_local_of(nb));
+        assert_eq!(
+            [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
+            [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
+            "{label}: local bits at node {i} ({:?})",
+            na.key
+        );
+        assert_eq!(
+            ca.node_target(ia).map(f32::to_bits),
+            cb.node_target(ib).map(f32::to_bits),
+            "{label}: target bits at node {i} ({:?})",
+            na.key
+        );
+        assert_eq!(
+            ca.node_inset(na).map(f32::to_bits),
+            cb.node_inset(nb).map(f32::to_bits),
+            "{label}: inset bits at node {i} ({:?})",
+            na.key
+        );
+    }
+    assert_eq!(ca.tree.node_index.len(), ca.tree.live_len(), "{label}: a node_index len");
+    assert_eq!(cb.tree.node_index.len(), cb.tree.live_len(), "{label}: b node_index len");
+    for (i, n) in ca.tree.walk_nodes() {
+        assert_eq!(ca.tree.slot_of_id(n.id), Some(i), "{label}: a node_index[{i}]");
+    }
+    for (i, n) in cb.tree.walk_nodes() {
+        assert_eq!(cb.tree.slot_of_id(n.id), Some(i), "{label}: b node_index[{i}]");
+    }
+    assert_eq!(rt_a.instances.len(), rt_b.instances.len(), "{label}: instance len");
+    for (k, (a, b)) in rt_a.instances.iter().zip(&rt_b.instances).enumerate() {
+        assert_eq!(
+            (a.rect.map(f32::to_bits), a.fill, a.clip, a.border, a.radii, a.params[1]),
+            (b.rect.map(f32::to_bits), b.fill, b.clip, b.border, b.radii, b.params[1]),
+            "{label}: instance {k}"
+        );
+    }
+}
+
+#[test]
+fn live_width_spring_preserves_node_index_caches_indices_and_invalidates_on_nodes_gen() {
+    struct S {
+        open: bool,
+        show_overlay: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let target_w = if s.open { 200.0 } else { 120.0 };
+        let side = col()
+            .key("side")
+            .h_full()
+            .fill(PANEL)
+            .padding(6.0)
+            .gap(4.0)
+            .animated_width(target_w, crate::Spring::new(0.2, 0.0))
+            .child(text("Sidebar header").key("side_lbl").font(TextStyle::new(13.0, 500.0)).color(WHITE));
+        let main = col()
+            .key("main")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .fill(BG)
+            .padding(8.0)
+            .gap(6.0)
+            .child(
+                text("Static fixed-width label that stays unchanged across spring ticks.")
+                    .key("fixed_txt")
+                    .w(180.0)
+                    .wrap()
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(WHITE),
+            )
+            .child(
+                text("Responsive paragraph that wraps cleanly as the sidebar spring advances.")
+                    .key("wrap_txt")
+                    .wrap()
+                    .w_full()
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(WHITE),
+            )
+            .child(
+                row()
+                    .key("rtl_row")
+                    .w_full()
+                    .h(20.0)
+                    .gap(6.0)
+                    .dir(crate::Direction::Rtl)
+                    .child(el().key("rtl_a").size(40.0, 16.0).fill(ACCENT))
+                    .child(text("RTL").key("rtl_b").color(WHITE)),
+            )
+            .child(el().key("trig").size(48.0, 20.0).fill(ACCENT))
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .h(180.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(
+                        col().key("vlist").w_full().gap(4.0).growth(GrowthSpec::default()).virtual_rows(
+                            24,
+                            30.0,
+                            |_: &S, i| format!("row_{i}").into(),
+                            |_: &S, i| {
+                                col().w_full().padding(4.0).fill(PANEL).child(
+                                    text(format!("Row {i}: spring parity entry"))
+                                        .wrap()
+                                        .w_full()
+                                        .font(TextStyle::new(12.0, 400.0))
+                                        .color(WHITE),
+                                )
+                            },
+                        ),
+                    ),
+            );
+        let mut root = el()
+            .w_full()
+            .h_full()
+            .child(row().w_full().h_full().child(side).child(main));
+        if s.show_overlay {
+            root = root.child(
+                col()
+                    .key("fit_pop")
+                    .w(240.0)
+                    .h(44.0)
+                    .fill(WHITE)
+                    .child(text("Clamped overlay").color(BG))
+                    .anchored_fit("trig", Side::Right, Align::Start, 4.0),
+            );
+        }
+        root
+    }
+
+    let (mut rt_idx, mut rt_full) = paired_runtimes(
+        || S { open: false, show_overlay: false },
+        view,
+        (720.0, 420.0),
+    );
+    rt_idx.set_system_reduced_motion(false);
+    rt_full.set_system_reduced_motion(false);
+    rt_idx.frame(0.0);
+    rt_full.frame(0.0);
+    while rt_idx.animating || rt_full.animating {
+        rt_idx.frame(1.0 / 60.0);
+        rt_full.frame(1.0 / 60.0);
+    }
+
+    rt_idx.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt_full.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt_idx.frame(1.0 / 165.0);
+    rt_full.frame(1.0 / 165.0);
+
+    let nodes_gen0 = rt_idx.core().tree.nodes_gen();
+    let commits0 = rt_idx.stats.commits;
+    let rebuilds0 = rt_idx.core().tree.node_index.rebuilds();
+    let mut same_gen_ticks = 0usize;
+    for tick in 0..16 {
+        rt_idx.frame(1.0 / 165.0);
+        rt_full.frame(1.0 / 165.0);
+        assert_live_size_parity(&rt_idx, &rt_full, &format!("spring tick {tick}"));
+        assert_bitwise_geometry_and_index(&rt_idx, &rt_full, &format!("spring tick {tick}"));
+        if rt_idx.core().tree.nodes_gen() == nodes_gen0 && rt_idx.stats.commits == commits0 {
+            same_gen_ticks += 1;
+            assert_eq!(
+                rt_idx.core().tree.node_index.rebuilds(),
+                rebuilds0,
+                "tick {tick}: node_index must not rebuild on same-gen live_width spring"
+            );
+        }
+    }
+    assert!(same_gen_ticks >= 6, "expected >= 6 zero-commit spring ticks, got {same_gen_ticks}");
+    {
+        let core = rt_idx.core();
+        assert!(core.tree.node_index.is_synced_len(core.tree.live_len()));
+        assert!(!core.frame.live_size_scratch.has_fit_above);
+        assert_eq!(core.frame.live_size_scratch.scroll_nodes.len(), 1);
+        assert!(core.frame.live_size_scratch.index_builds >= 1);
+        assert!(core.frame.live_size_scratch.index_hits >= 1);
+        assert!(core.frame.live_size_scratch.prev_reuses >= 1);
+    }
+
+    // Commit adds an `above.fit` overlay: `nodes_gen` changes and cached indices must rebuild.
+    let builds_before = rt_idx.core().frame.live_size_scratch.index_builds;
+    rt_idx.update(|s, tx| {
+        s.show_overlay = true;
+        s.open = false;
+        tx.animated();
+    });
+    rt_full.update(|s, tx| {
+        s.show_overlay = true;
+        s.open = false;
+        tx.animated();
+    });
+    rt_idx.frame(1.0 / 165.0);
+    rt_full.frame(1.0 / 165.0);
+    assert_ne!(rt_idx.core().tree.nodes_gen(), nodes_gen0, "commit must bump nodes_gen");
+    let nodes_gen1 = rt_idx.core().tree.nodes_gen();
+    let rebuilds1 = rt_idx.core().tree.node_index.rebuilds();
+    for tick in 0..8 {
+        rt_idx.frame(1.0 / 165.0);
+        rt_full.frame(1.0 / 165.0);
+        assert_live_size_parity(&rt_idx, &rt_full, &format!("overlay spring tick {tick}"));
+        assert_bitwise_geometry_and_index(&rt_idx, &rt_full, &format!("overlay spring tick {tick}"));
+        if rt_idx.core().tree.nodes_gen() == nodes_gen1 {
+            assert_eq!(rt_idx.core().tree.node_index.rebuilds(), rebuilds1);
+        }
+    }
+    let sc = &rt_idx.core().frame.live_size_scratch;
+    assert!(sc.index_builds > builds_before, "nodes_gen change must invalidate cached indices");
+    assert!(sc.has_fit_above, "cached has_fit_above must detect added anchored_fit overlay");
+}
+
+#[test]
+fn live_width_cached_ticks_match_fresh_runtime_and_truncated_inline_chip() {
+    struct S {
+        init: f32,
+        w: Live<f32>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let side = el().key("side").w(s.init).h_full().live_width(&s.w).fill(PANEL);
+        let main = col()
+            .key("main")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .fill(BG)
+            .padding(8.0)
+            .gap(6.0)
+            .child(
+                text("Long truncated prefix  with inline chip hidden when narrow and shown when wide")
+                    .key("trunc_inline")
+                    .truncate()
+                    .w_full()
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(WHITE)
+                    .inline(
+                        22,
+                        InlineBox::new(28.0, 14.0),
+                        row()
+                            .key("chip")
+                            .fill(ACCENT)
+                            .child(text("OK").key("chip_txt").font(TextStyle::new(10.0, 600.0)).color(BG)),
+                    ),
+            )
+            .child(
+                row()
+                    .key("rtl_bar")
+                    .w_full()
+                    .h(22.0)
+                    .gap(4.0)
+                    .dir(crate::Direction::Rtl)
+                    .child(el().key("r1").size(24.0, 14.0).fill(ACCENT))
+                    .child(el().key("r2").size(32.0, 14.0).fill(PANEL)),
+            )
+            .child(el().key("trig").size(40.0, 20.0).fill(ACCENT));
+        let pop = col()
+            .key("pop")
+            .w(180.0)
+            .h(36.0)
+            .fill(WHITE)
+            .anchored_fit("trig", Side::Right, Align::Start, 4.0);
+        el().w_full().h_full().child(row().w_full().h_full().child(side).child(main)).child(pop)
+    }
+
+    let (mut rt_idx, mut rt_full) =
+        paired_runtimes(|| S { init: 120.0, w: Live::new(120.0) }, view, (520.0, 220.0));
+    rt_idx.frame(0.0);
+    rt_full.frame(0.0);
+    let commits0 = rt_idx.stats.commits;
+    let nodes_gen0 = rt_idx.core().tree.nodes_gen();
+    let rebuilds0 = rt_idx.core().tree.node_index.rebuilds();
+
+    for w in [420.0_f32, 120.0, 380.0, 240.0] {
+        rt_idx.state.w.set(w);
+        rt_full.state.w.set(w);
+        rt_idx.frame(1.0 / 165.0);
+        rt_full.frame(1.0 / 165.0);
+        assert_eq!(rt_idx.stats.commits, commits0, "w={w}: 0 commits");
+        assert_eq!(rt_idx.core().tree.nodes_gen(), nodes_gen0, "w={w}: same nodes_gen");
+        assert_eq!(rt_idx.core().tree.node_index.rebuilds(), rebuilds0, "w={w}: 0 node_index rebuilds");
+        assert_live_size_parity(&rt_idx, &rt_full, &format!("trunc inline w={w}"));
+        assert_bitwise_geometry_and_index(&rt_idx, &rt_full, &format!("trunc inline w={w}"));
+    }
+
+    // Compare settled cached runtime against a freshly constructed runtime at the exact final width.
+    let mut rt_fresh = Runtime::new(
+        S { init: 240.0, w: Live::new(240.0) },
+        view,
+        (520.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt_fresh.check_live_only(false);
+    rt_fresh.frame(0.0);
+    assert_live_size_parity(&rt_idx, &rt_fresh, "cached vs fresh at w=240");
+    assert_bitwise_geometry_and_index(&rt_idx, &rt_fresh, "cached vs fresh at w=240");
+
+    // Verify `can_use_indices_for_gen` rejects bumped `nodes_gen` and `end_pass(false, ..)` clears.
+    let core = rt_idx.core();
+    let cg = core.commit.commit_gen();
+    let ng = core.tree.nodes_gen();
+    assert!(core.frame.live_size_scratch.can_use_indices_for_gen(&core.tree, cg, ng));
+    assert!(!core.frame.live_size_scratch.can_use_indices_for_gen(&core.tree, cg, ng.wrapping_add(1)));
+    rt_idx.core_mut().frame.live_size_scratch.end_pass(false, false, 0, false, false, 0);
+    assert!(rt_idx.core().frame.live_size_scratch.text_nodes.is_empty());
+}
+
+#[test]
+fn eager_scroll_cull_mutation_gen_gates_live_size_prev_reuse() {
+    struct S {
+        w: Live<f32>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let rows = (0..96).map(|i| {
+            row()
+                .key(format!("row-{i}"))
+                .w_full()
+                .h(32.0)
+                .shrink_by(0.0)
+                .px(8.0)
+                .fill(PANEL)
+                .child(
+                    text(format!("Item {i}"))
+                        .key(format!("txt-{i}"))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(WHITE),
+                )
+        });
+        let side = el().key("side").w(120.0).h_full().live_width(&s.w).fill(PANEL);
+        let vp = col()
+            .key("vp")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children(rows);
+        row().w_full().h_full().fill(BG).child(side).child(col().grow(1.0).min_w(0.0).h_full().child(vp))
+    }
+
+    let (mut rt_idx, mut rt_full) = paired_runtimes(|| S { w: Live::new(120.0) }, view, (640.0, 320.0));
+    rt_idx.frame(0.0);
+    rt_full.frame(0.0);
+    assert!(!rt_idx.core().commit.eager_scroll_cull.is_empty());
+    assert!(node_by_key(&rt_idx, "txt-25").deferred_offscreen());
+
+    // No-op reads, no-op materialize/prune, and empty-to-empty `set` keep `mutation_gen` steady.
+    let g0 = rt_idx.core().commit.eager_scroll_cull.mutation_gen();
+    assert!(g0 >= 1);
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.viewports().len(), 1);
+    assert!(!rt_idx.core().commit.eager_scroll_cull.has_incomplete_overscan());
+    assert!(!rt_idx.core_mut().materialize_eager_scroll_culls());
+    rt_idx.core_mut().commit.eager_scroll_cull.shrink();
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g0);
+
+    let mut cull = rune_runtime::runtime::commit::eager_scroll_cull::EagerScrollCullState::default();
+    assert_eq!(cull.mutation_gen(), 0);
+    assert!(cull.viewports_mut().is_empty());
+    cull.set(Vec::new());
+    assert_eq!(cull.mutation_gen(), 0);
+    cull.set(rt_idx.core().commit.eager_scroll_cull.viewports().to_vec());
+    assert_eq!(cull.mutation_gen(), 1);
+    {
+        let core = rt_idx.core();
+        cull.prune_for_tree(&core.tree);
+        assert_eq!(cull.mutation_gen(), 1);
+        let empty = crate::runtime::types::TreeState::new();
+        cull.prune_for_tree(&empty);
+        assert_eq!(cull.mutation_gen(), 2);
+        cull.prune_for_tree(&empty);
+        assert_eq!(cull.mutation_gen(), 2);
+    }
+    cull.set(rt_idx.core().commit.eager_scroll_cull.viewports().to_vec());
+    assert_eq!(cull.mutation_gen(), 3);
+    assert_eq!(cull.viewports_mut().len(), 1);
+    assert_eq!(cull.mutation_gen(), 4);
+    cull.set(Vec::new());
+    assert_eq!(cull.mutation_gen(), 5);
+    cull.set(Vec::new());
+    assert_eq!(cull.mutation_gen(), 5);
+
+    // Non-empty, unchanged `eager_scroll_cull` allows `prev` reuse on subsequent `live_size` ticks.
+    let commits0 = rt_idx.stats.commits;
+    let step = |rt_idx: &mut Runtime<S>, rt_full: &mut Runtime<S>, w: f32, label: &str| {
+        rt_idx.state.w.set(w);
+        rt_full.state.w.set(w);
+        rt_idx.frame(1.0 / 60.0);
+        rt_full.frame(1.0 / 60.0);
+        assert_eq!(rt_idx.stats.commits, commits0, "{label}: 0 commits");
+        assert_live_size_parity(rt_idx, rt_full, label);
+        assert_bitwise_geometry_and_index(rt_idx, rt_full, label);
+    };
+    step(&mut rt_idx, &mut rt_full, 180.0, "culled seed tick");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 0);
+    step(&mut rt_idx, &mut rt_full, 240.0, "culled reuse tick 1");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 1);
+    step(&mut rt_idx, &mut rt_full, 200.0, "culled reuse tick 2");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 2);
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g0);
+
+    // Materializing a deferred row inside the retention band invalidates one tick, then recovers.
+    rt_idx.core_mut().materialize_deferred_for_reveal(None, "row-25", None);
+    rt_full.core_mut().materialize_deferred_for_reveal(None, "row-25", None);
+    assert!(!node_by_key(&rt_idx, "txt-25").deferred_offscreen());
+    let g1 = rt_idx.core().commit.eager_scroll_cull.mutation_gen();
+    assert!(g1 > g0);
+    rt_idx.core_mut().materialize_deferred_for_reveal(None, "row-25", None);
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g1);
+
+    step(&mut rt_idx, &mut rt_full, 160.0, "culled invalidation tick");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 2);
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g1);
+    step(&mut rt_idx, &mut rt_full, 220.0, "culled recovery tick");
+    assert_eq!(rt_idx.core().frame.live_size_scratch.prev_reuses, 3);
+
+    // Clearing all remaining culled viewports bumps once and stays steady when already empty.
+    rt_idx.core_mut().materialize_all_eager_scroll_culls();
+    assert!(rt_idx.core().commit.eager_scroll_cull.is_empty());
+    let g2 = rt_idx.core().commit.eager_scroll_cull.mutation_gen();
+    assert!(g2 > g1);
+    rt_idx.core_mut().materialize_all_eager_scroll_culls();
+    assert_eq!(rt_idx.core().commit.eager_scroll_cull.mutation_gen(), g2);
 }

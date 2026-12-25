@@ -26,13 +26,16 @@
 //! moves or a commit runs the view again, so movement below a read's threshold adds up until
 //! it counts.
 use std::any::TypeId;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use super::{HashMap, cx, selection_rects, touch_ui};
 
 mod cx_reads;
 #[doc(hidden)] pub use selection_rects::{
-    FieldSelection, SELECTION, SelectedRange, boxes_moved, field_selection_key,
-    field_selection_of, field_selection_read_key,
+    FieldSelection, FieldSelectionBounds, SELECTION, SelectedRange, boxes_moved,
+    field_selection_bounds_key, field_selection_bounds_of, field_selection_bounds_read_key,
+    field_selection_key, field_selection_of, field_selection_read_key, is_field_selection_read_key,
+    seen_field_selection_bounds, seen_field_selection_bounds_for, set_field_selection_bounds,
 };
 #[doc(hidden)] pub use touch_ui::{TOUCH_SELECTION, touch_selection_moved};
 
@@ -200,9 +203,182 @@ impl std::ops::DerefMut for LayoutRects {
 }
 
 
-/// The rect `rects` holds for `key`, when the view read it.
+/// Committed-tree geometry metadata captured for one pass-0 measurement fallback session.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct FallbackConfig {
+    pub has_sticky: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FallbackSlot {
+    rects: *const HashMap<String, Option<[f32; 4]>>,
+    ctx: *const (),
+    lookup: unsafe fn(*const (), &str) -> Option<[f32; 4]>,
+}
+
+rune_core::tls::thread_local! {
+    static SEEN_RECT_FALLBACK: Cell<Option<FallbackSlot>> = const { Cell::new(None) };
+    static FALLBACK_CONFIG: Cell<Option<FallbackConfig>> = const { Cell::new(None) };
+    static FALLBACK_SUPPRESSED: Cell<bool> = const { Cell::new(false) };
+    static FALLBACK_SEEDED: RefCell<Vec<(String, Option<[f32; 4]>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with committed-tree fallback lookup suppressed (used for `settle_layout_reads` retries).
+#[doc(hidden)] pub fn without_layout_fallback<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) { FALLBACK_SUPPRESSED.set(self.0); }
+    }
+    let _guard = Guard(FALLBACK_SUPPRESSED.replace(true));
+    f()
+}
+
+/// Returns whether a committed-tree fallback session is currently active on this thread.
+#[inline]
+#[doc(hidden)] pub fn layout_fallback_active() -> bool {
+    FALLBACK_CONFIG.get().is_some()
+}
+
+/// Runs `f` inside a stack-scoped fallback session and returns any entries resolved on miss.
+/// Always clears or restores enclosing TLS state on return or unwind so nothing leaks across runs.
+#[doc(hidden)] pub fn with_fallback_session<R>(
+    config: Option<FallbackConfig>,
+    f: impl FnOnce() -> R,
+) -> (R, Vec<(String, Option<[f32; 4]>)>) {
+    let effective = if FALLBACK_SUPPRESSED.get() { None } else { config };
+    let prev_cfg = FALLBACK_CONFIG.get();
+    if effective.is_none() && prev_cfg.is_none() {
+        return (f(), Vec::new());
+    }
+    struct Guard {
+        prev_cfg: Option<FallbackConfig>,
+        prev_seeded: Option<Vec<(String, Option<[f32; 4]>)>>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FALLBACK_CONFIG.set(self.prev_cfg);
+            if let Some(prev) = self.prev_seeded.take() {
+                FALLBACK_SEEDED.with_borrow_mut(|s| *s = prev);
+            }
+        }
+    }
+    FALLBACK_CONFIG.set(effective);
+    let prev_seeded = FALLBACK_SEEDED.with_borrow_mut(std::mem::take);
+    let mut guard = Guard { prev_cfg, prev_seeded: Some(prev_seeded) };
+    let out = f();
+    let seeded = if effective.is_some() {
+        let prev = guard.prev_seeded.take().unwrap_or_default();
+        FALLBACK_SEEDED.with_borrow_mut(|s| std::mem::replace(s, prev))
+    } else {
+        Vec::new()
+    };
+    drop(guard);
+    (out, seeded)
+}
+
+/// Scopes one root build attempt: resets prior retry entries, discards entries on unwind so panic
+/// recovery cannot match them, and keeps entries resolved during `root_view` readable by `seen_rect`
+/// while `build_tree` runs without holding any borrow of `Measurement`.
+#[doc(hidden)] pub fn with_fallback_build<R>(rects: &LayoutRects, f: impl FnOnce() -> R) -> R {
+    if FALLBACK_CONFIG.get().is_none() {
+        return f();
+    }
+    struct ClearOnUnwind(bool);
+    impl Drop for ClearOnUnwind {
+        fn drop(&mut self) {
+            if self.0 { FALLBACK_SEEDED.with_borrow_mut(Vec::clear); }
+        }
+    }
+    fn lookup_seeded(key: &str) -> Option<[f32; 4]> {
+        FALLBACK_SEEDED.with_borrow(|seeded| {
+            seeded.iter().find(|(k, _)| k == key).and_then(|(_, rect)| *rect)
+        })
+    }
+    FALLBACK_SEEDED.with_borrow_mut(Vec::clear);
+    let mut clear = ClearOnUnwind(true);
+    let out = with_seen_rect_fallback(rects, &lookup_seeded, f);
+    clear.0 = false;
+    out
+}
+
+/// Runs `f` with `resolve` answering first-time `seen_rect` misses against `rects` and caching each
+/// seedable result (`Some(rect)`) for the enclosing session; `None` skips sentinel keys.
+#[doc(hidden)] pub fn with_committed_fallback<R>(
+    rects: &LayoutRects,
+    resolve: impl Fn(FallbackConfig, usize, &str) -> Option<Option<[f32; 4]>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let Some(cfg) = FALLBACK_CONFIG.get() else {
+        return f();
+    };
+    let lookup = |key: &str| {
+        let mut misses = 0;
+        if let Some(hit) = FALLBACK_SEEDED.with_borrow(|seeded| {
+            misses = seeded.len();
+            seeded.iter().find(|(k, _)| k == key).map(|(_, rect)| *rect)
+        }) {
+            return hit;
+        }
+        let rect = resolve(cfg, misses, key)?;
+        FALLBACK_SEEDED.with_borrow_mut(|seeded| seeded.push((key.to_owned(), rect)));
+        rect
+    };
+    with_seen_rect_fallback(rects, &lookup, f)
+}
+
+/// Installs a stack-scoped fallback for `seen_rect` misses on `rects` (matched by `Rc::as_ptr`).
+/// Closure scoping ensures the local `Drop` guard cannot be leaked with `mem::forget`.
+fn with_seen_rect_fallback<F, R>(rects: &LayoutRects, lookup: &F, f: impl FnOnce() -> R) -> R
+where
+    F: Fn(&str) -> Option<[f32; 4]>,
+{
+    #[allow(unsafe_code)]
+    unsafe fn call<F: Fn(&str) -> Option<[f32; 4]>>(ctx: *const (), key: &str) -> Option<[f32; 4]> {
+        // SAFETY: Only invoked while the enclosing `with_seen_rect_fallback` frame holds `lookup: &F`
+        // alive on this thread; `Guard::drop` restores the slot before returning or unwinding.
+        unsafe { (&*ctx.cast::<F>())(key) }
+    }
+    struct Guard(Option<FallbackSlot>);
+    impl Drop for Guard {
+        fn drop(&mut self) { SEEN_RECT_FALLBACK.set(self.0); }
+    }
+    let prev = SEEN_RECT_FALLBACK.replace(Some(FallbackSlot {
+        rects: Rc::as_ptr(&rects.rects),
+        ctx: std::ptr::from_ref(lookup).cast::<()>(),
+        lookup: call::<F>,
+    }));
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cold]
+#[inline(never)]
+#[allow(unsafe_code)]
+fn fallback_rect(rects: &LayoutRects, key: &str) -> Option<[f32; 4]> {
+    let slot = SEEN_RECT_FALLBACK.get()?;
+    if !std::ptr::eq(slot.rects, Rc::as_ptr(&rects.rects)) {
+        return None;
+    }
+    struct Restore(FallbackSlot);
+    impl Drop for Restore {
+        fn drop(&mut self) { SEEN_RECT_FALLBACK.set(Some(self.0)); }
+    }
+    SEEN_RECT_FALLBACK.set(None);
+    let _restore = Restore(slot);
+    // SAFETY: `slot` was installed by an active `with_seen_rect_fallback` call on this thread whose
+    // `lookup` borrow remains valid for shared access until its `Guard::drop` runs.
+    unsafe { (slot.lookup)(slot.ctx, key) }
+}
+
+/// The rect `rects` holds for an encoded layout-read `key`, when the view read it.
 #[doc(hidden)] pub fn seen_rect(rects: &LayoutRects, key: &str) -> Option<[f32; 4]> {
-    rects.get(key).copied().flatten()
+    if let Some(field_key) = field_selection_bounds_read_key(key) {
+        return seen_field_selection_bounds_for(rects, field_key);
+    }
+    if let Some(rect) = rects.get(key) {
+        return *rect;
+    }
+    fallback_rect(rects, key)
 }
 
 /// The resolved anchor placement `rects` holds for `key`, when the view read it.
@@ -211,67 +387,71 @@ impl std::ops::DerefMut for LayoutRects {
 }
 
 impl cx::CxCore {
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout(&self, key: &str) -> Option<[f32; 4]> {
-        note_read_at(&mut self.layout_reads.borrow_mut(), key, None, Some(std::panic::Location::caller()));
+        let key = encode_user_key(key);
+        let key = key.as_ref();
+        note_read_at(&mut self.layout_reads.borrow_mut(), key, None, debug_caller());
         let rect = seen_rect(&self.layout, key);
         crate::memo::read_layout(key, rect);
         rect
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_with<T: PartialEq + 'static>(&self, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        let key = encode_user_key(key);
+        let key = key.as_ref();
         let rect = seen_rect(&self.layout, key);
         let value = rect.map(&f);
         let same = Same::new(f);
         crate::memo::read_layout_with(key, &same, rect);
-        note_read_at(&mut self.layout_reads.borrow_mut(), key, Some(same), Some(std::panic::Location::caller()));
+        note_read_at(&mut self.layout_reads.borrow_mut(), key, Some(same), debug_caller());
         value
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_size(&self, key: &str) -> Option<[f32; 2]> {
         self.layout_with(key, size)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn window_layout(&self, key: &str) -> Option<[f32; 4]> {
         self.layout(&window_key(key))
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn window_layout_with<T: PartialEq + 'static>(&self, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.layout_with(&window_key(key), f)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
         self.layout(&scoped_key(scope, key))
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.layout_with(&scoped_key(scope, key), f)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_size_in(&self, scope: &str, key: &str) -> Option<[f32; 2]> {
         self.layout_with(&scoped_key(scope, key), size)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn window_layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
         self.layout(&window_key(&scoped_key(scope, key)))
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn window_layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.layout_with(&window_key(&scoped_key(scope, key)), f)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn anchor_placement(&self, key: &str) -> Option<(crate::Side, crate::Align)> {
-        note_read_at(&mut self.layout_reads.borrow_mut(), &anchor_key(key), None, Some(std::panic::Location::caller()));
+        note_read_at(&mut self.layout_reads.borrow_mut(), &anchor_key(key), None, debug_caller());
         let placement = seen_placement(&self.layout, key);
         crate::memo::read_anchor_placement(key, placement);
         placement
@@ -314,14 +494,49 @@ impl cx::CxCore {
     }
 }
 
-/// Strips any [`WINDOW`] / [`ANCHOR`] prefix from an encoded layout-read key and splits any
-/// [`SCOPE`] wrapper into `(scope, target_key)`.
+/// Prefix escaping a user-supplied layout key that starts with [`LITERAL`] or the internal
+/// `field_selection_bounds` sentinel so user element keys never collide with or trigger
+/// `Cx::field_selection_bounds` reads while keeping `LayoutRects` and `Read` unchanged.
+const LITERAL: &str = "\u{1}literal:";
+
+pub(crate) fn encode_user_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.starts_with(LITERAL) || field_selection_bounds_read_key(key).is_some() {
+        std::borrow::Cow::Owned([LITERAL, key].concat())
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    }
+}
+
+/// Strips one [`LITERAL`] escape prefix added for a bare user-supplied layout key.
+#[doc(hidden)] pub fn decode_user_key(key: &str) -> &str {
+    key.strip_prefix(LITERAL).unwrap_or(key)
+}
+
+/// Strips any [`WINDOW`] / [`ANCHOR`] prefix from an encoded layout-read key, splits any
+/// [`SCOPE`] wrapper into `(scope, target_key)`, and unescapes bare [`LITERAL`] user keys.
 #[doc(hidden)] pub fn unwrap_key(key: &str) -> (Option<&str>, &str) {
-    let bare = key
-        .strip_prefix(WINDOW)
-        .or_else(|| key.strip_prefix(ANCHOR))
-        .unwrap_or(key);
-    split_scoped_key(bare)
+    if let Some(bare) = key.strip_prefix(WINDOW).or_else(|| key.strip_prefix(ANCHOR)) {
+        split_scoped_key(bare)
+    } else {
+        let (scope, target) = split_scoped_key(key);
+        let target = if scope.is_some() { target } else { decode_user_key(target) };
+        (scope, target)
+    }
+}
+
+/// Parses an encoded layout-read `key` into `(scope, target_key, scrolled)`, returning `None` for
+/// non-element sentinel keys (`SELECTION`, `TOUCH_SELECTION`, `ANCHOR`, and field-selection keys).
+#[doc(hidden)] pub fn parse_layout_key(key: &str) -> Option<(Option<&str>, &str, bool)> {
+    if key == SELECTION || key == TOUCH_SELECTION || key.starts_with(ANCHOR) || is_field_selection_read_key(key) {
+        return None;
+    }
+    if let Some(rest) = key.strip_prefix(WINDOW) {
+        let (scope, key) = split_scoped_key(rest);
+        Some((scope, key, true))
+    } else {
+        let (scope, key) = split_scoped_key(key);
+        Some((scope, if scope.is_some() { key } else { decode_user_key(key) }, false))
+    }
 }
 
 /// The prefix of a window-position read's key, which no element key starts with.
@@ -346,4 +561,17 @@ const SCOPE_SEP: char = '\u{2}';
         (None, None) => false,
         _ => true,
     }
+}
+
+#[cfg(debug_assertions)]
+#[inline(always)]
+#[track_caller]
+pub(super) fn debug_caller() -> Option<&'static std::panic::Location<'static>> {
+    Some(std::panic::Location::caller())
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(super) fn debug_caller() -> Option<&'static std::panic::Location<'static>> {
+    None
 }

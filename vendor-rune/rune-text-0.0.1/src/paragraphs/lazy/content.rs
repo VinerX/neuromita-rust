@@ -12,12 +12,85 @@ use super::super::keying::count_newlines;
 /// Maximum inserted slice size eligible for piece-backed splicing before compacting to a single
 /// contiguous `Rc<str>`.
 pub(in crate::paragraphs) const MAX_SPLICE_INSERT: usize = 64 * 1024;
-/// Maximum pieces retained before compacting back to one contiguous `Rc<str>`.
+/// Maximum pieces retained before compacting (partially on large documents, or wholly).
 const MAX_PIECES: usize = 32;
+/// Worst-case pending piece count before compaction (`splice_checked_two` adds up to 4 pieces).
+const MAX_PENDING_PIECES: usize = MAX_PIECES + 4;
+/// Minimum live document length eligible for bounded partial compaction at `MAX_PIECES`.
+const PARTIAL_COMPACT_MIN_LEN: usize = 512 * 1024;
+/// Hard cap on bytes copied by a single partial-compaction window.
+const MAX_PARTIAL_COPY: usize = 512 * 1024;
+/// Extra pieces beyond the minimum `excess + 1` considered when minimizing bytes per freed slot.
+const PARTIAL_WINDOW_EXTRA: usize = 4;
+/// Maximum unique backing ratio (`3 / 2 = 1.5x`) permitted after a partial compaction.
+const PARTIAL_BACKING_NUM: u64 = 3;
+const PARTIAL_BACKING_DEN: u64 = 2;
 /// Maximum combined byte length for coalescing adjacent small pieces on sequential typing.
 const COALESCE_MAX: usize = 4096;
 /// Prefix/suffix boundary window verified in O(1) around every splice site.
 const BOUNDARY_CHECK_BYTES: usize = 64;
+
+/// Compaction counts and bytes copied recorded on the current thread during tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::paragraphs) struct CompactionStats {
+    pub whole_count: usize,
+    pub whole_bytes: usize,
+    pub partial_count: usize,
+    pub partial_bytes: usize,
+    pub max_copy_bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPACTION_STATS: std::cell::Cell<CompactionStats> = const {
+        std::cell::Cell::new(CompactionStats {
+            whole_count: 0,
+            whole_bytes: 0,
+            partial_count: 0,
+            partial_bytes: 0,
+            max_copy_bytes: 0,
+        })
+    };
+}
+
+#[cfg(test)]
+#[inline]
+fn note_whole_compaction(bytes: usize) {
+    COMPACTION_STATS.with(|c| {
+        let mut s = c.get();
+        s.whole_count += 1;
+        s.whole_bytes = s.whole_bytes.saturating_add(bytes);
+        s.max_copy_bytes = s.max_copy_bytes.max(bytes);
+        c.set(s);
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_whole_compaction(_bytes: usize) {}
+
+#[cfg(test)]
+#[inline]
+fn note_partial_compaction(bytes: usize) {
+    COMPACTION_STATS.with(|c| {
+        let mut s = c.get();
+        s.partial_count += 1;
+        s.partial_bytes = s.partial_bytes.saturating_add(bytes);
+        s.max_copy_bytes = s.max_copy_bytes.max(bytes);
+        c.set(s);
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_partial_compaction(_bytes: usize) {}
+
+/// Returns and resets the current thread's `LazyContent` compaction counters.
+#[cfg(test)]
+pub(in crate::paragraphs) fn take_compaction_stats() -> CompactionStats {
+    COMPACTION_STATS.with(|c| c.replace(CompactionStats::default()))
+}
 
 #[derive(Clone)]
 struct LazyPiece {
@@ -301,6 +374,7 @@ impl LazyContent {
             return None;
         }
         if mid.len() > MAX_SPLICE_INSERT {
+            note_whole_compaction(new_len);
             return Some(Self::whole(Rc::from(full_new)));
         }
 
@@ -391,12 +465,139 @@ impl LazyContent {
             }
         }
 
-        if out.len() > MAX_PIECES {
+        Some(Self::finalize_pieces(out, full_new))
+    }
+
+    fn window_pair_matches(&self, old_lo: usize, old_hi: usize, new_lo: usize, new_bytes: &[u8]) -> bool {
+        let len = old_hi - old_lo;
+        let w = len.min(BOUNDARY_CHECK_BYTES);
+        self.bytes_eq(old_lo..old_lo + w, &new_bytes[new_lo..new_lo + w])
+            && self.bytes_eq(old_hi - w..old_hi, &new_bytes[new_lo + len - w..new_lo + len])
+    }
+
+    fn push_piece_range(&self, out: &mut Vec<LazyPiece>, lo: usize, hi: usize) {
+        if lo >= hi {
+            return;
+        }
+        let start_idx = self.pieces.partition_point(|p| (p.doc_end as usize) <= lo);
+        for p in &self.pieces[start_idx..] {
+            let p_doc_start = p.doc_end as usize - p.len();
+            if p_doc_start >= hi {
+                break;
+            }
+            let skip = lo.saturating_sub(p_doc_start) as u32;
+            let s = p.start + skip;
+            let take = (hi - p_doc_start).min(p.len()) as u32;
+            let e = p.start + take;
+            if s >= e {
+                continue;
+            }
+            if let Some(last) = out.last_mut() {
+                if Rc::ptr_eq(&last.src, &p.src) && last.end == s {
+                    last.end = e;
+                    continue;
+                }
+                let next_len = (e - s) as usize;
+                if last.len() + next_len <= COALESCE_MAX {
+                    let mut merged = String::with_capacity(last.len() + next_len);
+                    merged.push_str(last.as_str());
+                    merged.push_str(&p.src[s as usize..e as usize]);
+                    let end = merged.len() as u32;
+                    *last = LazyPiece { src: Rc::from(merged), start: 0, end, doc_end: 0 };
+                    continue;
+                }
+            }
+            out.push(LazyPiece { src: p.src.clone(), start: s, end: e, doc_end: 0 });
+        }
+    }
+
+    fn push_piece_str(out: &mut Vec<LazyPiece>, mid: &str) {
+        if mid.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.len() + mid.len() <= COALESCE_MAX
+        {
+            let mut merged = String::with_capacity(last.len() + mid.len());
+            merged.push_str(last.as_str());
+            merged.push_str(mid);
+            let end = merged.len() as u32;
+            *last = LazyPiece { src: Rc::from(merged), start: 0, end, doc_end: 0 };
+            return;
+        }
+        out.push(LazyPiece { src: Rc::from(mid), start: 0, end: mid.len() as u32, doc_end: 0 });
+    }
+
+    /// Produces the updated [`LazyContent`] after applying two strictly ordered disjoint splices
+    /// `first = (at1, t_old1, mid1)` and `second = (at2, t_old2, mid2)` inside `full_new`.
+    /// Mirrors [`Self::splice_checked`]: when `certified` is `true` (same-commit
+    /// `certified_shape_key` match with hash-verified edit chain), checks the six O(1) 64-byte
+    /// boundary windows; when `!certified`, verifies every retained byte across all three regions.
+    pub(in crate::paragraphs) fn splice_checked_two(
+        &self,
+        old_len: usize,
+        (at1, t_old1, mid1): (usize, usize, &str),
+        (at2, t_old2, mid2): (usize, usize, &str),
+        full_new: &str,
+        certified: bool,
+    ) -> Option<Self> {
+        let new_bytes = full_new.as_bytes();
+        let new_len = new_bytes.len();
+        if self.len != old_len || at1 > t_old1 || t_old1 > at2 || at2 > t_old2 || t_old2 > old_len {
+            return None;
+        }
+        let t_new1 = at1.checked_add(mid1.len())?;
+        let at2_new = t_new1.checked_add(at2 - t_old1)?;
+        let t_new2 = at2_new.checked_add(mid2.len())?;
+        if t_new2.checked_add(old_len - t_old2)? != new_len
+            || u32::try_from(new_len).is_err()
+            || !full_new.is_char_boundary(at1)
+            || !full_new.is_char_boundary(t_new1)
+            || !full_new.is_char_boundary(at2_new)
+            || !full_new.is_char_boundary(t_new2)
+            || !self.is_char_boundary(at1)
+            || !self.is_char_boundary(t_old1)
+            || !self.is_char_boundary(at2)
+            || !self.is_char_boundary(t_old2)
+            || &new_bytes[at1..t_new1] != mid1.as_bytes()
+            || &new_bytes[at2_new..t_new2] != mid2.as_bytes()
+        {
+            return None;
+        }
+        if !self.window_pair_matches(0, at1, 0, new_bytes)
+            || !self.window_pair_matches(t_old1, at2, t_new1, new_bytes)
+            || !self.window_pair_matches(t_old2, old_len, t_new2, new_bytes)
+        {
+            return None;
+        }
+        if !certified
+            && (!self.bytes_eq(0..at1, &new_bytes[..at1])
+                || !self.bytes_eq(t_old1..at2, &new_bytes[t_new1..at2_new])
+                || !self.bytes_eq(t_old2..old_len, &new_bytes[t_new2..new_len]))
+        {
+            return None;
+        }
+        if mid1.len().saturating_add(mid2.len()) > MAX_SPLICE_INSERT {
+            note_whole_compaction(new_len);
             return Some(Self::whole(Rc::from(full_new)));
         }
+        let mut out = Vec::with_capacity((self.pieces.len() + 4).min(MAX_PIECES + 4));
+        self.push_piece_range(&mut out, 0, at1);
+        Self::push_piece_str(&mut out, mid1);
+        self.push_piece_range(&mut out, t_old1, at2);
+        Self::push_piece_str(&mut out, mid2);
+        self.push_piece_range(&mut out, t_old2, old_len);
+        Some(Self::finalize_pieces(out, full_new))
+    }
+
+    fn finalize_pieces(mut out: Vec<LazyPiece>, full_new: &str) -> Self {
+        let new_len = full_new.len();
         let backing_bytes = unique_backing_bytes(&out);
-        if backing_bytes > 0 && new_len.saturating_mul(2) < backing_bytes {
-            return Some(Self::whole(Rc::from(full_new)));
+        if (backing_bytes > 0 && new_len.saturating_mul(2) < backing_bytes)
+            || (out.len() > MAX_PIECES && !try_partial_compact(&mut out, full_new))
+        {
+            note_whole_compaction(new_len);
+            return Self::whole(Rc::from(full_new));
         }
         let mut doc_end = 0u32;
         for p in &mut out {
@@ -404,7 +605,8 @@ impl LazyContent {
             p.doc_end = doc_end;
         }
         debug_assert_eq!(doc_end as usize, new_len);
-        Some(Self { pieces: out.into_boxed_slice(), len: new_len })
+        debug_assert!(out.len() <= MAX_PIECES);
+        Self { pieces: out.into_boxed_slice(), len: new_len }
     }
 
     #[cfg(test)]
@@ -427,8 +629,106 @@ impl LazyContent {
     }
 }
 
+/// Attempts to shrink `out` to at most `MAX_PIECES` by replacing one contiguous piece window
+/// with a single `Rc<str>` copied directly from `full_new`, minimizing bytes copied per freed
+/// slot (tie-broken by lower resulting unique backing, then more freed slots) while staying
+/// within `min(new_len / 8, MAX_PARTIAL_COPY)` and `<= 1.5x` unique backing. Returns `false`
+/// without allocating when no qualifying window exists (caller falls back to whole compaction).
+fn try_partial_compact(out: &mut Vec<LazyPiece>, full_new: &str) -> bool {
+    let new_len = full_new.len();
+    if new_len < PARTIAL_COMPACT_MIN_LEN
+        || out.len() <= MAX_PIECES
+        || out.len() > MAX_PENDING_PIECES
+    {
+        return false;
+    }
+    let excess = out.len() - MAX_PIECES;
+    let min_span = excess + 1;
+    let max_span = out.len().min(excess + 1 + PARTIAL_WINDOW_EXTRA);
+    let copy_cap = (new_len / 8).min(MAX_PARTIAL_COPY);
+
+    let mut addrs = [0usize; MAX_PENDING_PIECES];
+    let mut lens = [0usize; MAX_PENDING_PIECES];
+    let mut totals = [0u8; MAX_PENDING_PIECES];
+    let mut slot_of = [0u8; MAX_PENDING_PIECES];
+    let mut unique = 0usize;
+    let mut cur_backing = 0usize;
+    for (idx, p) in out.iter().enumerate() {
+        let addr = p.src.as_ptr().addr();
+        let slot = match addrs[..unique].iter().position(|&a| a == addr) {
+            Some(s) => s,
+            None => {
+                let s = unique;
+                addrs[s] = addr;
+                lens[s] = p.src.len();
+                cur_backing = cur_backing.saturating_add(p.src.len());
+                unique += 1;
+                s
+            }
+        };
+        totals[slot] += 1;
+        slot_of[idx] = slot as u8;
+    }
+
+    let mut best: Option<(usize, usize, usize, usize, usize)> = None;
+    for lo in 0..=out.len() - min_span {
+        let mut win_counts = [0u8; MAX_PENDING_PIECES];
+        let mut sum = 0usize;
+        let mut released = 0usize;
+        let hi_limit = (lo + max_span).min(out.len());
+        for hi in (lo + 1)..=hi_limit {
+            let idx = hi - 1;
+            sum = sum.saturating_add(out[idx].len());
+            if sum > copy_cap {
+                break;
+            }
+            let slot = slot_of[idx] as usize;
+            win_counts[slot] += 1;
+            if win_counts[slot] == totals[slot] {
+                released = released.saturating_add(lens[slot]);
+            }
+            let span = hi - lo;
+            if span < min_span {
+                continue;
+            }
+            let next_backing = cur_backing.saturating_sub(released).saturating_add(sum);
+            if (next_backing as u64) * PARTIAL_BACKING_DEN > (new_len as u64) * PARTIAL_BACKING_NUM {
+                continue;
+            }
+            let freed = span - 1;
+            let better = match best {
+                None => true,
+                Some((_, _, b_sum, b_freed, b_backing)) => {
+                    let lhs = (sum as u128) * (b_freed as u128);
+                    let rhs = (b_sum as u128) * (freed as u128);
+                    lhs < rhs
+                        || (lhs == rhs
+                            && (next_backing < b_backing
+                                || (next_backing == b_backing && freed > b_freed)))
+                }
+            };
+            if better {
+                best = Some((lo, hi, sum, freed, next_backing));
+            }
+        }
+    }
+
+    let Some((lo, hi, sum, _, expected_backing)) = best else {
+        return false;
+    };
+    let doc_start: usize = out[..lo].iter().map(LazyPiece::len).sum();
+    let Some(slice) = full_new.get(doc_start..doc_start + sum) else {
+        return false;
+    };
+    let merged = LazyPiece { src: Rc::from(slice), start: 0, end: sum as u32, doc_end: 0 };
+    out.splice(lo..hi, std::iter::once(merged));
+    debug_assert_eq!(unique_backing_bytes(out), expected_backing);
+    note_partial_compaction(sum);
+    true
+}
+
 fn unique_backing_bytes(pieces: &[LazyPiece]) -> usize {
-    let mut seen = [0usize; MAX_PIECES + 2];
+    let mut seen = [0usize; MAX_PENDING_PIECES];
     let mut n = 0usize;
     let mut total = 0usize;
     for p in pieces {

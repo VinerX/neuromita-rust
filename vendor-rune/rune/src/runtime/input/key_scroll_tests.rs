@@ -31,7 +31,7 @@ fn plain_view(s: &PlainState, _: &mut Cx<PlainState>) -> El {
 }
 
 fn scroll_offset<S>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.named(key)).expect("scroll node").id;
+    let id = rt.tree.iter_nodes().find(|n| n.named(key)).expect("scroll node").id;
     rt.scroll.scrolls[&id].offset
 }
 
@@ -208,7 +208,7 @@ fn keyboard_scroll_on_virtual_rows_remounts_without_rebuilding_view() {
     let deep_offset = scroll_offset(&rt, "scroll");
     assert!(deep_offset > 15000.0, "End + PageUp must reach deep into virtual list, got {deep_offset}");
     assert!(
-        rt.tree.nodes.iter().any(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r4"))),
+        rt.tree.find_slot(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r4"))).is_some(),
         "virtual rows near the bottom must mount on keyboard scroll"
     );
 
@@ -216,7 +216,7 @@ fn keyboard_scroll_on_virtual_rows_remounts_without_rebuilding_view() {
     rt.frame(0.016);
     assert_eq!(scroll_offset(&rt, "scroll"), 0.0, "Home must scroll back to top");
     assert!(
-        rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("r0")),
+        rt.tree.find_slot(|n| n.key.as_deref() == Some("r0")).is_some(),
         "top virtual row must remount after Home"
     );
     assert_eq!(
@@ -308,7 +308,7 @@ fn physical_keyboard_scroll_does_not_trigger_unhandled_fallback() {
 }
 
 fn scroll_x_offset<S>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.named(key)).expect("scroll node").id;
+    let id = rt.tree.iter_nodes().find(|n| n.named(key)).expect("scroll node").id;
     rt.scroll.scrolls[&id].x.offset
 }
 
@@ -718,22 +718,25 @@ fn keyboard_page_to_sanitizes_non_finite_page_offset_bounds_and_target() {
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::default());
     rt.frame(0.0);
-    let idx = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
-    let id = rt.tree.nodes[idx].id;
+    let idx = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
+    let id = rt.tree.node(idx).id;
     let st = rt.scroll.scrolls.get_mut(&id).expect("state");
     st.offset = 50.0;
     st.x.offset = 40.0;
 
+    let orig_local = rt.node_local(idx);
+    let mut cur_r = orig_local;
     for bad_dim in [-20.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        rt.tree.nodes[idx].local.h = bad_dim;
+        cur_r.h = bad_dim;
+        { let c = rt.core_mut(); let mut ov = std::mem::take(&mut c.tree.local_overrides); crate::runtime::types::set_local_override(&mut ov, c.tree.node_mut(idx), cur_r); c.tree.local_overrides = ov; }
         assert!(rt.core_mut().page_to(idx, |cur, _, page| { assert_eq!(page, 0.0); cur + page }));
         assert_eq!(scroll_offset(&rt, "vp"), 50.0);
-        rt.tree.nodes[idx].local.w = bad_dim;
+        cur_r.w = bad_dim;
+        { let c = rt.core_mut(); let mut ov = std::mem::take(&mut c.tree.local_overrides); crate::runtime::types::set_local_override(&mut ov, c.tree.node_mut(idx), cur_r); c.tree.local_overrides = ov; }
         assert!(rt.core_mut().page_to_x(idx, true, |cur, _, page| { assert_eq!(page, 0.0); cur + page }));
         assert_eq!(scroll_x_offset(&rt, "vp"), 40.0);
     }
-    rt.tree.nodes[idx].local.w = 200.0;
-    rt.tree.nodes[idx].local.h = 200.0;
+    { let c = rt.core_mut(); let mut ov = std::mem::take(&mut c.tree.local_overrides); crate::runtime::types::set_local_override(&mut ov, c.tree.node_mut(idx), crate::runtime::MRect::new(orig_local.x, orig_local.y, 200.0, 200.0)); c.tree.local_overrides = ov; }
 
     for bad_to in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(rt.core_mut().page_to(idx, |_, _, _| bad_to));

@@ -121,6 +121,52 @@ impl Draw {
         self.mode().kind()
     }
 
+    pub(super) fn supports_under_alpha(&self, rt_transparent: bool) -> bool {
+        match self {
+            Draw::Gpu(side) => rt_transparent || side.backend == rune_gpu::Backend::BrowserWebGpu,
+            Draw::Cpu { cpu, .. } => cpu.is_transparent(),
+            Draw::HandingOver(h) => h.cpu.is_transparent(),
+            Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => false,
+        }
+    }
+
+    pub(super) fn under_alpha_active(&self, rt_transparent: bool) -> bool {
+        match self {
+            Draw::Gpu(side) => {
+                rt_transparent
+                    || side.config.alpha_mode == rune_gpu::CompositeAlphaMode::PreMultiplied
+            }
+            Draw::Cpu { cpu, .. } => cpu.is_transparent(),
+            Draw::HandingOver(h) => h.cpu.is_transparent(),
+            Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => false,
+        }
+    }
+
+    pub(super) fn needs_under_alpha_reconfigure(
+        &self,
+        rt_transparent: bool,
+        want_under: bool,
+    ) -> bool {
+        matches!(
+            self,
+            Draw::Gpu(side) if super::web_math::web_under_alpha_target(
+                side.backend,
+                rt_transparent,
+                side.config.alpha_mode,
+                want_under,
+            ).is_some()
+        )
+    }
+
+    /// Settled CPU [`crate::RenderTier`] when currently drawing on `Draw::Cpu` (`None` while
+    /// `PendingGpu`, `WebGpuRecovering`, or outside `Draw::Cpu`).
+    pub(super) const fn cpu_render_tier(&self) -> Option<crate::RenderTier> {
+        match self {
+            Draw::Cpu { reason, .. } => reason.render_tier(),
+            _ => None,
+        }
+    }
+
     /// Transitions `Draw::Gpu` -> `Draw::ContextLost` via `WebDrawMode::step`, returning the
     /// detached `GpuSide` for cleanup when the transition applies.
     pub(super) fn pause_for_restore(&mut self, event: WebDrawEvent) -> Option<GpuSide> {
@@ -137,11 +183,12 @@ impl Draw {
     /// Applies a CPU-fallback `WebDrawEvent` driven by `WebDrawMode::step`. Creates a
     /// replacement `CpuCanvas` under `canvas` only when currently in `Draw::Gpu` and the
     /// event transitions `Gpu` into `Cpu`.
+    #[inline(never)]
     pub(super) fn fallback_to_cpu(
         &mut self,
         canvas: Option<&web_sys::HtmlCanvasElement>,
         transparent: bool,
-        make_event: impl Fn(bool) -> WebDrawEvent,
+        make_event: &dyn Fn(bool) -> WebDrawEvent,
     ) -> CpuFallbackOutcome {
         let mut mode = self.mode();
         let new_cpu = if matches!(self, Draw::Gpu(_)) {
@@ -161,12 +208,14 @@ impl Draw {
             Some(WebDrawEffect::EnterCpu { reason, clear_last_presented }) => {
                 let side = match std::mem::replace(self, Draw::Moving) {
                     Draw::Gpu(side) => {
-                        let cpu = new_cpu.expect("EnterCpu from Gpu requires CpuCanvas");
+                        let mut cpu = new_cpu.expect("EnterCpu from Gpu requires CpuCanvas");
+                        if reason == CpuReason::WebGlLost { cpu.disable_gl(); }
                         *self = Draw::Cpu { cpu, reason };
                         side
                     }
                     Draw::HandingOver(h) => {
-                        let HandingOver { cpu, side, .. } = *h;
+                        let HandingOver { mut cpu, side, .. } = *h;
+                        if reason == CpuReason::WebGlLost { cpu.disable_gl(); }
                         *self = Draw::Cpu { cpu, reason };
                         side
                     }
@@ -178,7 +227,8 @@ impl Draw {
                 CpuFallbackOutcome::Switched { side, clear_last_presented }
             }
             Some(WebDrawEffect::SetCpuReason(reason)) => {
-                if let Draw::Cpu { reason: slot, .. } = self {
+                if let Draw::Cpu { cpu, reason: slot } = self {
+                    if reason == CpuReason::WebGlLost { cpu.disable_gl(); }
                     *slot = reason;
                     CpuFallbackOutcome::UpdatedReason
                 } else {
@@ -281,4 +331,75 @@ impl Draw {
         *self = Draw::Gpu(side);
         Some(cpu)
     }
+}
+
+/// Synchronizes `rt`'s active backend, settled [`crate::RenderTier`], and GPU adapter metadata
+/// for `RendererKind::Gpu`.
+pub(super) fn sync_rt_gpu(
+    rt: &mut crate::runtime::RuntimeCore,
+    adapter_info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
+) {
+    let tier = adapter_info.as_deref().map(super::web_math::gpu_recovery::render_tier_for_adapter);
+    rt.set_renderer_kind(crate::RendererKind::Gpu);
+    rt.set_render_tier(tier);
+    rt.set_gpu_adapter_info(adapter_info);
+}
+
+/// Synchronizes `rt`'s active backend and settled [`crate::RenderTier`], clearing GPU adapter
+/// metadata for `RendererKind::Cpu`. Returns whether the stored tier changed.
+pub(super) fn sync_rt_cpu(
+    rt: &mut crate::runtime::RuntimeCore,
+    tier: Option<crate::RenderTier>,
+) -> bool {
+    rt.set_renderer_kind(crate::RendererKind::Cpu);
+    let changed = rt.set_render_tier(tier);
+    rt.set_gpu_adapter_info(None);
+    changed
+}
+
+/// Propagates the parent canvas's CPU [`crate::RenderTier`] to all in-canvas children currently
+/// using `RendererKind::Cpu`, returning whether any child's tier changed.
+pub(super) fn sync_cpu_children(
+    manager: &mut super::web_math::in_canvas::InCanvasManager,
+    tier: Option<crate::RenderTier>,
+) -> bool {
+    let mut changed = false;
+    manager.for_each_rt_mut(|rt| {
+        if rt.renderer_kind() == crate::RendererKind::Cpu {
+            changed |= rt.set_render_tier(tier);
+        }
+    });
+    changed
+}
+
+pub(super) fn draws_need_under_alpha(draws: &[crate::NativeViewDraw]) -> bool {
+    draws
+        .iter()
+        .any(|d| d.placement == crate::NativeViewPlacement::Under)
+}
+
+pub(super) fn under_alpha_matches(draw: &Draw, rt: &crate::runtime::RuntimeCore) -> bool {
+    !draw.needs_under_alpha_reconfigure(rt.transparent, draws_need_under_alpha(rt.native_views()))
+        && rt.paint.suppress_under_punch() == !draw.supports_under_alpha(rt.transparent)
+}
+
+pub(super) fn web_native_view_sync_args<'a>(
+    rt: &'a crate::runtime::RuntimeCore,
+    draw: &Draw,
+    size: (u32, u32),
+    document: bool,
+) -> (&'a [crate::NativeViewDraw], f32, f64, bool, [f64; 2]) {
+    let (draws, scale) = crate::native_view::present_draws(rt);
+    let s = f64::from(scale.max(1e-3));
+    let w = (f64::from(size.0) / s).max(f64::from(rt.viewport.0)).ceil();
+    let (doc_y, h) = if document {
+        let dy = f64::from(rt.page_offset()) * f64::from(rt.zoom());
+        let ph = f64::from(rt.page_height())
+            .max(dy + f64::from(size.1) / s)
+            .ceil();
+        (dy, ph)
+    } else {
+        (0.0, (f64::from(size.1) / s).max(f64::from(rt.viewport.1)).ceil())
+    };
+    (draws, scale, doc_y, draw.under_alpha_active(rt.transparent), [w, h])
 }

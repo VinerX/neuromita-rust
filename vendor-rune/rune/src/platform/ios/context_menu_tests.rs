@@ -25,8 +25,7 @@ fn approx(a: f32, b: f32) -> bool {
 fn node_epoch<S: 'static>(rt: &Runtime<S>, key: &str) -> u32 {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("expected keyed node")
         .epoch()
@@ -81,9 +80,10 @@ fn plan_context_menu_groups_separators_cascades_disabled_submenus_and_trims_symb
         .item(
             PopupItem::new("pin", "Pin")
                 .symbol("  pin.fill  ")
+                .badge("offline")
                 .checked(true),
         )
-        .item(PopupItem::new("blank-sym", "Plain").symbol("   "))
+        .item(PopupItem::new("blank-sym", "Plain").symbol("   ").badge(""))
         .separator()
         .separator()
         .submenu(
@@ -125,6 +125,7 @@ fn plan_context_menu_groups_separators_cascades_disabled_submenus_and_trims_symb
         ContextMenuNode::Action {
             command_id: 0,
             title: "Pin".into(),
+            badge: Some("offline".into()),
             symbol: Some("pin.fill".into()),
             attributes: ItemAttributes {
                 enabled: true,
@@ -138,6 +139,7 @@ fn plan_context_menu_groups_separators_cascades_disabled_submenus_and_trims_symb
         ContextMenuNode::Action {
             command_id: 1,
             title: "Plain".into(),
+            badge: None,
             symbol: None,
             attributes: ItemAttributes {
                 enabled: true,
@@ -194,6 +196,7 @@ fn plan_context_menu_groups_separators_cascades_disabled_submenus_and_trims_symb
         ContextMenuNode::Action {
             command_id: 5,
             title: "Delete".into(),
+            badge: None,
             symbol: Some("trash".into()),
             attributes: ItemAttributes {
                 enabled: true,
@@ -445,10 +448,8 @@ fn system_context_menu_preserves_erased_rc_memo_keep_epoch_and_hot_sizes() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay 160 bytes");
-        assert_eq!(
-            std::mem::size_of::<crate::runtime::Node>(),
-            136,
-            "Node must stay 136 bytes"
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104,
+            "Node must stay <= 104 bytes"
         );
         assert!(
             std::mem::size_of::<crate::el::Handlers>() <= 128,

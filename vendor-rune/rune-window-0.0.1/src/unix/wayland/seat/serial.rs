@@ -5,9 +5,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use rune_core::FxHashMap;
 
 use crate::platform::wayland::{
     WaylandCapturedSerial, WaylandOutputSnapshot, WaylandSerialEvent, WaylandSerialKind,
@@ -37,14 +38,16 @@ struct SeatSerials {
     pointer_press: Option<PressEntry>,
     touch_press: Option<PressEntry>,
     keyboard_press: Option<PressEntry>,
+    last_press: Option<InputEntry>,
     last_input: Option<InputEntry>,
 }
 
 /// Live per-display seat input serial tracker updated directly by `WaylandState` dispatch.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WaylandSerialTracker {
-    seats: HashMap<u32, SeatSerials>,
+    seats: FxHashMap<u32, SeatSerials>,
     next_order: u64,
+    pub(crate) primary_active: bool,
 }
 
 impl WaylandSerialTracker {
@@ -61,22 +64,27 @@ impl WaylandSerialTracker {
         self.seats.remove(&seat);
     }
 
+    fn clear_entries(info: &mut SeatSerials, pred: impl Fn(InputEntry) -> bool) {
+        if info.last_press.is_some_and(&pred) {
+            info.last_press = None;
+        }
+        if info.last_input.is_some_and(pred) {
+            info.last_input = None;
+        }
+    }
+
     pub(crate) fn on_pointer_removed(&mut self, seat: u32) {
         if let Some(info) = self.seats.get_mut(&seat) {
             info.pointer_focus = None;
             info.pointer_press = None;
-            if info.last_input.is_some_and(|e| e.kind == WaylandSerialKind::Pointer) {
-                info.last_input = None;
-            }
+            Self::clear_entries(info, |e| e.kind == WaylandSerialKind::Pointer);
         }
     }
 
     pub(crate) fn on_touch_removed(&mut self, seat: u32) {
         if let Some(info) = self.seats.get_mut(&seat) {
             info.touch_press = None;
-            if info.last_input.is_some_and(|e| e.kind == WaylandSerialKind::Touch) {
-                info.last_input = None;
-            }
+            Self::clear_entries(info, |e| e.kind == WaylandSerialKind::Touch);
         }
     }
 
@@ -84,14 +92,16 @@ impl WaylandSerialTracker {
         if let Some(info) = self.seats.get_mut(&seat) {
             info.keyboard_focus = None;
             info.keyboard_press = None;
-            if info.last_input.is_some_and(|e| e.kind == WaylandSerialKind::Keyboard) {
-                info.last_input = None;
-            }
+            Self::clear_entries(info, |e| e.kind == WaylandSerialKind::Keyboard);
         }
     }
 
     pub(crate) fn on_pointer_enter(&mut self, seat: u32, surface_id: u32) {
-        self.seats.entry(seat).or_default().pointer_focus = Some(surface_id);
+        let info = self.seats.entry(seat).or_default();
+        Self::clear_entries(info, |e| {
+            e.kind == WaylandSerialKind::Pointer && e.surface != Some(surface_id)
+        });
+        info.pointer_focus = Some(surface_id);
     }
 
     pub(crate) fn on_pointer_leave(&mut self, seat: u32, surface_id: u32) {
@@ -99,25 +109,25 @@ impl WaylandSerialTracker {
             if info.pointer_focus == Some(surface_id) {
                 info.pointer_focus = None;
             }
-            if info.last_input.is_some_and(|e| {
+            Self::clear_entries(info, |e| {
                 e.kind == WaylandSerialKind::Pointer
                     && (e.surface == Some(surface_id) || e.surface.is_none())
-            }) {
-                info.last_input = None;
-            }
+            });
         }
     }
 
     pub(crate) fn on_pointer_button(&mut self, seat: u32, serial: u32, pressed: bool) {
         let order = self.bump_order();
         let info = self.seats.entry(seat).or_default();
-        info.last_input = Some(InputEntry {
+        let entry = InputEntry {
             surface: info.pointer_focus,
             serial,
             kind: WaylandSerialKind::Pointer,
             order,
-        });
+        };
+        info.last_input = Some(entry);
         if pressed {
+            info.last_press = Some(entry);
             info.pointer_press = Some(PressEntry {
                 surface: info.pointer_focus,
                 serial,
@@ -129,17 +139,23 @@ impl WaylandSerialTracker {
     pub(crate) fn on_touch_down(&mut self, seat: u32, surface_id: u32, serial: u32) {
         let order = self.bump_order();
         let info = self.seats.entry(seat).or_default();
-        info.touch_press = Some(PressEntry { surface: Some(surface_id), serial, order });
-        info.last_input = Some(InputEntry {
+        let entry = InputEntry {
             surface: Some(surface_id),
             serial,
             kind: WaylandSerialKind::Touch,
             order,
-        });
+        };
+        info.touch_press = Some(PressEntry { surface: Some(surface_id), serial, order });
+        info.last_press = Some(entry);
+        info.last_input = Some(entry);
     }
 
     pub(crate) fn on_keyboard_enter(&mut self, seat: u32, surface_id: u32) {
-        self.seats.entry(seat).or_default().keyboard_focus = Some(surface_id);
+        let info = self.seats.entry(seat).or_default();
+        Self::clear_entries(info, |e| {
+            e.kind == WaylandSerialKind::Keyboard && e.surface != Some(surface_id)
+        });
+        info.keyboard_focus = Some(surface_id);
     }
 
     pub(crate) fn on_keyboard_leave(&mut self, seat: u32, surface_id: u32) {
@@ -153,25 +169,25 @@ impl WaylandSerialTracker {
             {
                 info.keyboard_press = None;
             }
-            if info.last_input.is_some_and(|e| {
+            Self::clear_entries(info, |e| {
                 e.kind == WaylandSerialKind::Keyboard
                     && (e.surface == Some(surface_id) || e.surface.is_none())
-            }) {
-                info.last_input = None;
-            }
+            });
         }
     }
 
     pub(crate) fn on_keyboard_key(&mut self, seat: u32, serial: u32, pressed: bool) {
         let order = self.bump_order();
         let info = self.seats.entry(seat).or_default();
-        info.last_input = Some(InputEntry {
+        let entry = InputEntry {
             surface: info.keyboard_focus,
             serial,
             kind: WaylandSerialKind::Keyboard,
             order,
-        });
+        };
+        info.last_input = Some(entry);
         if pressed {
+            info.last_press = Some(entry);
             info.keyboard_press = Some(PressEntry {
                 surface: info.keyboard_focus,
                 serial,
@@ -197,9 +213,7 @@ impl WaylandSerialTracker {
             if info.keyboard_press.is_some_and(|k| k.surface == Some(surface_id)) {
                 info.keyboard_press = None;
             }
-            if info.last_input.is_some_and(|e| e.surface == Some(surface_id)) {
-                info.last_input = None;
-            }
+            Self::clear_entries(info, |e| e.surface == Some(surface_id));
         }
     }
 
@@ -333,11 +347,10 @@ impl WaylandSerialTracker {
         best.map(|(_, cap)| cap)
     }
 
-    /// Most recent input serial of any kind across all seats.
-    pub(crate) fn latest_input(&self) -> Option<WaylandCapturedSerial> {
+    fn latest_entry(&self, pick: impl Fn(&SeatSerials) -> Option<InputEntry>) -> Option<WaylandCapturedSerial> {
         let mut best: Option<(u64, WaylandCapturedSerial)> = None;
         for (&seat, info) in &self.seats {
-            if let Some(entry) = info.last_input {
+            if let Some(entry) = pick(info) {
                 let cap = WaylandCapturedSerial {
                     seat,
                     serial: entry.serial,
@@ -350,6 +363,17 @@ impl WaylandSerialTracker {
             }
         }
         best.map(|(_, cap)| cap)
+    }
+
+    /// Most recent press/down serial of any kind across all seats, falling back to
+    /// [`Self::latest_input`] when no press serial is recorded.
+    pub(crate) fn latest_selection(&self) -> Option<WaylandCapturedSerial> {
+        self.latest_entry(|info| info.last_press).or_else(|| self.latest_input())
+    }
+
+    /// Most recent input serial of any kind across all seats.
+    pub(crate) fn latest_input(&self) -> Option<WaylandCapturedSerial> {
+        self.latest_entry(|info| info.last_input)
     }
 }
 
@@ -373,10 +397,10 @@ struct LiveDisplayEntry {
     outputs_generation: Weak<AtomicU64>,
 }
 
-static LIVE_DISPLAYS: OnceLock<Mutex<HashMap<usize, LiveDisplayEntry>>> = OnceLock::new();
+static LIVE_DISPLAYS: OnceLock<Mutex<FxHashMap<usize, LiveDisplayEntry>>> = OnceLock::new();
 
-fn registry() -> &'static Mutex<HashMap<usize, LiveDisplayEntry>> {
-    LIVE_DISPLAYS.get_or_init(|| Mutex::new(HashMap::new()))
+fn registry() -> &'static Mutex<FxHashMap<usize, LiveDisplayEntry>> {
+    LIVE_DISPLAYS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 pub(crate) fn register_live_display(
@@ -460,8 +484,23 @@ pub(crate) fn latest_popup_grab_serial(
     with_serials(display_ptr, |t| t.latest_popup_grab(surface_protocol_id)).flatten()
 }
 
+pub(crate) fn latest_selection_serial(display_ptr: usize) -> Option<WaylandCapturedSerial> {
+    with_serials(display_ptr, |t| t.latest_selection()).flatten()
+}
+
 pub(crate) fn latest_input_serial(display_ptr: usize) -> Option<WaylandCapturedSerial> {
     with_serials(display_ptr, |t| t.latest_input()).flatten()
+}
+
+pub(crate) fn record_live_serial_event(display_ptr: usize, event: WaylandSerialEvent) {
+    if display_ptr == 0 {
+        return;
+    }
+    let _ = with_serials(display_ptr, |t| {
+        if !t.primary_active {
+            t.apply_event(event);
+        }
+    });
 }
 
 pub(crate) fn note_surface_destroyed(display_ptr: usize, surface_protocol_id: u32) {
@@ -485,4 +524,105 @@ pub(crate) fn outputs_generation(display_ptr: usize) -> Option<u64> {
     }?;
     let arc = weak.upgrade()?;
     Some(arc.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_tracker_tracks_multiple_seats_and_removal_under_fxhash() {
+        let mut tracker = WaylandSerialTracker::default();
+        tracker.on_seat_added(1);
+        tracker.on_seat_added(2);
+        tracker.on_pointer_enter(1, 10);
+        tracker.on_pointer_button(1, 100, true);
+        tracker.on_touch_down(2, 10, 200);
+        tracker.on_keyboard_enter(2, 20);
+        tracker.on_keyboard_key(2, 300, true);
+
+        // Seat 2 pressed surface 10 more recently than seat 1.
+        assert_eq!(
+            tracker.latest_press(10),
+            Some(WaylandCapturedSerial {
+                seat: 2,
+                serial: 200,
+                kind: WaylandSerialKind::Touch,
+                source_surface: Some(10),
+            }),
+        );
+        assert_eq!(
+            tracker.latest_input(),
+            Some(WaylandCapturedSerial {
+                seat: 2,
+                serial: 300,
+                kind: WaylandSerialKind::Keyboard,
+                source_surface: Some(20),
+            }),
+        );
+
+        // Removing seat 2 falls back to seat 1's earlier press on surface 10 and clears surface 20.
+        tracker.on_seat_removed(2);
+        assert_eq!(
+            tracker.latest_press(10),
+            Some(WaylandCapturedSerial {
+                seat: 1,
+                serial: 100,
+                kind: WaylandSerialKind::Pointer,
+                source_surface: Some(10),
+            }),
+        );
+        assert_eq!(tracker.latest_popup_grab(20), None);
+        assert_eq!(tracker.latest_input().map(|s| s.seat), Some(1));
+    }
+
+    #[test]
+    fn latest_selection_prefers_press_over_release_and_advances_on_new_press() {
+        let mut tracker = WaylandSerialTracker::default();
+        tracker.on_seat_added(1);
+        tracker.on_pointer_enter(1, 10);
+
+        // Release-only falls back to latest_input until a press arrives.
+        tracker.on_pointer_button(1, 50, false);
+        assert_eq!(tracker.latest_selection().map(|s| s.serial), Some(50));
+
+        // Pointer press followed by release keeps the press serial for selection.
+        tracker.on_pointer_button(1, 100, true);
+        tracker.on_pointer_button(1, 101, false);
+        assert_eq!(tracker.latest_selection().map(|s| (s.kind, s.serial)), Some((WaylandSerialKind::Pointer, 100)));
+        assert_eq!(tracker.latest_input().map(|s| s.serial), Some(101));
+
+        // Keyboard press followed by release keeps the key press serial.
+        tracker.on_keyboard_enter(1, 10);
+        tracker.on_keyboard_key(1, 200, true);
+        tracker.on_keyboard_key(1, 201, false);
+        assert_eq!(tracker.latest_selection().map(|s| (s.kind, s.serial)), Some((WaylandSerialKind::Keyboard, 200)));
+        assert_eq!(tracker.latest_input().map(|s| s.serial), Some(201));
+
+        // Touch down advances latest_selection; a subsequent pointer release does not overwrite it.
+        tracker.on_touch_down(1, 10, 300);
+        tracker.on_pointer_button(1, 301, false);
+        assert_eq!(tracker.latest_selection().map(|s| (s.kind, s.serial)), Some((WaylandSerialKind::Touch, 300)));
+        assert_eq!(tracker.latest_input().map(|s| s.serial), Some(301));
+
+        // A newer press advances it again.
+        tracker.on_pointer_button(1, 400, true);
+        assert_eq!(tracker.latest_selection().map(|s| (s.kind, s.serial)), Some((WaylandSerialKind::Pointer, 400)));
+
+        // Switching to a different surface without Leave clears stale press and input serials.
+        tracker.on_pointer_enter(1, 20);
+        assert_eq!(tracker.latest_selection(), None);
+        assert_eq!(tracker.latest_input(), None);
+
+        // Re-entering the same surface or entering keyboard on another surface keeps pointer press.
+        tracker.on_pointer_button(1, 410, true);
+        tracker.on_pointer_enter(1, 20);
+        tracker.on_keyboard_enter(1, 30);
+        assert_eq!(tracker.latest_selection().map(|s| s.serial), Some(410));
+
+        // Switching keyboard to a different surface without Leave clears stale keyboard serial.
+        tracker.on_keyboard_key(1, 420, true);
+        tracker.on_keyboard_enter(1, 40);
+        assert_eq!(tracker.latest_selection(), None);
+    }
 }

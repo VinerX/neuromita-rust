@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use rune_objc::app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSView, NSWindow,
@@ -41,6 +42,7 @@ pub(crate) type DockMenuProvider = Box<dyn Fn() -> Option<Retained<NSMenu>>>;
 pub(crate) type ReopenHandler = Box<dyn Fn(bool) -> bool>;
 pub(crate) type ShouldTerminateHandler = fn() -> usize;
 pub(crate) type ContinueUserActivityHandler = fn(&AnyObject) -> bool;
+pub(crate) type RemoteNotificationHandler = fn(Option<&AnyObject>);
 pub(crate) type StandardMenuActionHandler = fn(&NSView, Sel);
 
 thread_local! {
@@ -49,6 +51,12 @@ thread_local! {
     static REOPEN_HANDLER: RefCell<Option<ReopenHandler>> = const { RefCell::new(None) };
     static SHOULD_TERMINATE_HANDLER: Cell<Option<ShouldTerminateHandler>> = const { Cell::new(None) };
     static CONTINUE_USER_ACTIVITY_HANDLER: Cell<Option<ContinueUserActivityHandler>> =
+        const { Cell::new(None) };
+    static DID_REGISTER_REMOTE_NOTIFICATIONS: Cell<Option<RemoteNotificationHandler>> =
+        const { Cell::new(None) };
+    static DID_FAIL_REMOTE_NOTIFICATIONS: Cell<Option<RemoteNotificationHandler>> =
+        const { Cell::new(None) };
+    static DID_RECEIVE_REMOTE_NOTIFICATION: Cell<Option<RemoteNotificationHandler>> =
         const { Cell::new(None) };
 }
 
@@ -222,6 +230,50 @@ pub(crate) fn invoke_continue_user_activity_handler(activity: &AnyObject) -> boo
     .unwrap_or(false)
 }
 
+pub(crate) fn set_remote_notification_handlers(
+    did_register: Option<RemoteNotificationHandler>,
+    did_fail: Option<RemoteNotificationHandler>,
+    did_receive: Option<RemoteNotificationHandler>,
+) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    if (did_register.is_some() || did_fail.is_some() || did_receive.is_some())
+        && has_foreign_delegate(mtm)
+    {
+        return false;
+    }
+    DID_REGISTER_REMOTE_NOTIFICATIONS.set(did_register);
+    DID_FAIL_REMOTE_NOTIFICATIONS.set(did_fail);
+    DID_RECEIVE_REMOTE_NOTIFICATION.set(did_receive);
+    true
+}
+
+fn invoke_remote_notification(
+    slot: &'static std::thread::LocalKey<Cell<Option<RemoteNotificationHandler>>>,
+    arg: Option<&AnyObject>,
+) {
+    if let Some(handler) = slot.try_with(Cell::get).ok().flatten()
+        && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(arg)))
+        && let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+    {
+        // A panicking `Drop` on a caught `panic_any` payload must never unwind into AppKit.
+        std::mem::forget(nested);
+    }
+}
+
+pub(crate) fn invoke_did_register_remote_notifications(device_token: Option<&AnyObject>) {
+    invoke_remote_notification(&DID_REGISTER_REMOTE_NOTIFICATIONS, device_token);
+}
+
+pub(crate) fn invoke_did_fail_remote_notifications(error: Option<&AnyObject>) {
+    invoke_remote_notification(&DID_FAIL_REMOTE_NOTIFICATIONS, error);
+}
+
+pub(crate) fn invoke_did_receive_remote_notification(user_info: Option<&AnyObject>) {
+    invoke_remote_notification(&DID_RECEIVE_REMOTE_NOTIFICATION, user_info);
+}
+
 /// Detaches any adopted panel registered on `source`'s [`RuneWindowDelegate`].
 pub(crate) fn detach_panel_for_source(source: &NSWindow) {
     if let Some(delegate) = source.delegate()
@@ -262,20 +314,32 @@ pub(crate) struct ActiveDirectKeyDown {
     pub(crate) alt: bool,
     pub(crate) option_as_alt: bool,
     pub(crate) commit: Option<String>,
+    pub(crate) replacement: Option<Range<usize>>,
 }
 
 /// Decides whether an `insertText:replacementRange:` call without marked text during `keyDown:`
-/// is text substituted by an input method (such as full-width CJK punctuation `，` for `,`).
+/// is text substituted by an input method (such as full-width CJK punctuation `，` for `,`) or
+/// non-alphabetic, non-whitespace layout output produced under `Ctrl` that differs from
+/// `charactersIgnoringModifiers` (such as `Ctrl+Option+,` / `Ctrl+Option+.` on the Russian
+/// layout), which `KeyboardInput` would otherwise drop as a command chord.
 pub(crate) fn should_direct_commit(
     key_down: &ActiveDirectKeyDown,
     has_marked_text: bool,
     inserted: &str,
+    has_replacement_range: bool,
 ) -> bool {
     if has_marked_text || inserted.is_empty() || inserted.chars().any(char::is_control) {
         return false;
     }
-    if key_down.ctrl || key_down.cmd || (key_down.alt && key_down.option_as_alt) {
+    if key_down.cmd || (key_down.alt && key_down.option_as_alt) {
         return false;
+    }
+    if key_down.ctrl {
+        return key_down.chars_ignoring_mods.as_deref().is_some_and(|ign| ign != inserted)
+            && !inserted.chars().all(|c| c.is_alphabetic() || c.is_whitespace());
+    }
+    if has_replacement_range {
+        return true;
     }
     if key_down.chars.as_deref() == Some(inserted) {
         return false;
@@ -295,6 +359,7 @@ pub(crate) type RestorationHandlerBlock = Block<dyn Fn(*mut AnyObject)>;
 pub(crate) struct KeyEventMetadata {
     pub(crate) key_commands: Vec<String>,
     pub(crate) direct_commit: Option<String>,
+    pub(crate) direct_commit_replacement: Option<Option<Range<usize>>>,
 }
 
 /// FIFO queue + active dispatch slot ensuring reentrant deferred keyboard events never overwrite
@@ -326,6 +391,7 @@ impl KeyMetadataQueue {
     pub(crate) fn clear_active(&mut self) {
         self.active.key_commands.clear();
         self.active.direct_commit = None;
+        self.active.direct_commit_replacement = None;
     }
 
     pub(crate) fn take_key_commands(&mut self) -> Vec<String> {
@@ -334,6 +400,10 @@ impl KeyMetadataQueue {
 
     pub(crate) fn take_direct_commit(&mut self) -> Option<String> {
         self.active.direct_commit.take()
+    }
+
+    pub(crate) fn take_direct_commit_replacement(&mut self) -> Option<Option<Range<usize>>> {
+        self.active.direct_commit_replacement.take()
     }
 }
 
@@ -516,10 +586,11 @@ impl super::view::RuneView {
         let prev = self.view_state().modifiers.get();
         self.view_state().modifiers.set(current);
         if is_flags_changed {
-            let events = {
-                let mut phys = self.view_state().phys_modifiers.borrow_mut();
-                super::keyboard::flags_changed_key_events(ns_event, current, &mut phys)
-            };
+            let events = super::keyboard::flags_changed_key_events(
+                ns_event,
+                current,
+                &self.view_state().phys_modifiers,
+            );
             for ev in events {
                 self.queue_event(ev);
             }

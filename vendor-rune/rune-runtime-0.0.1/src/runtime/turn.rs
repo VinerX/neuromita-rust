@@ -17,7 +17,7 @@ use perspective::resolve_perspective_turn;
 /// non-finite). Reads `P_ROTATE_Y` from `scene` with fallback to the node's cold authored angle.
 #[inline]
 #[doc(hidden)] pub fn presented_rotate_y(scene: &Scene, n: &Node) -> f32 {
-    let v = scene.get(n.id, P_ROTATE_Y).unwrap_or(n.vis.rotate_y);
+    let v = scene_access::get_custom(scene, n.id, P_ROTATE_Y).unwrap_or(n.vis.rotate_y);
     if v.is_finite() && v != 0.0 { v } else { 0.0 }
 }
 
@@ -25,7 +25,7 @@ use perspective::resolve_perspective_turn;
 /// non-finite). Reads `P_ROTATE_X` from `scene` with fallback to the node's cold authored angle.
 #[inline]
 #[doc(hidden)] pub fn presented_rotate_x(scene: &Scene, n: &Node) -> f32 {
-    let v = scene.get(n.id, P_ROTATE_X).unwrap_or(n.vis.rotate_x);
+    let v = scene_access::get_custom(scene, n.id, P_ROTATE_X).unwrap_or(n.vis.rotate_x);
     if v.is_finite() && v != 0.0 { v } else { 0.0 }
 }
 
@@ -39,8 +39,8 @@ use perspective::resolve_perspective_turn;
 /// True when node `n`'s press scale uses independent X/Y tracks (`sx != sy` or `P_PRESS_SCALE_Y`
 /// is still settling back to `1.0`).
 #[inline]
-#[doc(hidden)] pub fn press_scale_is_non_uniform(scene: &Scene, n: &Node) -> bool {
-    let Some([sx, sy]) = n.handlers.get().and_then(crate::el::Handlers::press_scale_opt) else {
+#[doc(hidden)] pub fn press_scale_is_non_uniform(scene: &Scene, n: &Node, target: [f32; 4]) -> bool {
+    let Some([sx, sy]) = n.press_scale_opt(target) else {
         return false;
     };
     if sx != sy {
@@ -55,20 +55,20 @@ use perspective::resolve_perspective_turn;
 /// True when node `n` has an active uniform `El::press_scale` eligible for the zero-layer crisp
 /// `interaction_scale` fast path (not non-uniform `El::press_scale_xy`).
 #[inline]
-#[doc(hidden)] pub fn has_uniform_press_scale(scene: &Scene, n: &Node) -> bool {
-    n.handlers.get().is_some_and(crate::el::Handlers::has_press_scale)
-        && !press_scale_is_non_uniform(scene, n)
+#[doc(hidden)] pub fn has_uniform_press_scale(scene: &Scene, n: &Node, target: [f32; 4]) -> bool {
+    n.has_press_scale()
+        && !press_scale_is_non_uniform(scene, n, target)
 }
 
 /// Active non-uniform `[px, py]` from `El::press_scale_xy` when away from `[1.0, 1.0]`.
 /// Uniform `El::press_scale` stays on the zero-layer `interaction_scale` fast path (`None` here).
 #[inline]
-#[doc(hidden)] pub fn presented_press_scale_xy(scene: &Scene, n: &Node) -> Option<[f32; 2]> {
-    if !press_scale_is_non_uniform(scene, n) {
+#[doc(hidden)] pub fn presented_press_scale_xy(scene: &Scene, n: &Node, target: [f32; 4]) -> Option<[f32; 2]> {
+    if !press_scale_is_non_uniform(scene, n, target) {
         return None;
     }
-    let px = scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0);
-    let py = scene.get(n.id, P_PRESS_SCALE_Y).unwrap_or(1.0);
+    let px = scene_access::get_custom(scene, n.id, P_PRESS_SCALE).unwrap_or(1.0);
+    let py = scene_access::get_custom(scene, n.id, P_PRESS_SCALE_Y).unwrap_or(1.0);
     let px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
     let py = if py.is_finite() && py > 0.0 { py } else { 1.0 };
     ((px - 1.0).abs() > 1e-5 || (py - 1.0).abs() > 1e-5).then_some([px, py])
@@ -236,48 +236,46 @@ fn node_blocks_gpu_presence_scale(m: &Node) -> bool {
         })
 }
 
-#[inline]
-fn is_descendant_of(nodes: &[Node], mut idx: usize, root: usize) -> bool {
-    while let Some(p) = nodes[idx].parent() {
-        if p == root {
-            return true;
-        }
-        if p < root || p >= idx {
-            return false;
-        }
-        idx = p;
-    }
-    false
-}
-
-/// True if `root` or any descendant (live in `0..present_len` or retained exiting in
-/// `nodes[present_len..]`) uses screen-unit sizing (`screen_text` / `non_scaling_strokes`), an
-/// OS-hosted view/material (`NativeView`, `SystemMaterial`), a `NativeSurface`, or a
-/// backdrop/shader effect that cannot be hoisted unchanged into a GPU-scaled offscreen layer.
-fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: usize) -> bool {
-    let live_end = present_len.min(nodes.len());
-    if node_blocks_gpu_presence_scale(&nodes[root]) {
+/// True if `root` or any live descendant uses screen-unit sizing, an OS-hosted view/material,
+/// a `NativeSurface`, or a backdrop/shader effect that cannot be hoisted unchanged into a
+/// GPU-scaled offscreen layer.
+fn subtree_blocks_gpu_presence_scale_tree(tree: &types::TreeState, root: usize) -> bool {
+    if node_blocks_gpu_presence_scale(tree.node(root)) {
         return true;
     }
-    if root < live_end {
-        let mut j = root + 1;
-        while j < live_end && nodes[j].parent().is_some_and(|p| p >= root) {
-            if node_blocks_gpu_presence_scale(&nodes[j]) {
+    if tree.is_present(root) {
+        if tree.topo_is_synced() {
+            if tree.walk_preorder(root).skip(1).any(|j| tree.is_present(j) && node_blocks_gpu_presence_scale(tree.node(j))) {
                 return true;
             }
-            j += 1;
-        }
-    }
-    if live_end == nodes.len() {
-        return false;
-    }
-    let tail_start = live_end.max(root + 1);
-    for (offset, m) in nodes[tail_start..].iter().enumerate() {
-        if node_blocks_gpu_presence_scale(m) && is_descendant_of(nodes, tail_start + offset, root) {
+        } else if tree.iter_present_slot_nodes().any(|(j, n)| j != root && tree.contains_descendant(root, j) && node_blocks_gpu_presence_scale(n)) {
             return true;
         }
     }
-    false
+    tree.exiting_slots().any(|j| j != root && node_blocks_gpu_presence_scale(tree.node(j)) && tree.contains_descendant(root, j))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn node_gpu_presence_scale(
+    n: &Node, p: &rune_motion::Presented, pinh: &Inh, pcold: &InhCold,
+    is_cpu: bool, is_snapshot: bool, isolate: bool, has_children: bool,
+    presence_scales: bool, other_scale_active: bool, dissolve: bool,
+    additive_parent: bool, is_flight: bool, has_3d_turn: bool,
+) -> Option<f32> {
+    let k = p.transform.scale.x;
+    if is_cpu || is_snapshot || !isolate || !has_children || !presence_scales || other_scale_active
+        || !k.is_finite() || k <= 0.0 || (k - 1.0).abs() <= 1e-5 || dissolve || additive_parent
+        || n.vis_flags.cache() || is_flight || pinh.in_cache() || pinh.skip_paint()
+        || !p.mask.is_none() || p.transform.rotate != 0.0 || has_3d_turn || n.vis.has_layer_affine()
+        || !n.vis.cutouts.is_empty() || !n.vis.blend_mode().is_normal()
+        || !n.vis.layer_filter().is_linear() || n.vis.layer_mips()
+        || n.vis.cold.get().is_some_and(|c| c.mask.is_some() || c.motion_blur.is_some())
+        || n.vis.resolve_screen_units(pcold.screen_units).any()
+    {
+        return None;
+    }
+    Some(k)
 }
 
 /// Returns the transient presence uniform scale to hoist onto a GPU `LayerTransform::Affine`
@@ -286,54 +284,14 @@ fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: u
 /// atlas text without `Emit::Outline`) so `LayerRenderSig` reuses the encoded offscreen texture.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn gpu_presence_scale(
-    nodes: &[Node],
-    present_len: usize,
-    i: usize,
-    p: &rune_motion::Presented,
-    pinh: &Inh,
-    pcold: &InhCold,
-    is_cpu: bool,
-    is_snapshot: bool,
-    isolate: bool,
-    has_children: bool,
-    presence_scales: bool,
-    other_scale_active: bool,
-    dissolve: bool,
-    additive_parent: bool,
-    is_flight: bool,
-    has_3d_turn: bool,
+#[doc(hidden)] pub fn gpu_presence_scale_tree(
+    tree: &types::TreeState, i: usize, p: &rune_motion::Presented, pinh: &Inh, pcold: &InhCold,
+    is_cpu: bool, is_snapshot: bool, isolate: bool, has_children: bool,
+    presence_scales: bool, other_scale_active: bool, dissolve: bool,
+    additive_parent: bool, is_flight: bool, has_3d_turn: bool,
 ) -> Option<f32> {
-    let n = &nodes[i];
-    let k = p.transform.scale.x;
-    if is_cpu
-        || is_snapshot
-        || !isolate
-        || !has_children
-        || !presence_scales
-        || other_scale_active
-        || !k.is_finite()
-        || k <= 0.0
-        || (k - 1.0).abs() <= 1e-5
-        || dissolve
-        || additive_parent
-        || n.vis_flags.cache()
-        || is_flight
-        || pinh.in_cache()
-        || pinh.skip_paint()
-        || !p.mask.is_none()
-        || p.transform.rotate != 0.0
-        || has_3d_turn
-        || n.vis.has_layer_affine()
-        || !n.vis.cutouts.is_empty()
-        || !n.vis.blend_mode().is_normal()
-        || n.vis.cold.get().is_some_and(|c| c.mask.is_some() || c.motion_blur.is_some())
-        || n.vis.resolve_screen_units(pcold.screen_units).any()
-        || subtree_blocks_gpu_presence_scale(nodes, present_len, i)
-    {
-        return None;
-    }
-    Some(k)
+    let k = node_gpu_presence_scale(tree.node(i), p, pinh, pcold, is_cpu, is_snapshot, isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, has_3d_turn)?;
+    (!subtree_blocks_gpu_presence_scale_tree(tree, i)).then_some(k)
 }
 
 /// Builds a pure uniform-scale `LayerTransform::Affine` about device-pixel `pivot`.

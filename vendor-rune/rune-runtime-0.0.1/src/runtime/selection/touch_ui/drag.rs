@@ -113,14 +113,14 @@ impl RuntimeCore {
             && !self.subtree_exiting(i)
             && !self.node_disabled(i)
             && self.allowed(i)
-            && let Some(inp) = self.tree.nodes[i].input.as_deref()
+            && let Some(inp) = self.tree.node(i).input.as_deref()
             && inp.access.is_some()
             && inp.edit.focused
             && inp.edit.preedit().is_none()
         {
             let read_only = self.is_node_read_only(i);
             let (a, b) = inp.edit.range();
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             match handle {
                 Handle::Caret if !read_only => {
                     self.edit.handle_drag = HandleDrag::field(path.as_str(), Handle::Caret, 0, pos);
@@ -272,7 +272,7 @@ impl RuntimeCore {
             geometry,
             layout,
         ) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(inp) = n.input.as_deref() else {
                 self.touch_handle_release();
                 return false;
@@ -358,6 +358,7 @@ impl RuntimeCore {
                 let mut one = self.transaction(app);
                 one.commit = one.commit.instant();
                 f(app.states(), &mut one);
+                self.commit.note_state_mutated();
                 self.latch_requests(app, &mut one);
                 merge(&mut self.frame.pending, one);
             }
@@ -389,7 +390,10 @@ impl RuntimeCore {
         let g = self.end_group_path(h).and_then(|gp| self.live(gp));
         let Some((mut j, mut at)) = (match (g, h) {
             (Some(g), _) => self.group_point(g, h, x, y),
-            (None, EndRef::Mounted(hi)) => self.text_index_at(hi, x, y).map(|at| (hi, at)),
+            (None, EndRef::Mounted(hi)) => {
+                self.ensure_text_layout(hi);
+                self.text_index_at(hi, x, y).map(|at| (hi, at))
+            }
             (None, EndRef::Offscreen(..)) => None,
         }) else {
             return false;
@@ -438,7 +442,7 @@ impl RuntimeCore {
         }
 
         let same_as_anchor = EndRef::Mounted(j) == h;
-        let far_info = (!same_as_anchor).then(|| (self.tree.nodes[j].path.clone(), self.content_of(j).to_owned()));
+        let far_info = (!same_as_anchor).then(|| (self.tree.node(j).path.clone(), self.content_of(j).to_owned()));
         let changed = if let Some(sel) = self.edit.selectable.phase.selection_mut() {
             if let Some((path, content)) = far_info {
                 let was_same = sel.far.as_ref().is_some_and(|f| f.path == path) && sel.focus == at;

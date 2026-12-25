@@ -130,7 +130,7 @@ pub(crate) struct CanvasState {
     pub(crate) style: CanvasStyle,
     pub(crate) has_focus: Rc<Cell<bool>>,
     pub(crate) prevent_default: Rc<Cell<bool>>,
-    pub(crate) is_intersecting: Option<bool>,
+    pub(crate) occlusion: super::turn_queue::WebOcclusionState,
     pub(crate) old_size: Cell<PhysicalSize<u32>>,
     pub(crate) current_size: Cell<PhysicalSize<u32>>,
     pub(crate) cursor: WebCursorHandler,
@@ -171,7 +171,7 @@ impl CanvasState {
 
         raw.set_attribute("data-raw-handle", &raw_handle_id.to_string()).ok();
 
-        if attrs.web.append && !document.contains(Some(&raw)) {
+        if attrs.web.append && !raw.is_connected() {
             let body = document
                 .body()
                 .ok_or_else(|| OsError::new("document.body is unavailable"))?;
@@ -213,7 +213,7 @@ impl CanvasState {
             style,
             has_focus: Rc::new(Cell::new(initially_focused)),
             prevent_default: Rc::new(Cell::new(attrs.web.prevent_default)),
-            is_intersecting: None,
+            occlusion: super::turn_queue::WebOcclusionState::default(),
             old_size: Cell::new(initial_size),
             current_size: Cell::new(initial_size),
             cursor,
@@ -284,7 +284,7 @@ impl CanvasState {
     pub(crate) fn position(&self) -> LogicalPosition<f64> {
         let bounds = self.raw.get_bounding_client_rect();
         let mut pos = LogicalPosition::new(bounds.x(), bounds.y());
-        if self.document.contains(Some(&self.raw)) && self.style.get("display") != "none" {
+        if self.raw.is_connected() && self.style.get("display") != "none" {
             pos.x += self.style.size_property_px("border-left-width")
                 + self.style.size_property_px("padding-left");
             pos.y += self.style.size_property_px("border-top-width")
@@ -310,7 +310,7 @@ impl CanvasState {
     /// Writes CSS `width`/`height` and returns a cloned [`ResizeScaleObserver`] to notify
     /// **after** the caller drops its `CanvasState` `RefCell` borrow.
     pub(crate) fn apply_css_size(&self, size: LogicalSize<f64>) -> Option<ResizeScaleObserver> {
-        if !self.document.contains(Some(&self.raw)) || self.style.get("display") == "none" {
+        if !self.raw.is_connected() || self.style.get("display") == "none" {
             return None;
         }
         let s = self.adjust_border_box(size);
@@ -321,7 +321,7 @@ impl CanvasState {
 
     pub(crate) fn set_min_size(&self, size: Option<LogicalSize<f64>>) {
         match size {
-            Some(size) if self.document.contains(Some(&self.raw)) && self.style.get("display") != "none" => {
+            Some(size) if self.raw.is_connected() && self.style.get("display") != "none" => {
                 let s = self.adjust_border_box(size);
                 self.style.set("min-width", &format!("{}px", s.width));
                 self.style.set("min-height", &format!("{}px", s.height));
@@ -336,7 +336,7 @@ impl CanvasState {
 
     pub(crate) fn set_max_size(&self, size: Option<LogicalSize<f64>>) {
         match size {
-            Some(size) if self.document.contains(Some(&self.raw)) && self.style.get("display") != "none" => {
+            Some(size) if self.raw.is_connected() && self.style.get("display") != "none" => {
                 let s = self.adjust_border_box(size);
                 self.style.set("max-width", &format!("{}px", s.width));
                 self.style.set("max-height", &format!("{}px", s.height));
@@ -350,7 +350,7 @@ impl CanvasState {
     }
 
     pub(crate) fn set_position(&self, mut pos: LogicalPosition<f64>) {
-        if self.document.contains(Some(&self.raw)) && self.style.get("display") != "none" {
+        if self.raw.is_connected() && self.style.get("display") != "none" {
             pos.x -= self.style.size_property_px("margin-left")
                 + self.style.size_property_px("border-left-width")
                 + self.style.size_property_px("padding-left");

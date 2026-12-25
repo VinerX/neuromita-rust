@@ -41,18 +41,76 @@ pub fn next_char(s: &str, i: usize) -> usize {
     rune_text_types::segmenter::next_grapheme_boundary(s, i)
 }
 
-/// `\n` bytes in `s`. Counts into `u8` lanes so it vectorizes: `filter().count()` widens every
-/// byte to `usize` and runs several times slower on a long field.
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const UTF8_LINE_SEP_LEAD: u8 = 0xE2;
+
+/// Sets bit 7 of each lane iff it equals `needle` (carry-free for all `needle: u8`, incl. `0xE2`).
+#[inline]
+const fn eq_byte_mask(w: u64, needle: u8) -> u64 {
+    let x = w ^ ((needle as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+#[inline]
+fn swar_find(bytes: &[u8], word_mask: impl Fn(u64) -> u64, byte_pred: impl Fn(u8) -> bool) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mask = word_mask(u64::from_le_bytes(*chunk));
+        if mask != 0 { return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize); }
+    }
+    tail.iter().position(|&b| byte_pred(b)).map(|lane| chunks.len() * 8 + lane)
+}
+
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    swar_find(bytes, |w| eq_byte_mask(w, needle), |b| b == needle)
+}
+
+#[inline]
+fn find_line_break_candidate(bytes: &[u8]) -> Option<usize> {
+    swar_find(
+        bytes,
+        |w| eq_byte_mask(w, b'\n') | eq_byte_mask(w, b'\r') | eq_byte_mask(w, UTF8_LINE_SEP_LEAD),
+        |b| b == b'\n' || b == b'\r' || b == UTF8_LINE_SEP_LEAD,
+    )
+}
+
+/// Returns `(offset, byte_len)` of the first `\n`, `\r`, U+2028, or U+2029 in valid UTF-8 `bytes`.
+#[inline]
+fn find_line_break(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while let Some(rel) = find_line_break_candidate(&bytes[i..]) {
+        let hit = i + rel;
+        if bytes[hit] != UTF8_LINE_SEP_LEAD { return Some((hit, 1)); }
+        if matches!(bytes.get(hit + 1..hit + 3), Some([0x80, 0xA8 | 0xA9])) { return Some((hit, 3)); }
+        // `0xE2` starts a 3-byte UTF-8 scalar whose two `0x80..=0xBF` continuations cannot break.
+        i = (hit + 3).min(bytes.len());
+    }
+    None
+}
+
+/// `\n` bytes in `s`, counted via carry-free SWAR and flushed every 255 words (`2,040` bytes)
+/// through `u16` lanes so the 8-lane sum (up to `2,040`) cannot overflow a single byte lane.
+#[inline]
 pub(crate) fn count_newlines(s: &[u8]) -> usize {
-    let lane = |c: &[u8]| c.iter().fold(0u8, |n, &b| n + (b == b'\n') as u8) as usize;
-    s.chunks(255).map(lane).sum()
+    let (chunks, tail) = s.as_chunks::<8>();
+    let mut total = 0usize;
+    for block in chunks.chunks(255) {
+        let mut acc = 0u64;
+        for &chunk in block {
+            acc += eq_byte_mask(u64::from_le_bytes(chunk), b'\n') >> 7;
+        }
+        let wide = (acc & 0x00ff_00ff_00ff_00ff) + ((acc >> 8) & 0x00ff_00ff_00ff_00ff);
+        total += (wide.wrapping_mul(0x0001_0001_0001_0001) >> 48) as usize;
+    }
+    total + tail.iter().filter(|&&b| b == b'\n').count()
 }
 
 /// Line breaks that Parley treats as hard breaks (`Whitespace::Newline`): HTML `<input>`'s LF
 /// and CR plus Unicode LS (U+2028) and PS (U+2029).
-pub(crate) fn is_line_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
+#[cfg(test)] pub(crate) fn is_line_break(c: char) -> bool { matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') }
 
 /// Flattens a single-line field's rich paste: CR, U+2028 and U+2029 are dropped, and LF becomes
 /// one ASCII space unless the output is empty or already ends in one (tabs and NBSP are not).
@@ -64,30 +122,31 @@ pub(crate) fn flatten_line(
     mut out: Option<&mut String>,
     mut dropped: impl FnMut(usize, usize),
 ) -> usize {
-    let (mut len, mut ends_space, mut run) = (0, false, None);
-    for (i, ch) in text.char_indices() {
-        let kept = if !is_line_break(ch) {
-            ch
-        } else if ch == '\n' && len != 0 && !ends_space {
-            ' '
-        } else {
-            if run.is_none() {
-                run = Some(i);
-            }
-            continue;
-        };
-        if let Some(start) = run.take() {
-            dropped(start, i);
+    let bytes = text.as_bytes();
+    let (mut i, mut len, mut ends_space, mut run) = (0, 0, false, None);
+    while i < bytes.len() {
+        let (run_end, next_break) = find_line_break(&bytes[i..])
+            .map_or((bytes.len(), None), |(rel, step)| (i + rel, Some(step)));
+        if run_end > i {
+            if let Some(start) = run.take() { dropped(start, i); }
+            if let Some(out) = &mut out { out.push_str(&text[i..run_end]); }
+            len += run_end - i;
+            // UTF-8 continuations are `>= 0x80`, so `0x20` terminates a slice iff the last char is `' '`.
+            ends_space = bytes[run_end - 1] == b' ';
+            i = run_end;
         }
-        if let Some(out) = &mut out {
-            out.push(kept);
+        let Some(step) = next_break else { break; };
+        if bytes[i] == b'\n' && len != 0 && !ends_space {
+            if let Some(start) = run.take() { dropped(start, i); }
+            if let Some(out) = &mut out { out.push(' '); }
+            len += 1;
+            ends_space = true;
+        } else if run.is_none() {
+            run = Some(i);
         }
-        len += kept.len_utf8();
-        ends_space = kept == ' ';
+        i += step;
     }
-    if let Some(start) = run {
-        dropped(start, text.len());
-    }
+    if let Some(start) = run { dropped(start, text.len()); }
     len
 }
 
@@ -167,26 +226,38 @@ impl TextEdit {
     }
 
     pub(crate) fn sanitize_with(single_line: bool, secure: bool, s: &str) -> Sanitized<'_> {
+        let bytes = s.as_bytes();
         if single_line {
-            if !s.contains(is_line_break) {
+            let Some((mut hit, mut step)) = find_line_break(bytes) else {
                 return Sanitized::Borrowed(s);
-            }
+            };
             let mut out = Wiped(String::with_capacity(s.len()));
-            out.extend(s.chars().filter(|&c| !is_line_break(c)));
+            let mut seg_start = 0;
+            loop {
+                out.0.push_str(&s[seg_start..hit]);
+                seg_start = hit + step;
+                let Some((rel, next_step)) = find_line_break(&bytes[seg_start..]) else { break; };
+                (hit, step) = (seg_start + rel, next_step);
+            }
+            out.0.push_str(&s[seg_start..]);
             return Sanitized::Owned(out);
         }
-        if !s.contains('\r') {
+        let Some(mut cr) = find_byte(bytes, b'\r') else {
             return Sanitized::Borrowed(s);
-        }
+        };
         let mut out = Wiped(String::with_capacity(s.len()));
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            match (c, chars.peek()) {
-                ('\r', Some('\n')) => {}
-                ('\r', _) if secure => out.push('\n'),
-                _ => out.push(c),
+        let mut seg_start = 0;
+        loop {
+            let is_crlf = matches!(bytes.get(cr + 1), Some(b'\n'));
+            if is_crlf || secure {
+                out.0.push_str(&s[seg_start..cr]);
+                if !is_crlf { out.0.push('\n'); }
+                seg_start = cr + 1;
             }
+            let Some(rel) = find_byte(&bytes[cr + 1..], b'\r') else { break; };
+            cr += 1 + rel;
         }
+        out.0.push_str(&s[seg_start..]);
         Sanitized::Owned(out)
     }
 
@@ -309,9 +380,13 @@ impl TextEdit {
     /// Replaces `a..b` with `s`, shifting display transforms and the history group, and puts the
     /// caret after the inserted text.
     fn splice_text(&mut self, (a, b): (usize, usize), s: &str) {
-        if &self.text[a..b] != s {
+        if &self.text[a..b] != s && !self.try_splice_in_burst(a, b, s) {
             let (prev_hash, new_hash) =
                 fx_hash_splice_pair(self.text.as_bytes(), a, b, s.as_bytes());
+            secure::note_splice_fingerprint_pair();
+            if let Some(new_len) = (self.text.len() - (b - a)).checked_add(s.len()) {
+                self.reserve_for_text_len(new_len);
+            }
             self.text.replace_range(a..b, s);
             self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len(), self.text.len());
         }
@@ -399,114 +474,19 @@ impl TextEdit {
     }
 }
 
-const SPLICE_FX_K: u64 = 0x517c_c1b7_2722_0a95;
-
-#[inline]
-fn splice_fx_step(h: u64, word: u64) -> u64 {
-    (h.rotate_left(5) ^ word).wrapping_mul(SPLICE_FX_K)
-}
-
-#[derive(Clone, Copy)]
-struct FxPartial {
-    h: u64,
-    rem: [u8; 8],
-    rem_len: usize,
-}
-
-impl FxPartial {
-    #[inline]
-    fn from_aligned(h: u64) -> Self {
-        Self { h, rem: [0; 8], rem_len: 0 }
-    }
-
-    #[inline]
-    fn push(&mut self, mut src: &[u8]) {
-        if self.rem_len > 0 {
-            let take = (8 - self.rem_len).min(src.len());
-            self.rem[self.rem_len..self.rem_len + take].copy_from_slice(&src[..take]);
-            self.rem_len += take;
-            src = &src[take..];
-            if self.rem_len == 8 {
-                self.h = splice_fx_step(self.h, u64::from_le_bytes(self.rem));
-                self.rem_len = 0;
-            }
-        }
-        let (chunks, tail) = src.as_chunks::<8>();
-        for &c in chunks {
-            self.h = splice_fx_step(self.h, u64::from_le_bytes(c));
-        }
-        if !tail.is_empty() {
-            self.rem[..tail.len()].copy_from_slice(tail);
-            self.rem_len = tail.len();
-        }
-    }
-
-    /// Consumes at most `(8 - self.rem_len) & 7` leading bytes from `suffix` so `self.rem_len == 0`
-    /// unless `suffix` is exhausted first, returning the remaining suffix bytes.
-    #[inline]
-    fn align_with<'a>(&mut self, suffix: &'a [u8]) -> &'a [u8] {
-        if self.rem_len == 0 {
-            return suffix;
-        }
-        let take = (8 - self.rem_len).min(suffix.len());
-        self.rem[self.rem_len..self.rem_len + take].copy_from_slice(&suffix[..take]);
-        self.rem_len += take;
-        if self.rem_len == 8 {
-            self.h = splice_fx_step(self.h, u64::from_le_bytes(self.rem));
-            self.rem_len = 0;
-        }
-        &suffix[take..]
-    }
-
-    #[inline]
-    fn finish(mut self, total_len: usize) -> u64 {
-        if self.rem_len > 0 {
-            self.rem[self.rem_len..].fill(0);
-            self.h = splice_fx_step(self.h, u64::from_le_bytes(self.rem));
-        }
-        splice_fx_step(self.h, total_len as u64)
-    }
-}
-
-/// Computes `(fx_hash(bytes), fx_hash(bytes[..a] ++ s ++ bytes[b..]))` in one shared-prefix pass
-/// plus one ILP-interleaved pass over the shared suffix `bytes[b..]`, avoiding two sequential
-/// passes over the suffix while still hashing live bytes (detecting out-of-band writes to
-/// `pub TextEdit.text`). Bit-for-bit identical to independent [`secure::fx_hash_bytes`] calls.
+/// Computes `(hash(bytes), hash(bytes[..a] ++ s ++ bytes[b..]))` in one shared-prefix pass by
+/// cloning the streaming 4-lane `XXH64` state at `a`, while still hashing live bytes (detecting
+/// out-of-band writes to `pub TextEdit.text`). Bit-for-bit identical to independent
+/// [`secure::fx_hash_bytes`] calls.
 #[inline]
 pub(crate) fn fx_hash_splice_pair(bytes: &[u8], a: usize, b: usize, s: &[u8]) -> (u64, u64) {
-    let prefix_aligned = a & !7;
-    let h_prefix = secure::fx_hash_aligned_prefix(&bytes[..prefix_aligned]);
-    let old_len = bytes.len();
-    let new_len = old_len - (b - a) + s.len();
-    let suffix = &bytes[b..];
-
-    let mut pa = FxPartial::from_aligned(h_prefix);
-    pa.push(&bytes[prefix_aligned..b]);
-    let suf_a = pa.align_with(suffix);
-
-    let mut pb = FxPartial::from_aligned(h_prefix);
-    pb.push(&bytes[prefix_aligned..a]);
-    pb.push(s);
-    let suf_b = pb.align_with(suffix);
-
-    if pa.rem_len == 0 && pb.rem_len == 0 {
-        let (chunks_a, _) = suf_a.as_chunks::<8>();
-        let (chunks_b, _) = suf_b.as_chunks::<8>();
-        let (mut ha, mut hb) = (pa.h, pb.h);
-        for (&ca, &cb) in chunks_a.iter().zip(chunks_b) {
-            ha = splice_fx_step(ha, u64::from_le_bytes(ca));
-            hb = splice_fx_step(hb, u64::from_le_bytes(cb));
-        }
-        let done = chunks_a.len().min(chunks_b.len()) * 8;
-        return (
-            secure::fx_hash_from_prefix(ha, &suf_a[done..], old_len),
-            secure::fx_hash_from_prefix(hb, &suf_b[done..], new_len),
-        );
-    }
-
-    pa.push(suf_a);
-    pb.push(suf_b);
-    (pa.finish(old_len), pb.finish(new_len))
+    let mut h_old = secure::TextHasher::new();
+    h_old.update(&bytes[..a]);
+    let mut h_new = h_old;
+    h_old.update(&bytes[a..]);
+    h_new.update(s);
+    h_new.update(&bytes[b..]);
+    (h_old.finish(), h_new.finish())
 }
 
 #[cfg(test)]
@@ -580,14 +560,28 @@ mod fast_path_tests {
 
     #[test]
     fn fx_hash_splice_pair_matches_independent_full_hashes_across_all_alignments() {
-        let base: Vec<u8> = (0u8..96).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
-        let rep: Vec<u8> = (0u8..25).map(|i| i.wrapping_mul(53).wrapping_add(7)).collect();
-        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 96] {
+        let base: Vec<u8> = (0u8..128)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let rep: Vec<u8> = (0u8..33)
+            .map(|i| i.wrapping_mul(53).wrapping_add(7))
+            .collect();
+        for &len in &[
+            0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 128,
+        ] {
             let src = &base[..len];
             let expected_old = secure::fx_hash_bytes(src);
-            for a in (0..=len).step_by(if len > 20 { 5 } else { 1 }) {
-                for b in [a, (a + 1).min(len), (a + 7).min(len), (a + 8).min(len), len] {
-                    for &rlen in &[0usize, 1, 3, 7, 8, 9, 16, 25] {
+            for a in (0..=len).step_by(if len > 40 { 7 } else { 1 }) {
+                for b in [
+                    a,
+                    (a + 1).min(len),
+                    (a + 7).min(len),
+                    (a + 8).min(len),
+                    (a + 31).min(len),
+                    (a + 32).min(len),
+                    len,
+                ] {
+                    for &rlen in &[0usize, 1, 3, 7, 8, 9, 16, 25, 31, 32, 33] {
                         let s = &rep[..rlen];
                         let mut spliced = Vec::with_capacity(len - (b - a) + rlen);
                         spliced.extend_from_slice(&src[..a]);
@@ -622,3 +616,4 @@ mod fast_path_tests {
         assert_eq!(le.new_hash, TextEdit::hash_bytes(b"xyz!"));
     }
 }
+#[cfg(test)] #[path = "replace_fast_tests.rs"] mod replace_fast_tests;

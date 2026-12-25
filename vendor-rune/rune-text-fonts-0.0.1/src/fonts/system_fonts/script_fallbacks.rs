@@ -28,6 +28,7 @@ pub fn fallback_retry_locales(chars: &[char], locale: Option<&str>) -> Vec<&'sta
             b"Hebr" => "he",
             b"Deva" => "hi",
             b"Beng" => "bn",
+            b"Taml" => "ta",
             b"Thai" => "th",
             _ => continue,
         };
@@ -47,7 +48,7 @@ pub fn fallback_retry_locales(chars: &[char], locale: Option<&str>) -> Vec<&'sta
 pub fn windows_script_default_families(script: &[u8; 4]) -> &'static [&'static str] {
     match script {
         b"Arab" | b"Hebr" => &["Segoe UI", "Arial"],
-        b"Deva" | b"Beng" => &["Nirmala UI", "Nirmala Text"],
+        b"Deva" | b"Beng" | b"Taml" => &["Nirmala UI", "Nirmala Text"],
         b"Thai" => &["Leelawadee UI", "Tahoma"],
         _ => &[],
     }
@@ -374,7 +375,27 @@ impl FontState {
 
     /// Registers CJK fallback families on `font_cx.collection`, merging monotonically when the
     /// collection is shared across windows so one window never clears another's CJK fallbacks.
+    /// Bumps the shared mutation epoch (or local `invalidation_epoch` when unshared) only when an
+    /// existing non-empty fallback list is reordered, shortened, or prepended ahead of.
     pub fn register_cjk_fallbacks(&mut self, ids: &[FamilyId]) {
+        if self.fallbacks.cjk_register_deferred {
+            self.fallbacks.cjk_register_dirty = true;
+            return;
+        }
+        self.commit_cjk_fallbacks(ids);
+    }
+
+    /// Flushes a deferred CJK fallback registration batched across `load_cold_fallbacks`.
+    pub fn flush_deferred_cjk_fallbacks(&mut self) {
+        self.fallbacks.cjk_register_deferred = false;
+        if self.fallbacks.cjk_register_dirty {
+            self.fallbacks.cjk_register_dirty = false;
+            let cjk = self.fallbacks.cjk_families.clone();
+            self.commit_cjk_fallbacks(&cjk);
+        }
+    }
+
+    fn commit_cjk_fallbacks(&mut self, ids: &[FamilyId]) {
         if let Some(shared) = self.shared_fonts.as_ref() {
             let mut global = shared.cjk_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
             let before = global.len();
@@ -383,11 +404,11 @@ impl FontState {
                     global.push(id);
                 }
             }
-            if global.len() > before {
-                language::register(&mut self.fonts, &global);
+            if global.len() > before && language::register(&mut self.fonts, &global) {
+                shared.bump_mutation_epoch();
             }
-        } else {
-            language::register(&mut self.fonts, ids);
+        } else if language::register(&mut self.fonts, ids) {
+            self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
         }
     }
 

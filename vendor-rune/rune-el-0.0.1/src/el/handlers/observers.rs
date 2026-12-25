@@ -15,16 +15,16 @@ use crate::el::{
     VisibleRowsDetailFn, VisibleRowsFn,
 };
 use crate::input::canvas_input::{
-    ButtonFn, GestureArenaFn, GestureArenaSpec, RotateFn, SmartMagnifyFn, TouchFn,
+    ButtonFn, GestureArenaFn, GestureArenaSetupFn, GestureArenaSpec, RotateFn, SmartMagnifyFn, TouchFn,
 };
 use crate::{
     ArenaOutput, DragOutcome, GestureArena, PointerButton, RotateEvent, SelectionChange, TouchEvent,
 };
 
-use super::handles::define_erased_handler;
-use super::setters::{chain_touch_fn, el_handler_setters};
+use super::handles::define_erased_cached_handler;
+use super::setters::{chain_menu_bar_key_fn, chain_touch_fn, el_handler_setters};
 
-define_erased_handler! {
+define_erased_cached_handler! {
     // ── Scroll & viewport observation handles ────────────────────────────────────────────────────
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
@@ -138,11 +138,11 @@ impl El {
         /// Return `true` from `handler` to rebuild the view (matching [`El::on_at_bottom`]), or
         /// `false` to skip rebuilding when no view-visible state changed (matching
         /// [`El::on_at_bottom_if`]).
-        [handlers] on_at_bottom_handler(handler: ScrollBoolHandler) => on_at_bottom;
+        [@iso handlers] on_at_bottom_handler(handler: ScrollBoolHandler) => on_at_bottom;
 
         /// [`El::on_scroll_snap`] / [`El::on_scroll_snap_if`] accepting a pre-erased
         /// [`ScrollSnapHandler`] without an extra `Rc` allocation.
-        [handlers] on_scroll_snap_handler(handler: ScrollSnapHandler) => on_scroll_snap;
+        [@iso handlers] on_scroll_snap_handler(handler: ScrollSnapHandler) => on_scroll_snap;
 
         /// [`El::on_screen_layout`] accepting a pre-erased [`LayoutHandler`] without an extra `Rc`
         /// allocation.
@@ -157,22 +157,22 @@ impl El {
 
         /// [`El::on_rotate`] accepting a pre-erased [`RotateHandler`] without an extra `Rc`
         /// allocation.
-        [boxed(gestures)] on_rotate_handler(handler: RotateHandler) => rotate;
+        [@iso boxed(gestures)] on_rotate_handler(handler: RotateHandler) => rotate;
 
         /// [`El::on_smart_magnify`] accepting a pre-erased [`SmartMagnifyHandler`] without an extra
         /// `Rc` allocation.
-        [boxed(gestures)] on_smart_magnify_handler(handler: SmartMagnifyHandler) => smart_magnify;
+        [@iso boxed(gestures)] on_smart_magnify_handler(handler: SmartMagnifyHandler) => smart_magnify;
 
         /// [`El::on_button`] accepting a pre-erased [`ButtonHandler`] without an extra `Rc`
         /// allocation.
-        [boxed(gestures)] on_button_handler(handler: ButtonHandler) => button;
+        [@iso boxed(gestures)] on_button_handler(handler: ButtonHandler) => button;
 
         /// [`El::on_touch`] accepting a pre-erased [`TouchHandler`] without an extra `Rc` allocation.
-        [boxed(gestures)] on_touch_handler(handler: TouchHandler) => touch;
+        [@iso boxed(gestures)] on_touch_handler(handler: TouchHandler) => touch;
 
         /// Composable [`El::on_touch_handler`]: zero-allocation move when empty; otherwise runs the
         /// previous handler first, short-circuiting on `true` (retracting declined flags).
-        [chain_boxed(gestures, chain_touch_fn)] chain_on_touch_handler(handler: TouchHandler) => touch;
+        [@iso chain_boxed(gestures, chain_touch_fn)] chain_on_touch_handler(handler: TouchHandler) => touch;
 
         /// [`El::on_drag_end`] accepting a pre-erased [`DragEndHandler`] without an extra `Rc`
         /// allocation.
@@ -185,6 +185,9 @@ impl El {
         /// [`El::on_menu_bar_key`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`
         /// allocation.
         [handlers] on_menu_bar_key_handler(handler: KeyHandler) => menu_bar_key;
+        /// Composable [`El::on_menu_bar_key_handler`]: zero-allocation move when empty; otherwise
+        /// runs the previous handler first, short-circuiting on `true` (retracting declined flags).
+        [chain_handlers(chain_menu_bar_key_fn)] chain_on_menu_bar_key_handler(handler: KeyHandler) => menu_bar_key;
 
         /// [`El::on_menu_shortcut`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`
         /// allocation.
@@ -196,7 +199,7 @@ impl El {
 
         /// [`El::on_spellcheck_languages`] accepting a pre-erased [`SpellcheckLanguagesHandler`]
         /// without an extra `Rc` allocation.
-        [handlers] on_spellcheck_languages_handler(handler: SpellcheckLanguagesHandler) => on_spellcheck_languages;
+        [@iso handlers] on_spellcheck_languages_handler(handler: SpellcheckLanguagesHandler) => on_spellcheck_languages;
     }
 
     /// [`El::on_far_from_bottom`] accepting a pre-erased [`ScrollBoolHandler`] without an extra
@@ -220,13 +223,14 @@ impl El {
 
     /// [`El::on_far_from_bottom_if`] accepting a pre-erased [`ScrollBoolHandler`] without an extra
     /// `Rc` allocation.
-    #[inline]
+    #[inline(never)]
     pub fn on_far_from_bottom_if_handler(
         mut self,
         min: f32,
         frame: Option<&str>,
         handler: ScrollBoolHandler,
     ) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| {
             FarFromBottomBasis::Frame(Rc::from(k))
         });
@@ -239,8 +243,9 @@ impl El {
     ///
     /// Negative and `NaN` margins clamp to `0.0`. Return `true` from `handler` to rebuild the
     /// view, or `false` to skip rebuilding (matching [`El::on_scroll_tail_gap_if`]).
-    #[inline]
+    #[inline(never)]
     pub fn on_scroll_tail_gap_handler(mut self, margin: f32, handler: ScrollBoolHandler) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_far_from_bottom =
             Some((margin.max(0.0), FarFromBottomBasis::Fixed, handler.0));
         self
@@ -251,8 +256,9 @@ impl El {
     ///
     /// Negative and `NaN` thresholds clamp to `0.0`. Return `true` from `handler` to rebuild the
     /// view, or `false` to skip rebuilding (matching [`El::on_near_top_if`]).
-    #[inline]
+    #[inline(never)]
     pub fn on_near_top_handler(mut self, threshold: f32, handler: ScrollBoolHandler) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_near_top = Some((threshold.max(0.0), handler.0));
         self
     }
@@ -350,15 +356,49 @@ impl El {
     /// `Rc` allocation for the output callback.
     #[inline]
     pub fn on_gesture_arena_handler(
-        mut self,
+        self,
         setup: impl Fn(&mut GestureArena) + 'static,
         handler: GestureArenaHandler,
     ) -> Self {
+        self.set_gesture_arena_inner(super::zst_cache::cached_handler_gesture_setup(setup), handler.0)
+    }
+
+    /// Like [`El::on_gesture_arena_handler`], invoking `setup` only when `allow(window_pos, touch)`
+    /// returns `true` for the initiating `Down` contact so ineligible recognizers never enter the
+    /// arena or trigger sole-survivor promotion via `ArenaDecision::Reject`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn on_gesture_arena_handler_when(
+        self,
+        allow: impl Fn((f32, f32), bool) -> bool + 'static,
+        setup: impl Fn(&mut GestureArena) + 'static,
+        handler: GestureArenaHandler,
+    ) -> Self {
+        let setup = <GestureArenaSetupFn as super::zst_cache::CachedHandler>::get_or_init::<
+            OnGestureArenaHandlerWhen,
+            (),
+            _,
+        >((allow, setup), |(allow, setup)| -> GestureArenaSetupFn {
+            Rc::new(move |arena, pos, touch| {
+                if allow(pos, touch) {
+                    setup(arena);
+                }
+            })
+        });
+        self.set_gesture_arena_inner(setup, handler.0)
+    }
+
+    #[inline(never)]
+    fn set_gesture_arena_inner(
+        mut self,
+        setup: GestureArenaSetupFn,
+        handler: GestureArenaFn,
+    ) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.gestures.get_or_insert_default().gesture_arena =
-            Some(Box::new(GestureArenaSpec {
-                setup: Rc::new(setup),
-                handler: handler.0,
-            }));
+            Some(Box::new(GestureArenaSpec { setup, handler }));
         self
     }
 }
+
+struct OnGestureArenaHandlerWhen;

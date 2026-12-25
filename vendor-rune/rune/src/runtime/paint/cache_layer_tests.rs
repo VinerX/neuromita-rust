@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -91,18 +93,18 @@ fn every_paint_cache_walk_matches_dev() {
     let mut rt = Runtime::new((), |_, _| crate::el().key("cache").size(32.0, 32.0).cache().fill(Color::WHITE),
         (64.0, 64.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cache")).unwrap();
-    let id = rt.tree.nodes[i].id;
-    rt.paint.node_caches.clear();
-    rt.paint.static_scales.clear();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("cache")).unwrap();
+    let id = rt.tree.node(i).id;
+    rt.paint.node_caches.or_insert().clear();
+    rt.paint.static_scales.or_insert().clear();
     #[allow(clippy::too_many_arguments)]
     fn walk(rt: &mut Runtime<()>, i: usize, id: NodeId, old: Old, scale: f32, now: f64, generation: u64, depth: u32) {
         if depth == 5 { return; }
-        let saved = rt.paint.node_caches.clone();
-        let tracked = rt.paint.static_scales.clone();
+        let saved = rt.paint.node_caches.or_init().clone();
+        let tracked = rt.paint.static_scales.or_init().clone();
         for event in [Event::Paint, Event::Zoom, Event::CommitZoom, Event::Wait, Event::LoseRaster, Event::Settle, Event::Overflow, Event::Nan] {
-            rt.paint.node_caches.clone_from(&saved);
-            rt.paint.static_scales.clone_from(&tracked);
+            rt.paint.node_caches.or_insert().clone_from(&saved);
+            rt.paint.static_scales.or_insert().clone_from(&tracked);
             let mut old = old;
             // An overflowing commit reaches the cache at an infinite scale; the paints after
             // it return to a size the raster path can open at, so the reference's always-opens
@@ -122,20 +124,20 @@ fn every_paint_cache_walk_matches_dev() {
             let resident = !matches!(event, Event::LoseRaster);
             // A nonzero cached glyph count makes reuse distinguishable from repainting this rect.
             rt.text.atlas.resident_caches.clear();
-            if let Some(entry) = rt.paint.node_caches.get_mut(&id) {
+            if let Some(entry) = rt.paint.node_caches.or_insert().get_mut(&id) {
                 entry.glyphs = 17;
                 if resident { rt.text.atlas.resident_caches.insert(id.0, entry.signature); }
             }
             if let Some(entry) = &mut old.entry { entry.glyphs = 17; }
-            rt.tree.nodes[i].cold_mut().static_scale = scale;
+            rt.tree.node_mut(i).cold_mut().static_scale = scale;
             rt.t = now;
             rt.settled = settled;
             rt.commit.set_commit_gen(generation);
             rt.build();
             let expected_frame = old.paint(scale, now, generation, settled, resident);
             assert_eq!(rt.paint.scale_frame.is_some(), expected_frame, "{event:?} at {now}");
-            assert_eq!(rt.paint.static_scales.get(&id).copied().map(fields).map(bits), old.static_scale.map(bits));
-            match (old.entry, rt.paint.node_caches.get(&id)) {
+            assert_eq!(rt.paint.static_scales.or_init().get(&id).copied().map(fields).map(bits), old.static_scale.map(bits));
+            match (old.entry, rt.paint.node_caches.or_init().get(&id)) {
                 (Some(e), Some(a)) => assert_eq!(
                     (a.raster_scale.to_bits(), bits(fields(a.scale)), a.env_scale.to_bits(), matches!(a.phase, RasterPhase::Live), a.glyphs, a.commit_gen),
                     (e.raster_scale.to_bits(), bits((e.seen_scale, e.scale_changed_at)), e.env_scale.to_bits(), e.was_live, e.glyphs, e.commit_gen),
@@ -158,10 +160,10 @@ fn a_scale_that_overflows_at_two_x_stops_asking_for_frames() {
     // so an unchanged paint compares `∞ - ∞`, which is NaN.
     let mut rt = Runtime::new((), view, (64.0, 64.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cache")).unwrap();
-    let id = rt.tree.nodes[i].id;
-    assert!(rt.paint.node_caches.contains_key(&id), "a cached raster to reuse");
-    rt.tree.nodes[i].cold_mut().static_scale = f32::MAX;
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("cache")).unwrap();
+    let id = rt.tree.node(i).id;
+    assert!(rt.paint.node_caches.or_init().contains_key(&id), "a cached raster to reuse");
+    rt.tree.node_mut(i).cold_mut().static_scale = f32::MAX;
     let (mut now, mut generation, mut frames) = (1.0, rt.commit.commit_gen(), 0);
     // A drag commits every frame.
     while now < 1.5 {
@@ -193,7 +195,7 @@ fn an_el_scale_animation_stops_asking_for_frames_when_it_lands() {
     }
     let mut rt = Runtime::new(0.9f32, view, (64.0, 64.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("box")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("box")).unwrap().id;
 
     // Spring from 0.9 to 1.0: stops asking for frames on the frame P_SCALE lands.
     rt.update(|k, _| *k = 1.0);
@@ -261,7 +263,7 @@ fn a_cached_el_scale_animation_stops_asking_for_frames_when_it_lands() {
     for (name, view) in [("self", self_cached as fn(&f32, &mut Cx<f32>) -> El), ("child", child_cached)] {
         let mut rt = Runtime::new(0.9f32, view, (64.0, 64.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scaled")).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("scaled")).unwrap().id;
         rt.update(|k, _| *k = 1.0);
         let mut animating_frames = 0usize;
         let mut landed_animating = None;
@@ -329,8 +331,8 @@ fn a_material_under_a_cache_stays_listed_while_something_else_animates() {
     };
     // Control: with a plain fill the cache keeps a raster across the sibling's motion.
     run(false, &mut |rt: &Runtime<(f32, bool)>| {
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cache")).unwrap();
-        assert!(rt.paint.node_caches.contains_key(&rt.tree.nodes[i].id), "the plain subtree is cached");
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("cache")).unwrap();
+        assert!(rt.paint.node_caches.or_init().contains_key(&rt.tree.node(i).id), "the plain subtree is cached");
     });
     let mut first = None;
     run(true, &mut |rt: &Runtime<(f32, bool)>| {
@@ -357,10 +359,10 @@ fn cached_subtree_without_material_elides_inner_quads_unchanged() {
     }
     let mut rt = Runtime::new(0.0_f32, view, (200.0, 120.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0);
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain-cache")).unwrap().id;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("plain-cache")).unwrap().id;
     let first_instances = rt.instances.len();
     assert!(first_instances >= 5, "initial frame paints cached children + layer markers: {first_instances}");
-    let sig = rt.paint.node_caches.get(&cache_id).expect("plain subtree must cache").signature;
+    let sig = rt.paint.node_caches.or_init().get(&cache_id).expect("plain subtree must cache").signature;
     rt.text.atlas.resident_caches.insert(cache_id.0, sig);
 
     rt.update(|x, tx| { *x = 120.0; tx.motion(crate::Spring::new(0.3, 0.0)); });
@@ -389,12 +391,12 @@ fn cached_subtree_with_fallback_material_reuses_cache_and_keeps_material_list() 
     let mut rt = Runtime::new(0.0_f32, view, (200.0, 120.0), Env { scale: 2.0, system_dark: true });
     rt.paint.set_native_materials(false);
     rt.frame(0.0);
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
     let first_instances = rt.instances.len();
     let expected_materials = rt.system_materials().to_vec();
     assert_eq!(expected_materials.len(), 1);
     assert_eq!(expected_materials[0].rect, [20.0, 16.0, 240.0, 96.0]);
-    let entry = rt.paint.node_caches.get(&cache_id).expect("fallback-only material subtree must cache");
+    let entry = rt.paint.node_caches.or_init().get(&cache_id).expect("fallback-only material subtree must cache");
     rt.text.atlas.resident_caches.insert(cache_id.0, entry.signature);
 
     // Animate an unrelated sibling outside the cache: inner quads must elide (3 inner quads -> 0),
@@ -433,8 +435,8 @@ fn elided_cached_material_tracks_ancestor_translation_scale_and_opacity() {
     let mut rt = Runtime::new((off.clone(), scale.clone(), opacity.clone()), view, (400.0, 240.0), Env { scale: 2.0, system_dark: true });
     rt.paint.set_native_materials(false);
     rt.frame(0.0);
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
-    let sig = rt.paint.node_caches.get(&cache_id).expect("cached").signature;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
+    let sig = rt.paint.node_caches.or_init().get(&cache_id).expect("cached").signature;
     rt.text.atlas.resident_caches.insert(cache_id.0, sig);
 
     // 1. Translation via ancestor live_offset: inner quads elide and replayed rect shifts by (dx, dy) * 2.
@@ -469,7 +471,7 @@ fn elided_cached_material_tracks_ancestor_translation_scale_and_opacity() {
     scale.set(1.0);
     rt.paint.set_native_materials(true);
     rt.frame(1.0 / 60.0);
-    assert!(!rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER && q.params[3] == 1.0),
+    assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.params[3] == 1.0),
         "native_materials=true must bypass cached raster and draw live");
     assert_eq!(rt.system_materials().len(), 1);
 }
@@ -495,8 +497,8 @@ fn cached_material_stays_in_wayland_blur_region_when_wayland_mode_is_active() {
     let mut rt = Runtime::new(0.0_f32, view, (200.0, 120.0), Env { scale: 2.0, system_dark: true });
     // First cache as fallback-only (wayland_blur_materials off).
     rt.frame(0.0);
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
-    let sig = rt.paint.node_caches.get(&cache_id).expect("fallback caches").signature;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
+    let sig = rt.paint.node_caches.or_init().get(&cache_id).expect("fallback caches").signature;
     rt.text.atlas.resident_caches.insert(cache_id.0, sig);
     assert!(rt.paint.wayland_material_blurs().is_empty());
 
@@ -520,19 +522,18 @@ fn prim(kind: f32, p0: f32, p2: f32) -> Instance {
 
 /// dev's per-primitive reach in `close_cached_layer`, transcribed.
 fn dev_reach(inst: &Instance) -> [f32; 4] {
-    use crate::render::{KIND_DASHED, KIND_GRADIENT, KIND_RADIAL};
     let mut rect = inst.rect;
-    if inst.params[1] == KIND_GLYPH && inst.params[0] != 0.0 {
+    if inst.kind() == Some(crate::render::Kind::Glyph) && inst.params[0] != 0.0 {
         let (sin, cos) = inst.params[0].sin_cos();
         let width = cos.abs() * rect[2] + sin.abs() * rect[3];
         let height = sin.abs() * rect[2] + cos.abs() * rect[3];
         rect = [rect[0] + (rect[2] - width) * 0.5, rect[1] + (rect[3] - height) * 0.5, width, height];
     }
-    let grow = match inst.params[1] {
-        KIND_GLYPH => 0.0,
-        KIND_SHADOW => inst.params[2] * 3.0 + 1.0,
-        KIND_EFFECT => inst.params[2] + 1.0,
-        KIND_RECT | KIND_GRADIENT | KIND_DASHED | KIND_RADIAL => 1.0 + inst.params[2] * 2.0,
+    let grow = match inst.kind() {
+        Some(crate::render::Kind::Glyph) => 0.0,
+        Some(crate::render::Kind::Shadow) => inst.params[2] * 3.0 + 1.0,
+        Some(crate::render::Kind::Effect) => inst.params[2] + 1.0,
+        Some(crate::render::Kind::Rect | crate::render::Kind::Gradient | crate::render::Kind::Dashed | crate::render::Kind::Radial) => 1.0 + inst.params[2] * 2.0,
         _ => 1.0,
     };
     [
@@ -583,13 +584,13 @@ fn scrolled_card_signatures(card: fn() -> El) -> (u64, u64) {
     }
     let mut rt = Runtime::new(card, view, (200.0, 200.0), Env { scale: 1.0, system_dark: true });
     for _ in 0..60 { if !rt.frame(1.0 / 60.0) { break; } }
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
-    let before = rt.paint.node_caches.get(&id).expect("card caches").signature;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
+    let before = rt.paint.node_caches.or_init().get(&id).expect("card caches").signature;
     rt.update(|_, tx| { tx.scroll_to_y("list", 40.0); });
     for _ in 0..120 { rt.frame(1.0 / 60.0); }
-    let card_y = rt.paint.drawn[rt.tree.nodes.iter().position(|n| n.id == id).unwrap()][1];
+    let card_y = rt.paint.drawn[rt.tree.find_slot(|n| n.id == id).unwrap()][1];
     assert_eq!(card_y, 60.0, "the card scrolled up 40 points");
-    (before, rt.paint.node_caches.get(&id).expect("card stays cached").signature)
+    (before, rt.paint.node_caches.or_init().get(&id).expect("card stays cached").signature)
 }
 
 #[test]
@@ -631,8 +632,8 @@ fn cached_material_clipped_out_with_shadow_is_not_listed_on_paint_or_elide_and_r
     rt.frame(0.0);
     assert!(rt.system_materials().is_empty(), "paint pass must not list clipped-out cached material");
     assert!(rt.paint.windows_material_draws().is_empty(), "paint pass must not list clipped-out cached Windows draw");
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
-    let sig = rt.paint.node_caches.get(&cache_id).expect("cached").signature;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
+    let sig = rt.paint.node_caches.or_init().get(&cache_id).expect("cached").signature;
     rt.text.atlas.resident_caches.insert(cache_id.0, sig);
 
     // Frame 2 (RasterPass::Elide): still above the clip with shadow reaching in.
@@ -677,12 +678,12 @@ fn a_held_loop_dropped_inside_a_cache_rests_in_the_cached_picture() {
     }
     // The red bar as paint last emitted it: `None` on a frame the cache reused its raster.
     fn bar(rt: &Runtime<S>) -> Option<[f32; 4]> {
-        rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[0] > 0.9 && q.fill[1] < 0.1 && q.fill[3] > 0.9).map(|q| q.rect)
+        rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[0] > 0.9 && q.fill[1] < 0.1 && q.fill[3] > 0.9).map(|q| q.rect)
     }
     fn frame(rt: &mut Runtime<S>, dt: f64) -> Option<[f32; 4]> {
         rt.frame(dt);
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
-        if let Some(sig) = rt.paint.node_caches.get(&id).map(|c| c.signature) {
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
+        if let Some(sig) = rt.paint.node_caches.or_init().get(&id).map(|c| c.signature) {
             rt.text.atlas.resident_caches.insert(id.0, sig);
         }
         bar(rt)
@@ -715,9 +716,7 @@ fn a_held_loop_dropped_inside_a_cache_rests_in_the_cached_picture() {
 
 #[test]
 fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves_trailing_sibling() {
-    use crate::render::{
-        BACKDROP_FILTER_PARAM, KIND_BACKDROP_BLUR, KIND_LAYER, KIND_LAYER_END, pack_u64_f32,
-    };
+    use crate::render::{BACKDROP_FILTER_PARAM, pack_u64_f32};
     fn view(_: &(), _: &mut Cx<()>) -> El {
         // The opaque middle node inside `clip_fade` has a sub-cull fill (`0.0001 <= 0.0005`), so
         // `check_soft_fade_isolate_cold` opens an opaque isolating `Kind::Layer` with zero own
@@ -764,12 +763,12 @@ fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves
         "bg + 3 filtered + 1 unfiltered backdrop blurs with no leftover folded layer markers",
     );
     assert!(
-        !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER || i.params[1] == KIND_LAYER_END),
+        !rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) || i.kind() == Some(crate::render::Kind::LayerEnd)),
         "opaque single-child clip_fade layer must fold",
     );
     assert_ne!(rt.instances[2].fade, [0; 4], "folded backdrop blur must inherit the clip_fade ramp");
     let unfiltered = rt.instances[3];
-    assert_eq!(unfiltered.params[1], KIND_BACKDROP_BLUR, "unfiltered trailing blur must emit Kind::BackdropBlur");
+    assert_eq!(unfiltered.kind(), Some(crate::render::Kind::BackdropBlur), "unfiltered trailing blur must emit Kind::BackdropBlur");
     assert_eq!(unfiltered.params[2], 0.0, "unfiltered trailing blur must not carry filter tag");
     assert_eq!(unfiltered.uv, [0.0; 4], "unfiltered trailing blur must not carry a filter hash");
     assert_eq!(unfiltered.rect, [120.0, 70.0, 40.0, 40.0]);
@@ -782,7 +781,7 @@ fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves
     assert_ne!(filters[0].state_hash, filters[2].state_hash);
     for (idx, draw) in filters.iter().enumerate() {
         let inst = rt.instances[draw.instance as usize];
-        assert_eq!(inst.params[1], KIND_BACKDROP_BLUR, "filter {idx} must point at Kind::BackdropBlur");
+        assert_eq!(inst.kind(), Some(crate::render::Kind::BackdropBlur), "filter {idx} must point at Kind::BackdropBlur");
         assert_eq!(inst.params[2], BACKDROP_FILTER_PARAM, "filter {idx} must carry filter tag");
         assert_eq!(inst.uv, pack_u64_f32(draw.state_hash), "filter {idx} hash must match instance uv");
     }
@@ -793,7 +792,7 @@ fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves
 
 #[test]
 fn isolated_walk_layer_fold_preserves_live_backdrop_filters() {
-    use crate::render::{BACKDROP_FILTER_PARAM, KIND_BACKDROP_BLUR, pack_u64_f32};
+    use crate::render::{BACKDROP_FILTER_PARAM, pack_u64_f32};
     fn view(_: &(), _: &mut Cx<()>) -> El {
         crate::el()
             .size(200.0, 160.0)
@@ -824,7 +823,7 @@ fn isolated_walk_layer_fold_preserves_live_backdrop_filters() {
     assert!(capture.backdrop_filters.is_empty());
     assert_eq!(rt.backdrop_filters(), live_before.as_slice());
     let inst = rt.instances[rt.backdrop_filters()[0].instance as usize];
-    assert_eq!(inst.params[1], KIND_BACKDROP_BLUR);
+    assert_eq!(inst.kind(), Some(crate::render::Kind::BackdropBlur));
     assert_eq!(inst.params[2], BACKDROP_FILTER_PARAM);
     assert_eq!(inst.uv, pack_u64_f32(live_before[0].state_hash));
 }
@@ -832,8 +831,7 @@ fn isolated_walk_layer_fold_preserves_live_backdrop_filters() {
 #[test]
 fn resident_cache_commit_truncation_prunes_inner_mask_drop_shadow_and_shader_draws_while_keeping_outer_and_siblings() {
     use crate::render::{
-        KIND_LAYER, KIND_LAYER_END, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_SHADER_PARAM,
-        pack_u64_f32,
+        LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_SHADER_PARAM, pack_u64_f32,
     };
     fn make_shader() -> crate::ElementShader {
         const PASS_WGSL: &str =
@@ -896,11 +894,11 @@ fn resident_cache_commit_truncation_prunes_inner_mask_drop_shadow_and_shader_dra
     assert_eq!(rt.layer_drop_shadows().len(), 4);
     assert_eq!(rt.element_shaders().len(), 4);
 
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
-    let empty_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("empty-cache")).unwrap().id;
-    assert!(!rt.paint.node_caches.contains_key(&empty_id));
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
+    let empty_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("empty-cache")).unwrap().id;
+    assert!(!rt.paint.node_caches.or_init().contains_key(&empty_id));
     let sig = {
-        let entry = rt.paint.node_caches.get_mut(&cache_id).expect("cache entry");
+        let entry = rt.paint.node_caches.or_insert().get_mut(&cache_id).expect("cache entry");
         entry.glyphs = 123_456;
         entry.signature
     };
@@ -911,15 +909,15 @@ fn resident_cache_commit_truncation_prunes_inner_mask_drop_shadow_and_shader_dra
     rt.commit.set_commit_gen(rt.commit.commit_gen() + 1);
     rt.build();
 
-    let entry = rt.paint.node_caches.get(&cache_id).expect("cache entry retained");
+    let entry = rt.paint.node_caches.or_init().get(&cache_id).expect("cache entry retained");
     assert_eq!(entry.glyphs, 0, "expected RasterPass::Paint (sentinel cleared), not Elide");
     assert_eq!(entry.signature, sig);
     let cache_start = rt
         .instances
         .iter()
-        .position(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0 && i.radii == pack_u64_f32(cache_id.0))
+        .position(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0 && i.radii == pack_u64_f32(cache_id.0))
         .expect("sealed cache marker");
-    assert_eq!(rt.instances[cache_start + 1].params[1], KIND_LAYER_END, "resident body must truncate");
+    assert_eq!(rt.instances[cache_start + 1].kind(), Some(crate::render::Kind::LayerEnd), "resident body must truncate");
 
     let check = |label: &str, items: Vec<(u32, u64)>, param: f32| {
         assert_eq!(items.len(), 3, "{label}: inner draw pruned, leading + outer + trailing kept");
@@ -927,7 +925,7 @@ fn resident_cache_commit_truncation_prunes_inner_mask_drop_shadow_and_shader_dra
         assert!(items[2].0 > cache_start as u32 + 1, "{label}: trailing sibling kept past truncated cache");
         for (idx, (at, hash)) in items.into_iter().enumerate() {
             let inst = rt.instances[at as usize];
-            assert_eq!(inst.params[1], KIND_LAYER, "{label}[{idx}] must target Kind::Layer");
+            assert_eq!(inst.kind(), Some(crate::render::Kind::Layer), "{label}[{idx}] must target Kind::Layer");
             assert_eq!(inst.params[3], param, "{label}[{idx}] must target matching effect tag");
             assert_eq!(inst.uv, pack_u64_f32(hash), "{label}[{idx}] state_hash must match marker uv");
         }

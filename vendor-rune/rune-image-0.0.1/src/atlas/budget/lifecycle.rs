@@ -15,6 +15,11 @@ impl ImageAtlas {
     /// Runs in O(visible + evicted + dropped + unmanaged) time — completely independent of the
     /// total number of tracked images in the library (#6505).
     pub(in crate::atlas) fn end_frame_budgeted(&mut self) {
+        if !self.gpu_pins.is_empty() {
+            self.clear_gpu_pins();
+        } else {
+            self.gpu_pins.clear_all_awaiting_replacements();
+        }
         let frame = self.frame;
         self.frame = self.frame.saturating_add(1);
         let mut maybe_empty: Vec<usize> = Vec::new();
@@ -505,6 +510,8 @@ impl ImageAtlas {
         &mut self,
         pinned: &dyn Fn(usize, [u32; 4]) -> bool,
     ) -> Vec<RelocatedSlot> {
+        self.touched_cached.clear();
+        self.touched_cached_index.clear();
         for (page, x, y, w) in self
             .deferred_prev_frame
             .drain(..)
@@ -539,9 +546,15 @@ impl ImageAtlas {
     #[inline(never)]
     fn rest_unseen_impl(&mut self) {
         if !self.gpu_budget_active() {
+            let mut saved = std::mem::take(&mut self.shown_cached);
+            saved.retain(|e| e.2.strong_count() > 0);
             let _cleared = self.clear();
+            self.shown_cached = saved;
+            self.shrink_sparse_tables();
             return;
         }
+        self.touched_cached.clear();
+        self.touched_cached_index.clear();
         for (page, x, y, w) in self
             .deferred_prev_frame
             .drain(..)

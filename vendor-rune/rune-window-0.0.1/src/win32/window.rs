@@ -24,23 +24,22 @@ use rune_win32::Win32::Graphics::Gdi::{
 };
 use rune_win32::Win32::System::Threading::GetCurrentProcessId;
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetActiveWindow, GetCapture, MAPVK_VK_TO_VSC, MapVirtualKeyW, ReleaseCapture,
-    ToUnicode,
-    VK_SPACE,
+    EnableWindow, GetActiveWindow, MAPVK_VK_TO_VSC, MapVirtualKeyW, ToUnicode, VK_SPACE,
 };
 use rune_win32::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
     EnableMenuItem, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
-    FlashWindowEx, GWLP_HINSTANCE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu,
+    FlashWindowEx, GWLP_HINSTANCE, GetClientRect, GetForegroundWindow, GetSystemMenu,
     GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindowVisible,
     MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PostMessageW, RegisterClassExW,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER, SWP_ASYNCWINDOWPOS,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER,
+    SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos,
     SetForegroundWindow, SetMenuDefaultItem, SetWindowDisplayAffinity, SetWindowPos,
     SetWindowTextW, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WNDCLASSEXW,
+    WM_SYSCOMMAND, WNDCLASSEXW,
 };
 use rune_core::com::HResult;
 
@@ -56,7 +55,7 @@ use crate::window::{
     WindowButtons, WindowId, WindowLevel,
 };
 
-use super::cursor::{set_window_cursor, set_window_cursor_visible};
+use super::cursor::{reapply_window_cursor, set_window_cursor, set_window_cursor_visible};
 use super::dark_mode::try_theme;
 use super::dpi::{dpi_to_scale_factor, enable_non_client_dpi_scaling, hwnd_dpi};
 use super::event_loop::{DESTROY_MSG_ID, EventLoopThreadExecutor, Win32ActiveLoop};
@@ -68,7 +67,8 @@ use super::icon::{IconType, WinIcon, unset_for_window};
 use super::ime::ImeContext;
 use super::keyboard::KeyEventBuilder;
 use super::monitor::{available_monitors, current_monitor, primary_monitor};
-use super::pointer::should_release_capture;
+#[cfg(test)]
+pub(crate) use super::os_drag::{normalize_drag_threshold, system_drag_threshold};
 use super::state::{CursorFlags, MouseProperties, WindowAtomics, WindowFlags, WindowState};
 use super::wndproc::{WindowData, public_window_callback};
 use super::{
@@ -123,6 +123,8 @@ impl Win32Window {
         let menu = attributes.windows.menu.map_or(ptr::null_mut(), |m| ptr::with_exposed_provenance_mut::<c_void>(m as usize));
         let fullscreen = attributes.fullscreen.clone();
         let maximized = attributes.maximized;
+        let activate_fullscreen =
+            should_activate_initial_fullscreen(attributes.visible, attributes.active);
         // Fast launch & multi-DPI accuracy: spawn directly at physical `(x, y, w, h)` when provided.
         let (x, y, width, height) = match (attributes.position, attributes.inner_size) {
             (Some(Position::Physical(p)), Some(Size::Physical(s))) => (p.x, p.y, s.width as i32, s.height as i32),
@@ -149,8 +151,10 @@ impl Win32Window {
             .ok_or_else(|| OsError::new("CreateWindowExW completed without initializing window"))?;
         if fullscreen.is_some() {
             win.set_fullscreen(fullscreen);
-            // SAFETY: activates newly created fullscreen window cleanly without synthetic input.
-            unsafe { force_window_active(win.hwnd()) };
+            if activate_fullscreen {
+                // SAFETY: activates newly created visible, active fullscreen window cleanly without synthetic input.
+                unsafe { force_window_active(win.hwnd()) };
+            }
         } else if maximized {
             win.set_maximized(true);
         }
@@ -197,28 +201,14 @@ impl Win32Window {
         drop(retired);
     }
 
-    fn start_os_drag(&self, wparam: usize) {
-        let window = self.window;
-        let state = Arc::clone(&self.window_state);
-        self.thread_executor.execute_in_thread(move || {
-            let hwnd = window.raw();
-            {
-                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if !guard.begin_os_drag_tracking() {
-                    return;
-                }
-            }
-            let mut pos = POINT::default();
-            // SAFETY: packs screen `(x, y)` BY VALUE into `LPARAM` (never a dangling `&POINTS`).
-            unsafe {
-                crate::win32::ignore(GetCursorPos(&mut pos));
-                if should_release_capture(true, hwnd, GetCapture()) {
-                    crate::win32::ignore(ReleaseCapture());
-                }
-                let packed = pack_points(POINTS { x: pos.x as i16, y: pos.y as i16 });
-                crate::win32::ignore(PostMessageW(hwnd, WM_NCLBUTTONDOWN, wparam, packed));
-            }
-        });
+    fn start_os_drag(&self, wparam: usize, defer_caption: bool) {
+        super::os_drag::start_os_drag(
+            self.window,
+            &self.window_state,
+            &self.thread_executor,
+            wparam,
+            defer_caption,
+        );
     }
 }
 
@@ -381,7 +371,10 @@ impl WindowBackend for Win32Window {
         }
     }
     fn set_transparent(&self, transparent: bool) { self.update_flags(move |f| f.set(WindowFlags::TRANSPARENT, transparent)); }
-    fn set_visible(&self, visible: bool) { self.update_flags(move |f| f.set(WindowFlags::VISIBLE, visible)); }
+    fn set_visible(&self, visible: bool) {
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || WindowState::apply_set_visible(&state, window.raw(), visible));
+    }
     fn is_visible(&self) -> Option<bool> {
         // SAFETY: lock-free Win32 visibility query; stays accurate even after direct `ShowWindow`.
         Some(unsafe { IsWindowVisible(self.hwnd()) } != 0)
@@ -456,9 +449,8 @@ impl WindowBackend for Win32Window {
         });
     }
     fn focus_window(&self) {
-        let visible = self.atomics.visible();
-        // SAFETY: queries current foreground window.
-        let fg = self.hwnd() == unsafe { GetForegroundWindow() };
+        // SAFETY: queries live Win32 visibility and foreground HWND.
+        let (visible, fg) = unsafe { (IsWindowVisible(self.hwnd()) != 0, self.hwnd() == GetForegroundWindow()) };
         if visible && !is_minimized(self.hwnd()) && !fg {
             // SAFETY: activates `self.hwnd()` cleanly via `AllowSetForegroundWindow`.
             unsafe { force_window_active(self.hwnd()) };
@@ -486,12 +478,16 @@ impl WindowBackend for Win32Window {
         });
     }
     fn set_theme(&self, theme: Option<Theme>) {
-        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        let (window, state, destroyed) =
+            (self.window, Arc::clone(&self.window_state), Arc::clone(&self.destroyed));
         self.thread_executor.execute_in_thread(move || {
             // Store `preferred_theme` BEFORE `try_theme`, outside `window_state_lock()`.
             state.lock().unwrap_or_else(|e| e.into_inner()).preferred_theme = theme;
             let current = try_theme(window.raw(), theme);
             state.lock().unwrap_or_else(|e| e.into_inner()).current_theme = current;
+            if !destroyed.load(Ordering::Acquire) {
+                reapply_window_cursor(window.raw(), &state);
+            }
         });
     }
     fn theme(&self) -> Option<Theme> { Some(self.window_state_lock().current_theme) }
@@ -542,7 +538,7 @@ impl WindowBackend for Win32Window {
         );
     }
     fn drag_window(&self) -> Result<(), ExternalError> {
-        self.start_os_drag(HTCAPTION as usize);
+        self.start_os_drag(HTCAPTION as usize, true);
         Ok(())
     }
     fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
@@ -556,7 +552,7 @@ impl WindowBackend for Win32Window {
             ResizeDirection::SouthWest => HTBOTTOMLEFT,
             ResizeDirection::West => HTLEFT,
         };
-        self.start_os_drag(ht as usize);
+        self.start_os_drag(ht as usize, false);
         Ok(())
     }
     fn show_window_menu(&self, position: Position) {
@@ -655,13 +651,12 @@ impl InitData<'_> {
             let win = Win32Window {
                 window: SendHwnd(window),
                 window_state: Arc::clone(&state),
-                atomics: Arc::clone(&atomics),
+                atomics,
                 destroyed: Arc::clone(&destroyed),
                 thread_executor: self.event_loop.create_thread_executor(),
             };
             let userdata = WindowData {
                 window_state: state,
-                atomics,
                 destroyed,
                 event_loop_runner: self.event_loop.runner_shared.clone(),
                 key_event_builder: KeyEventBuilder::default(),
@@ -729,6 +724,12 @@ pub(crate) unsafe fn register_window_class(class_name: &[u16]) {
     };
     // SAFETY: `class_name` is NUL-terminated UTF-16; duplicate registrations are harmless.
     let _ = unsafe { RegisterClassExW(&wc) };
+}
+
+/// Whether creating a window with an initial `fullscreen` attribute should force-activate it.
+#[inline]
+pub(crate) const fn should_activate_initial_fullscreen(visible: bool, active: bool) -> bool {
+    visible && active
 }
 
 /// Brings `handle` to foreground via `AllowSetForegroundWindow` + `SetForegroundWindow`.

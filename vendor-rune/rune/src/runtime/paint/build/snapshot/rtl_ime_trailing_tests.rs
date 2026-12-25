@@ -287,7 +287,7 @@ fn mirror_in_rtl_icon_rotation_matches_gpu_orientation_in_snapshot() {
     );
     assert!(approx(rot_mr, FRAC_PI_4, 1e-5), "expected +FRAC_PI_4 inside MirrorX, got {rot_mr}");
 
-    let gpu_turn = rt.core().tree.nodes[i_mr].vis.icon_turn;
+    let gpu_turn = rt.core().tree.node(i_mr).vis.icon_turn;
     assert!(approx(gpu_turn, -FRAC_PI_4, 1e-5), "GPU icon_turn should be negated: {gpu_turn}");
     // Compare transformed unit vector `(1, 0)` (tip of a right-pointing chevron) under both pipelines.
     let probe = [1.0, 0.0];
@@ -422,7 +422,7 @@ fn ime_composition_custom_layout_exact_widths_clip_culling_and_element_info() {
         .instances
         .iter()
         .filter(|inst| {
-            inst.params[1] == crate::render::KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && inst.rect[1] < 4.0
                 && (approx(inst.rect[3], 1.0, 1e-4) || approx(inst.rect[3], 2.0, 1e-4))
                 && inst.rect[2] >= 2.5
@@ -552,7 +552,7 @@ fn engine_ime_composition_keeps_1pt_inset_and_matches_live_paint() {
         .instances
         .iter()
         .filter(|inst| {
-            inst.params[1] == crate::render::KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && (approx(inst.rect[3], 1.0, 1e-4) || approx(inst.rect[3], 2.0, 1e-4))
                 && inst.rect[2] > 5.0
         })
@@ -650,8 +650,7 @@ fn trailing_on_last_line_works_under_custom_text_measurer() {
         let node = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node {key}"));
         assert!(
@@ -769,8 +768,7 @@ fn clamped_and_truncated_rtl_last_line_places_trailing_below_under_custom_measur
         let node = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node {key}"));
         assert!(

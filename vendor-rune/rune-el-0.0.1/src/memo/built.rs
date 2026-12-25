@@ -1,8 +1,11 @@
 //! Cached subtree representation ([`Built`], [`Shared`]), placeholder expansion on [`El`],
 //! and flatten-reusability and text-prekeying checks.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use rune_core::rest_hooks::{hash_usable_cap, register_thread_rest_hook, register_thread_trim_hook};
 
 use crate::El;
 use crate::el::{ElColdSlotInner, ElFlags};
@@ -68,7 +71,11 @@ impl std::ops::Deref for BuiltRc {
 mod seal;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use seal::CLOSURE_BOX_BYTES;
-use seal::{SealFlags, opt_box_bytes, seal_memo_el};
+pub(super) use seal::explicit_child_flow;
+use seal::{
+    SealCtx, SealFlags, SealWorkStack, SubtreeSeal, el_is_secure, opt_box_bytes,
+    seal_memo_el_with, suppress_inner_memo_extras,
+};
 
 /// The children a memo's placeholders share.
 #[derive(Clone)]
@@ -98,7 +105,19 @@ use seal::{SealFlags, opt_box_bytes, seal_memo_el};
     #[doc(hidden)] pub has_surface: bool,
     /// Whether any descendant mounts a [`RetainedRegion`](super::retained::RetainedRegion).
     #[doc(hidden)] pub has_retained: bool,
+    /// Whether any descendant (including inside nested memos) may carry a populated `TextExtra` or
+    /// `VisualRareExtra` tail (conservatively `true` when a nested memo root owns an inline portal
+    /// so sealing stays O(1)), letting outer `Built::new` skip plain inner memos in O(1) when
+    /// deduplicating shared tails. Fits in existing struct padding (0 B growth on 64-bit).
+    #[doc(hidden)] pub has_extra_tail: bool,
+    /// Whether any descendant carries an `input` specification or [`ElFlags::IME_CURSOR`], so
+    /// `RetainedRegion` sibling planning skips cached memos in `O(1)`. Fits in existing struct
+    /// padding (0 B growth on 64-bit and 32-bit).
+    #[doc(hidden)] pub has_input_or_ime: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Shared>() == 32);
 
 impl El {
     /// Every child: those shared with a memo cache, then the element's own.
@@ -180,10 +199,20 @@ fn own_has_pixels(el: &El) -> bool {
         || el.cold.get().is_some_and(|c| c.input.as_deref().is_some_and(crate::el::InputSpec::has_pixel_closures))
 }
 
+#[inline]
+fn portal_has_flag(p: &crate::el::ElPortalCold, flag: SealFlags, pred: fn(&El) -> bool) -> bool {
+    match p.cached_portal_flags() {
+        Some(bits) => SealFlags::from_bits(bits).has(flag),
+        None => p.portals.iter().any(|entry| pred(&entry.content)),
+    }
+}
+
 /// Whether `el` or anything under it holds a `Pixels` / `Image` handle.
 #[doc(hidden)] pub fn el_has_pixels(el: &El) -> bool {
     own_has_pixels(el)
-        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_pixels(&e.content))))
+        || el.cold.get().is_some_and(|c| {
+            c.portal.as_deref().is_some_and(|p| portal_has_flag(p, SealFlags::HAS_PIXELS, el_has_pixels))
+        })
         || el.memo_children().is_some_and(|m| m.has_pixels)
         || el.children.iter().any(el_has_pixels)
 }
@@ -208,7 +237,9 @@ fn own_has_retained(el: &El) -> bool {
 #[inline(never)]
 fn el_has_retained_cold(el: &El) -> bool {
     own_has_retained(el)
-        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_retained_cold(&e.content))))
+        || el.cold.get().is_some_and(|c| {
+            c.portal.as_deref().is_some_and(|p| portal_has_flag(p, SealFlags::HAS_RETAINED, el_has_retained_cold))
+        })
         || el.memo_children().is_some_and(|m| m.has_retained)
         || el.children.iter().any(el_has_retained_cold)
 }
@@ -257,12 +288,11 @@ fn has_input_or_ime(e: &El) -> bool {
     e.flags.has(ElFlags::IME_CURSOR)
         || e.cold.get().is_some_and(|c| {
             c.input.is_some()
-                || c.portal
-                    .as_deref()
-                    .is_some_and(|p| p.portals.iter().any(|entry| has_input_or_ime(&entry.content)))
+                || c.portal.as_deref().is_some_and(|p| {
+                    portal_has_flag(p, SealFlags::HAS_INPUT_OR_IME, has_input_or_ime)
+                })
         })
-        || e.memo_children()
-            .is_some_and(|m| m.focused_input || m.children.iter().any(has_input_or_ime))
+        || e.memo_children().is_some_and(|m| m.focused_input || m.has_input_or_ime)
         || e.children.iter().any(has_input_or_ime)
 }
 
@@ -391,7 +421,9 @@ fn build_retained_sibling_plan_cold(root: &El, shared: &Shared) -> Option<Box<Re
 /// Whether `el` or anything under it is a focused field.
 #[doc(hidden)] pub fn has_focused_input(el: &El) -> bool {
     el.cold.input.as_ref().is_some_and(|i| i.edit.focused)
-        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| has_focused_input(&e.content))))
+        || el.cold.get().is_some_and(|c| {
+            c.portal.as_deref().is_some_and(|p| portal_has_flag(p, SealFlags::FOCUSED_INPUT, has_focused_input))
+        })
         || el.memo_children().is_some_and(|m| m.focused_input)
         || el.children.iter().any(has_focused_input)
 }
@@ -435,6 +467,187 @@ fn build_retained_sibling_plan_cold(root: &El, shared: &Shared) -> Option<Box<Re
     #[doc(hidden)] pub children: Rc<Shared>,
 }
 
+/// Logical entry target retained per pooled hash table after an active thread trim hook fires
+/// (gated with `hash_usable_cap` so `shrink_to` stays idempotent; `32` resolves to `56` usable).
+const ACTIVE_TRIM_CAP: usize = 32;
+/// Logical entry target retained per pooled hash table between calls in steady state
+/// (gated with `hash_usable_cap` so `shrink_to` stays idempotent; `256` resolves to `448` usable).
+const MAX_RETAINED_CAP: usize = 256;
+
+/// Reusable deduplication tables for [`Built::new`], avoiding per-call heap allocations when
+/// sealing memos that carry handler closures or shared `Rc` cold tails.
+#[derive(Default)]
+struct SealScratch {
+    closure_seen: rune_core::HashSet<usize>,
+    shared_extra_seen: rune_core::HashMap<usize, usize>,
+}
+
+rune_core::tls::thread_local! {
+    static SEAL_SCRATCH: RefCell<Option<SealScratch>> = const { RefCell::new(None) };
+    static SEAL_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static SEAL_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn clear_and_cap_set(set: &mut rune_core::HashSet<usize>, max_cap: usize) -> bool {
+    set.clear();
+    let bound = hash_usable_cap(max_cap);
+    if set.capacity() > bound {
+        set.shrink_to(max_cap);
+        if set.capacity() > bound {
+            *set = rune_core::HashSet::default();
+        }
+    }
+    set.capacity() > 0
+}
+
+#[inline]
+fn clear_and_cap_map(map: &mut rune_core::HashMap<usize, usize>, max_cap: usize) -> bool {
+    map.clear();
+    let bound = hash_usable_cap(max_cap);
+    if map.capacity() > bound {
+        map.shrink_to(max_cap);
+        if map.capacity() > bound {
+            *map = rune_core::HashMap::default();
+        }
+    }
+    map.capacity() > 0
+}
+
+#[inline]
+fn clear_and_cap_scratch(scratch: &mut SealScratch, max_cap: usize) -> bool {
+    let keep_closures = clear_and_cap_set(&mut scratch.closure_seen, max_cap);
+    let keep_extras = clear_and_cap_map(&mut scratch.shared_extra_seen, max_cap);
+    keep_closures || keep_extras
+}
+
+fn park_scratch(scratch: SealScratch, expected_epoch: u64) {
+    let stale_epoch = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    SEAL_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+                && SEAL_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) == expected_epoch
+            {
+                *slot = incoming.take();
+            }
+        })
+        .ok();
+    drop(incoming);
+}
+
+fn trim_seal_scratch() {
+    let epoch = SEAL_REST_EPOCH
+        .try_with(|epoch| {
+            let next = epoch.get().wrapping_add(1);
+            epoch.set(next);
+            next
+        })
+        .ok();
+    let taken = SEAL_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    let Some(mut scratch) = taken else {
+        return;
+    };
+    let Some(epoch) = epoch else {
+        drop(scratch);
+        return;
+    };
+    if clear_and_cap_scratch(&mut scratch, ACTIVE_TRIM_CAP) {
+        park_scratch(scratch, epoch);
+    }
+}
+
+fn release_seal_scratch() {
+    SEAL_REST_EPOCH
+        .try_with(|epoch| epoch.set(epoch.get().wrapping_add(1)))
+        .ok();
+    let evicted = SEAL_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_seal_hooks() {
+    register_thread_trim_hook(trim_seal_scratch);
+    register_thread_rest_hook(release_seal_scratch);
+}
+
+struct SealScratchGuard {
+    scratch: SealScratch,
+    rest_epoch: u64,
+}
+
+impl Drop for SealScratchGuard {
+    fn drop(&mut self) {
+        let stale_epoch = self.rest_epoch.wrapping_add(1);
+        if SEAL_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) != self.rest_epoch {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if clear_and_cap_scratch(&mut scratch, MAX_RETAINED_CAP) {
+            park_scratch(scratch, self.rest_epoch);
+        }
+    }
+}
+
+/// Runs `f` with a cleared [`SealScratch`] taken from this thread's slot, or a fresh fallback
+/// when entered re-entrantly, under borrow contention, or during TLS teardown.
+fn with_seal_scratch<R>(f: impl FnOnce(&mut SealScratch) -> R) -> R {
+    if !SEAL_HOOKS_REGISTERED
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(true)
+    {
+        register_seal_hooks();
+    }
+    let rest_epoch = SEAL_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let scratch = SEAL_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut guard = SealScratchGuard { scratch, rest_epoch };
+    debug_assert!(guard.scratch.closure_seen.is_empty());
+    debug_assert!(guard.scratch.shared_extra_seen.is_empty());
+    let out = f(&mut guard.scratch);
+    drop(guard);
+    out
+}
+
+#[inline]
+fn seal_root<'a>(
+    el: &'a mut El,
+    scale: f32,
+    shared_root: Option<&El>,
+    scratch: &mut SealScratch,
+    work: &mut SealWorkStack<'a>,
+) -> SubtreeSeal {
+    el.flags.set(
+        ElFlags::HAS_VIRTUAL,
+        el.cold.virtual_estimate.is_some() || el.cold.virtual_items.is_some(),
+    );
+    el.flags.set(
+        ElFlags::HAS_PORTAL,
+        el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty())),
+    );
+    el.flags.set(ElFlags::HAS_RETAINED, own_has_retained(el));
+    seal_memo_el_with(
+        el,
+        scale,
+        SealCtx::default(),
+        shared_root,
+        &mut scratch.closure_seen,
+        &mut scratch.shared_extra_seen,
+        work,
+    )
+}
+
 static NEXT_BUILT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Built {
@@ -442,90 +655,126 @@ impl Built {
     #[doc(hidden)] pub fn new(mut el: El, scale: f32, region: bool, identity: Option<(Rc<str>, u64)>) -> (BuiltRc, Option<Rc<str>>) {
         let key = el.key.take_rc();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
-        let mut hashes = Vec::new();
-        let mut closure_seen = rune_core::HashSet::default();
-        let (shared, shared_bytes, shared_closure_extra, child_max_sub, wrapped_built) = if el.children.is_empty() && let Some(built) = el.cold.take_memo() {
-            // Shares an inner memo's `Rc<Shared>` (and any unmodified root allocations); keep
-            // `shared_bytes = 0` to avoid double-counting while propagating `max_subtree_bytes`
-            // so the wrapper drops if the inner memo is oversized.
-            let max_sub = built.max_subtree_bytes;
-            let kids = built.children.clone();
-            (kids, 0, 0, max_sub, Some(built))
-        } else {
-            el.expand_memo();
-            let mut children = std::mem::take(&mut el.children);
-            let mut duplicate_keys = el.cold.get().is_none_or(|c| c.virtual_estimate.is_none())
-                && !crate::input::key_diagnostics::unique(&children, &[], &mut hashes);
-            let mut has_virtual = false;
-            let mut kids_flags = SealFlags::EMPTY;
-            let mut kids_bytes = 0usize;
-            let mut kids_closure_extra = 0usize;
-            let mut kids_max_sub = 0usize;
-            for child in &mut children {
-                has_virtual |= child.flags.has(ElFlags::HAS_VIRTUAL);
-                let cs = seal_memo_el(child, scale, None, &mut hashes, &mut closure_seen);
-                kids_flags = kids_flags.union(cs.flags);
-                kids_bytes = kids_bytes.saturating_add(cs.own_bytes);
-                kids_closure_extra = kids_closure_extra.saturating_add(cs.closure_extra);
-                kids_max_sub = kids_max_sub.max(cs.max_sub);
-            }
-            duplicate_keys |= kids_flags.has(SealFlags::DUPLICATE_KEYS);
-            let children: Box<[El]> = children.into_boxed_slice();
-            let own_bytes = std::mem::size_of::<Shared>()
-                .saturating_add(children.len().saturating_mul(std::mem::size_of::<El>()))
-                .saturating_add(kids_bytes);
+        with_seal_scratch(|scratch| {
+            let (shared, shared_bytes, shared_closure_extra, child_max_sub, kids_has_nested_memo, wrapped_built, root_seal) = if el.children.is_empty() && let Some(built) = el.cold.take_memo() {
+                // Shares an inner memo's `Rc<Shared>` (and any unmodified root allocations); keep
+                // `shared_bytes = 0` to avoid double-counting while propagating `max_subtree_bytes`
+                // so the wrapper drops if the inner memo is oversized.
+                let max_sub = built.max_subtree_bytes;
+                let kids = built.children.clone();
+                let mut seal_work = SealWorkStack::new();
+                let root_seal = seal_root(&mut el, scale, Some(&built.root), scratch, &mut seal_work);
+                (kids, 0, 0, max_sub, false, Some(built), root_seal)
+            } else {
+                el.expand_memo();
+                let mut children = std::mem::take(&mut el.children);
+                let mut duplicate_keys = children.len() > 1
+                    && el.cold.get().is_none_or(|c| c.virtual_estimate.is_none())
+                    && !crate::input::key_diagnostics::unique(&children, &[], &mut Vec::new());
+                let mut has_virtual = false;
+                let mut kids_flags = SealFlags::EMPTY;
+                let mut kids_bytes = 0usize;
+                let mut kids_closure_extra = 0usize;
+                let mut kids_max_sub = 0usize;
+                let root_seal = {
+                    let mut seal_work = SealWorkStack::new();
+                    if !children.is_empty() {
+                        let root_ctx = SealCtx { flow: explicit_child_flow(&el, None), secure: el_is_secure(&el) };
+                        for child in &mut children {
+                            has_virtual |= child.flags.has(ElFlags::HAS_VIRTUAL);
+                            let cs = seal_memo_el_with(
+                                child,
+                                scale,
+                                root_ctx,
+                                None,
+                                &mut scratch.closure_seen,
+                                &mut scratch.shared_extra_seen,
+                                &mut seal_work,
+                            );
+                            kids_flags = kids_flags.union(cs.flags);
+                            kids_bytes = kids_bytes.saturating_add(cs.own_bytes);
+                            kids_closure_extra = kids_closure_extra.saturating_add(cs.closure_extra);
+                            kids_max_sub = kids_max_sub.max(cs.max_sub);
+                        }
+                    }
+                    seal_root(&mut el, scale, None, scratch, &mut seal_work)
+                };
+                duplicate_keys |= kids_flags.has(SealFlags::DUPLICATE_KEYS);
+                let children: Box<[El]> = children.into_boxed_slice();
+                let own_bytes = std::mem::size_of::<Shared>()
+                    .saturating_add(children.len().saturating_mul(std::mem::size_of::<El>()))
+                    .saturating_add(kids_bytes);
+                (
+                    Rc::new(Shared {
+                        children,
+                        focused_input: kids_flags.has(SealFlags::FOCUSED_INPUT),
+                        duplicate_keys,
+                        has_virtual,
+                        has_portal: kids_flags.has(SealFlags::HAS_PORTAL),
+                        has_overlay_target: kids_flags.has(SealFlags::HAS_OVERLAY_TARGET),
+                        reusable: !duplicate_keys && !kids_flags.has(SealFlags::NOT_REUSABLE),
+                        has_path_bind: kids_flags.has(SealFlags::HAS_PATH_BIND),
+                        has_pixels: kids_flags.has(SealFlags::HAS_PIXELS),
+                        has_surface: kids_flags.has(SealFlags::HAS_SURFACE),
+                        has_retained: kids_flags.has(SealFlags::HAS_RETAINED),
+                        has_extra_tail: kids_flags.has(SealFlags::HAS_EXTRA_TAIL),
+                        has_input_or_ime: kids_flags.has(SealFlags::HAS_INPUT_OR_IME),
+                    }),
+                    own_bytes,
+                    kids_closure_extra,
+                    kids_max_sub,
+                    kids_flags.has(SealFlags::HAS_NESTED_MEMO),
+                    None,
+                    root_seal,
+                )
+            };
+            let reusable = shared.reusable && !shared.duplicate_keys && !root_seal.flags.has(SealFlags::NOT_REUSABLE);
+            let has_path_bind = shared.has_path_bind || root_seal.flags.has(SealFlags::HAS_PATH_BIND);
+            let has_pixels = shared.has_pixels || root_seal.flags.has(SealFlags::HAS_PIXELS);
+            let has_surface = shared.has_surface || root_seal.flags.has(SealFlags::HAS_SURFACE);
+            let has_retained = shared.has_retained || root_seal.flags.has(SealFlags::HAS_RETAINED);
+            let retained_siblings = build_retained_sibling_plan(&el, &shared);
+            let shared_extra_bytes = if scratch.shared_extra_seen.is_empty() {
+                0
+            } else {
+                let has_nested_memo =
+                    kids_has_nested_memo || root_seal.flags.has(SealFlags::HAS_NESTED_MEMO);
+                if wrapped_built.is_some() || has_nested_memo {
+                    suppress_inner_memo_extras(
+                        &el,
+                        &shared.children,
+                        wrapped_built.as_deref(),
+                        has_nested_memo,
+                        &mut scratch.shared_extra_seen,
+                    );
+                }
+                scratch.shared_extra_seen.values().copied().fold(0usize, usize::saturating_add)
+            };
+            let own_bytes = std::mem::size_of::<Built>()
+                .saturating_add(root_seal.own_bytes)
+                .saturating_add(shared_bytes)
+                .saturating_add(shared_extra_bytes)
+                .saturating_add(opt_box_bytes(&retained_siblings));
+            let closure_extra_bytes = root_seal.closure_extra.saturating_add(shared_closure_extra);
+            let max_subtree_bytes = own_bytes
+                .saturating_add(closure_extra_bytes)
+                .max(root_seal.max_sub)
+                .max(child_max_sub);
+            let has_portal = shared.has_portal || root_seal.flags.has(SealFlags::HAS_PORTAL);
+            let has_overlay_target = shared.has_overlay_target || root_seal.flags.has(SealFlags::HAS_OVERLAY_TARGET);
+            let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
             (
-                Rc::new(Shared {
-                    children,
-                    focused_input: kids_flags.has(SealFlags::FOCUSED_INPUT),
-                    duplicate_keys,
-                    has_virtual,
-                    has_portal: kids_flags.has(SealFlags::HAS_PORTAL),
-                    has_overlay_target: kids_flags.has(SealFlags::HAS_OVERLAY_TARGET),
-                    reusable: !duplicate_keys && !kids_flags.has(SealFlags::NOT_REUSABLE),
-                    has_path_bind: kids_flags.has(SealFlags::HAS_PATH_BIND),
-                    has_pixels: kids_flags.has(SealFlags::HAS_PIXELS),
-                    has_surface: kids_flags.has(SealFlags::HAS_SURFACE),
-                    has_retained: kids_flags.has(SealFlags::HAS_RETAINED),
+                BuiltRc::new(Built {
+                    id, identity, reusable, has_path_bind, has_pixels, has_surface, has_portal,
+                    has_overlay_target, has_retained, retained_siblings, region, own_bytes,
+                    closure_extra_bytes, max_subtree_bytes, root: el, children: shared,
                 }),
-                own_bytes,
-                kids_closure_extra,
-                kids_max_sub,
-                None,
+                key,
             )
-        };
-        el.flags.set(ElFlags::HAS_VIRTUAL, el.cold.virtual_estimate.is_some() || el.cold.virtual_items.is_some());
-        el.flags.set(
-            ElFlags::HAS_PORTAL,
-            el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty())),
-        );
-        el.flags.set(ElFlags::HAS_RETAINED, own_has_retained(&el));
-        let root_seal = seal_memo_el(&mut el, scale, wrapped_built.as_deref().map(|b| &b.root), &mut hashes, &mut closure_seen);
-        let reusable = shared.reusable && !shared.duplicate_keys && !root_seal.flags.has(SealFlags::NOT_REUSABLE);
-        let has_path_bind = shared.has_path_bind || root_seal.flags.has(SealFlags::HAS_PATH_BIND);
-        let has_pixels = shared.has_pixels || root_seal.flags.has(SealFlags::HAS_PIXELS);
-        let has_surface = shared.has_surface || root_seal.flags.has(SealFlags::HAS_SURFACE);
-        let has_retained = shared.has_retained || root_seal.flags.has(SealFlags::HAS_RETAINED);
-        let retained_siblings = build_retained_sibling_plan(&el, &shared);
-        let own_bytes = std::mem::size_of::<Built>()
-            .saturating_add(root_seal.own_bytes)
-            .saturating_add(shared_bytes)
-            .saturating_add(opt_box_bytes(&retained_siblings));
-        let closure_extra_bytes = root_seal.closure_extra.saturating_add(shared_closure_extra);
-        let max_subtree_bytes = own_bytes
-            .saturating_add(closure_extra_bytes)
-            .max(root_seal.max_sub)
-            .max(child_max_sub);
-        let has_portal = shared.has_portal || root_seal.flags.has(SealFlags::HAS_PORTAL);
-        let has_overlay_target = shared.has_overlay_target || root_seal.flags.has(SealFlags::HAS_OVERLAY_TARGET);
-        let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
-        (
-            BuiltRc::new(Built {
-                id, identity, reusable, has_path_bind, has_pixels, has_surface, has_portal,
-                has_overlay_target, has_retained, retained_siblings, region, own_bytes,
-                closure_extra_bytes, max_subtree_bytes, root: el, children: shared,
-            }),
-            key,
-        )
+        })
     }
 }
+
+#[cfg(test)]
+#[path = "built/seal_scratch_tests.rs"]
+mod seal_scratch_tests;

@@ -1,10 +1,11 @@
 //! Intrinsic tab-width measurement caching, bound normalization, and proportional excess
 //! shrinking for horizontal [`TabStrip`](super::TabStrip) layouts.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
+use super::layout::SlotRef;
 use super::{TabOverflow, TabSlot};
 
 /// Fallback width (points) used before layout for unbuilt horizontal lazy tabs and for the
@@ -37,14 +38,21 @@ struct StripNaturals {
     by_id: HashMap<String, f32>,
 }
 
+impl StripNaturals {
+    fn new(epoch: CacheEpoch, last_commit: u64) -> Self {
+        Self { epoch, last_commit, by_id: HashMap::default() }
+    }
+}
+
 #[derive(Default)]
-struct NaturalCache(HashMap<String, StripNaturals>);
+struct NaturalCache(HashMap<Rc<str>, Rc<RefCell<StripNaturals>>>);
 
 fn rest_natural_cache(cache: &mut NaturalCache, commit_gen: u64) {
-    cache.0.retain(|_, entry| commit_gen > 0 && entry.last_commit == commit_gen);
-    for entry in cache.0.values_mut() {
-        if entry.by_id.capacity() > entry.by_id.len().saturating_mul(2).max(64) {
-            entry.by_id.shrink_to_fit();
+    cache.0.retain(|_, entry| commit_gen > 0 && entry.borrow().last_commit == commit_gen);
+    for entry in cache.0.values() {
+        let mut inner = entry.borrow_mut();
+        if inner.by_id.capacity() > inner.by_id.len().saturating_mul(2).max(64) {
+            inner.by_id.shrink_to_fit();
         }
     }
     if cache.0.is_empty() || cache.0.capacity() > cache.0.len().saturating_mul(2).max(8) {
@@ -76,7 +84,8 @@ impl NaturalCacheProbe {
 /// Handle to one strip's runtime-scoped natural-width cache (for `> BAND_PAST` lazy strips).
 pub(super) struct StripNaturalCache {
     cache: Rc<RefCell<NaturalCache>>,
-    key: String,
+    key: Rc<str>,
+    entry: Cell<Weak<RefCell<StripNaturals>>>,
     epoch: CacheEpoch,
 }
 
@@ -84,35 +93,55 @@ impl StripNaturalCache {
     pub(super) fn open(key: &str, epoch: CacheEpoch, slots: &[TabSlot<'_>]) -> Self {
         let cache = natural_cache();
         let commit = rune::runtime_commit_generation();
-        {
+        let (stored_key, entry, existed) = {
             let mut guard = cache.borrow_mut();
             let strips = &mut guard.0;
-            if !strips.contains_key(key) && strips.len() >= KEPT {
-                strips.clear();
+            if let Some((stored_key, entry)) = strips.get_key_value(key) {
+                (Rc::clone(stored_key), Rc::clone(entry), true)
+            } else {
+                if strips.len() >= KEPT {
+                    strips.clear();
+                }
+                let stored_key: Rc<str> = Rc::from(key);
+                let created = Rc::new(RefCell::new(StripNaturals::new(epoch, commit)));
+                strips.insert(Rc::clone(&stored_key), Rc::clone(&created));
+                (stored_key, created, false)
             }
-            let entry = strips
-                .entry(key.to_owned())
-                .or_insert_with(|| StripNaturals { epoch, last_commit: commit, by_id: HashMap::new() });
-            entry.last_commit = commit;
-            if entry.epoch != epoch {
-                entry.epoch = epoch;
-                entry.by_id.clear();
-            } else if entry.by_id.len() > slots.len().saturating_mul(2).max(256) {
+        };
+        if existed {
+            let mut inner = entry.borrow_mut();
+            inner.last_commit = commit;
+            if inner.epoch != epoch {
+                inner.epoch = epoch;
+                inner.by_id.clear();
+            } else if inner.by_id.len() > slots.len().saturating_mul(2).max(256) {
                 let live: HashSet<&str> = slots.iter().map(|s| s.id.as_ref()).collect();
-                entry.by_id.retain(|id, _| live.contains(id.as_str()));
+                inner.by_id.retain(|id, _| live.contains(id.as_str()));
             }
         }
-        Self { cache, key: key.to_owned(), epoch }
+        Self { cache, key: stored_key, entry: Cell::new(Rc::downgrade(&entry)), epoch }
+    }
+
+    fn upgrade_entry(&self) -> Option<Rc<RefCell<StripNaturals>>> {
+        let weak = self.entry.take();
+        let hit = weak.upgrade();
+        self.entry.set(weak);
+        hit
     }
 
     /// Cached raw unshrunk intrinsic width for tab `id`, if previously measured in this epoch.
     pub(super) fn get(&self, id: &str) -> Option<f32> {
-        let guard = self.cache.borrow();
-        let entry = guard.0.get(&self.key)?;
-        if entry.epoch != self.epoch {
+        let entry = self.upgrade_entry().or_else(|| {
+            let guard = self.cache.borrow();
+            let existing = Rc::clone(guard.0.get(&self.key)?);
+            self.entry.set(Rc::downgrade(&existing));
+            Some(existing)
+        })?;
+        let inner = entry.borrow();
+        if inner.epoch != self.epoch {
             return None;
         }
-        entry.by_id.get(id).copied().filter(|w| w.is_finite() && *w > 0.0)
+        inner.by_id.get(id).copied().filter(|w| w.is_finite() && *w > 0.0)
     }
 
     /// Records the raw unshrunk intrinsic width for tab `id` (clamped to `>= 0.0`).
@@ -120,18 +149,31 @@ impl StripNaturalCache {
         if !raw.is_finite() {
             return;
         }
+        let clamped = raw.max(0.0);
         let commit = rune::runtime_commit_generation();
-        let mut guard = self.cache.borrow_mut();
-        let entry = guard
-            .0
-            .entry(self.key.clone())
-            .or_insert_with(|| StripNaturals { epoch: self.epoch, last_commit: commit, by_id: HashMap::new() });
-        entry.last_commit = commit;
-        if entry.epoch != self.epoch {
-            entry.epoch = self.epoch;
-            entry.by_id.clear();
+        let entry = self.upgrade_entry().unwrap_or_else(|| {
+            let mut guard = self.cache.borrow_mut();
+            let entry = if let Some(existing) = guard.0.get(&self.key) {
+                Rc::clone(existing)
+            } else {
+                let created = Rc::new(RefCell::new(StripNaturals::new(self.epoch, commit)));
+                guard.0.insert(Rc::clone(&self.key), Rc::clone(&created));
+                created
+            };
+            self.entry.set(Rc::downgrade(&entry));
+            entry
+        });
+        let mut inner = entry.borrow_mut();
+        inner.last_commit = commit;
+        if inner.epoch != self.epoch {
+            inner.epoch = self.epoch;
+            inner.by_id.clear();
         }
-        entry.by_id.insert(id.to_owned(), raw.max(0.0));
+        if let Some(slot) = inner.by_id.get_mut(id) {
+            *slot = clamped;
+        } else {
+            inner.by_id.insert(id.to_owned(), clamped);
+        }
     }
 }
 
@@ -199,9 +241,9 @@ pub(super) fn clamp_tab_width(raw: f32, min_w: f32, max_w: f32) -> f32 {
 
 /// Mean width of visible unpinned tabs clamped to `(min_w, max_w)`, falling back to
 /// `FALLBACK_CONTENT_WIDTH` when none are visible.
-pub(super) fn mean_unpinned_width(ws: &[f32], slots: &[TabSlot<'_>], hidden: &[bool], min_w: f32, max_w: f32) -> f32 {
+pub(super) fn mean_unpinned_width(ws: &[f32], slots: SlotRef<'_, '_>, hidden: &[bool], min_w: f32, max_w: f32) -> f32 {
     let (sum, n) = ws.iter().enumerate().fold((0.0f32, 0usize), |(s, n), (i, &w)| {
-        if !slots[i].pinned && !hidden[i] && w.is_finite() { (s + w, n + 1) } else { (s, n) }
+        if !slots.pinned(i) && !hidden[i] && w.is_finite() { (s + w, n + 1) } else { (s, n) }
     });
     clamp_tab_width(if n > 0 { sum / n as f32 } else { FALLBACK_CONTENT_WIDTH }, min_w, max_w)
 }
@@ -235,3 +277,7 @@ pub(super) fn apply_shrink_ratio(nat: f32, min_w: f32, ratio: f32) -> f32 {
     let r = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 1.0 };
     if nat <= floor { nat } else { floor + (nat - floor) * r }
 }
+
+#[cfg(test)]
+#[path = "widths_tests.rs"]
+mod tests;

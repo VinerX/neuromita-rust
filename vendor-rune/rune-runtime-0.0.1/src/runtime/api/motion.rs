@@ -318,6 +318,32 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().commit.memo.clear_stale_reuses();
     }
 
+    /// Returns the active `(max_bytes, max_entries)` cold memo retention cap for offscreen
+    /// `virtual_rows` entries (default `512 KiB` / `256` on desktop; `256 KiB` / `64` on
+    /// `wasm32`, `ios`, and `android`), matching
+    /// [`App::virtual_row_cold_budget`](crate::App::virtual_row_cold_budget).
+    #[inline(always)]
+    pub fn virtual_row_cold_budget(&self) -> (u64, usize) {
+        self.core().virtual_row_cold_budget()
+    }
+
+    /// Sets the `(max_bytes, max_entries)` cold memo retention cap for offscreen `virtual_rows`
+    /// entries, clamped to the platform's general cold memo ceiling (`16 MiB` / `8,192` on
+    /// desktop; `2 MiB` / `256` on `wasm32`, `ios`, and `android`), matching
+    /// [`App::virtual_row_cold_budget`](crate::App::virtual_row_cold_budget).
+    ///
+    /// Cold virtual-row memos remain isolated from the tab/view SLRU pool and ghost ring, evict
+    /// immediately when their row is removed from its list (removals exceeding 1,024 distinct rows
+    /// in a single commit flush all cold virtual rows while keeping live rows and tab/view memos
+    /// intact), and are still drained to zero on idle
+    /// rest and `Tx::request_cold_trim`. Passing `0` for either bound disables cold retention for
+    /// virtual rows. Shrinking below currently retained cold virtual rows evicts oldest unpinned
+    /// entries immediately and prunes matching reuse spans.
+    #[inline(always)]
+    pub fn set_virtual_row_cold_budget(&mut self, max_bytes: u64, max_entries: usize) {
+        self.core_mut().set_virtual_row_cold_budget(max_bytes, max_entries);
+    }
+
     /// Takes and clears the pending window-close, quit, or relaunch request
     /// ([`Tx::close_window`], [`Tx::quit`], [`Tx::relaunch`]), leaving `shell_request` empty.
     ///
@@ -332,6 +358,19 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_shell_request(&mut self) -> Option<Shell> { self.core_mut().take_shell_request() }
 
+    /// Takes and clears the latest whole-app hide or unhide request queued via
+    /// [`Tx::hide_app`](crate::Tx::hide_app), [`Tx::unhide_app`](crate::Tx::unhide_app),
+    /// `AppHandle::hide_app`, or `AppHandle::unhide_app`.
+    ///
+    /// In headless runs (including `App::headless_runtime` after calling [`Self::frame`]) and
+    /// tests, no OS hide occurs and this returns the latched request (last call wins). Live
+    /// desktop hosts consume the request at the end of the turn (calling `[NSApp hide:nil]` /
+    /// `[NSApp unhide:nil]` on macOS; no-op elsewhere).
+    #[inline(always)]
+    pub fn take_app_hide_request(&mut self) -> Option<crate::AppHideRequest> {
+        self.core_mut().host.take_app_hide_request()
+    }
+
     /// Takes the links handlers asked to open that this runtime didn't open.
     #[inline(always)]
     pub fn take_url_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_requests() }
@@ -341,6 +380,12 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_history_requests(&mut self) -> Vec<crate::HistoryRequest> {
         self.core_mut().host.take_history_requests()
+    }
+
+    /// Takes the number of [`Tx::history_back`] calls recorded in headless runs and tests.
+    #[inline(always)]
+    pub fn take_history_back_requests(&mut self) -> usize {
+        self.core_mut().host.take_history_back_requests()
     }
 
     /// Takes the schemes [`AppHandle::register_url_scheme`](crate::AppHandle::register_url_scheme)
@@ -373,23 +418,67 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_path_requests(&mut self) -> Vec<crate::PathRequest> { self.core_mut().host.take_path_requests() }
 
+    /// Takes the Quick Look preview requests queued by [`Tx::quick_look_path`] that this runtime
+    /// didn't execute natively (all of them in headless runs and tests across every platform, none
+    /// in a live window).
+    ///
+    /// ```no_run
+    /// use std::path::PathBuf;
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::new(true, 1.0));
+    /// rt.update(|_, tx| { tx.quick_look_path("/tmp/notes.pdf").unwrap(); });
+    /// assert_eq!(rt.take_quick_look_requests(), [PathBuf::from("/tmp/notes.pdf")]);
+    /// ```
+    #[inline(always)]
+    pub fn take_quick_look_requests(&mut self) -> Vec<std::path::PathBuf> {
+        self.core_mut().host.take_quick_look_requests()
+    }
+
     /// Takes the open-with requests queued by [`Tx::open_paths_with`] that this runtime didn't
     /// execute natively (all of them in headless runs and tests, none in a live desktop window).
     ///
     /// ```no_run
-    /// use std::path::PathBuf;
     /// use rune::{Env, OpenWithRequest, Runtime, el};
     ///
     /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::new(true, 1.0));
     /// rt.update(|_, tx| { tx.open_paths_with("/usr/bin/code", ["/tmp/notes.txt"]).unwrap(); });
     /// assert_eq!(
     ///     rt.take_open_with_requests(),
-    ///     [OpenWithRequest { application: PathBuf::from("/usr/bin/code"), paths: vec![PathBuf::from("/tmp/notes.txt")] }],
+    ///     [OpenWithRequest::new("/usr/bin/code", ["/tmp/notes.txt"])],
     /// );
     /// ```
     #[inline(always)]
     pub fn take_open_with_requests(&mut self) -> Vec<crate::OpenWithRequest> {
         self.core_mut().host.take_open_with_requests()
+    }
+
+    /// Configures a simulated launch failure for headless [`Tx::open_paths_with_then`] and
+    /// [`Tx::open_with`] calls (default `None`, which reports `Ok(())`). Requests are still
+    /// recorded in [`Self::take_open_with_requests`]; ignored on live native windows.
+    #[inline(always)]
+    pub fn set_headless_open_with_error(&mut self, error: Option<crate::OpenPathError>) {
+        self.core_mut().host.set_headless_open_with_error(error);
+    }
+
+    /// Takes the trash requests queued by [`Tx::trash_paths`] that this runtime did not execute
+    /// natively (all of them in headless runs and tests, none in a live desktop window).
+    ///
+    /// Settle each returned request's `id` with [`Self::complete_trash`] so its callback runs on
+    /// the next frame.
+    #[inline(always)]
+    pub fn take_trash_requests(&mut self) -> Vec<crate::TrashRequest> {
+        self.core_mut().host.trash.take_requests()
+    }
+
+    /// Resolves a [`TrashRequest`](crate::TrashRequest) previously drained from
+    /// [`Self::take_trash_requests`], queueing its [`Tx::trash_paths`] callback for the next
+    /// frame.
+    ///
+    /// Unknown, already-settled, or not-yet-taken `id`s are ignored and return `false`.
+    #[inline(always)]
+    pub fn complete_trash(&mut self, id: u64, result: Result<(), crate::TrashError>) -> bool {
+        self.core_mut().complete_trash(id, result)
     }
 
     /// Takes and clears system Look Up requests queued by [`Tx::look_up`](crate::Tx::look_up)

@@ -9,6 +9,7 @@ use crate::shape::Shape;
 
 mod cold;
 pub use cold::{VisualCold, VisualRare};
+#[doc(hidden)] pub use cold::VisualRareExtra;
 
 /// Default element-local perspective distance in logical points when `El::perspective` is
 /// unset, non-positive, or non-finite.
@@ -160,7 +161,6 @@ pub struct Visual {
 }
 
 impl Visual {
-    #[inline]
     #[doc(hidden)] pub fn cold_mut(&mut self) -> &mut VisualCold {
         &mut self.cold
     }
@@ -253,6 +253,18 @@ impl Visual {
         self.cold.get().map_or(crate::blend_mode::BlendMode::Normal, |c| c.blend_mode)
     }
 
+    /// Composite [`LayerFilter`](crate::LayerFilter) configured via [`El::layer_filter`](crate::El::layer_filter).
+    #[inline]
+    #[doc(hidden)] pub fn layer_filter(&self) -> crate::LayerFilter {
+        self.cold.rare_get().map_or(crate::LayerFilter::Linear, |r| r.layer_filter)
+    }
+
+    /// Whether this element opts into mip-chain generation ([`El::layer_mips`](crate::El::layer_mips), default `false`).
+    #[inline]
+    #[doc(hidden)] pub fn layer_mips(&self) -> bool {
+        self.cold.rare_get().is_some_and(|r| r.layer_mips)
+    }
+
     /// Resolves the composed 5×4 sRGB colour matrix for this element (`own` applied first, then
     /// `inherited`), returning `None` when the result is identity.
     #[inline]
@@ -286,6 +298,12 @@ impl Visual {
     #[inline]
     #[doc(hidden)] pub fn screen_box(&self) -> bool {
         self.cold.rare_get().is_some_and(|r| r.screen_box)
+    }
+
+    /// Whether this element's own painted surface emits an occluder (`El::occludes`, default `true`).
+    #[inline]
+    #[doc(hidden)] pub fn occludes(&self) -> bool {
+        !self.cold.rare_get().is_some_and(|r| r.no_occlude)
     }
 
     #[inline]

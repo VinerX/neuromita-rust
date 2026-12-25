@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 use std::sync::Arc;
 
 use std::ops::Range;
@@ -18,7 +18,7 @@ use crate::atlas::{AtlasGlyph, ColorGlyph};
 pub const MAX_INLINE_GLYPHS: usize = 32_768;
 
 /// Sentinel [`BrokenGlyph::id`] indicating the full `u32` glyph ID lives in
-/// [`BrokenParagraph::large_broken_glyph_ids`].
+/// `InlineGlyphStorage::large_broken_glyph_ids`.
 pub const LARGE_BROKEN_GLYPH_ID: u16 = u16::MAX;
 
 /// Mask slot states stored in bits `0..2` of [`PackedMask`].
@@ -48,7 +48,7 @@ const COLOR_H_SHIFT: u32 = 31;
 const COLOR_LEFT_SHIFT: u32 = 42;
 const COLOR_TOP_SHIFT: u32 = 53;
 
-/// Compact `16 B` glyph emission record stored inline on [`BrokenParagraph::broken_glyphs`].
+/// Compact `16 B` glyph emission record stored inline on `InlineGlyphStorage::broken_glyphs`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BrokenGlyph {
     /// `glyph_run.offset() + (g.x + glyph_run.mono_shift_px())` in layout px.
@@ -57,9 +57,9 @@ pub struct BrokenGlyph {
     pub y: f32,
     /// Cluster UTF-8 start byte.
     pub byte: u32,
-    /// Glyph ID (`0..65_535`), or `u16::MAX` -> [`BrokenParagraph::large_broken_glyph_ids`].
+    /// Glyph ID (`0..65_535`), or `u16::MAX` -> `InlineGlyphStorage::large_broken_glyph_ids`.
     pub id: u16,
-    /// Index into [`BrokenParagraph::broken_runs`] (`0..65_535`).
+    /// Index into `InlineGlyphStorage::broken_runs` (`0..65_535`).
     pub run_meta: u16,
 }
 
@@ -77,7 +77,7 @@ pub struct BrokenRunMeta {
 const _: () = assert!(std::mem::size_of::<BrokenRunMeta>() == 16);
 
 /// Compact `8 B` packed atlas/color mask slot stored in `Vec<Cell<PackedMask>>` 1:1 with
-/// [`BrokenParagraph::broken_glyphs`].
+/// `InlineGlyphStorage::broken_glyphs`.
 ///
 /// Bit layouts (`64` bits):
 /// - `UNKNOWN (0)`: all zeros.
@@ -214,7 +214,7 @@ impl PackedMask {
 }
 
 /// `104 B` epoch/owner/scale/smoothing stamp stored in `Cell<MaskEpochStamp>` on
-/// [`BrokenParagraph`] validating [`BrokenParagraph::glyph_masks`] across distinct [`Atlas`]
+/// [`BrokenParagraph`] validating `InlineGlyphStorage::glyph_masks` across distinct [`Atlas`]
 /// instances, atlas page evictions, color compactions, font-smoothing switches, and animated zoom.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -233,55 +233,132 @@ pub struct MaskEpochStamp {
 
 const _: () = assert!(std::mem::size_of::<Cell<MaskEpochStamp>>() == 104);
 
-impl BrokenParagraph {
-    /// Creates an empty [`BrokenParagraph`] backed by the shared empty [`ShapedParagraph`].
-    pub fn empty() -> Self {
-        Self {
-            shaped: ShapedParagraph::empty(),
-            lines: Vec::new(),
-            line_byte_ranges: Vec::new(),
-            items: Vec::new(),
-            glyph_slices: Vec::new(),
-            line_extras: Vec::new(),
-            large_line_item_lens: Vec::new(),
-            line_glyph_ranges: Vec::new(),
-            broken_runs: Vec::new(),
-            broken_glyphs: Vec::new(),
-            glyph_masks: Vec::new(),
-            large_broken_glyph_ids: Vec::new(),
-            mask_stamp: Cell::new(MaskEpochStamp::default()),
-            layout_id: Cell::new(0),
-            cache_shape_key: Cell::new(0),
-            width: 0.0,
-            full_width: 0.0,
-            height: 0.0,
-            alignment: Alignment::Start,
-            max_width: None,
-        }
-    }
+/// Lazily boxed inline glyph-emission geometry, `Cell<PackedMask>` slots, and `Cell<MaskEpochStamp>`
+/// owned by [`BrokenParagraph`]. Unpainted and oversized paragraphs store `None` (`0 B` heap).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InlineGlyphStorage {
+    /// Per-line `(glyph_start, glyph_end)` ranges into `broken_glyphs` / `glyph_masks`.
+    pub(crate) line_glyph_ranges: Vec<(u32, u32)>,
+    /// Per-run emission metadata (`16 B` each, referencing `shaped.runs` directly).
+    pub(crate) broken_runs: Vec<BrokenRunMeta>,
+    /// Inline `16 B` glyph pen records populated on first paint (`<= MAX_INLINE_GLYPHS` glyphs).
+    pub(crate) broken_glyphs: Vec<BrokenGlyph>,
+    /// Inline `8 B` `Cell<PackedMask>` atlas-mask slots 1:1 with `broken_glyphs`.
+    pub(crate) glyph_masks: Vec<Cell<PackedMask>>,
+    /// Sparse `(glyph_idx, full_id)` overflow table for glyph IDs `>= u16::MAX`.
+    pub(crate) large_broken_glyph_ids: Vec<(u32, u32)>,
+    /// `104 B` epoch/owner/scale/smoothing stamp validating `glyph_masks`.
+    pub(crate) mask_stamp: Cell<MaskEpochStamp>,
+}
 
-    /// Clears all Stage-2 arrays while preserving `Vec` capacities and releasing the Stage-1 `Arc`.
-    pub fn clear(&mut self) {
-        self.shaped = ShapedParagraph::empty();
-        self.lines.clear();
-        self.line_byte_ranges.clear();
-        self.items.clear();
-        self.glyph_slices.clear();
-        self.line_extras.clear();
-        self.large_line_item_lens.clear();
+impl InlineGlyphStorage {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
         self.line_glyph_ranges.clear();
         self.broken_runs.clear();
         self.broken_glyphs.clear();
         self.glyph_masks.clear();
         self.large_broken_glyph_ids.clear();
         self.mask_stamp.set(MaskEpochStamp::default());
+    }
+
+    /// Exact Rust heap bytes owned by this boxed storage (struct plus all five `Vec` capacities).
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.line_glyph_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.broken_runs.capacity() * std::mem::size_of::<BrokenRunMeta>()
+            + self.broken_glyphs.capacity() * std::mem::size_of::<BrokenGlyph>()
+            + self.glyph_masks.capacity() * std::mem::size_of::<Cell<PackedMask>>()
+            + self.large_broken_glyph_ids.capacity() * std::mem::size_of::<(u32, u32)>()
+    }
+
+    #[inline]
+    pub(crate) fn glyph_id(&self, glyph_idx: usize) -> u32 {
+        let id = self.broken_glyphs[glyph_idx].id;
+        if id != LARGE_BROKEN_GLYPH_ID {
+            u32::from(id)
+        } else {
+            self.large_glyph_id(glyph_idx as u32)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn large_glyph_id(&self, glyph_idx: u32) -> u32 {
+        self.large_broken_glyph_ids
+            .binary_search_by_key(&glyph_idx, |&(idx, _)| idx)
+            .map_or(u32::from(LARGE_BROKEN_GLYPH_ID), |pos| {
+                self.large_broken_glyph_ids[pos].1
+            })
+    }
+}
+
+impl BrokenParagraph {
+    /// Creates an empty [`BrokenParagraph`] backed by the shared empty [`ShapedParagraph`].
+    pub fn empty() -> Self {
+        Self {
+            shaped: ShapedParagraph::empty(),
+            lines: Vec::new(),
+            items: Vec::new(),
+            glyph_slices: Vec::new(),
+            line_extras: Vec::new(),
+            large_line_item_lens: Vec::new(),
+            inline_glyphs: RefCell::new(None),
+            layout_id: Cell::new(0),
+            cache_shape_key: Cell::new(0),
+            cache_key: Cell::new(0),
+            width: 0.0,
+            full_width: 0.0,
+            height: 0.0,
+            height_f64: 0.0,
+            alignment: Alignment::Start,
+            redacted: Cell::new(false),
+            inline_glyphs_oversized: Cell::new(false),
+            max_width: None,
+        }
+    }
+
+    /// Clears all Stage-2 arrays while preserving `Vec` capacities and releasing the Stage-1 `Arc`.
+    pub fn clear(&mut self) {
+        drop(self.clear_taking_shaped());
+    }
+
+    /// Clears all Stage-2 arrays while preserving `Vec` capacities, returning the previous
+    /// Stage-1 `Arc<ShapedParagraph>` so callers can recycle its backing buffers when unique.
+    pub(crate) fn clear_taking_shaped(&mut self) -> Arc<ShapedParagraph> {
+        let prev = std::mem::replace(&mut self.shaped, ShapedParagraph::empty());
+        self.lines.clear();
+        self.items.clear();
+        self.glyph_slices.clear();
+        self.line_extras.clear();
+        self.large_line_item_lens.clear();
+        self.invalidate_inline_glyphs();
         self.layout_id.set(0);
         self.cache_shape_key.set(0);
+        self.cache_key.set(0);
         self.width = 0.0;
         self.full_width = 0.0;
         self.height = 0.0;
+        self.height_f64 = 0.0;
         self.alignment = Alignment::Start;
+        self.redacted.set(false);
         self.max_width = None;
+        prev
+    }
+
+    /// Extracts `self.shaped` (replacing it with `ShapedParagraph::empty()`) when uniquely owned.
+    #[inline]
+    pub(crate) fn take_shaped_if_unique(&mut self) -> Option<Arc<ShapedParagraph>> {
+        (Arc::strong_count(&self.shaped) == 1 && Arc::weak_count(&self.shaped) == 0)
+            .then(|| std::mem::replace(&mut self.shaped, ShapedParagraph::empty()))
+    }
+
+    /// Parks cached inline glyph storage (when not redacted) and resets the slot to `None` in `O(1)`.
+    #[inline]
+    pub(super) fn invalidate_inline_glyphs(&mut self) {
+        super::glyph_pool::park_opt(self.inline_glyphs.get_mut().take(), self.redacted.get());
+        self.inline_glyphs_oversized.set(false);
     }
 
     #[inline] pub fn is_rtl(&self) -> bool { self.shaped.base_level.is_rtl() }
@@ -291,6 +368,7 @@ impl BrokenParagraph {
     #[inline] pub fn width(&self) -> f32 { self.width }
     #[inline] pub fn full_width(&self) -> f32 { self.full_width }
     #[inline] pub fn height(&self) -> f32 { self.height }
+    #[inline] pub(crate) fn exact_height(&self) -> f64 { self.height_f64 }
     #[inline] pub fn text_len(&self) -> usize { self.shaped.text_len as usize }
     #[inline] pub fn layout_max_advance(&self) -> f32 { self.max_width.unwrap_or(f32::MAX) }
     #[inline] pub fn alignment(&self) -> Alignment { self.alignment }
@@ -318,81 +396,108 @@ impl BrokenParagraph {
         start..(start + len)
     }
 
+    #[inline] pub(crate) fn inline_glyphs_heap_bytes(&self) -> usize { self.inline_glyphs.borrow().as_deref().map_or(0, InlineGlyphStorage::heap_bytes) }
     pub fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.lines.capacity() * std::mem::size_of::<LineRecord>()
-            + self.line_byte_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
             + self.items.capacity() * std::mem::size_of::<VisualItem>()
             + self.glyph_slices.capacity() * std::mem::size_of::<GlyphSliceRecord>()
             + self.line_extras.capacity() * std::mem::size_of::<LineExtra>()
             + self.large_line_item_lens.capacity() * std::mem::size_of::<(u32, u32)>()
-            + self.line_glyph_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
-            + self.broken_runs.capacity() * std::mem::size_of::<BrokenRunMeta>()
-            + self.broken_glyphs.capacity() * std::mem::size_of::<BrokenGlyph>()
-            + self.glyph_masks.capacity() * std::mem::size_of::<Cell<PackedMask>>()
-            + self.large_broken_glyph_ids.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.inline_glyphs_heap_bytes()
     }
 
-    /// Whether this paragraph holds inline glyph-emission geometry (`<= MAX_INLINE_GLYPHS` glyphs
-    /// and `<= u16::MAX` runs). Oversized paragraphs return `false` and stream with `0 B` overhead.
+    /// Whether this paragraph currently holds populated inline glyph-emission geometry
+    /// (`<= MAX_INLINE_GLYPHS` glyphs and `<= u16::MAX` runs). Returns `false` before first paint
+    /// and for oversized paragraphs, which stream with `0 B` overhead.
     #[inline]
     pub fn has_inline_glyphs(&self) -> bool {
-        !self.lines.is_empty() && self.line_glyph_ranges.len() == self.lines.len()
+        !self.lines.is_empty() && self.inline_glyphs.borrow().is_some()
     }
 
-    /// Resolves the full `u32` glyph ID for inline glyph `glyph_idx`.
+    /// Returns a shared borrow of populated inline glyph storage (or `None` when empty or
+    /// oversized) alongside the signed heap-byte delta produced by lazy population or oversized
+    /// dropping so callers can keep cache/gauge accounting exact even when returning `None`.
     #[inline]
-    pub fn inline_glyph_id(&self, glyph_idx: usize) -> u32 {
-        let id = self.broken_glyphs[glyph_idx].id;
-        if id != LARGE_BROKEN_GLYPH_ID {
-            u32::from(id)
-        } else {
-            self.large_broken_glyph_id(glyph_idx as u32)
+    pub(crate) fn borrow_inline_glyphs(
+        &self,
+        byte_table: &mut Vec<u32>,
+    ) -> (Option<Ref<'_, InlineGlyphStorage>>, isize) {
+        if self.lines.is_empty() || self.inline_glyphs_oversized.get() {
+            return (None, 0);
         }
+        if let Ok(storage) = Ref::filter_map(self.inline_glyphs.borrow(), |opt| opt.as_deref()) {
+            return (Some(storage), 0);
+        }
+        let delta = self.populate_inline_glyphs_lazy(byte_table);
+        let storage = Ref::filter_map(self.inline_glyphs.borrow(), |opt| opt.as_deref()).ok();
+        (storage, delta)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ensure_inline_glyphs(&self, byte_table: &mut Vec<u32>) -> bool {
+        self.borrow_inline_glyphs(byte_table).0.is_some()
     }
 
     #[cold]
     #[inline(never)]
-    fn large_broken_glyph_id(&self, glyph_idx: u32) -> u32 {
-        self.large_broken_glyph_ids
-            .binary_search_by_key(&glyph_idx, |&(idx, _)| idx)
-            .map_or(u32::from(LARGE_BROKEN_GLYPH_ID), |pos| self.large_broken_glyph_ids[pos].1)
+    fn populate_inline_glyphs_lazy(&self, byte_table: &mut Vec<u32>) -> isize {
+        let mut slot = self.inline_glyphs.borrow_mut();
+        let before = slot.as_deref().map_or(0, InlineGlyphStorage::heap_bytes);
+        self.populate_inline_glyphs_into(&mut slot, byte_table);
+        let after = slot.as_deref().map_or(0, InlineGlyphStorage::heap_bytes);
+        if after >= before {
+            (after - before).min(isize::MAX as usize) as isize
+        } else {
+            -((before - after).min(isize::MAX as usize) as isize)
+        }
+    }
+
+    /// Resolves the full `u32` glyph ID for inline glyph `glyph_idx`, returning `0` when inline
+    /// glyph storage is unpopulated (before first paint), oversized, or `glyph_idx` is out of bounds.
+    #[inline]
+    pub fn inline_glyph_id(&self, glyph_idx: usize) -> u32 {
+        let guard = self.inline_glyphs.borrow();
+        let Some(storage) = guard.as_deref() else { return 0; };
+        if glyph_idx >= storage.broken_glyphs.len() { return 0; }
+        storage.glyph_id(glyph_idx)
     }
 
     /// Resets all inline `PackedMask` slots and `mask_stamp` back to `UNKNOWN` in place.
     pub fn clear_inline_masks(&self) {
-        self.mask_stamp.set(MaskEpochStamp::default());
-        for slot in &self.glyph_masks {
-            slot.set(PackedMask::UNKNOWN);
+        let guard = self.inline_glyphs.borrow();
+        if let Some(storage) = guard.as_deref() {
+            storage.mask_stamp.set(MaskEpochStamp::default());
+            for slot in &storage.glyph_masks {
+                slot.set(PackedMask::UNKNOWN);
+            }
         }
     }
 
     /// Whether this paragraph's inline mask cache has been stamped by at least one cached paint.
     #[inline]
     pub fn has_inline_mask_stamp(&self) -> bool {
-        self.mask_stamp.get().k_bits != 0
+        self.inline_glyphs.borrow().as_deref().is_some_and(|s| s.mask_stamp.get().k_bits != 0)
     }
 
     /// Count of `PLACED` inline atlas masks currently cached on this paragraph.
     pub fn placed_inline_mask_count(&self) -> usize {
-        self.glyph_masks
-            .iter()
-            .filter(|m| m.get().state() == MASK_PLACED)
-            .count()
+        let guard = self.inline_glyphs.borrow();
+        let Some(storage) = guard.as_deref() else { return 0; };
+        storage.glyph_masks.iter().filter(|m| m.get().state() == MASK_PLACED).count()
     }
 
-    /// Populates inline `line_glyph_ranges`, `broken_runs`, `broken_glyphs`, `glyph_masks`, and
-    /// `large_broken_glyph_ids` directly from the newly broken lines, reusing existing `Vec`
-    /// capacities when total visible glyphs `<= MAX_INLINE_GLYPHS` (and shrinking to `0 B` above).
-    pub(super) fn populate_inline_glyphs(&mut self, byte_table: &mut Vec<u32>) {
-        self.mask_stamp.set(MaskEpochStamp::default());
+    /// Populates boxed inline glyph storage directly from the broken lines when total visible
+    /// glyphs `<= MAX_INLINE_GLYPHS` (dropping to `None` and setting `inline_glyphs_oversized` above).
+    fn populate_inline_glyphs_into(
+        &self,
+        slot: &mut Option<Box<InlineGlyphStorage>>,
+        byte_table: &mut Vec<u32>,
+    ) {
+        self.inline_glyphs_oversized.set(false);
         let line_count = self.lines.len();
         if line_count == 0 {
-            self.line_glyph_ranges.clear();
-            self.broken_runs.clear();
-            self.broken_glyphs.clear();
-            self.glyph_masks.clear();
-            self.large_broken_glyph_ids.clear();
+            super::glyph_pool::park_opt(slot.take(), self.redacted.get());
             return;
         }
         // Fast O(slices) admission pass honoring `#7662`'s 32,768-glyph cap.
@@ -429,48 +534,31 @@ impl BrokenParagraph {
             }
         }
         if exceeds {
-            self.line_glyph_ranges.clear();
-            self.line_glyph_ranges.shrink_to(0);
-            self.broken_runs.clear();
-            self.broken_runs.shrink_to(0);
-            self.broken_glyphs.clear();
-            self.broken_glyphs.shrink_to(0);
-            self.glyph_masks.clear();
-            self.glyph_masks.shrink_to(0);
-            self.large_broken_glyph_ids.clear();
-            self.large_broken_glyph_ids.shrink_to(0);
+            super::glyph_pool::park_opt(slot.take(), self.redacted.get());
+            self.inline_glyphs_oversized.set(true);
             return;
         }
 
-        // Move existing capacity out temporarily so `self.get(li)` can borrow `&self` immutably.
-        let mut line_glyph_ranges = std::mem::take(&mut self.line_glyph_ranges);
-        let mut broken_runs = std::mem::take(&mut self.broken_runs);
-        let mut broken_glyphs = std::mem::take(&mut self.broken_glyphs);
-        let mut glyph_masks = std::mem::take(&mut self.glyph_masks);
-        let mut large_ids = std::mem::take(&mut self.large_broken_glyph_ids);
-
-        line_glyph_ranges.clear();
-        broken_runs.clear();
-        broken_glyphs.clear();
-        glyph_masks.clear();
-        large_ids.clear();
-
-        line_glyph_ranges.reserve(line_count);
-        broken_runs.reserve(total_runs);
-        broken_glyphs.reserve(total_glyphs);
+        let storage: &mut InlineGlyphStorage = slot.get_or_insert_with(|| super::glyph_pool::take_for(total_glyphs, self.redacted.get()));
+        storage.clear();
+        storage.line_glyph_ranges.reserve(line_count);
+        storage.broken_runs.reserve(total_runs);
+        storage.broken_glyphs.reserve(total_glyphs);
 
         for li in 0..line_count {
-            let start = broken_glyphs.len() as u32;
-            self.emit_line_inline_glyphs(li, byte_table, &mut broken_runs, &mut broken_glyphs, &mut large_ids);
-            line_glyph_ranges.push((start, broken_glyphs.len() as u32));
+            let start = storage.broken_glyphs.len() as u32;
+            self.emit_line_inline_glyphs(
+                li,
+                byte_table,
+                &mut storage.broken_runs,
+                &mut storage.broken_glyphs,
+                &mut storage.large_broken_glyph_ids,
+            );
+            storage.line_glyph_ranges.push((start, storage.broken_glyphs.len() as u32));
         }
-        glyph_masks.resize(broken_glyphs.len(), Cell::new(PackedMask::UNKNOWN));
-
-        self.line_glyph_ranges = line_glyph_ranges;
-        self.broken_runs = broken_runs;
-        self.broken_glyphs = broken_glyphs;
-        self.glyph_masks = glyph_masks;
-        self.large_broken_glyph_ids = large_ids;
+        storage
+            .glyph_masks
+            .resize(storage.broken_glyphs.len(), Cell::new(PackedMask::UNKNOWN));
     }
 
     fn emit_line_inline_glyphs(
@@ -535,22 +623,16 @@ impl BrokenParagraph {
         }
     }
 
-    fn clear_and_shrink_inline_glyphs(&mut self) {
-        self.mask_stamp.set(MaskEpochStamp::default());
-        self.line_glyph_ranges.clear();
-        self.line_glyph_ranges.shrink_to(0);
-        self.broken_runs.clear();
-        self.broken_runs.shrink_to(0);
-        self.broken_glyphs.clear();
-        self.broken_glyphs.shrink_to(0);
-        self.glyph_masks.clear();
-        self.glyph_masks.shrink_to(0);
-        self.large_broken_glyph_ids.clear();
-        self.large_broken_glyph_ids.shrink_to(0);
+    #[inline]
+    fn mark_inline_glyphs_oversized(&mut self) {
+        self.invalidate_inline_glyphs();
+        self.inline_glyphs_oversized.set(true);
     }
 
     /// Incrementally splices inline glyph geometry and warm prefix/suffix `Cell<PackedMask>` +
     /// `mask_stamp` from `old`, re-emitting only changed middle lines `keep_prefix..mid_end_line`.
+    /// When `old` has not been populated yet (or cannot be spliced), leaves `self` unpopulated so
+    /// inline glyphs are built lazily on first paint.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn splice_inline_glyphs(
         &mut self,
@@ -563,30 +645,33 @@ impl BrokenParagraph {
         d_y_zero: bool,
         byte_table: &mut Vec<u32>,
     ) {
-        if !old.has_inline_glyphs() || old.broken_runs.len() != old.items.len() {
-            self.populate_inline_glyphs(byte_table);
+        let old_guard = old.inline_glyphs.borrow();
+        let Some(old_storage) = old_guard.as_deref() else {
+            drop(old_guard);
+            self.invalidate_inline_glyphs();
             return;
-        }
+        };
         let line_count = self.lines.len();
-        if line_count == 0 {
-            self.clear_and_shrink_inline_glyphs();
+        if old.lines.is_empty() || old_storage.broken_runs.len() != old.items.len() || line_count == 0 {
+            drop(old_guard);
+            self.invalidate_inline_glyphs();
             return;
         }
 
         let prefix_runs = if keep_prefix == 0 { 0 } else { old.line_item_range(keep_prefix - 1).end };
-        let prefix_glyphs = if keep_prefix == 0 { 0 } else { old.line_glyph_ranges[keep_prefix - 1].1 as usize };
+        let prefix_glyphs = if keep_prefix == 0 { 0 } else { old_storage.line_glyph_ranges[keep_prefix - 1].1 as usize };
         let old_tail_runs = if old_tail_line < old.lines.len() {
             old.line_item_range(old_tail_line).start
         } else {
-            old.broken_runs.len()
+            old_storage.broken_runs.len()
         };
         let old_tail_glyphs = if old_tail_line < old.lines.len() {
-            old.line_glyph_ranges[old_tail_line].0 as usize
+            old_storage.line_glyph_ranges[old_tail_line].0 as usize
         } else {
-            old.broken_glyphs.len()
+            old_storage.broken_glyphs.len()
         };
-        let suffix_runs = old.broken_runs.len() - old_tail_runs;
-        let suffix_glyphs = old.broken_glyphs.len() - old_tail_glyphs;
+        let suffix_runs = old_storage.broken_runs.len() - old_tail_runs;
+        let suffix_glyphs = old_storage.broken_glyphs.len() - old_tail_glyphs;
 
         // Admission check on changed middle lines only (O(changed lines)).
         let mut mid_runs = 0usize;
@@ -604,7 +689,8 @@ impl BrokenParagraph {
                 }
                 mid_runs += 1;
                 if prefix_runs + mid_runs + suffix_runs > usize::from(u16::MAX) {
-                    self.clear_and_shrink_inline_glyphs();
+                    drop(old_guard);
+                    self.mark_inline_glyphs_oversized();
                     return;
                 }
                 for ci in sl.cluster_start as usize..sl.cluster_end as usize {
@@ -614,7 +700,8 @@ impl BrokenParagraph {
                     }
                     mid_glyphs += self.shaped.cluster_glyph_len(ci);
                     if prefix_glyphs + mid_glyphs + suffix_glyphs > MAX_INLINE_GLYPHS {
-                        self.clear_and_shrink_inline_glyphs();
+                        drop(old_guard);
+                        self.mark_inline_glyphs_oversized();
                         return;
                     }
                 }
@@ -624,55 +711,54 @@ impl BrokenParagraph {
         let total_runs = prefix_runs + mid_runs + suffix_runs;
         let total_glyphs = prefix_glyphs + mid_glyphs + suffix_glyphs;
 
-        let mut line_glyph_ranges = std::mem::take(&mut self.line_glyph_ranges);
-        let mut broken_runs = std::mem::take(&mut self.broken_runs);
-        let mut broken_glyphs = std::mem::take(&mut self.broken_glyphs);
-        let mut glyph_masks = std::mem::take(&mut self.glyph_masks);
-        let mut large_ids = std::mem::take(&mut self.large_broken_glyph_ids);
-
-        line_glyph_ranges.clear();
-        broken_runs.clear();
-        broken_glyphs.clear();
-        glyph_masks.clear();
-        large_ids.clear();
-
-        line_glyph_ranges.reserve(line_count);
-        broken_runs.reserve(total_runs);
-        broken_glyphs.reserve(total_glyphs);
-        glyph_masks.reserve(total_glyphs);
+        self.inline_glyphs_oversized.set(false);
+        let mut dst_guard = self.inline_glyphs.borrow_mut();
+        let dst: &mut InlineGlyphStorage = dst_guard.get_or_insert_with(|| super::glyph_pool::take_for(total_glyphs, self.redacted.get() || old.redacted.get()));
+        dst.clear();
+        dst.line_glyph_ranges.reserve(line_count);
+        dst.broken_runs.reserve(total_runs);
+        dst.broken_glyphs.reserve(total_glyphs);
+        dst.glyph_masks.reserve(total_glyphs);
 
         // 1. Copy untouched prefix verbatim, preserving warm PackedMask slots.
-        line_glyph_ranges.extend_from_slice(&old.line_glyph_ranges[..keep_prefix]);
-        broken_runs.extend_from_slice(&old.broken_runs[..prefix_runs]);
-        broken_glyphs.extend_from_slice(&old.broken_glyphs[..prefix_glyphs]);
-        glyph_masks.extend(old.glyph_masks[..prefix_glyphs].iter().map(|c| Cell::new(c.get())));
-        let pre_large = old
+        dst.line_glyph_ranges.extend_from_slice(&old_storage.line_glyph_ranges[..keep_prefix]);
+        dst.broken_runs.extend_from_slice(&old_storage.broken_runs[..prefix_runs]);
+        dst.broken_glyphs.extend_from_slice(&old_storage.broken_glyphs[..prefix_glyphs]);
+        dst.glyph_masks.extend(old_storage.glyph_masks[..prefix_glyphs].iter().map(|c| Cell::new(c.get())));
+        let pre_large = old_storage
             .large_broken_glyph_ids
             .partition_point(|&(idx, _)| (idx as usize) < prefix_glyphs);
-        large_ids.extend_from_slice(&old.large_broken_glyph_ids[..pre_large]);
+        dst.large_broken_glyph_ids.extend_from_slice(&old_storage.large_broken_glyph_ids[..pre_large]);
 
         // 2. Emit changed middle lines with fresh MASK_UNKNOWN slots.
         for li in keep_prefix..mid_end_line {
-            let start = broken_glyphs.len() as u32;
-            self.emit_line_inline_glyphs(li, byte_table, &mut broken_runs, &mut broken_glyphs, &mut large_ids);
-            line_glyph_ranges.push((start, broken_glyphs.len() as u32));
+            let start = dst.broken_glyphs.len() as u32;
+            self.emit_line_inline_glyphs(
+                li,
+                byte_table,
+                &mut dst.broken_runs,
+                &mut dst.broken_glyphs,
+                &mut dst.large_broken_glyph_ids,
+            );
+            dst.line_glyph_ranges.push((start, dst.broken_glyphs.len() as u32));
         }
-        glyph_masks.resize(broken_glyphs.len(), Cell::new(PackedMask::UNKNOWN));
+        let mid_glyph_len = dst.broken_glyphs.len();
+        dst.glyph_masks.resize(mid_glyph_len, Cell::new(PackedMask::UNKNOWN));
 
         // 3. Copy & shift untouched suffix, preserving warm PackedMask slots.
         if old_tail_line < old.lines.len() {
-            let d_glyph = broken_glyphs.len() as isize - old_tail_glyphs as isize;
-            let d_run_meta = broken_runs.len() as isize - old_tail_runs as isize;
+            let d_glyph = dst.broken_glyphs.len() as isize - old_tail_glyphs as isize;
+            let d_run_meta = dst.broken_runs.len() as isize - old_tail_runs as isize;
             let d_lines = mid_end_line as isize - old_tail_line as isize;
-            for &(gs, ge) in &old.line_glyph_ranges[old_tail_line..] {
-                line_glyph_ranges.push((
+            for &(gs, ge) in &old_storage.line_glyph_ranges[old_tail_line..] {
+                dst.line_glyph_ranges.push((
                     (gs as isize + d_glyph) as u32,
                     (ge as isize + d_glyph) as u32,
                 ));
             }
             if d_y_zero {
-                for &m in &old.broken_runs[old_tail_runs..] {
-                    broken_runs.push(BrokenRunMeta {
+                for &m in &old_storage.broken_runs[old_tail_runs..] {
+                    dst.broken_runs.push(BrokenRunMeta {
                         coords_key: m.coords_key,
                         run_index: (m.run_index as isize + run_delta) as u32,
                         baseline: m.baseline,
@@ -683,8 +769,8 @@ impl BrokenParagraph {
                     let new_li = (old_li as isize + d_lines) as usize;
                     let old_base = old.lines[old_li].baseline;
                     let new_base = self.lines[new_li].baseline;
-                    for &m in &old.broken_runs[old.line_item_range(old_li)] {
-                        broken_runs.push(BrokenRunMeta {
+                    for &m in &old_storage.broken_runs[old.line_item_range(old_li)] {
+                        dst.broken_runs.push(BrokenRunMeta {
                             coords_key: m.coords_key,
                             run_index: (m.run_index as isize + run_delta) as u32,
                             baseline: (m.baseline - old_base) + new_base,
@@ -692,8 +778,8 @@ impl BrokenParagraph {
                     }
                 }
             }
-            for &g in &old.broken_glyphs[old_tail_glyphs..] {
-                broken_glyphs.push(BrokenGlyph {
+            for &g in &old_storage.broken_glyphs[old_tail_glyphs..] {
+                dst.broken_glyphs.push(BrokenGlyph {
                     pen_x: g.pen_x,
                     y: g.y,
                     byte: (g.byte as isize + byte_delta) as u32,
@@ -701,21 +787,16 @@ impl BrokenParagraph {
                     run_meta: (g.run_meta as isize + d_run_meta) as u16,
                 });
             }
-            glyph_masks.extend(old.glyph_masks[old_tail_glyphs..].iter().map(|c| Cell::new(c.get())));
-            let suf_large = old
+            dst.glyph_masks.extend(old_storage.glyph_masks[old_tail_glyphs..].iter().map(|c| Cell::new(c.get())));
+            let suf_large = old_storage
                 .large_broken_glyph_ids
                 .partition_point(|&(idx, _)| (idx as usize) < old_tail_glyphs);
-            for &(idx, full_id) in &old.large_broken_glyph_ids[suf_large..] {
-                large_ids.push(((idx as isize + d_glyph) as u32, full_id));
+            for &(idx, full_id) in &old_storage.large_broken_glyph_ids[suf_large..] {
+                dst.large_broken_glyph_ids.push(((idx as isize + d_glyph) as u32, full_id));
             }
         }
 
-        self.line_glyph_ranges = line_glyph_ranges;
-        self.broken_runs = broken_runs;
-        self.broken_glyphs = broken_glyphs;
-        self.glyph_masks = glyph_masks;
-        self.large_broken_glyph_ids = large_ids;
-        self.mask_stamp.set(old.mask_stamp.get());
+        dst.mask_stamp.set(old_storage.mask_stamp.get());
     }
 }
 

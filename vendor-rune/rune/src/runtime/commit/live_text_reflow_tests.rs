@@ -28,8 +28,7 @@ pub(super) fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 pub(super) fn find_node<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
@@ -49,7 +48,7 @@ pub(super) fn settle<S: 'static>(rt: &mut Runtime<S>, max_frames: usize) -> usiz
 fn size_invariants_hold() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert_eq!(std::mem::size_of::<TextSpec>(), 112, "TextSpec must remain 112 bytes");
     assert!(std::mem::size_of::<TextCold>() <= 96, "TextCold must remain <= 96 bytes");
 }
@@ -449,7 +448,7 @@ fn thousand_node_view_relays_out_only_ancestor_chain() {
         let status = LiveText::new("Idle");
         let mut rt = Runtime::new(S { status: status.clone(), fixed_slot }, view, (400.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.core().tree.nodes.len() > 1000, "test view must exceed 1,000 nodes");
+        assert!(rt.core().tree.live_len() > 1000, "test view must exceed 1,000 nodes");
         let w0 = rect_of(&rt, "pill")[2];
         let commits0 = rt.stats.commits;
         rt.stats.layout_nodes = 0;
@@ -469,7 +468,7 @@ fn thousand_node_view_relays_out_only_ancestor_chain() {
                 rt.stats.layout_nodes <= max_evals,
                 "fixed_slot={fixed_slot}: expected only ancestor chain laid out (got {} of {} nodes, limit {max_evals})",
                 rt.stats.layout_nodes,
-                rt.core().tree.nodes.len()
+                rt.core().tree.live_len()
             );
         }
     }
@@ -544,17 +543,15 @@ fn live_text_reflow_supports_text_case_and_live_only_and_degrades_on_conflicts()
     );
 }
 
-pub(super) fn probe_reflow_subroot<S: 'static>(rt: &Runtime<S>, reflow_key: &str) -> Option<(usize, usize)> {
+pub(super) fn probe_reflow_subroot<S: 'static>(rt: &Runtime<S>, reflow_key: &str) -> Option<usize> {
     let core = rt.core();
-    let present_len = core.commit.memo.present_len.min(core.tree.nodes.len());
     let id = find_node(rt, reflow_key).id;
     let reflows = [super::LiveTextReflow { id, instant: true, snap_only: false }];
     super::reflow::find_reflow_subroot(
         &core.commit.layout,
-        &core.tree.nodes[..present_len],
-        &core.tree.node_index,
+        &core.tree,
         core.tree.fresh_input_indices(),
-        core.tree.key_index_for(&core.tree.nodes[..present_len], core.commit.commit_gen()),
+        core.tree.key_index_at(core.commit.commit_gen()),
         &core.scene,
         &reflows,
     )
@@ -615,12 +612,12 @@ fn unrelated_above_span_y_and_aspect_fit_outside_subroot_keep_subtree_reflow() {
     let status = LiveText::new("Idle");
     let mut rt = Runtime::new(S { status: status.clone() }, view, (500.0, 800.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert!(rt.core().tree.nodes.len() > 1000);
+    assert!(rt.core().tree.live_len() > 1000);
     let supports_subtree = rt.core().commit.layout.supports_subtree_layout();
-    let slot_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("slot")).unwrap();
+    let slot_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("slot")).unwrap();
     if supports_subtree {
         let subroot = probe_reflow_subroot(&rt, "lbl");
-        assert_eq!(subroot.map(|(s, _)| s), Some(slot_idx), "unrelated external nodes must not abort subtree reflow");
+        assert_eq!(subroot, Some(slot_idx), "unrelated external nodes must not abort subtree reflow");
     }
 
     let commits0 = rt.stats.commits;
@@ -637,7 +634,7 @@ fn unrelated_above_span_y_and_aspect_fit_outside_subroot_keep_subtree_reflow() {
                 rt.stats.layout_nodes > 0 && rt.stats.layout_nodes <= 12,
                 "expected subtree-only layout for {next:?}, got {} of {} nodes",
                 rt.stats.layout_nodes,
-                rt.core().tree.nodes.len()
+                rt.core().tree.live_len()
             );
         }
         let mut ref_rt = Runtime::new(next.to_owned(), ref_view, (500.0, 800.0), Env::new(true, 1.0));

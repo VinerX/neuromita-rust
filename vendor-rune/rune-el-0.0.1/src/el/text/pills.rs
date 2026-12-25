@@ -298,7 +298,14 @@ impl El {
         crate::el::used::mark_clipboard();
         crate::el::used::mark_drag_out();
         if inp.edit.is_plain() {
-            t.cold.pills.clear();
+            if let Some(extra) = t
+                .cold
+                .get_mut_if_some()
+                .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
+            {
+                extra.pills.clear();
+            }
             return;
         }
         t.cold.pills = inp
@@ -391,6 +398,10 @@ impl El {
             self.sync_input_highlights();
             return;
         }
+        #[cfg(feature = "text-edit")]
+        let (mut base_spans, mut strikes, rich_links, blocks) =
+            inp.edit.rich_display_specs_for_el(t.style, inp.rich_style);
+        #[cfg(not(feature = "text-edit"))]
         let (mut base_spans, mut strikes, rich_links, blocks) =
             inp.edit.rich_display_specs(t.style, inp.rich_style);
         let has_mapped_ranges = !inp.edit.is_masked()
@@ -555,7 +566,13 @@ impl El {
             t.cold.span_styles = span_styles;
             t.clear_shape();
         }
-        t.cold.blocks = blocks;
+        if blocks.is_empty() {
+            if t.cold.get().is_some_and(|c| !c.blocks.is_empty()) {
+                t.cold.blocks.clear();
+            }
+        } else {
+            t.cold.blocks = blocks;
+        }
         t.cold.soft_breaks = inp.edit.display_soft_breaks();
         // Replace links generated from `Mark::Link` while keeping any explicit `.link(...)` calls.
         t.cold.links = rich_links;
@@ -604,7 +621,7 @@ impl El {
 #[inline]
 fn spans_compatible(spans: &SharedSpans) -> bool {
     match spans {
-        SharedSpans::Empty | SharedSpans::ColorShared(_, _) => true,
+        SharedSpans::Empty | SharedSpans::ColorShared(_, _) | SharedSpans::ColorSharedVec(_) => true,
         SharedSpans::SharedCertified(_, p)
         | SharedSpans::OwnedCertified(_, p)
         | SharedSpans::SharedCertifiedVec(_, p) => p.is_direct_compatible(),

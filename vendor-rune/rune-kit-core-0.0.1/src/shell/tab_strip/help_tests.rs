@@ -355,7 +355,7 @@ fn explicit_help_overrides_without_shadowing_and_empty_suppresses() {
 
     // Explicit help on truncated horizontal tab is not shadowed by the inner label, and preserves status description.
     let custom_slot = elem_by_key(&rt, "t-custom");
-    assert_eq!(custom_slot.description.as_deref(), Some("Unread"));
+    assert_eq!(child_by_suffix(&rt, "t-custom", "/pill").description.as_deref(), Some("Unread"));
     let custom_lbl = child_by_suffix(&rt, "t-custom", "/label");
     assert!(custom_lbl.text_cut);
     assert_eq!(custom_lbl.help, None);
@@ -445,9 +445,9 @@ fn strip_toggle_and_inline_editor_suppress_auto_help_and_lazy_tabs_match() {
             .tab_max_width(120.0)
             .lazy_tabs(
                 vec![
-                    TabSlot { id: "lz-pin".into(), pinned: true, two_line: false, keep: false },
-                    TabSlot { id: "lz-long".into(), pinned: false, two_line: false, keep: false },
-                    TabSlot { id: "lz-muted".into(), pinned: false, two_line: false, keep: false },
+                    TabSlot::new("lz-pin").pinned(true),
+                    TabSlot::new("lz-long"),
+                    TabSlot::new("lz-muted"),
                 ],
                 |i| match i {
                     0 => TabItem::new("lz-pin", "Lazy Pinned").pinned(true),

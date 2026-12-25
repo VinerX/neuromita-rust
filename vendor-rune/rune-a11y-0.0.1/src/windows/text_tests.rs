@@ -266,6 +266,10 @@ fn text_runs_report_spelling_annotation_types_and_headings_landmarks_map() {
         let hl = test_client::get_property_value(&h1_el, UIA_HeadingLevelPropertyId).unwrap();
         assert_eq!(hl.vt(), VT_I4);
         assert_eq!(hl.as_raw().Anonymous.Anonymous.Anonymous.lVal, HeadingLevel1);
+        let hap = test_client::get_property_value(&h1_el, UIA_AriaPropertiesPropertyId).unwrap();
+        assert_eq!(hap.vt(), VT_BSTR);
+        let hbstr = ManuallyDrop::new(BStr::from_raw(hap.as_raw().Anonymous.Anonymous.Anonymous.bstrVal));
+        assert_eq!(hbstr.to_string_lossy(), "level=1");
 
         let nav_el = ctx.get_or_create_platform_node(NodeId(11)).unwrap().into_simple();
         let lm = test_client::get_property_value(&nav_el, UIA_LandmarkTypePropertyId).unwrap();
@@ -844,13 +848,19 @@ fn queued_events_raise_survives_error_hresults_and_flushes_remaining_batch() {
         |_, id| { events.push(id); if events.len() == 1 { RPC_E_DISCONNECTED } else { HResult::S_OK } },
         |_, id, _, _| { props.push(id); if props.len() == 1 { HResult::E_FAIL } else { HResult::S_OK } },
         Some(mock_fail),
+        |_, _, _| HResult::S_OK,
     );
     assert_eq!(events, vec![UIA_AutomationFocusChangedEventId, UIA_LiveRegionChangedEventId]);
     assert_eq!(props, vec![UIA_NamePropertyId, UIA_IsEnabledPropertyId]);
     assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 1);
 
     QueuedEvents::from_events(vec![notif("fb"), simple(UIA_AutomationFocusChangedEventId)])
-        .raise_with(|_, id| { fb.push(id); HResult::E_FAIL }, |_, _, _, _| HResult::S_OK, Some(mock_unimpl));
+        .raise_with(
+            |_, id| { fb.push(id); HResult::E_FAIL },
+            |_, _, _, _| HResult::S_OK,
+            Some(mock_unimpl),
+            |_, _, _| HResult::S_OK,
+        );
     assert_eq!(UNIMPL_CALLS.load(Ordering::SeqCst), 1);
     assert_eq!(fb, vec![UIA_LiveRegionChangedEventId, UIA_AutomationFocusChangedEventId]);
 }

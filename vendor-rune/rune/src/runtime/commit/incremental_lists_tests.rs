@@ -111,12 +111,13 @@ fn snapshot_flags(core: &RuntimeCore) -> FlagsSnapshot {
 
 fn assert_incremental_matches_fresh<S: 'static>(rt: &mut Runtime<S>, label: &str, expect_summary_valid: bool) {
     let inc_flags = snapshot_flags(rt.core());
-    let present_len = rt.core().commit.memo.present_len.min(rt.core().tree.nodes.len());
+    let present = rt.core().tree.present_count();
     let summary_matches = rt.core().commit.apply_scratch.prev_summary.matches(
         rt.core().tree.nodes_gen(),
-        present_len,
-        rt.core().tree.nodes.len(),
-        rt.core().tree.nodes.as_ptr() as usize,
+        present,
+        rt.core().tree.live_len(),
+        rt.core().tree.slot_cap(),
+        rt.core().tree.storage_ptr(),
     );
     if expect_summary_valid {
         assert!(summary_matches, "{label}: expected prev_summary to match current tree after apply");
@@ -126,17 +127,17 @@ fn assert_incremental_matches_fresh<S: 'static>(rt: &mut Runtime<S>, label: &str
     let lists_a = rt.core_mut().node_lists();
     let lists_b = rt.core_mut().node_lists();
     assert!(Rc::ptr_eq(&lists_a, &lists_b), "{label}: expected node_lists() to return cached Rc");
-    let fresh_lists = crate::runtime::node_lists::NodeLists::of(&rt.core().tree.nodes);
+    let fresh_lists = crate::runtime::node_lists::NodeLists::of_tree(&rt.core().tree);
     assert_eq!(*lists_a, fresh_lists, "{label}: incremental NodeLists diverged from full fill");
     drop((lists_a, lists_b));
 
     // Compare incremental `refresh_node_flags_from_summary` return (`any_loop`) vs full scan.
-    let inc_loop = rt.core_mut().refresh_node_flags_from_summary(present_len);
+    let inc_loop = rt.core_mut().refresh_node_flags_from_summary();
     let fresh_loop = rt.core_mut().refresh_node_flags();
     let fresh_flags = snapshot_flags(rt.core());
     assert_eq!(inc_flags, fresh_flags, "{label}: incremental TreeState flags / InputIndices diverged from full refresh_node_flags");
     assert_eq!(inc_loop, fresh_loop, "{label}: incremental any_loop diverged from full refresh_node_flags");
-    let expected_loop = rt.core().tree.nodes.iter().any(|n| n.looping.is_some());
+    let expected_loop = rt.core().tree.find_slot(|n| n.looping.is_some()).is_some();
     assert_eq!(fresh_loop, expected_loop, "{label}: any_loop mismatch");
 }
 
@@ -435,14 +436,13 @@ fn exiting_tail_nodes_and_prune_exited_and_rest_fallbacks_match_full_scan() {
     assert!(rt.core().tree.has_drawn_layout);
     assert_eq!(rt.core().tree.input_indices.escape_nodes.len(), 1);
 
-    // Animated removal leaves the node in the exiting tail (`present_len < nodes.len()`).
+    // Animated removal leaves the node in the exiting set (`present_count() < live_len()`).
     rt.update(|s, _| {
         s.show_exit = false;
         s.tick = 1;
     });
     rt.frame(DT);
-    let present_len = rt.core().commit.memo.present_len;
-    assert!(rt.core().tree.nodes.len() > present_len, "expected exiting tail node");
+    assert!(rt.core().tree.has_exiting(), "expected exiting tail node");
     assert_incremental_matches_fresh(&mut rt, "while exiting in tail", true);
     assert!(rt.core().tree.has_raise, "exiting tail node must still contribute raise flag");
     assert!(rt.core().tree.has_drawn_layout, "exiting tail node must still contribute drawn_layout flag");
@@ -450,11 +450,11 @@ fn exiting_tail_nodes_and_prune_exited_and_rest_fallbacks_match_full_scan() {
     // Advance fixed-dt frames until the exit finishes and `prune_exited` drops the tail node.
     for _ in 0..180 {
         rt.frame(DT);
-        if rt.core().tree.nodes.len() == rt.core().commit.memo.present_len {
+        if rt.core().tree.live_len() == rt.core().tree.present_count() {
             break;
         }
     }
-    assert_eq!(rt.core().tree.nodes.len(), rt.core().commit.memo.present_len, "exit should have pruned");
+    assert_eq!(rt.core().tree.live_len(), rt.core().tree.present_count(), "exit should have pruned");
     assert_incremental_matches_fresh(&mut rt, "after prune_exited", false);
     assert!(!rt.core().tree.has_raise);
     assert!(!rt.core().tree.has_drawn_layout);
@@ -604,7 +604,7 @@ fn sync_requested_focus_o1_paths_keep_input_requested_return_to_and_duplicate_pa
     //    `restore` using sparse `prev_summary.flags.return_to` must restore focus to `trigger`.
     rt.update(|s, tx| { s.popover_open = true; s.tick = 7; tx.instant(); });
     rt.frame(DT);
-    let pop_path = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pop-btn")).unwrap().path.to_string();
+    let pop_path = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("pop-btn")).unwrap().path.to_string();
     rt.core_mut().kbd.focus.step(crate::runtime::input::focus_machine::FocusEvent::Set { path: Some(pop_path), keyboard: true, keep_entry: false });
     rt.update(|s, tx| { s.tick = 8; tx.instant(); });
     rt.frame(DT);
@@ -622,7 +622,7 @@ fn sync_requested_focus_o1_paths_keep_input_requested_return_to_and_duplicate_pa
     //    points to the second non-focusable `"dup"` sibling.
     rt.update(|s, tx| { s.show_dup = true; s.tick = 10; tx.instant(); });
     rt.frame(DT);
-    let dup_path = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("dup")).unwrap().path.to_string();
+    let dup_path = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("dup")).unwrap().path.to_string();
     rt.core_mut().kbd.focus.step(crate::runtime::input::focus_machine::FocusEvent::Set { path: Some(dup_path), keyboard: true, keep_entry: false });
     rt.update(|s, tx| { s.tick = 11; tx.instant(); });
     rt.frame(DT);

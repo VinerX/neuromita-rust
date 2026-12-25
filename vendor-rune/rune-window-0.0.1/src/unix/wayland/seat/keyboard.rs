@@ -1,16 +1,17 @@
 //! Wayland `wl_keyboard` handling with XKB translation and main-loop `TimerQueue` key repeat.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
+use rune_core::FxHashMap;
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard};
 use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use crate::event::{ElementState, Modifiers, WindowEvent};
+use crate::keyboard::ModifiersState;
 use crate::unix::poll_loop::{TimerId, TimerQueue};
 use crate::unix::xkb;
 use crate::window::WindowId;
@@ -50,7 +51,20 @@ pub(crate) struct KeyboardState {
 
 impl KeyboardState {
     pub(crate) fn new(keyboard: WlKeyboard) -> Option<Self> {
-        let xkb = xkb::KeyboardContext::new().ok()?;
+        let xkb = match xkb::KeyboardContext::new() {
+            Ok(xkb) => xkb,
+            Err(err) => {
+                crate::diag_log!(warn, "Wayland keyboard disabled: {err:?}");
+                static WARNED: Once = Once::new();
+                WARNED.call_once(|| {
+                    eprintln!(
+                        "[rune-window warn] Wayland keyboard disabled: {err:?} \
+                         (install libxkbcommon.so.0 / Debian package libxkbcommon0)"
+                    );
+                });
+                return None;
+            }
+        };
         Some(Self {
             keyboard,
             xkb,
@@ -64,7 +78,7 @@ impl KeyboardState {
     pub(crate) fn stop_repeat(
         &mut self,
         timers: &mut TimerQueue,
-        repeat_timer_seats: &mut HashMap<TimerId, ObjectId>,
+        repeat_timer_seats: &mut FxHashMap<TimerId, ObjectId>,
     ) {
         self.current_repeat = None;
         if let Some(id) = self.repeat_timer.take() {
@@ -90,11 +104,50 @@ pub(crate) fn should_clear_keyboard_focus(
     current.is_some_and(|id| id == leaving || !current_still_open)
 }
 
+/// Syncs cached seat modifiers on `wl_keyboard.enter`, returning `Some(mods)` when
+/// `WindowEvent::ModifiersChanged` should be emitted to keep the host aligned with XKB state.
+#[inline]
+pub(crate) fn enter_modifiers_update(
+    cached: &mut ModifiersState,
+    pending: &mut bool,
+    xkb_modifiers: ModifiersState,
+) -> Option<ModifiersState> {
+    if *pending || xkb_modifiers != *cached {
+        *pending = false;
+        *cached = xkb_modifiers;
+        Some(xkb_modifiers)
+    } else {
+        None
+    }
+}
+
+/// Syncs cached seat modifiers after a `wl_keyboard.keymap` reload, returning `Some(mods)` when
+/// a focused window should receive `WindowEvent::ModifiersChanged`.
+#[inline]
+pub(crate) fn keymap_modifiers_update(
+    cached: &mut ModifiersState,
+    pending: &mut bool,
+    xkb_modifiers: ModifiersState,
+    focused: bool,
+) -> Option<ModifiersState> {
+    if xkb_modifiers == *cached {
+        return None;
+    }
+    *cached = xkb_modifiers;
+    if focused {
+        *pending = false;
+        Some(xkb_modifiers)
+    } else {
+        *pending = true;
+        None
+    }
+}
+
 /// Returns `Some(window_id)` only if the focused window is still live and not closed, clearing
 /// stale focus otherwise.
 pub(crate) fn focused_window_id(
-    windows: &HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
-    closed_flags: &HashMap<WindowId, Arc<AtomicBool>>,
+    windows: &FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
+    closed_flags: &FxHashMap<WindowId, Arc<AtomicBool>>,
     focused: &mut Option<WindowId>,
 ) -> Option<WindowId> {
     match *focused {
@@ -177,7 +230,38 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
 
         match event {
             wl_keyboard::Event::Keymap { format: WEnum::Value(KeymapFormat::XkbV1), fd, size } => {
-                kb.xkb.set_keymap_from_fd(fd, size as usize);
+                if kb.xkb.set_keymap_from_fd(fd, size as usize) {
+                    let focused = focused_window_id(&state.windows, &state.closed_flags, &mut kb.focused_window);
+                    let current = kb.xkb.state_mut().map_or(ModifiersState::empty(), |s| s.modifiers());
+                    if let Some(mods) = keymap_modifiers_update(&mut seat.modifiers, &mut seat.modifiers_pending, current, focused.is_some())
+                        && let Some(window_id) = focused
+                    {
+                        state.events_sink.push_window_event(WindowEvent::ModifiersChanged(Modifiers::from(mods)), window_id);
+                    }
+                }
+            }
+            wl_keyboard::Event::Keymap { format: WEnum::Value(KeymapFormat::NoKeymap), .. } => {
+                crate::diag_log!(
+                    warn,
+                    "Wayland compositor sent KeymapFormat::NoKeymap; loading default XKB keymap"
+                );
+                if kb.xkb.set_default_keymap() {
+                    let focused = focused_window_id(&state.windows, &state.closed_flags, &mut kb.focused_window);
+                    let current = kb.xkb.state_mut().map_or(ModifiersState::empty(), |s| s.modifiers());
+                    if let Some(mods) = keymap_modifiers_update(&mut seat.modifiers, &mut seat.modifiers_pending, current, focused.is_some())
+                        && let Some(window_id) = focused
+                    {
+                        state.events_sink.push_window_event(WindowEvent::ModifiersChanged(Modifiers::from(mods)), window_id);
+                    }
+                } else {
+                    static WARNED_NO_KEYMAP: Once = Once::new();
+                    WARNED_NO_KEYMAP.call_once(|| {
+                        eprintln!(
+                            "[rune-window warn] Wayland compositor sent KeymapFormat::NoKeymap \
+                             and compiling the default XKB keymap failed; keyboard input may be unavailable"
+                        );
+                    });
+                }
             }
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.serial_tracker.lock().unwrap().on_keyboard_enter(seat_global, surface.id().protocol_id());
@@ -194,10 +278,10 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 if gained_focus {
                     state.events_sink.push_window_event(WindowEvent::Focused(true), window_id);
                 }
-                if seat.modifiers_pending {
-                    seat.modifiers_pending = false;
+                let current = kb.xkb.state_mut().map_or(ModifiersState::empty(), |s| s.modifiers());
+                if let Some(mods) = enter_modifiers_update(&mut seat.modifiers, &mut seat.modifiers_pending, current) {
                     state.events_sink.push_window_event(
-                        WindowEvent::ModifiersChanged(Modifiers::from(seat.modifiers)),
+                        WindowEvent::ModifiersChanged(Modifiers::from(mods)),
                         window_id,
                     );
                 }
@@ -214,6 +298,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 if let Some(win) = state.windows.get(&window_id) {
                     let lost_focus = win.lock().unwrap().remove_seat_focus(&seat_id);
                     if lost_focus {
+                        seat.modifiers = ModifiersState::empty();
                         state.events_sink.push_window_event(
                             WindowEvent::ModifiersChanged(Modifiers::default()),
                             window_id,
@@ -308,6 +393,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 match focused_window_id(&state.windows, &state.closed_flags, &mut kb.focused_window)
                 {
                     Some(window_id) => {
+                        seat.modifiers_pending = false;
                         state.events_sink.push_window_event(
                             WindowEvent::ModifiersChanged(Modifiers::from(seat.modifiers)),
                             window_id,

@@ -94,9 +94,7 @@ fn substring_box<S: 'static>(rt: &Runtime<S>, key: &str, needle: &str) -> [f32; 
     let core = rt.core();
     let (idx, node) = core
         .tree
-        .nodes
-        .iter()
-        .enumerate()
+        .walk_nodes()
         .find(|(_, n)| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing text node {key:?}"));
     let spec = node.text().expect("node must be text");
@@ -110,7 +108,7 @@ fn substring_box<S: 'static>(rt: &Runtime<S>, key: &str, needle: &str) -> [f32; 
     let z = core.paint.drawn_scale.get(idx).copied().unwrap_or(1.0).max(1e-4);
     let px = s / z;
     let rect = core.drawn_box(idx);
-    let [ox, oy] = super::super::links::origin(core.tree.tables.node_inset(node), spec, flow, rect, s, z);
+    let [ox, oy] = super::super::links::origin(core.node_inset(node), spec, flow, rect, s, z);
     let (bb, _) = flow
         .range_boxes(start, end, false)
         .into_iter()
@@ -430,9 +428,7 @@ fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight
 
     let node_idx = |core: &RuntimeCore, key: &str| {
         core.tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node {key:?}"))
     };
 
@@ -453,24 +449,24 @@ fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight
         // `sec_child` is not marked `.secure()` itself; `prepare_text` sets `redacted` and
         // `secure_revealed` on inherited `.secure()` descendants for `Keep::Secret` cache
         // isolation, so `is_secure()` is true on the live node while `a11y.secure` stays false.
-        let sec_node = &core.tree.nodes[sec_idx];
+        let sec_node = core.tree.node(sec_idx);
         assert!(sec_node.cold.get().is_none_or(|c| !c.a11y.secure));
         assert!(sec_node.in_secure());
         assert!(sec_node.text().is_some_and(|t| t.redacted && t.cold.secure_revealed));
-        let sec_target = sec_node.target;
+        let sec_target = core.node_target(sec_idx);
         // Clear `sec_child`'s own `IN_SECURE` and `redacted` bits on a cloned prefix so the
         // `*_in` slice helpers also exercise ancestor-only `node_is_secure_in` walking.
-        let mut prefix = core.tree.nodes[..=sec_idx].to_vec();
+        let mut prefix: Vec<_> = core.tree.iter_nodes().take(sec_idx + 1).cloned().collect();
         prefix[sec_idx].flags.set(crate::runtime::types::NodeFlags::IN_SECURE, false);
         prefix[sec_idx].text_mut().expect("sec_child text").redacted = false;
         assert!(!prefix[sec_idx].in_secure() && !prefix[sec_idx].is_secure());
-        assert!(!std::ptr::eq(prefix.as_slice(), core.tree.nodes.as_slice()));
+        assert_ne!(prefix.as_ptr().addr(), core.tree.storage_ptr());
 
         assert!(core.highlight_boxes(sec_idx, sec_target).is_empty());
         assert!(core.highlight_boxes_in(&prefix, sec_idx, sec_target, 1.0).is_empty());
-        assert_eq!(core.highlight_inline_target_in(&core.tree.nodes, None, "sec-mark"), None);
+        assert_eq!(core.highlight_inline_target_in_tree(None, "sec-mark"), None);
         assert_eq!(core.highlight_inline_target_in(&prefix, None, "sec-mark"), None);
-        assert_eq!(core.highlight_target_in(&core.tree.nodes, None, "sec-mark"), None);
+        assert_eq!(core.highlight_target_in_tree(None, "sec-mark"), None);
         assert_eq!(core.highlight_target_in(&prefix, None, "sec-mark"), None);
         assert_eq!(core.highlight_target_in_subtree(sec_wrap_idx, "sec-mark"), None);
         assert_eq!(core.find_highlight_box("sec-mark"), None);
@@ -487,7 +483,7 @@ fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight
     };
 
     // Unmounting an ancestor hides its descendant highlight so `find_highlight_box` moves on.
-    let gone_wrap_id = rt.core().tree.nodes[gone_wrap_idx].id;
-    rt.core_mut().scene.unmount(gone_wrap_id);
+    let gone_wrap_id = rt.core().tree.node(gone_wrap_idx).id;
+    rt.core_mut().scene_unmount(gone_wrap_id);
     assert_eq!(rt.core().find_highlight_box("gone-mark").map(|(i, _)| i), Some(gone_live_idx));
 }

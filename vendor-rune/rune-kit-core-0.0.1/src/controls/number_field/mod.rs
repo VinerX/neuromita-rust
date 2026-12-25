@@ -13,9 +13,11 @@ use rune::{CaretStyle, Color, El, Icon, KeyEvent, SelectionStyle, TextStyle, Tx,
 
 use crate::controls::text_input::{field_shell, kit_rich_style};
 use crate::controls::time_field::field_look_setters;
-use crate::headless::number_field::{NumberFieldLens, NumberFieldValueHandler, NumberFieldWiring};
+#[cfg(feature = "extra-widgets")]
+use crate::headless::number_field::{NumberFieldLens, NumberFieldValueHandler};
+use crate::headless::number_field::NumberFieldWiring;
 pub use crate::headless::{
-    CodecDraft, DecimalSymbols, FixedDecimalCodec, Int64Codec, NumberFieldCodec,
+    CodecDraft, DecimalSymbols, FixedDecimalCodec, FixedDecimalError, Int64Codec, NumberFieldCodec,
     NumberFieldScrubTextHandler, NumberFieldState, NumberFieldTextHandler, ScrubPhase, Uint64Codec,
 };
 use crate::{Kit, State, glyphs, headless};
@@ -207,8 +209,17 @@ impl NumberField {
         /// leaving pointer clicks to place the caret where clicked
         /// ([`El::select_all_on_focus`](rune::El::select_all_on_focus)). Off by default (`false`).
         pub fn select_all_on_focus(on: bool);
+        /// Whether dragging inside a non-empty selection starts a built-in text drag
+        /// ([`El::drag_selection`](rune::El::drag_selection)). On by default (`true`).
+        pub fn drag_selection(on: bool);
+        /// Whether dropping plain text inserts it into the inner editor
+        /// ([`El::accepts_text_drop`](rune::El::accepts_text_drop)). On by default (`true`).
+        pub fn accepts_text_drop(on: bool);
+        #[cfg(feature = "extra-widgets")]
         pub(crate) fn on_edit_lens(lens: NumberFieldLens);
+        #[cfg(feature = "extra-widgets")]
         pub(crate) fn on_change_handler(handler: NumberFieldValueHandler);
+        #[cfg(feature = "extra-widgets")]
         pub(crate) fn on_commit_handler(handler: NumberFieldValueHandler);
     );
 

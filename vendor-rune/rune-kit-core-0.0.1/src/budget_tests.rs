@@ -369,3 +369,168 @@ fn wall_clock_trim_unused_evicts_abandoned_at_zero_commit_delta_and_protects_liv
     .join()
     .unwrap();
 }
+
+#[test]
+fn get_skips_wall_clock_on_miss_and_reads_on_every_hit() {
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    let mut commit = || {
+        rt.invalidate();
+        rt.frame(0.01);
+    };
+    commit();
+
+    let mut b = Budget::new(1024);
+    b.insert("a", 1u32, 64);
+    b.insert("b", 2u32, 64);
+
+    let mut wall_calls = 0usize;
+    assert_eq!(
+        b.get_inner("missing", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        None
+    );
+    assert_eq!(wall_calls, 0, "miss must not invoke wall clock");
+
+    let used_before = b.map.get("a").unwrap().used;
+    assert_eq!(
+        b.get_inner("a", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        Some(&1)
+    );
+    assert_eq!(wall_calls, 1, "same-commit hit must refresh wall clock");
+    assert!(b.map.get("a").unwrap().used > used_before, "same-commit hit must advance LRU clock");
+
+    assert_eq!(
+        b.get_inner("a", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        Some(&1)
+    );
+    assert_eq!(wall_calls, 2, "repeat same-commit hit must refresh wall clock");
+
+    commit();
+    assert_eq!(
+        b.get_inner("a", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        Some(&1)
+    );
+    assert_eq!(wall_calls, 3, "cross-commit hit must refresh wall clock");
+    assert_eq!(
+        b.get_inner("missing", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        None
+    );
+    assert_eq!(wall_calls, 3, "miss after commit advance must not invoke wall clock");
+    assert_eq!(b.get("missing"), None);
+    assert_eq!(b.get("b"), Some(&2));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn get_at_wall_refreshes_same_commit_hit_and_prevents_premature_eviction() {
+    std::thread::spawn(|| {
+        let mut rt = rune::Runtime::new(
+            (),
+            |_: &(), _: &mut rune::Cx<()>| rune::el(),
+            (10.0, 10.0),
+            rune::Env::default(),
+        );
+        rt.invalidate();
+        rt.frame(0.01);
+
+        let t0 = rune::time::now();
+        // Equivalent to insert@0s -> same-commit hit@55s -> sweep@61s on desktop (60s TTL).
+        let hit_wall = t0 + STALE_WALL_AGE - Duration::from_secs(5);
+        let sweep_wall = t0 + STALE_WALL_AGE + Duration::from_secs(1);
+
+        let mut b = Budget::new(1024);
+        b.insert_at_wall("hit", 1u32, 64, t0);
+        b.insert_at_wall("untouched", 2u32, 64, t0);
+        assert_eq!(b.get_at_wall("missing", hit_wall), None);
+        assert_eq!(b.get_at_wall("hit", hit_wall), Some(&1));
+        assert_eq!(b.map.get("hit").unwrap().touched_at.0, hit_wall);
+
+        // Advance commit so the insert commit is no longer live, then sweep past t0 + STALE_WALL_AGE.
+        rt.invalidate();
+        rt.frame(0.01);
+        b.trim_unused_at_wall(sweep_wall);
+        assert!(b.peek("untouched").is_none(), "untouched entry evicts past STALE_WALL_AGE from insert");
+        assert!(b.peek("hit").is_some(), "same-commit hit 6 s earlier must not evict prematurely");
+
+        b.trim_unused_at_wall(hit_wall + STALE_WALL_AGE);
+        assert!(b.peek("hit").is_none(), "hit entry evicts once STALE_WALL_AGE passes since its hit");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn rest_evict_oversized_and_rest_clear_drop_live_entries_and_shrink_idempotently() {
+    std::thread::spawn(|| {
+        static OVERSIZED_G: procwatch::Gauge = procwatch::Gauge::heap("test.kit.budget.rest_oversized");
+        static CLEAR_G: procwatch::Gauge = procwatch::Gauge::heap("test.kit.budget.rest_clear");
+        let mut rt =
+            rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        rt.invalidate();
+        rt.frame(0.01);
+
+        let limit = 3 << 20;
+        let small = 512usize;
+        let oversized = 4 << 20;
+        let mut b = Budget::with_gauge(limit, &OVERSIZED_G);
+        b.insert("small", (), small);
+        b.insert("exact", (), limit);
+        b.insert("oversized", (), oversized);
+        assert_eq!(b.map.len(), 3, "active commit retains oversized entries alongside small ones");
+
+        // Plain `rest()` keeps all live entries regardless of single-entry weight.
+        b.rest();
+        assert_eq!(b.map.len(), 3);
+
+        // `rest_evict_oversized()` drops entries strictly above `limit` and keeps small/exact live entries.
+        b.rest_evict_oversized();
+        assert!(b.peek("oversized").is_none(), "entry > limit must evict at idle rest");
+        assert!(b.peek("small").is_some(), "entry < limit must stay warm at idle rest");
+        assert!(b.peek("exact").is_some(), "entry == limit must stay warm at idle rest");
+        assert_eq!(b.bytes(), small + limit);
+        assert_eq!(b.gauge_bytes(), small + limit + b.table_bytes());
+        if procwatch::gauges_enabled() {
+            assert_eq!(OVERSIZED_G.get(), b.gauge_bytes() as i64);
+        }
+
+        // Per-runtime variant drops oversized current-commit entries while keeping small ones.
+        let mut pr = Budget::per_runtime_with_gauge(limit, &CLEAR_G);
+        pr.insert("small", (), small);
+        pr.insert("huge", (), oversized);
+        pr.rest_evict_oversized();
+        assert!(pr.peek("small").is_some());
+        assert!(pr.peek("huge").is_none());
+        pr.rest_clear();
+        assert_eq!((pr.bytes(), pr.capacity(), pr.gauge_bytes()), (0, 0, 0));
+
+        // `rest_clear()` drops even small live current-commit entries, zeroes table capacity, and is idempotent.
+        let mut c = Budget::with_gauge(1024, &CLEAR_G);
+        c.insert("live", (), 64);
+        assert!(c.capacity() > 0 && c.gauge_bytes() > 0);
+        c.rest_clear();
+        assert_eq!((c.bytes(), c.capacity(), c.gauge_bytes()), (0, 0, 0));
+        if procwatch::gauges_enabled() {
+            assert_eq!(CLEAR_G.get(), 0);
+        }
+        let allocs_before = procwatch::alloc::thread_allocations();
+        c.rest_clear();
+        assert_eq!(procwatch::alloc::thread_allocations(), allocs_before);
+        assert_eq!((c.bytes(), c.capacity(), c.gauge_bytes()), (0, 0, 0));
+    })
+    .join()
+    .unwrap();
+}

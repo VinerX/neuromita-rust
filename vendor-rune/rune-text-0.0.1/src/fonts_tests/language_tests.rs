@@ -39,6 +39,156 @@ fn hiragino_sans_gb_classifies_as_simplified_chinese_not_japanese() {
     }
     assert!(draws(&JAPANESE, "Hiragino Sans").is_some());
     assert!(draws(&JAPANESE, "hiragino sans").is_some());
+    assert!(draws(&SIMPLIFIED, "Heiti SC").is_some());
+    assert!(draws(&SIMPLIFIED, "STHeiti").is_some());
+    assert_eq!(order(&named(&["Apple Symbols", "Heiti SC", "Hiragino Sans GB"]), &SIMPLIFIED), [2, 1, 0]);
+}
+
+/// Both visible `PingFang *` and hidden `.PingFang UI *` families follow Apple's Chinese cascade
+/// order (`HK -> MO -> TC -> SC`, `TC -> SC`, `SC`) without `.PingFang UI *` colliding with the
+/// non-UI entries, and `register` applies those orders to canonical Han locale fallback keys.
+#[test]
+fn pingfang_and_pingfang_ui_follow_apple_cjk_cascade() {
+    use crate::fonts::blob::FontBlob as Blob;
+    use crate::fonts::collection::FontCollection;
+    use crate::fonts::locale::{FallbackKey, Script};
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
+
+    // `.PingFang UI *` matches its own slot ahead of `PingFang *` rather than the non-UI slot.
+    assert_eq!(draws(&SIMPLIFIED, ".PingFang UI SC"), Some(0));
+    assert_eq!(draws(&SIMPLIFIED, "PingFang SC"), Some(1));
+    assert_eq!(draws(&SIMPLIFIED, ".PingFang UI TC"), None);
+    assert_eq!(draws(&SIMPLIFIED, "PingFang HK"), None);
+    assert_eq!(draws(&TRADITIONAL, ".PingFang UI TC"), Some(0));
+    assert_eq!(draws(&TRADITIONAL, "PingFang TC"), Some(1));
+    assert!(draws(&TRADITIONAL, ".PingFang UI SC") < draws(&TRADITIONAL, "PingFang SC"));
+    assert!(draws(&TRADITIONAL, "PingFang TC") < draws(&TRADITIONAL, ".PingFang UI SC"));
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
+    {
+        assert!(draws(&TRADITIONAL, "Microsoft JhengHei") < draws(&TRADITIONAL, "PingFang SC"));
+        assert!(draws(&TRADITIONAL, "Noto Sans TC") < draws(&TRADITIONAL, "PingFang SC"));
+        assert!(draws(&HONG_KONG, "Noto Sans HK") < draws(&HONG_KONG, "PingFang TC"));
+    }
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+    {
+        assert_eq!(draws(&TRADITIONAL, ".PingFang UI SC"), Some(2));
+        assert_eq!(draws(&TRADITIONAL, "PingFang SC"), Some(3));
+    }
+    assert_eq!(draws(&TRADITIONAL, "PingFang HK"), None);
+    assert_eq!(draws(&TRADITIONAL, "PingFang MO"), None);
+    assert_eq!(draws(&HONG_KONG, ".PingFang UI HK"), Some(0));
+    assert_eq!(draws(&HONG_KONG, "PingFang HK"), Some(1));
+    assert_eq!(draws(&HONG_KONG, ".PingFang UI MO"), None);
+    assert_eq!(draws(&HONG_KONG, "PingFang MO"), None);
+    assert_eq!(draws(&MACAU, ".PingFang UI MO"), Some(0));
+    assert_eq!(draws(&MACAU, "PingFang MO"), Some(1));
+    assert_eq!(draws(&MACAU, ".PingFang UI HK"), None);
+    assert_eq!(draws(&MACAU, "PingFang HK"), None);
+
+    let plain = named(&[
+        "Hiragino Sans",
+        "PingFang SC",
+        "PingFang TC",
+        "PingFang MO",
+        "PingFang HK",
+    ]);
+    assert_eq!(order(&plain, &HONG_KONG)[..3], [4, 2, 1]);
+    assert_eq!(order(&plain, &MACAU)[..3], [3, 2, 1]);
+    assert_eq!(order(&plain, &TRADITIONAL)[..2], [2, 1]);
+    assert_eq!(order(&plain, &SIMPLIFIED)[0], 1);
+
+    let ui = named(&[
+        "Hiragino Sans",
+        ".PingFang UI SC",
+        ".PingFang UI TC",
+        ".PingFang UI MO",
+        ".PingFang UI HK",
+    ]);
+    assert_eq!(order(&ui, &HONG_KONG)[..3], [4, 2, 1]);
+    assert_eq!(order(&ui, &MACAU)[..3], [3, 2, 1]);
+    assert_eq!(order(&ui, &TRADITIONAL)[..2], [2, 1]);
+    assert_eq!(order(&ui, &SIMPLIFIED)[0], 1);
+
+    // Traditional/Hong Kong/Macau also prefer `Heiti TC` before Simplified stand-ins when PingFang is absent.
+    let heiti = named(&["Hiragino Sans", "Hiragino Sans GB", "Heiti SC", "Heiti TC"]);
+    assert_eq!(order(&heiti, &TRADITIONAL), [3, 1, 2, 0]);
+    assert_eq!(order(&heiti, &HONG_KONG), [3, 1, 2, 0]);
+    assert_eq!(order(&heiti, &MACAU), [3, 1, 2, 0]);
+
+    let mut collection = FontCollection::new();
+    let mut aliases = crate::fonts::aliases::FamilyAliases::default();
+    let mut ids = Vec::new();
+    for family in [
+        "Hiragino Sans",
+        "PingFang SC",
+        ".PingFang UI SC",
+        "PingFang TC",
+        ".PingFang UI TC",
+        "PingFang MO",
+        ".PingFang UI MO",
+        "PingFang HK",
+        ".PingFang UI HK",
+    ] {
+        let blob = Blob::from_vec(make_test_font(family, &['中', '直', '骨'], false));
+        ids.extend(crate::fonts::system_fonts::register_blob(
+            &mut collection,
+            &mut aliases,
+            blob,
+        ));
+    }
+    register(&mut collection, &ids);
+
+    let hani = Script::from_bytes(*b"Hani");
+    let names_for = |tag: &str| -> Vec<String> {
+        let lang = Language::parse(tag).unwrap();
+        collection
+            .fallback_families(FallbackKey::new(hani, Some(&lang)))
+            .into_iter()
+            .filter_map(|id| collection.family_name(id).map(|s| s.to_string()))
+            .collect()
+    };
+
+    let hk_expected = [
+        ".PingFang UI HK",
+        "PingFang HK",
+        ".PingFang UI TC",
+        "PingFang TC",
+        ".PingFang UI SC",
+        "PingFang SC",
+    ];
+    for tag in ["zh-Hant-HK", "zh-HK"] {
+        assert_eq!(names_for(tag)[..6], hk_expected, "{tag}");
+    }
+    let mo_expected = [
+        ".PingFang UI MO",
+        "PingFang MO",
+        ".PingFang UI TC",
+        "PingFang TC",
+        ".PingFang UI SC",
+        "PingFang SC",
+    ];
+    for tag in ["zh-Hant-MO", "zh-MO"] {
+        assert_eq!(names_for(tag)[..6], mo_expected, "{tag}");
+    }
+    for tag in ["zh-Hant", "zh-Hant-TW", "zh-TW"] {
+        assert_eq!(
+            names_for(tag)[..4],
+            [
+                ".PingFang UI TC",
+                "PingFang TC",
+                ".PingFang UI SC",
+                "PingFang SC",
+            ],
+            "{tag}"
+        );
+    }
+    for tag in ["zh-Hans", "zh-Hans-CN", "zh-CN", "zh-SG"] {
+        assert_eq!(
+            names_for(tag)[..2],
+            [".PingFang UI SC", "PingFang SC"],
+            "{tag}"
+        );
+    }
 }
 
 /// Setting the language it already shapes in changes nothing.

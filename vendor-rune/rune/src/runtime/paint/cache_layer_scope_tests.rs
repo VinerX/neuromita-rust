@@ -3,6 +3,8 @@
 //! preserve `RasterPass::Elide`, while every change affecting a cached subtree invalidates it
 //! with exact CPU-rendered pixel parity against an uncached reference runtime.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::render::cpu_boot::{CpuPainter, Scene as CpuScene, Target};
 use crate::runtime::selectable::phase::{Event as SelEvent, Selection};
@@ -26,8 +28,7 @@ const ELIDE_SENTINEL: usize = 987_654;
 
 fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .id
@@ -35,8 +36,7 @@ fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
 
 fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .path
@@ -45,14 +45,12 @@ fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }
 
 fn paint_hash_of<S: 'static>(rt: &Runtime<S>, id: NodeId) -> u64 {
-    match rt.paint.node_caches.get(&id).expect("cached node entry").phase {
+    match rt.paint.node_caches.or_init().get(&id).expect("cached node entry").phase {
         RasterPhase::Raster { paint_hash } => paint_hash,
         RasterPhase::Live => panic!("expected RasterPhase::Raster, found Live"),
     }
@@ -61,7 +59,7 @@ fn paint_hash_of<S: 'static>(rt: &Runtime<S>, id: NodeId) -> u64 {
 /// Runs a frame and verifies `RuntimeCore::build` actually executed (never vacuously skipped).
 fn frame_painted<S: 'static>(rt: &mut Runtime<S>, dt: f64, label: &str) {
     let before = rt.core().paint_count();
-    rt.paint.fast.idle_stamp = None;
+    if let Some(fast) = rt.paint.fast.get_mut() { fast.idle_stamp = None; }
     rt.frame(dt);
     assert!(rt.core().paint_count() > before, "{label}: expected paint pass to run");
 }
@@ -69,7 +67,7 @@ fn frame_painted<S: 'static>(rt: &mut Runtime<S>, dt: f64, label: &str) {
 /// Marks `id`'s current signature resident in the atlas and arms `ELIDE_SENTINEL` so the next
 /// `build()` reveals directly whether `NodeCache::open` picked `RasterPass::Elide` or `Paint`.
 fn arm_elide<S: 'static>(rt: &mut Runtime<S>, id: NodeId) -> u64 {
-    let entry = rt.paint.node_caches.get_mut(&id).expect("cached node entry");
+    let entry = rt.paint.node_caches.or_insert().get_mut(&id).expect("cached node entry");
     let sig = entry.signature;
     let hash = match entry.phase {
         RasterPhase::Raster { paint_hash } => paint_hash,
@@ -81,7 +79,7 @@ fn arm_elide<S: 'static>(rt: &mut Runtime<S>, id: NodeId) -> u64 {
 }
 
 fn assert_elided<S: 'static>(rt: &Runtime<S>, id: NodeId, expected_hash: u64, label: &str) {
-    let entry = rt.paint.node_caches.get(&id).expect("cached node entry");
+    let entry = rt.paint.node_caches.or_init().get(&id).expect("cached node entry");
     assert_eq!(
         entry.glyphs, ELIDE_SENTINEL,
         "{label}: expected RasterPass::Elide (sentinel preserved), got RasterPass::Paint (glyphs={})",
@@ -91,7 +89,7 @@ fn assert_elided<S: 'static>(rt: &Runtime<S>, id: NodeId, expected_hash: u64, la
 }
 
 fn assert_repainted<S: 'static>(rt: &Runtime<S>, id: NodeId, label: &str) {
-    let entry = rt.paint.node_caches.get(&id).expect("cached node entry");
+    let entry = rt.paint.node_caches.or_init().get(&id).expect("cached node entry");
     let repainted = matches!(entry.phase, RasterPhase::Live) || entry.glyphs != ELIDE_SENTINEL;
     assert!(repainted, "{label}: expected cached subtree to invalidate (Paint or Live), but it stayed Elide");
 }
@@ -101,7 +99,7 @@ fn assert_repainted<S: 'static>(rt: &Runtime<S>, id: NodeId, label: &str) {
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
     let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0])
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     CpuPainter::new(1).paint(&scene, &mut Target::new(&mut px, w, h)).expect("cpu_boot paints");
     px
 }
@@ -131,6 +129,7 @@ fn set_selection<S: 'static>(rt: &mut Runtime<S>, key: &str, content: &str, rang
 
 #[test]
 fn unrelated_sibling_hover_focus_scroll_selection_and_caret_blink_preserve_elide() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct S {
         edit: TextEdit,
     }
@@ -596,6 +595,7 @@ fn cached_child_inheriting_ancestor_focus_fill_invalidates_on_owner_focus() {
 
 #[test]
 fn inside_vertical_and_horizontal_scroll_invalidate_accurately() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(cached: &bool, _: &mut Cx<bool>) -> El {
         let mut card = row()
             .key("card")
@@ -907,7 +907,7 @@ fn tall_cached_text_root_elides_on_ancestor_scroll_without_blank_newly_exposed_l
     let mut painter = CpuPainter::new(1);
     let mut buf_c = vec![0u8; 160 * 100 * 4];
     let scene0 = CpuScene::new(&rt_c.instances, &rt_c.text.atlas, &rt_c.images, (160, 100), [0.0, 0.0, 0.0, 1.0])
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt_c.spatial_nodes());
     painter.paint(&scene0, &mut Target::new(&mut buf_c, 160, 100)).expect("frame 0 paint");
     painter.sync_resident_caches(&mut rt_c.text.atlas.resident_caches);
     assert_eq!(painter.layer_cache_stats().misses, 1);
@@ -925,7 +925,7 @@ fn tall_cached_text_root_elides_on_ancestor_scroll_without_blank_newly_exposed_l
 
     buf_c.fill(0);
     let scene1 = CpuScene::new(&rt_c.instances, &rt_c.text.atlas, &rt_c.images, (160, 100), [0.0, 0.0, 0.0, 1.0])
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt_c.spatial_nodes());
     painter.paint(&scene1, &mut Target::new(&mut buf_c, 160, 100)).expect("scrolled paint");
     let stats = painter.layer_cache_stats();
     assert_eq!((stats.misses, stats.hits), (1, 1), "elided scroll must reuse frame-0 raster");
@@ -977,7 +977,7 @@ fn cached_card_with_offscreen_backdrop_blur_or_clip_in_scroll_descendant_renders
     assert!(rt_c.paint.cache_live_scratch[node_idx(&rt_c, "blur-card")], "backdrop_blur descendant stays live");
     assert!(rt_c.paint.cache_live_scratch[node_idx(&rt_c, "clip-card")], "clip_in_scroll descendant stays live");
     assert!(
-        !rt_c.instances.iter().any(|q| q.params[1] == crate::render::KIND_BACKDROP_BLUR),
+        !rt_c.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::BackdropBlur)),
         "off-screen backdrop_blur starts culled"
     );
 
@@ -987,7 +987,7 @@ fn cached_card_with_offscreen_backdrop_blur_or_clip_in_scroll_descendant_renders
     rt_u.frame(1.0 / 60.0);
 
     assert!(
-        rt_c.instances.iter().any(|q| q.params[1] == crate::render::KIND_BACKDROP_BLUR),
+        rt_c.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::BackdropBlur)),
         "backdrop_blur appears once scrolled into view"
     );
     assert_pixels_eq(&render_cpu(&rt_c, 160, 100), &render_cpu(&rt_u, 160, 100), 160, "scrolled backdrop_blur pixel parity");

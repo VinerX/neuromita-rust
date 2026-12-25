@@ -7,12 +7,12 @@ use rune_core::HashMap;
 
 use std::sync::Arc;
 
-use super::retire::{RETIRE_SYNC_SHAPED_CAP, RetiredEntryMode};
-use super::tracker::{shaped_heap_bytes, stage2_heap_bytes};
+use super::retire::{EvictScratch, RETIRE_SYNC_SHAPED_CAP, RetiredEntryMode};
+use super::tracker::{apply_cost_delta, shaped_heap_bytes, stage2_heap_bytes};
 #[cfg(test)]
 use super::layout_heap_bytes;
-use super::{Cache, CacheValue, Entry, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex};
-use crate::{BrokenParagraph, ParagraphLayout};
+use super::{Cache, CacheValue, Entry, KeyMap, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex};
+use crate::{BrokenParagraph, ParagraphLayout, ShapedParagraph};
 
 /// Maximum single-owner `Rc<BrokenParagraph>` boxes held in the recycle pool.
 pub(super) const RECYCLE_POOL_MAX_SLOTS: usize = 256;
@@ -26,11 +26,30 @@ const RECYCLE_MIN_EST_BYTES: usize = 5120;
 /// Bound on tracked oversized `Keep::Owned` retained capacities so standalone owned drops never grow unbounded.
 const OWNED_CAPS_MAX: usize = 512;
 
-/// Byte-bounded scratch pool of single-owner `BrokenParagraph` backing buffers recycled from
-/// superseded/evicted layouts and paragraphs, accounted to `LAYOUTS_GAUGE` and cleared on
-/// `ColdTrim` / `IdleRest`.
+#[derive(Clone, Copy)]
+enum PoolSlots<'a> { Broken(&'a VecDeque<(Rc<BrokenParagraph>, usize)>), Shaped(&'a VecDeque<(Arc<ShapedParagraph>, usize)>) }
+
+#[inline(never)]
+fn select_slot_index(slots: PoolSlots<'_>, want: usize) -> Option<usize> {
+    let len = match slots { PoolSlots::Broken(s) => s.len(), PoolSlots::Shaped(s) => s.len() };
+    if len == 0 { return None; }
+    let max_cap = want.max(RECYCLE_MIN_EST_BYTES).saturating_mul(4);
+    let (mut best_ge, mut best_lt): (Option<(usize, usize)>, Option<(usize, usize)>) = (None, None);
+    for i in 0..len {
+        let c = match slots { PoolSlots::Broken(s) => s[i].1, PoolSlots::Shaped(s) => s[i].1 };
+        if c > max_cap { continue; }
+        if c >= want { if best_ge.is_none_or(|(_, bc)| c < bc) { best_ge = Some((i, c)); } }
+        else if best_lt.is_none_or(|(_, bc)| c >= bc) { best_lt = Some((i, c)); }
+    }
+    best_ge.or(best_lt).map(|(i, _)| i)
+}
+
+/// Byte-bounded scratch pool of single-owner `BrokenParagraph` and `ShapedParagraph` backing
+/// buffers recycled from superseded/evicted layouts and paragraphs, accounted to `LAYOUTS_GAUGE`
+/// and cleared on `ColdTrim` / `IdleRest`.
 pub(super) struct BrokenParagraphPool {
     slots: VecDeque<(Rc<BrokenParagraph>, usize)>,
+    shaped_slots: VecDeque<(Arc<ShapedParagraph>, usize)>,
     bytes: usize,
     gauge: procwatch::Lease,
     /// Retained capacity overrides for `Keep::Owned` layouts (e.g. `ParagraphLayout` lines) that
@@ -42,6 +61,7 @@ impl BrokenParagraphPool {
     fn new() -> Self {
         Self {
             slots: VecDeque::new(),
+            shaped_slots: VecDeque::new(),
             bytes: 0,
             gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
             owned_caps: HashMap::default(),
@@ -76,9 +96,10 @@ impl BrokenParagraphPool {
         !self.owned_caps.is_empty()
     }
 
+    /// Combined Stage-1 and Stage-2 slot count tracked against `RECYCLE_POOL_MAX_SLOTS`.
     #[inline]
     pub(super) fn len_slots(&self) -> usize {
-        self.slots.len()
+        self.slots.len().saturating_add(self.shaped_slots.len())
     }
 
     /// Like [`Self::push_rc_deferred`], admitting a uniquely-owned `Rc<BrokenParagraph>` only
@@ -89,39 +110,47 @@ impl BrokenParagraphPool {
         mut rc: Rc<BrokenParagraph>,
         max_bytes: usize,
     ) -> usize {
+        if rc.redacted.get() {
+            return 0;
+        }
         let Some(layout) = Rc::get_mut(&mut rc) else {
             return 0;
         };
-        layout.clear();
+        let shaped = layout.clear_taking_shaped();
         let retained = stage2_heap_bytes(layout);
         if retained == 0 || retained > max_bytes || retained > RECYCLE_POOL_MAX_BYTES {
             return 0;
         }
-        pool.get_or_insert_with(|| Box::new(Self::new()))
-            .push_deferred(rc, retained);
-        retained
+        let p = pool.get_or_insert_with(|| Box::new(Self::new()));
+        p.push_deferred(rc, retained);
+        let shaped_added = p.push_shaped_deferred(shaped, max_bytes - retained);
+        retained.saturating_add(shaped_added)
     }
 
     /// Clears a uniquely-owned `Rc<BrokenParagraph>` (`strong_count == 1 && weak_count == 0`) via
-    /// `Rc::get_mut` + `Layout::clear()` while preserving both the `RcBox` allocation and backing
-    /// `Vec` capacities, admitting it into the byte-bounded pool without bumping `gauge` yet so
-    /// the caller can release active-cache gauge bytes first (zero double-counting).
-    ///
+    /// `Rc::get_mut` + `clear_taking_shaped()` while preserving both the `RcBox` allocation and
+    /// backing `Vec` capacities (plus its uniquely-owned `Arc<ShapedParagraph>` when available),
+    /// admitting them into the byte-bounded pool without bumping `gauge` yet so the caller can
+    /// release active-cache gauge bytes first (zero double-counting).
     pub(super) fn push_rc_deferred(
         pool: &mut Option<Box<Self>>,
         mut rc: Rc<BrokenParagraph>,
         _cost: usize,
     ) -> bool {
+        if rc.redacted.get() {
+            return false;
+        }
         let Some(layout) = Rc::get_mut(&mut rc) else {
             return false;
         };
-        layout.clear();
+        let shaped = layout.clear_taking_shaped();
         let retained = stage2_heap_bytes(layout);
         if retained == 0 || retained > RECYCLE_POOL_MAX_BYTES {
             return false;
         }
-        pool.get_or_insert_with(|| Box::new(Self::new()))
-            .push_deferred(rc, retained);
+        let p = pool.get_or_insert_with(|| Box::new(Self::new()));
+        p.push_deferred(rc, retained);
+        let _ = p.push_shaped_deferred(shaped, RECYCLE_POOL_MAX_BYTES);
         true
     }
 
@@ -157,16 +186,50 @@ impl BrokenParagraphPool {
     }
 
     fn push_deferred(&mut self, rc: Rc<BrokenParagraph>, cost: usize) {
-        while self.slots.len() >= RECYCLE_POOL_MAX_SLOTS
+        while self.len_slots() >= RECYCLE_POOL_MAX_SLOTS
             || self.bytes.saturating_add(cost) > RECYCLE_POOL_MAX_BYTES
         {
-            let Some((_, dropped_cost)) = self.slots.pop_front() else {
+            if self.shaped_slots.len() > self.slots.len()
+                && let Some((_, dropped_cost)) = self.shaped_slots.pop_front()
+            {
+                self.bytes = self.bytes.saturating_sub(dropped_cost);
+            } else if let Some((_, dropped_cost)) = self.slots.pop_front() {
+                self.bytes = self.bytes.saturating_sub(dropped_cost);
+            } else if let Some((_, dropped_cost)) = self.shaped_slots.pop_front() {
+                self.bytes = self.bytes.saturating_sub(dropped_cost);
+            } else {
+                break;
+            }
+        }
+        self.slots.push_back((rc, cost));
+        self.bytes = self.bytes.saturating_add(cost);
+    }
+
+    fn push_shaped_deferred(&mut self, mut shaped: Arc<ShapedParagraph>, max_bytes: usize) -> usize {
+        let Some(inner) = Arc::get_mut(&mut shaped) else {
+            return 0;
+        };
+        inner.clear();
+        let retained = shaped_heap_bytes(inner);
+        if retained == 0 || retained > max_bytes || retained > RECYCLE_POOL_MAX_BYTES {
+            return 0;
+        }
+        while self.len_slots() >= RECYCLE_POOL_MAX_SLOTS
+            || self.bytes.saturating_add(retained) > RECYCLE_POOL_MAX_BYTES
+        {
+            let Some((_, dropped_cost)) = self.shaped_slots.pop_front() else {
                 break;
             };
             self.bytes = self.bytes.saturating_sub(dropped_cost);
         }
-        self.slots.push_back((rc, cost));
-        self.bytes = self.bytes.saturating_add(cost);
+        if self.len_slots() >= RECYCLE_POOL_MAX_SLOTS
+            || self.bytes.saturating_add(retained) > RECYCLE_POOL_MAX_BYTES
+        {
+            return 0;
+        }
+        self.shaped_slots.push_back((shaped, retained));
+        self.bytes = self.bytes.saturating_add(retained);
+        retained
     }
 
     #[inline]
@@ -178,28 +241,21 @@ impl BrokenParagraphPool {
     /// `4 * want.max(RECYCLE_MIN_EST_BYTES)` so tiny labels never hijack oversized buffers,
     /// returning `(rc, retained_capacity_bytes)`.
     pub(super) fn take(&mut self, want: usize) -> Option<(Rc<BrokenParagraph>, usize)> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        let max_cap = want.max(RECYCLE_MIN_EST_BYTES).saturating_mul(4);
-        let idx = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|&(_, (_, c))| *c <= max_cap && *c >= want)
-            .min_by_key(|&(_, (_, c))| *c)
-            .or_else(|| {
-                self.slots
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, (_, c))| *c <= max_cap)
-                    .max_by_key(|&(_, (_, c))| *c)
-            })
-            .map(|(i, _)| i)?;
+        let idx = select_slot_index(PoolSlots::Broken(&self.slots), want)?;
         let (rc, cap) = self.slots.swap_remove_front(idx)?;
         self.bytes = self.bytes.saturating_sub(cap);
         self.gauge.set(self.bytes);
         Some((rc, cap))
+    }
+
+    /// Takes a pooled `Arc<ShapedParagraph>` whose retained capacity estimate fits within
+    /// `4 * want.max(RECYCLE_MIN_EST_BYTES)` so tiny labels never hijack oversized buffers.
+    pub(super) fn take_shaped(&mut self, want: usize) -> Option<Arc<ShapedParagraph>> {
+        let idx = select_slot_index(PoolSlots::Shaped(&self.shaped_slots), want)?;
+        let (shaped, cap) = self.shaped_slots.swap_remove_front(idx)?;
+        self.bytes = self.bytes.saturating_sub(cap);
+        self.gauge.set(self.bytes);
+        Some(shaped)
     }
 
     #[inline]
@@ -224,6 +280,9 @@ impl Cache<Rc<BrokenParagraph>> {
     /// [`Self::clear_ephemeral`] so the slot is always `None` outside an active streaming pass.
     #[inline]
     pub(crate) fn put_ephemeral(&mut self, mut rc: Rc<BrokenParagraph>) {
+        if rc.redacted.get() {
+            return;
+        }
         if let Some(layout) = Rc::get_mut(&mut rc) {
             layout.clear();
             self.ephemeral = Some(rc);
@@ -267,6 +326,62 @@ impl Cache<Rc<BrokenParagraph>> {
         if let Some(pool) = self.recycle.as_mut() {
             pool.sync_gauge();
         }
+    }
+
+    /// Adjusts `Entry::cost`, `Cache::bytes`, SLRU counters, and `LayoutTracker` after lazy
+    /// Stage-2 inline glyph allocation or oversized shrink. Returns `true` when `layout` matched
+    /// an entry in this cache.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_stage2_delta(&mut self, layout: &Rc<BrokenParagraph>, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let key = layout.cache_key.get();
+        let Some(entry) = self.map.get_mut(&key) else {
+            return false;
+        };
+        if !Rc::ptr_eq(&entry.value, layout) {
+            return false;
+        }
+        let (next, diff_bytes, grew) = apply_cost_delta(entry.cost, delta as i64);
+        if diff_bytes > 0 {
+            entry.cost = next;
+            let is_used = entry.used == self.used_gen;
+            let is_prob = !entry.is_promoted();
+            if grew {
+                self.bytes = self.bytes.saturating_add(diff_bytes);
+                if is_used {
+                    self.used_gen_bytes = self.used_gen_bytes.saturating_add(diff_bytes);
+                }
+                if is_prob {
+                    self.prob_bytes = self.prob_bytes.saturating_add(diff_bytes);
+                }
+            } else {
+                self.bytes = self.bytes.saturating_sub(diff_bytes);
+                if is_used {
+                    self.used_gen_bytes = self.used_gen_bytes.saturating_sub(diff_bytes);
+                }
+                if is_prob {
+                    self.prob_bytes = self.prob_bytes.saturating_sub(diff_bytes);
+                }
+            }
+            let applied = if grew { diff_bytes as i64 } else { -(diff_bytes as i64) };
+            self.adjust_tracker_delta(layout, applied);
+            self.sync_gauge();
+        }
+        true
+    }
+
+    /// Adjusts the shared `LayoutTracker` (`active` or `detached`) directly for a layout outside
+    /// `layouts` and `grid_layouts` (such as paragraph-owned, elision, run, or detached layouts).
+    #[inline]
+    pub(crate) fn adjust_tracker_delta(&mut self, layout: &Rc<BrokenParagraph>, delta: i64) {
+        if delta == 0 || !procwatch::gauges_enabled() {
+            return;
+        }
+        let addr = Rc::as_ptr(layout).addr();
+        self.tracker.with_mut(|tr| tr.adjust_ptr(addr, delta));
     }
 
     /// Splits a removed entry's `cost` into `(stage2_floor, owned_s1)` for `target_shaped`.
@@ -342,10 +457,38 @@ impl Cache<Rc<BrokenParagraph>> {
         }
     }
 
+    /// Transfers evicted Stage-1 ownership via `shapes`, indexing shared survivors after one miss.
+    fn credit_shared_evicted(&mut self, shapes: &ShapeIndex, mut s: Box<EvictScratch>) {
+        let (mut fallback, mut scanned): (Option<HashMap<(u64, usize), u64>>, bool) = (None, false);
+        for (shaped, s_cost, shape_key) in s.shared_evicted.drain(..) {
+            if Arc::strong_count(&shaped) <= 1 || self.map.is_empty() { continue; }
+            let key = (shape_key, Arc::as_ptr(&shaped).addr());
+            let target_key = shapes.get(&shape_key).copied()
+                .filter(|k| self.map.get(k).is_some_and(|e| Arc::ptr_eq(&e.value.shaped, &shaped)))
+                .or_else(|| if let Some(fb) = fallback.as_ref() {
+                    fb.get(&key).copied()
+                } else if !scanned {
+                    scanned = true;
+                    self.map.iter().find(|(_, e)| e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).map(|(&k, _)| k)
+                } else {
+                    fallback.get_or_insert_with(|| self.map.iter()
+                        .filter(|(_, e)| Arc::strong_count(&e.value.shaped) > 1)
+                        .map(|(&k, e)| ((e.shape, Arc::as_ptr(&e.value.shaped).addr()), k))
+                        .collect()).get(&key).copied()
+                });
+            if let Some(tk) = target_key { self.credit_stage1_sibling(tk, s_cost); }
+        }
+        self.restore_evict_scratch(s);
+    }
+
     /// Like [`Self::retain`], transferring Stage-1 byte ownership to surviving sibling widths
     /// sharing the same `Arc<ShapedParagraph>`.
-    pub(super) fn retain_broken(&mut self, mut f: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) {
-        let mut shared_evicted: Vec<(Arc<crate::ShapedParagraph>, u32, u64)> = Vec::new();
+    #[inline]
+    pub(super) fn retain_broken(&mut self, shapes: &ShapeIndex, mut f: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) { self.retain_broken_inner(shapes, &mut f); }
+
+    #[inline(never)]
+    fn retain_broken_inner(&mut self, shapes: &ShapeIndex, f: &mut dyn FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) {
+        let mut scratch = self.evict_scratch.take();
         let tracker = &self.tracker;
         let bytes = &mut self.bytes;
         let used_gen = self.used_gen;
@@ -360,7 +503,7 @@ impl Cache<Rc<BrokenParagraph>> {
                 let s_cost = shaped_heap_bytes(&e.value.shaped).min(u32::MAX as usize) as u32;
                 let l_base = stage2_heap_bytes(&e.value).min(u32::MAX as usize) as u32;
                 if s_cost > 0 && e.cost >= l_base.saturating_add(s_cost) {
-                    shared_evicted.push((Arc::clone(&e.value.shaped), s_cost, e.shape));
+                    scratch.get_or_insert_with(Box::default).shared_evicted.push((Arc::clone(&e.value.shaped), s_cost, e.shape));
                 }
             }
             if let Some(tr) = tr { e.release_from_tracker(tr); }
@@ -373,17 +516,10 @@ impl Cache<Rc<BrokenParagraph>> {
         } else {
             for (_, e) in map.extract_if(|k, e| !f(k, e)) { drop_one(e, None); }
         }
-        for (shaped, s_cost, shape_key) in shared_evicted {
-            if Arc::strong_count(&shaped) <= 1 { continue; }
-            let target_key = self.map.iter().find_map(|(&k, e)| {
-                (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)
-            });
-            if let Some(tk) = target_key {
-                self.credit_stage1_sibling(tk, s_cost);
-            }
-        }
+        if let Some(s) = scratch { self.credit_shared_evicted(shapes, s); }
         if let Some(l1) = self.l1.as_deref_mut() { l1.invalidate_all(); }
         self.l1_len = self.map.len();
+        self.clear_prob_if_empty();
         self.sync_gauge();
     }
 
@@ -430,25 +566,32 @@ impl Cache<Rc<BrokenParagraph>> {
             }
     }
 
-    pub(super) fn retain_evicting(
-        &mut self,
-        shapes: &mut ShapeIndex,
-        recycle: bool,
-        keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool,
-    ) {
-        self.retain_evicting_with_ghost(shapes, recycle, false, keep);
+    #[inline]
+    pub(super) fn retain_evicting(&mut self, shapes: &mut ShapeIndex, recycle: bool, mut keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) { self.retain_evicting_dyn(shapes, recycle, false, &mut keep); }
+
+    #[inline]
+    pub(super) fn retain_evicting_with_ghost(&mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool, mut keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) { self.retain_evicting_dyn(shapes, recycle, record_ghost, &mut keep); }
+
+    #[inline(never)]
+    fn retain_evicting_dyn(&mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool, keep: &mut dyn FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) {
+        self.evict_with_ghost_dyn(shapes, recycle, record_ghost, &mut |map: &mut KeyMap<Entry<Rc<BrokenParagraph>>>, on_evict: &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>)| {
+            for (k, e) in map.extract_if(|k, e| !keep(k, e)) { on_evict(k, e); }
+        });
     }
 
-    pub(super) fn retain_evicting_with_ghost(
-        &mut self,
-        shapes: &mut ShapeIndex,
-        recycle: bool,
-        record_ghost: bool,
-        mut keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool,
-    ) {
+    #[inline]
+    pub(super) fn evict_with_ghost_inner(&mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool, extract: impl FnOnce(&mut KeyMap<Entry<Rc<BrokenParagraph>>>, &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>))) -> bool {
+        let mut extract = Some(extract);
+        self.evict_with_ghost_dyn(shapes, recycle, record_ghost, &mut |map: &mut KeyMap<Entry<Rc<BrokenParagraph>>>, on_evict: &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>)| {
+            if let Some(f) = extract.take() { f(map, on_evict); }
+        })
+    }
+
+    #[inline(never)]
+    fn evict_with_ghost_dyn(&mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool, extract: &mut dyn FnMut(&mut KeyMap<Entry<Rc<BrokenParagraph>>>, &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>))) -> bool {
         let mut evicted = false;
         let mut recorded_ghost = false;
-        let mut shared_evicted: Vec<(Arc<crate::ShapedParagraph>, u32, u64)> = Vec::new();
+        let mut scratch = self.evict_scratch.take();
         let tracker = &self.tracker;
         let map = &mut self.map;
         let bytes = &mut self.bytes;
@@ -459,7 +602,7 @@ impl Cache<Rc<BrokenParagraph>> {
         let ghost = &mut self.ghost;
         let l1 = &mut self.l1;
         let mut release = |mut tr: Option<&mut LayoutTracker>| {
-            for (k, e) in map.extract_if(|k, e| !keep(k, e)) {
+            extract(map, &mut |k, e| {
                 *bytes -= e.cost as u64;
                 if e.used == used_gen {
                     *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
@@ -483,13 +626,13 @@ impl Cache<Rc<BrokenParagraph>> {
                     let s_cost = shaped_heap_bytes(&e.value.shaped).min(u32::MAX as usize) as u32;
                     let l_base = stage2_heap_bytes(&e.value).min(u32::MAX as usize) as u32;
                     if s_cost > 0 && e.cost >= l_base.saturating_add(s_cost) {
-                        shared_evicted.push((Arc::clone(&e.value.shaped), s_cost, e.shape));
+                        scratch.get_or_insert_with(Box::default).shared_evicted.push((Arc::clone(&e.value.shaped), s_cost, e.shape));
                     }
                 }
                 if recycle {
                     BrokenParagraphPool::push_rc_deferred(pool, e.value, e.cost as usize);
                 }
-            }
+            });
             if let Some(tr) = tr {
                 tr.prune_detached();
             }
@@ -499,49 +642,43 @@ impl Cache<Rc<BrokenParagraph>> {
         } else {
             release(None);
         }
-        for (shaped, s_cost, shape_key) in shared_evicted {
-            if Arc::strong_count(&shaped) <= 1 { continue; }
-            let hint = shapes.get(&shape_key).copied();
-            let target_key = hint
-                .filter(|k| self.map.get(k).is_some_and(|e| Arc::ptr_eq(&e.value.shaped, &shaped)))
-                .or_else(|| self.map.iter().find_map(|(&k, e)| (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)));
-            if let Some(tk) = target_key {
-                self.credit_stage1_sibling(tk, s_cost);
-            }
-        }
+        if let Some(s) = scratch { self.credit_shared_evicted(shapes, s); }
         if evicted {
+            self.l1_len = self.map.len();
+            self.clear_prob_if_empty();
             self.sync_gauge();
-            if recorded_ghost
-                && let Some(g) = self.ghost.as_deref_mut()
-            {
-                g.sync_gauge();
-            }
-            if recycle {
-                self.sync_recycled_gauge();
-            }
-            }
+            if recorded_ghost && let Some(g) = self.ghost.as_deref_mut() { g.sync_gauge(); }
+            if recycle { self.sync_recycled_gauge(); }
+        }
+        evicted
     }
 }
 
 impl Cache<Rc<ParagraphLayout>> {
-    pub(super) fn retain_evicting(
-        &mut self,
-        layouts: &mut Cache<Rc<BrokenParagraph>>,
-        recycle: bool,
-        keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
-    ) {
-        self.retain_evicting_with_ghost(layouts, recycle, false, keep);
+    #[inline]
+    pub(super) fn retain_evicting(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool) { self.retain_evicting_dyn(layouts, recycle, false, &mut keep); }
+
+    #[inline]
+    pub(super) fn retain_evicting_with_ghost(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool, mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool) { self.retain_evicting_dyn(layouts, recycle, record_ghost, &mut keep); }
+
+    #[inline(never)]
+    fn retain_evicting_dyn(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool, keep: &mut dyn FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool) {
+        self.evict_with_ghost_dyn(layouts, recycle, record_ghost, &mut |map: &mut KeyMap<Entry<Rc<ParagraphLayout>>>, on_evict: &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>)| {
+            for (k, e) in map.extract_if(|k, e| !keep(k, e)) { on_evict(k, e); }
+        });
     }
 
-    pub(super) fn retain_evicting_with_ghost(
-        &mut self,
-        layouts: &mut Cache<Rc<BrokenParagraph>>,
-        recycle: bool,
-        record_ghost: bool,
-        mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
-    ) {
-        let mut evicted = Vec::new();
-        let mut to_retire = Vec::new();
+    #[inline]
+    pub(super) fn evict_with_ghost_inner(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool, extract: impl FnOnce(&mut KeyMap<Entry<Rc<ParagraphLayout>>>, &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>))) -> bool {
+        let mut extract = Some(extract);
+        self.evict_with_ghost_dyn(layouts, recycle, record_ghost, &mut |map: &mut KeyMap<Entry<Rc<ParagraphLayout>>>, on_evict: &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>)| {
+            if let Some(f) = extract.take() { f(map, on_evict); }
+        })
+    }
+
+    #[inline(never)]
+    fn evict_with_ghost_dyn(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool, extract: &mut dyn FnMut(&mut KeyMap<Entry<Rc<ParagraphLayout>>>, &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>))) -> bool {
+        let mut scratch = self.evict_scratch.take();
         let mut recorded_ghost = false;
         let tracker = &self.tracker;
         let map = &mut self.map;
@@ -551,7 +688,7 @@ impl Cache<Rc<ParagraphLayout>> {
         let prob_bytes = &mut self.prob_bytes;
         let ghost = &mut self.ghost;
         let mut release = |mut tr: Option<&mut LayoutTracker>| {
-            for (_, e) in map.extract_if(|k, e| !keep(k, e)) {
+            extract(map, &mut |_, e| {
                 *bytes -= e.cost as u64;
                 if e.used == used_gen {
                     *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
@@ -580,14 +717,14 @@ impl Cache<Rc<ParagraphLayout>> {
                             released_meta: released,
                         }
                     };
-                    to_retire.push((e.value, mode));
+                    scratch.get_or_insert_with(Box::default).to_retire.push((e.value, mode));
                 } else {
                     if let Some(tr) = tr.as_deref_mut() {
                         e.release_from_tracker(tr);
                     }
-                    evicted.push(e.value);
+                    scratch.get_or_insert_with(Box::default).evicted.push(e.value);
                 }
-            }
+            });
             if let Some(tr) = tr {
                 tr.prune_detached();
             }
@@ -597,9 +734,9 @@ impl Cache<Rc<ParagraphLayout>> {
         } else {
             release(None);
         }
-        if evicted.is_empty() && to_retire.is_empty() {
-            return;
-        }
+        let Some(mut s) = scratch else { return false; };
+        if s.evicted.is_empty() && s.to_retire.is_empty() { self.evict_scratch = Some(s); return false; }
+        self.clear_prob_if_empty();
         // Active paragraph gauge bytes are already released above before admitting recycled inner
         // `Rc<BrokenParagraph>` boxes into `BrokenParagraphPool` so `LAYOUTS_GAUGE` never double-counts.
         self.sync_gauge();
@@ -608,12 +745,12 @@ impl Cache<Rc<ParagraphLayout>> {
         {
             g.sync_gauge();
         }
-        for (para, mode) in to_retire {
+        for (para, mode) in s.to_retire.drain(..) {
             layouts.enqueue_retired_entry(para, mode, recycle);
         }
-        if !evicted.is_empty() {
+        if !s.evicted.is_empty() {
             if recycle {
-                for para in evicted {
+                for para in s.evicted.drain(..) {
                     if Rc::strong_count(&para) == 1
                         && Rc::strong_count(&para.paragraphs) == 1
                         && para.shaped_record_hint() > RETIRE_SYNC_SHAPED_CAP
@@ -625,7 +762,7 @@ impl Cache<Rc<ParagraphLayout>> {
                 }
                 layouts.sync_recycled_gauge();
             } else {
-                for para in evicted {
+                for para in s.evicted.drain(..) {
                     if Rc::strong_count(&para) == 1
                         && Rc::strong_count(&para.paragraphs) == 1
                         && para.shaped_record_hint() > RETIRE_SYNC_SHAPED_CAP
@@ -648,7 +785,9 @@ impl Cache<Rc<ParagraphLayout>> {
                 }
             }
         }
+        self.restore_evict_scratch(s);
         self.prune_detached();
+        true
     }
 }
 

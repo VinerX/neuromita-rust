@@ -55,21 +55,21 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
 ) {
     let cand_core = rt_cand.core();
     let ref_core = rt_ref.core();
-    let cand_nodes = &cand_core.tree.nodes;
-    let ref_nodes = &ref_core.tree.nodes;
+    let cand_tree = &cand_core.tree;
+    let ref_tree = &ref_core.tree;
     assert_eq!(
-        cand_nodes.len(),
-        ref_nodes.len(),
+        cand_tree.live_len(),
+        ref_tree.live_len(),
         "{label}: node count mismatch"
     );
 
-    for (i, (a, b)) in cand_nodes.iter().zip(ref_nodes.iter()).enumerate() {
+    for (i, ((sa, a), (sb, b))) in cand_tree.walk_nodes().zip(ref_tree.walk_nodes()).enumerate() {
         let p = a.path.as_str();
         assert_eq!(p, b.path.as_str(), "{label}: path mismatch at node {i}");
         assert_eq!(a.key, b.key, "{label}: key mismatch at node {i} ({p:?})");
         assert_eq!(
-            a.parent(),
-            b.parent(),
+            a.parent().and_then(|pp| cand_tree.get_node(pp)).map(|n| n.path.as_str()),
+            b.parent().and_then(|pp| ref_tree.get_node(pp)).map(|n| n.path.as_str()),
             "{label}: parent mismatch at node {i} ({p:?})"
         );
         assert_eq!(
@@ -78,18 +78,18 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: flags mismatch at node {i} ({p:?})"
         );
         assert_eq!(
-            rect_bits(a.local),
-            rect_bits(b.local),
+            rect_bits(cand_core.node_local(sa)),
+            rect_bits(ref_core.node_local(sb)),
             "{label}: local mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            cand_core.node_target(sa).map(f32::to_bits),
+            ref_core.node_target(sb).map(f32::to_bits),
             "{label}: target mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            cand_core.tree.tables.node_inset(a).map(f32::to_bits),
-            ref_core.tree.tables.node_inset(b).map(f32::to_bits),
+            cand_core.node_inset(a).map(f32::to_bits),
+            ref_core.node_inset(b).map(f32::to_bits),
             "{label}: inset mismatch at {i} ({p:?})"
         );
         assert_eq!(
@@ -115,7 +115,7 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             b.text_layout().is_some(),
             "{label}: text_layout presence at {i}"
         );
-        if let (Some(la), Some(lb), Some(sa), Some(sb)) = (
+        if let (Some(la), Some(lb), Some(tsa), Some(tsb)) = (
             a.text_layout(),
             b.text_layout(),
             a.text_spec(),
@@ -125,12 +125,12 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 (
                     a.text_epoch(),
                     a.elided.is_some(),
-                    a.text_cut(&cand_core.tree.tables, scale)
+                    a.text_cut(cand_core.geom(), scale)
                 ),
                 (
                     b.text_epoch(),
                     b.elided.is_some(),
-                    b.text_cut(&ref_core.tree.tables, scale)
+                    b.text_cut(ref_core.geom(), scale)
                 ),
                 "{label}: text state mismatch at {i} ({p:?})"
             );
@@ -149,17 +149,17 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 "{label}: text metrics mismatch at {i} ({p:?})"
             );
             let (ea, oa) = text_layout::text_extent(
-                cand_core.tree.tables.node_inset(a),
-                sa,
+                cand_core.node_inset(a),
+                tsa,
                 va,
-                [a.target[0], a.target[1], a.local.w, a.local.h],
+                { let (w, h) = cand_core.node_size(a); let [x, y] = cand_core.node_origin(sa); [x, y, w, h] },
                 scale,
             );
             let (eb, ob) = text_layout::text_extent(
-                ref_core.tree.tables.node_inset(b),
-                sb,
+                ref_core.node_inset(b),
+                tsb,
                 vb,
-                [b.target[0], b.target[1], b.local.w, b.local.h],
+                { let (w, h) = ref_core.node_size(b); let [x, y] = ref_core.node_origin(sb); [x, y, w, h] },
                 scale,
             );
             assert_eq!(
@@ -585,7 +585,7 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
             rt_ref_rebuild.frame(0.0);
             while rt_bounded.frame(DT) | rt_ref_remount.frame(DT) | rt_ref_rebuild.frame(DT) {}
 
-            let total_nodes = rt_bounded.core().tree.nodes.len();
+            let total_nodes = rt_bounded.core().tree.live_len();
             assert!(
                 total_nodes > 1_100,
                 "expected >1,100 total nodes, got {total_nodes}"
@@ -608,21 +608,14 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
             // while `VirtualList` retains their measured heights keyed by row index.
             let scrollport_text_paths =
                 |rt: &Runtime<WorkspaceApp>| -> std::collections::HashSet<String> {
-                    let nodes = &rt.core().tree.nodes;
-                    let Some(vp_idx) = nodes
-                        .iter()
-                        .position(|n| n.key.as_deref() == Some("timeline-vp"))
+                    let tree = &rt.core().tree;
+                    let Some(vp_idx) = tree.find_slot(|n| n.key.as_deref() == Some("timeline-vp"))
                     else {
                         return std::collections::HashSet::new();
                     };
-                    let mut vp_end = vp_idx + 1;
-                    while vp_end < nodes.len()
-                        && nodes[vp_end].parent().is_some_and(|p| p >= vp_idx)
-                    {
-                        vp_end += 1;
-                    }
-                    nodes[(vp_idx + 1)..vp_end]
-                        .iter()
+                    tree.walk_preorder(vp_idx)
+                        .skip(1)
+                        .map(|i| tree.node(i))
                         .filter(|n| n.text().is_some())
                         .map(|n| n.path.to_string())
                         .collect()

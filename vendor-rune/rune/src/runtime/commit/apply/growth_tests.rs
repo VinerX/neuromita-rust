@@ -150,9 +150,9 @@ fn bottom_up_nested_growth_delegation_keeps_outer_row_settled_and_tracks_deficit
         tx.animated();
     });
     rt.frame(0.0);
-    let outer_stack_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
-    let outer_row_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer-row")).unwrap();
-    let outer_row_id = rt.tree.nodes[outer_row_idx].id;
+    let outer_stack_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
+    let outer_row_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("outer-row")).unwrap();
+    let outer_row_id = rt.tree.node(outer_row_idx).id;
     let outer_g = rt.core().motion.grows.get(&outer_row_id).copied().unwrap();
     let outer_stack = rt.core().motion.stacks.get(&outer_stack_id).unwrap();
     let deficit_open = outer_stack.nested_deficits.get(&outer_row_id).copied().unwrap_or(0.0);
@@ -246,13 +246,13 @@ fn parallel_horizontal_container_caps_nested_deficit_by_tallest_sibling() {
         tx.animated();
     });
     rt.frame(0.0);
-    let outer_stack_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
-    let outer_row_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer-row")).unwrap();
-    let outer_row_id = rt.tree.nodes[outer_row_idx].id;
-    let (deficit, moving, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes,
-        rt.core().commit.memo.present_len,
-        &rt.commit.layout,
+    let outer_stack_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
+    let outer_row_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("outer-row")).unwrap();
+    let outer_row_id = rt.tree.node(outer_row_idx).id;
+    let (deficit, moving, _) = nested::compute_nested_growth_deficit_tree(
+        &rt.tree,
+        rt.tree.present_count(),
+        rt.geom(),
         &rt.commit.virtuals,
         &rt.motion,
         |nid| rt.core().is_exiting(nid),
@@ -300,8 +300,8 @@ fn removing_concurrently_growing_row_with_nested_deficit_freezes_at_presented_du
 
     // Seed concurrent own growth (h=160 -> target=180, v=50) plus delegated nested deficit=60
     // so presented height is 160 - 60 = 100 pt right before removal.
-    let outer_stack_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
-    let outer_row_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-row")).unwrap().id;
+    let outer_stack_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
+    let outer_row_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("outer-row")).unwrap().id;
     {
         let core = rt.core_mut();
         let g = core.motion.grows.get_mut(&outer_row_id).unwrap();
@@ -406,11 +406,11 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
     });
     rt.frame(0.0);
 
-    let wrapper_before = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrapper")).unwrap();
-    let (deficit_before, moving_before, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes,
-        rt.core().commit.memo.present_len,
-        &rt.commit.layout,
+    let wrapper_before = rt.tree.find_slot(|n| n.key.as_deref() == Some("wrapper")).unwrap();
+    let (deficit_before, moving_before, _) = nested::compute_nested_growth_deficit_tree(
+        &rt.tree,
+        rt.tree.present_count(),
+        rt.geom(),
         &rt.commit.virtuals,
         &rt.motion,
         |nid| rt.core().is_exiting(nid),
@@ -426,28 +426,29 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
     });
     rt.frame(0.0);
 
-    let present_len = rt.core().commit.memo.present_len;
-    assert_eq!(present_len, 1, "only root must remain mounted after removing fading screen");
+    let present = rt.tree.present_count();
+    assert_eq!(present, 1, "only root must remain mounted after removing fading screen");
+    let vp_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("vp")).unwrap();
+    let wrapper_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("wrapper")).unwrap();
+    assert!(rt.tree.is_exiting(vp_idx) && rt.tree.is_exiting(wrapper_idx), "exiting scroll subtree must remain in exiting_slots");
     if rt.core().commit.layout.supports_subtree_layout() {
+        // Under stable SlotIds, exiting slots stay pinned until `release_exiting_slots` on prune.
         assert!(
-            rt.core().commit.layout.storage_stats().slot_capacity < 400,
-            "LayoutStore must compact below retired nodes' old SlotIds"
+            rt.core().commit.layout.storage_stats().slot_capacity > wrapper_idx.max(vp_idx),
+            "exiting slots must remain pinned while fading"
         );
     }
-    let vp_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
-    let wrapper_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrapper")).unwrap();
-    assert!(vp_idx >= present_len && wrapper_idx >= present_len, "exiting scroll subtree must sit in retired tail");
-    let wrapper_node = &rt.tree.nodes[wrapper_idx];
+    let wrapper_node = rt.tree.node(wrapper_idx);
     assert!(
         rt.core().commit.layout.mounted_style(wrapper_node.id.0, wrapper_node.taffy).is_none(),
         "retired wrapper must not be mounted in Taffy after compaction"
     );
     assert!(crate::runtime::commit::apply::node_stacks_vertically(&rt.commit.layout, wrapper_node));
 
-    let (deficit_after, moving_after, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes,
-        present_len,
-        &rt.commit.layout,
+    let (deficit_after, moving_after, _) = nested::compute_nested_growth_deficit_tree(
+        &rt.tree,
+        present,
+        rt.geom(),
         &rt.commit.virtuals,
         &rt.motion,
         |nid| rt.core().is_exiting(nid),
@@ -461,6 +462,19 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
         "scroll_overflow must preserve nested deficit without panicking: layout_ov={layout_ov}, ov={ov}, deficit={deficit_after}"
     );
     rt.frame(1.0 / 60.0);
+    // Once exits finish and prune, `LayoutStore` compacts cleanly below 400.
+    for _ in 0..360 {
+        rt.frame(1.0 / 60.0);
+        if !rt.tree.has_exiting() { break; }
+    }
+    assert!(!rt.tree.has_exiting());
+    rt.rest();
+    if rt.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt.core().commit.layout.storage_stats().slot_capacity < 400,
+            "LayoutStore must compact once exiting nodes finish and prune"
+        );
+    }
 }
 
 #[test]
@@ -515,7 +529,7 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
             1 => row()
                 .key("panel-b")
                 .w_full()
-                .children((0..300).map(|i| row().key(format!("pb{i}")).size(10.0, 1.0))),
+                .children((0..360).map(|i| row().key(format!("pb{i}")).size(10.0, 1.0))),
             _ => row()
                 .key("panel-c")
                 .w_full()
@@ -538,8 +552,8 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
     });
     rt.frame(0.0);
 
-    // Switch panel A (~400 nodes) -> panel B (300 horizontal rows, keeping live*4 > 1024 so
-    // sparse compaction does not clear the free list after freeing panel A's slots) ->
+    // Switch panel A (~400 nodes) -> panel B (360 horizontal rows, keeping live*3 > 1024 and
+    // peak 400 + 361 <= 1024 so active compaction does not clear the free list after freeing panel A's slots) ->
     // panel C (420 horizontal rows, guaranteeing panel A's retired `col()` SlotIds are recycled
     // by live `row()` nodes under both LayoutStore and baseline-taffy while panel A still fades).
     for next_panel in [1u8, 2] {
@@ -550,36 +564,37 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
         rt.frame(0.0);
     }
 
-    let present_len = rt.core().commit.memo.present_len;
-    let v_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
-    let h_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
-    let outer_row_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer-row")).unwrap();
-    assert!(v_idx >= present_len && h_idx >= present_len && outer_row_idx >= present_len);
+    let present = rt.tree.present_count();
+    let v_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
+    let h_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
+    let outer_row_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("outer-row")).unwrap();
+    assert!(rt.tree.is_exiting(v_idx) && rt.tree.is_exiting(h_idx) && rt.tree.is_exiting(outer_row_idx));
 
-    let v_node = &rt.tree.nodes[v_idx];
-    let h_node = &rt.tree.nodes[h_idx];
+    let v_node = rt.tree.node(v_idx);
+    let h_node = rt.tree.node(h_idx);
     assert!(rt.core().commit.layout.mounted_style(v_node.id.0, v_node.taffy).is_none());
     assert!(rt.core().commit.layout.mounted_style(h_node.id.0, h_node.taffy).is_none());
-    let recycled_row = rt.tree.nodes[..present_len]
-        .iter()
-        .find(|n| n.taffy == v_node.taffy && n.id != v_node.id)
-        .expect("a live horizontal row() must recycle retired v-wrap's SlotId");
+    // Under stable SlotIds, no live present node may reuse `v-wrap`'s pinned SlotId while exiting.
     assert!(
-        !nested::node_stacks_vertically(&rt.commit.layout, recycled_row),
-        "recycled SlotId owner must be a live horizontal row()"
+        rt.tree.iter_present_nodes().all(|n| n.taffy != v_node.taffy),
+        "live nodes must not steal an actively exiting node's pinned SlotId"
+    );
+    assert!(
+        rt.tree.iter_present_nodes().all(|n| n.taffy != h_node.taffy),
+        "live nodes must not steal an actively exiting h-wrap's pinned SlotId"
     );
     assert!(nested::node_stacks_vertically(&rt.commit.layout, v_node), "retired col() must preserve vertical axis despite row() slot recycling");
     assert!(nested::node_stacks_forward_vertically(&rt.commit.layout, v_node), "retired col() must preserve forward-vertical axis");
     assert!(!nested::node_stacks_vertically(&rt.commit.layout, h_node), "retired row() must preserve horizontal axis");
 
-    let (v_def, v_mv, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
+    let (v_def, v_mv, _) = nested::compute_nested_growth_deficit_tree(
+        &rt.tree, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
     );
-    let (h_def, h_mv, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
+    let (h_def, h_mv, _) = nested::compute_nested_growth_deficit_tree(
+        &rt.tree, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
     );
-    let (outer_def, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), outer_row_idx,
+    let (outer_def, _, _) = nested::compute_nested_growth_deficit_tree(
+        &rt.tree, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), outer_row_idx,
     );
     assert!(v_mv && (v_def - 100.0).abs() <= 1e-3, "retired col() must sum 60+40=100, not horizontal max 60, got {v_def}");
     assert!(h_mv && h_def.abs() <= 1e-3, "retired row() must cap parallel deficit at 0, got {h_def}");
@@ -634,16 +649,16 @@ fn nested_growth_deficit_exact_after_rest_trim_and_release_hidden_zero_capacity(
     });
     rt.frame(0.0);
 
-    let vp_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
-    let v_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
-    let h_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
+    let vp_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("vp")).unwrap();
+    let v_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
+    let h_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
     let measure = |rt: &Runtime<State>| {
-        let present = rt.core().commit.memo.present_len;
-        let v = nested::compute_nested_growth_deficit(
-            &rt.tree.nodes, present, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
+        let present = rt.tree.present_count();
+        let v = nested::compute_nested_growth_deficit_tree(
+            &rt.tree, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
         ).0;
-        let h = nested::compute_nested_growth_deficit(
-            &rt.tree.nodes, present, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
+        let h = nested::compute_nested_growth_deficit_tree(
+            &rt.tree, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
         ).0;
         (v, h)
     };
@@ -661,8 +676,8 @@ fn nested_growth_deficit_exact_after_rest_trim_and_release_hidden_zero_capacity(
 
     rt.core_mut().release_hidden();
     assert_eq!(rt.core().commit.layout.storage_stats().slot_capacity, 0, "release_hidden must reset layout to zero capacity");
-    assert!(rt.core().commit.layout.mounted_style(rt.tree.nodes[v_idx].id.0, rt.tree.nodes[v_idx].taffy).is_none());
-    assert!(rt.core().commit.layout.mounted_style(rt.tree.nodes[h_idx].id.0, rt.tree.nodes[h_idx].taffy).is_none());
+    assert!(rt.core().commit.layout.mounted_style(rt.tree.node(v_idx).id.0, rt.tree.node(v_idx).taffy).is_none());
+    assert!(rt.core().commit.layout.mounted_style(rt.tree.node(h_idx).id.0, rt.tree.node(h_idx).taffy).is_none());
     let (v_rel, h_rel) = measure(&rt);
     assert!((v_rel - v0).abs() <= 1e-6 && (h_rel - h0).abs() <= 1e-6, "post-release_hidden deficits drifted: ({v_rel}, {h_rel})");
     let _ = rt.core().scroll_overflow(vp_idx);
@@ -728,28 +743,28 @@ fn live_root_nested_growth_deficit_ignores_retired_tail_nodes() {
     });
     rt.frame(0.0);
 
-    let present_len = rt.core().commit.memo.present_len;
-    let live_wrap_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("live-wrap")).unwrap();
-    let fading_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fading-branch")).unwrap();
-    let retired_stack_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("retired-stack")).unwrap();
-    assert!(live_wrap_idx < present_len, "live-wrap must remain in mounted prefix");
-    assert!(fading_idx >= present_len && retired_stack_idx >= present_len, "fading subtree must sit in retired tail");
-    assert_eq!(rt.tree.nodes[fading_idx].parent(), Some(live_wrap_idx));
+    let present = rt.tree.present_count();
+    let live_wrap_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("live-wrap")).unwrap();
+    let fading_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("fading-branch")).unwrap();
+    let retired_stack_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("retired-stack")).unwrap();
+    assert!(rt.tree.is_present(live_wrap_idx), "live-wrap must remain in mounted prefix");
+    assert!(rt.tree.is_exiting(fading_idx) && rt.tree.is_exiting(retired_stack_idx), "fading subtree must sit in retired tail");
+    assert_eq!(rt.tree.node(fading_idx).parent(), Some(live_wrap_idx));
 
     // Even with `is_exiting = |_| false`, live-root clamping to `present_len` must exclude the
     // retired tail (`+80 pt`) and report only the live child stack (`+30 pt`).
-    let (live_only, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
+    let (live_only, _, _) = nested::compute_nested_growth_deficit_tree(
+        &rt.tree, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
     );
     assert!((live_only - 30.0).abs() <= 1e-3, "live root must ignore retired tail nodes, got {live_only}");
 
-    let (unclamped, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, rt.tree.nodes.len(), &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
+    let (unclamped, _, _) = nested::compute_nested_growth_deficit_tree(
+        &rt.tree, rt.tree.live_len(), rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
     );
     assert!((unclamped - 110.0).abs() <= 1e-3, "unclamped control must see retired tail under live-wrap, got {unclamped}");
 
-    let (retired_own, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, retired_stack_idx,
+    let (retired_own, _, _) = nested::compute_nested_growth_deficit_tree(
+        &rt.tree, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, retired_stack_idx,
     );
     assert!((retired_own - 80.0).abs() <= 1e-3, "retired root must still scan its own retired subtree, got {retired_own}");
 }
@@ -807,17 +822,15 @@ fn assume_old_present_drew_nothing_and_reenter_unseen_row_work_with_exiting_grow
         rt.frame(1.0 / 60.0);
     }
 
-    let list_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
-    let r1_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r1")).unwrap().id;
+    let list_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let r1_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("r1")).unwrap().id;
     // Collect two mounted offscreen overscan rows that drew nothing last frame:
     // one to remove on a non-replacing churn commit, one to re-enter on a view-replacing filter.
     let mut dn = Vec::new();
     rt.core().drew_nothing_into(&mut dn);
     let offscreen: Vec<(NodeId, u32)> = rt
         .tree
-        .nodes
-        .iter()
-        .enumerate()
+        .walk_nodes()
         .filter(|&(i, n)| {
             dn.get(i).copied().unwrap_or(false)
                 && n.key.as_deref().is_some_and(|k| k.starts_with('r'))
@@ -936,7 +949,7 @@ fn growth_stack_upward_reorder_with_removal_keeps_closing_gap_above_tail_rows() 
     rt.frame(0.0);
 
     let key_id = |rt: &Runtime<State>, k: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let list_id = key_id(&rt, "list");
     let [r1, r2, r3, r4, r5] = ["r1", "r2", "r3", "r4", "r5"].map(|k| key_id(&rt, k));

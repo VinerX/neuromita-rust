@@ -1,8 +1,9 @@
 //! Budgeted GPU image residency placement, O(1) head/tail lookup, rest/unseen demotion, and OS
 //! memory-pressure trimming for [`ImageAtlas`].
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+use rune_core::{FxHashMap, FxHashSet};
 
 mod lifecycle;
 
@@ -21,7 +22,7 @@ impl Default for ImageAtlas {
         Self {
             pages: Vec::new(),
             slots: crate::slots::Slots::default(),
-            starts: HashMap::new(),
+            starts: FxHashMap::default(),
             anim_clock: AnimClock::default(),
             frame: 0,
             next_upload_rev: 0,
@@ -29,6 +30,7 @@ impl Default for ImageAtlas {
             deferred_prev_frame: Vec::new(),
             backing: Backing::default(),
             gpu_device_key: None,
+            gpu_pins: crate::gpu_upload::GpuPinSet::default(),
             atlas_id: crate::residency::next_atlas_id(),
             layout_gen: 0,
             dirty_pages: Vec::new(),
@@ -41,18 +43,22 @@ impl Default for ImageAtlas {
             shown_slots: Vec::new(),
             touched_pages: Vec::new(),
             shown_pages: Vec::new(),
-            head_slots_by_source: HashMap::new(),
-            tail_slots_by_source: HashMap::new(),
-            shared_tail_pages: HashMap::new(),
+            touched_cached: Vec::new(),
+            touched_cached_index: FxHashMap::default(),
+            shown_cached: Vec::new(),
+            head_slots_by_source: FxHashMap::default(),
+            tail_slots_by_source: FxHashMap::default(),
+            shared_tail_pages: FxHashMap::default(),
             residency_event_cursor: if rune_core::render_used::image_used() {
                 crate::residency::current_event_seq()
             } else {
                 0
             },
-            unmanaged_slots: HashSet::new(),
-            unmanaged_pages: HashSet::new(),
+            unmanaged_slots: FxHashSet::default(),
+            unmanaged_pages: FxHashSet::default(),
             budget_pages_dirty: false,
             budget_indices_dirty: false,
+            budget_scratch: Default::default(),
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             copies: 0,
             #[cfg(test)]
@@ -146,6 +152,7 @@ impl ImageAtlas {
     /// Drops any standalone/block head slots belonging to `source_id` in this atlas in O(1) time
     /// via `head_slots_by_source`, leaving its shared tail slots untouched.
     pub(super) fn drop_head_slots_for_source(&mut self, source_id: u64) {
+        self.gpu_pins.clear_awaiting_replacement(source_id);
         let Some(levels) = self.head_slots_by_source.remove(&source_id) else {
             return;
         };

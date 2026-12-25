@@ -1,6 +1,8 @@
 //! Headless tests for `El::aria_disabled_pressable(bool)` and raw-`El` keyboard suppression
 //! parity across pointer, touch, keyboard, AccessKit, and the web accessibility mirror.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use crate::a11y::Action as Ak;
 use rune_json::{Value, json};
 
@@ -38,7 +40,7 @@ fn aria_disabled_pressable_preserves_el_node_sizes_and_zero_cold_alloc_when_fals
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     }
 
     let fresh = el().aria_disabled_pressable(false);
@@ -468,7 +470,7 @@ fn preserved_disabled_presentation_blocks_drag_secondary_double_middle_and_hover
     assert_eq!(rt.cursor(), Cursor::Pointer, "enabled pressable button uses press_cursor");
 
     let (x, y) = rt.find("btn").unwrap();
-    let btn_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
+    let btn_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
 
     // Hover keeps Cursor::Default and suppresses both P_HOVER paint and hover_scale.
     rt.pointer_move(x, y);

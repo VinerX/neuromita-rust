@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rune_a11y::{Action as Ak, ActionRequest, TreeId};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
@@ -49,7 +50,7 @@ fn focus_request(rt: &Runtime<Form>, key: &str) -> ActionRequest {
 /// Inspects AccessKit's own `is_window_focused` / `is_host_focused` flag directly through its
 /// `Debug` representation, without opening a native window.
 fn adapter_is_host_focused(shared: &SharedState) -> bool {
-    let dbg = format!("{:?}", shared.state.borrow().adapter);
+    let dbg = format!("{:?}", shared.state.lock().unwrap().adapter);
     if dbg.contains("is_window_focused: ") {
         return dbg.contains("is_window_focused: true");
     }
@@ -70,7 +71,7 @@ fn activate_tree(shared: &SharedState, hwnd: isize, link: &mut AccessibilityLink
     // Transition AccessKit from Inactive -> Placeholder as WM_GETOBJECT does, without calling
     // UiaReturnRawElementProvider on a synthetic HWND.
     let result = {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         let s = &mut *s;
         s.adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
@@ -79,7 +80,7 @@ fn activate_tree(shared: &SharedState, hwnd: isize, link: &mut AccessibilityLink
     let initial = link.service(rt, "Form").expect("initial full tree");
     let mut raised = 0usize;
     update_with(shared, hwnd, initial, sample, &mut |events| {
-        assert!(shared.state.try_borrow_mut().is_ok(), "RefCell borrow must be released before raising UIA events");
+        assert!(shared.state.try_lock().is_ok(), "RefCell borrow must be released before raising UIA events");
         raised += 1;
         drop(events);
     });
@@ -97,7 +98,7 @@ fn background_window_activated_via_activateapp_gains_host_focus_and_raises_event
     // 1. Window created behind another foreground process while its own thread retained focus.
     let mut rt = form_rt();
     let (shared, mut link) = make_shared(hwnd, sample(hwnd));
-    assert_eq!(shared.state.borrow().focus, HostFocus::Unfocused);
+    assert_eq!(shared.state.lock().unwrap().focus, HostFocus::Unfocused);
     assert!(!adapter_is_host_focused(&shared));
 
     // 2. UIA queries the background window and receives the initial tree while still unfocused.
@@ -110,11 +111,11 @@ fn background_window_activated_via_activateapp_gains_host_focus_and_raises_event
     foreground.set(hwnd);
     let mut activate_raises = 0usize;
     handle_focus_message(&shared, hwnd, WM_ACTIVATEAPP, 1, &sample, &mut |events| {
-        assert!(shared.state.try_borrow_mut().is_ok(), "RefCell borrow must be released before raising focus event");
+        assert!(shared.state.try_lock().is_ok(), "RefCell borrow must be released before raising focus event");
         activate_raises += 1;
         drop(events);
     });
-    assert_eq!(shared.state.borrow().focus, HostFocus::Focused);
+    assert_eq!(shared.state.lock().unwrap().focus, HostFocus::Focused);
     assert!(adapter_is_host_focused(&shared), "foreground activation must mark AccessKit host focused");
     assert_eq!(activate_raises, 1, "activating into the foreground must raise the UIA focus-changed event");
 
@@ -125,7 +126,7 @@ fn background_window_activated_via_activateapp_gains_host_focus_and_raises_event
     let delta = link.service(&mut rt, "Form").expect("focus move delta");
     let mut move_raises = 0usize;
     update_with(&shared, hwnd, delta, &sample, &mut |events| {
-        assert!(shared.state.try_borrow_mut().is_ok());
+        assert!(shared.state.try_lock().is_ok());
         move_raises += 1;
         drop(events);
     });
@@ -149,9 +150,9 @@ fn nested_focus_message_during_borrow_reconciles_on_update_and_raises_outside_bo
     // Hold a mutable borrow to simulate a nested native focus message arriving mid-borrow.
     foreground.set(hwnd);
     {
-        let _held = shared.state.borrow_mut();
+        let _held = shared.state.lock().unwrap();
         handle_focus_message(&shared, hwnd, WM_ACTIVATEAPP, 1, &sample, &mut |events| drop(events));
-        assert!(shared.reconcile_pending.get(), "dropped borrow must record pending reconciliation");
+        assert!(shared.reconcile_pending.load(Ordering::Acquire), "dropped borrow must record pending reconciliation");
     }
 
     // Delivering the next tree update reconciles host focus first and raises both events after
@@ -162,12 +163,12 @@ fn nested_focus_message_during_borrow_reconciles_on_update_and_raises_outside_bo
     let delta = link.service(&mut rt, "Form").expect("focus move delta");
     let mut raises = 0usize;
     update_with(&shared, hwnd, delta, &sample, &mut |events| {
-        assert!(shared.state.try_borrow_mut().is_ok(), "RefCell borrow must be released before raising");
+        assert!(shared.state.try_lock().is_ok(), "RefCell borrow must be released before raising");
         raises += 1;
         drop(events);
     });
-    assert!(!shared.reconcile_pending.get());
-    assert_eq!(shared.state.borrow().focus, HostFocus::Focused);
+    assert!(!shared.reconcile_pending.load(Ordering::Acquire));
+    assert_eq!(shared.state.lock().unwrap().focus, HostFocus::Focused);
     assert!(adapter_is_host_focused(&shared));
     assert_eq!(raises, 2, "reconciled host focus and the tree update must both raise");
 }
@@ -183,7 +184,7 @@ fn foreground_window_focus_moves_and_lose_regain_keep_working() {
     // Made in the foreground: focused from the start.
     let mut rt = form_rt();
     let (shared, mut link) = make_shared(hwnd, sample(hwnd));
-    assert_eq!(shared.state.borrow().focus, HostFocus::Focused);
+    assert_eq!(shared.state.lock().unwrap().focus, HostFocus::Focused);
     assert!(adapter_is_host_focused(&shared));
     let initial_raises = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
     assert_eq!(initial_raises, 1, "foreground window raises initial focus event");
@@ -208,7 +209,7 @@ fn foreground_window_focus_moves_and_lose_regain_keep_working() {
     foreground.set(other);
     thread_focus.set(0);
     handle_focus_message(&shared, hwnd, WM_KILLFOCUS, 0, &sample, &mut |events| drop(events));
-    assert_eq!(shared.state.borrow().focus, HostFocus::Unfocused);
+    assert_eq!(shared.state.lock().unwrap().focus, HostFocus::Unfocused);
     assert!(!adapter_is_host_focused(&shared));
 
     // Window regains foreground via WM_ACTIVATEAPP + WM_SETFOCUS: raises once, not twice.
@@ -223,7 +224,7 @@ fn foreground_window_focus_moves_and_lose_regain_keep_working() {
         raises += 1;
         drop(events);
     });
-    assert_eq!(shared.state.borrow().focus, HostFocus::Focused);
+    assert_eq!(shared.state.lock().unwrap().focus, HostFocus::Focused);
     assert!(adapter_is_host_focused(&shared));
     assert_eq!(raises, 1, "redundant WM_SETFOCUS after WM_ACTIVATEAPP must not re-update");
 }
@@ -329,9 +330,9 @@ fn deferred_focus_flushes_after_borrow_and_reentrant_killfocus_during_raise_appl
     // Nested WM_ACTIVATEAPP(TRUE) during a borrow defers reconciliation.
     foreground.set(hwnd);
     {
-        let _held = shared.state.borrow_mut();
+        let _held = shared.state.lock().unwrap();
         handle_focus_message(&shared, hwnd, WM_ACTIVATEAPP, 1, &sample, &mut |events| drop(events));
-        assert!(shared.reconcile_pending.get());
+        assert!(shared.reconcile_pending.load(Ordering::Acquire));
     }
 
     // Flushing after the borrow raises outside the borrow, so a re-entrant WM_KILLFOCUS pumped
@@ -345,17 +346,18 @@ fn deferred_focus_flushes_after_borrow_and_reentrant_killfocus_during_raise_appl
         handle_focus_message(&shared, hwnd, WM_KILLFOCUS, 0, &sample, &mut |nested| drop(nested));
     });
     assert_eq!(raises, 1);
-    assert!(!shared.reconcile_pending.get());
-    assert_eq!(shared.state.borrow().focus, HostFocus::Unfocused);
+    assert!(!shared.reconcile_pending.load(Ordering::Acquire));
+    assert_eq!(shared.state.lock().unwrap().focus, HostFocus::Unfocused);
     assert!(!adapter_is_host_focused(&shared));
 }
 
 #[test]
 fn rune_a11y_windows_exposes_table_headers() {
     let node_rs = include_str!("../../../rune-a11y/src/windows/node.rs").replace("\r\n", "\n");
+    let patterns_rs = include_str!("../../../rune-a11y/src/windows/patterns.rs").replace("\r\n", "\n");
     let table_rs = include_str!("../../../rune-a11y/src/windows/table_scroll.rs").replace("\r\n", "\n");
     let util_rs = include_str!("../../../rune-a11y/src/windows/util.rs").replace("\r\n", "\n");
-    let combined = format!("{node_rs}\n{table_rs}\n{util_rs}");
+    let combined = format!("{node_rs}\n{patterns_rs}\n{table_rs}\n{util_rs}");
 
     for needle in [
         "ITableItemProvider",
@@ -363,12 +365,13 @@ fn rune_a11y_windows_exposes_table_headers() {
         "UIA_TableItemPatternId",
         "UIA_TablePatternId",
         "UIA_TableRowOrColumnMajorPropertyId",
-        "fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY>",
-        "fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY>",
-        "fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY>",
-        "fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY>",
+        "GetRowHeaderItems: table_item_get_row_header_items,",
+        "GetColumnHeaderItems: table_item_get_column_header_items,",
+        "GetRowHeaders: table_get_row_headers,",
+        "GetColumnHeaders: table_get_column_headers,",
         "RowOrColumnMajor_RowMajor",
-        "impl From<RowOrColumnMajor> for Variant",
+        "RowOrColumnMajor: table_row_or_column_major,",
+        "prop_getter!(table_row_or_column_major, 17, UIA_TablePatternId, table_row_or_column_major, RowOrColumnMajor);",
     ] {
         assert!(
             combined.contains(needle),
@@ -446,7 +449,7 @@ fn rune_table_with_spanning_headers_emits_windows_table_metadata() {
     let sample = |h: isize| NativeFocus::from_handles(h, h, h);
     let (shared, mut link) = make_shared(hwnd, sample(hwnd));
     let activated = {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         let s = &mut *s;
         s.adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
@@ -472,9 +475,9 @@ fn rune_a11y_windows_raises_uia_notification_events() {
         "GetModuleHandleW",
         "GetProcAddress",
         "fn notification_processing_for_live(live: Live) -> Option<NotificationProcessing>",
-        "fn notification_display_string(wide: &[u16]) -> Option<BSTR>",
-        "fn notification_activity_id(node_id: NodeId) -> BSTR",
-        "fn bstr_abi(value: &BSTR) -> *mut core::ffi::c_void",
+        "fn notification_display_string(wide: &[u16]) -> Option<BStr>",
+        "fn notification_activity_id(node_id: NodeId) -> BStr",
+        "fn bstr_abi(value: &BStr) -> *mut core::ffi::c_void",
         "fn resolve_uia_raise_notification_event() -> Option<UiaRaiseNotificationEventFn>",
         "fn raise_notification_with(",
         "QueuedEvent::Notification {",
@@ -489,8 +492,8 @@ fn rune_a11y_windows_raises_uia_notification_events() {
         "pub(crate) fn as_slice(&self) -> &[u16]",
         "pub(crate) fn trim_notification_wide(wide: &[u16]) -> &[u16]",
         "Notification {",
-        "display_string: BSTR,",
-        "activity_id: BSTR,",
+        "display_string: BStr,",
+        "activity_id: BStr,",
     ] {
         assert!(
             util_rs.contains(needle),
@@ -529,7 +532,7 @@ fn rune_announce_and_live_region_updates_deliver_through_windows_adapter() {
     let sample = |h: isize| NativeFocus::from_handles(h, h, h);
     let (shared, mut link) = make_shared(hwnd, sample(hwnd));
     let activated = {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         let s = &mut *s;
         s.adapter
             .handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
@@ -558,7 +561,7 @@ fn rune_announce_and_live_region_updates_deliver_through_windows_adapter() {
     assert_eq!(ann1.label().map(|s| s.trim_end_matches('\u{200B}')), Some("Save failed"));
     let mut u1_raises = 0usize;
     update_with(&shared, hwnd, u1, &sample, &mut |events| {
-        assert!(shared.state.try_borrow_mut().is_ok());
+        assert!(shared.state.try_lock().is_ok());
         u1_raises += 1;
         drop(events);
     });
@@ -574,7 +577,7 @@ fn rune_announce_and_live_region_updates_deliver_through_windows_adapter() {
     assert_eq!(ann2.label().map(|s| s.trim_end_matches('\u{200B}')), Some("Draft synced"));
     let mut u2_raises = 0usize;
     update_with(&shared, hwnd, u2, &sample, &mut |events| {
-        assert!(shared.state.try_borrow_mut().is_ok());
+        assert!(shared.state.try_lock().is_ok());
         u2_raises += 1;
         drop(events);
     });
@@ -601,7 +604,7 @@ fn rune_announce_and_live_region_updates_deliver_through_windows_adapter() {
     }));
     let mut u3_raises = 0usize;
     update_with(&shared, hwnd, u3, &sample, &mut |events| {
-        assert!(shared.state.try_borrow_mut().is_ok());
+        assert!(shared.state.try_lock().is_ok());
         u3_raises += 1;
         drop(events);
     });
@@ -651,10 +654,10 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
 
     // 1. Minimized (IsIconic) WM_GETOBJECT while Inactive must leave adapter Inactive & A11yTree absent.
     assert!(handle_wm_getobject_with(&shared, 0, OBJID_CLIENT as isize, || true, t0).is_none());
-    assert!(!shared.state.borrow().adapter.is_active());
-    assert_eq!(shared.state.borrow().idle_probe, IdleProbe::Inactive);
+    assert!(!shared.state.lock().unwrap().adapter.is_active());
+    assert_eq!(shared.state.lock().unwrap().idle_probe, IdleProbe::Inactive);
     assert!(link.service(&mut rt, "Form").is_none());
-    assert!(rt.core().host.a11y().is_none());
+    assert!(rt.core().host.a11y_slot().is_none());
 
     // 2. Non-minimized bare root-only probe (!has_tree_traversed) arms at +2 s and deactivates at +2 s
     //    even with clients_listening = true (refcount == 1), dropping A11yTree.
@@ -664,8 +667,8 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
     let full = link.service(&mut rt, "Form").expect("initial tree");
     let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, full, &sample, &mut ignore);
-    assert_eq!(shared.state.borrow().idle_probe.deadline(), Some(t0 + PROBE_DEACTIVATE_GRACE));
-    assert!(!shared.state.borrow().adapter.has_tree_traversed());
+    assert_eq!(shared.state.lock().unwrap().idle_probe.deadline(), Some(t0 + PROBE_DEACTIVATE_GRACE));
+    assert!(!shared.state.lock().unwrap().adapter.has_tree_traversed());
 
     let t_probe = t0 + PROBE_DEACTIVATE_GRACE + Duration::from_millis(50);
     assert!(try_deactivate_idle_with(
@@ -673,26 +676,26 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
         |a| a.try_deactivate_idle_at(t_probe, IDLE_DEACTIVATE_GRACE, true),
         &sample, drop,
     ));
-    assert!(!shared.state.borrow().adapter.is_active());
+    assert!(!shared.state.lock().unwrap().adapter.is_active());
     assert!(link.service(&mut rt, "Form").is_none());
-    assert!(rt.core().host.a11y().is_none());
+    assert!(rt.core().host.a11y_slot().is_none());
 
     // 3. Traversed AT client (has_tree_traversed == true) keeps full 10 s grace + clients_listening
     //    protection across +15 s, then releases cleanly once no client listens.
     let _ = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
     let t1 = crate::time::now();
     {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         s.adapter.mark_tree_traversed_for_test();
         let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: t1, traversed: true });
     }
-    assert_eq!(shared.state.borrow().idle_probe.deadline(), Some(t1 + IDLE_DEACTIVATE_GRACE));
+    assert_eq!(shared.state.lock().unwrap().idle_probe.deadline(), Some(t1 + IDLE_DEACTIVATE_GRACE));
     let before = t1 + Duration::from_secs(5);
     assert!(!try_deactivate_idle_with(&shared, hwnd, before, |a| a.try_deactivate_idle_at(before, IDLE_DEACTIVATE_GRACE, false), &sample, drop));
     let t_15s = t1 + Duration::from_secs(15);
     assert!(!try_deactivate_idle_with(&shared, hwnd, t_15s, |a| a.try_deactivate_idle_at(t_15s, IDLE_DEACTIVATE_GRACE, true), &sample, drop));
-    assert!(shared.state.borrow().adapter.is_active());
-    assert_eq!(shared.state.borrow().idle_probe.deadline(), None);
+    assert!(shared.state.lock().unwrap().adapter.is_active());
+    assert_eq!(shared.state.lock().unwrap().idle_probe.deadline(), None);
 
     let t2 = t_15s + IDLE_RECHECK_INTERVAL;
     let mut disconnected_unlocked = false;
@@ -701,18 +704,18 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
             let shared_ref = &shared;
             let flag = &mut disconnected_unlocked;
             move || {
-                assert!(shared_ref.state.try_borrow_mut().is_ok(), "RefCell must unlock before disconnect");
+                assert!(shared_ref.state.try_lock().is_ok(), "RefCell must unlock before disconnect");
                 disconnect();
                 *flag = true;
             }
         })
     }, &sample, drop));
-    assert!(disconnected_unlocked && !shared.state.borrow().adapter.is_active());
-    assert!(link.service(&mut rt, "Form").is_none() && rt.core().host.a11y().is_none());
+    assert!(disconnected_unlocked && !shared.state.lock().unwrap().adapter.is_active());
+    assert!(link.service(&mut rt, "Form").is_none() && rt.core().host.a11y_slot().is_none());
 
     // 4. Subsequent activation restores tree and host focus cleanly.
     let _ = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
-    assert!(shared.state.borrow().adapter.is_active() && rt.core().host.a11y().is_some());
+    assert!(shared.state.lock().unwrap().adapter.is_active() && rt.core().host.a11y_slot().is_some());
     assert!(adapter_is_host_focused(&shared));
 }
 
@@ -726,7 +729,7 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
     let _ = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
     let t0 = crate::time::now();
     {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: t0, traversed: false });
         assert!(s.adapter.is_active() && !s.adapter.is_placeholder());
     }
@@ -747,7 +750,7 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
                 move || {
                     disconnect();
                     let res = {
-                        let mut s = shared_ref.state.borrow_mut();
+                        let mut s = shared_ref.state.lock().unwrap();
                         let s = &mut *s;
                         let r = s.adapter.handle_wm_getobject(
                             0,
@@ -772,7 +775,7 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
         drop,
     ));
     assert!(reentered);
-    assert!(shared.state.borrow().adapter.is_placeholder());
+    assert!(shared.state.lock().unwrap().adapter.is_placeholder());
 
     // Before receive_core processes Asked::Reactivate, an unrelated frame produces no delta from
     // AccessibilityLink::update_paced, and even a direct delta (tree: None) passed to update_with
@@ -794,7 +797,7 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
     let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, delta, &sample, &mut ignore);
     assert!(
-        shared.state.borrow().adapter.is_placeholder(),
+        shared.state.lock().unwrap().adapter.is_placeholder(),
         "delta update must not corrupt a fresh Placeholder",
     );
 
@@ -803,8 +806,8 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
     let full = link.service(&mut rt, "Form").expect("reactivation full tree");
     assert!(full.tree.is_some(), "reactivation must emit a full TreeInfo");
     update_with(&shared, hwnd, full, &sample, &mut ignore);
-    assert!(shared.state.borrow().adapter.is_active());
-    assert!(!shared.state.borrow().adapter.is_placeholder());
+    assert!(shared.state.lock().unwrap().adapter.is_active());
+    assert!(!shared.state.lock().unwrap().adapter.is_placeholder());
     assert!(adapter_is_host_focused(&shared));
 }
 
@@ -904,7 +907,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
 
     // Activate via WM_GETOBJECT -> Placeholder, then deliver full tree.
     let res = {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         let s = &mut *s;
         s.adapter
             .handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
@@ -922,7 +925,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
     };
     let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, full, &sample, &mut ignore);
-    let count_after_init = shared.state.borrow().adapter.cached_platform_node_count();
+    let count_after_init = shared.state.lock().unwrap().adapter.cached_platform_node_count();
 
     // Bounds-only and transform-only updates must not allocate a PlatformNode for NodeId(2).
     let (_, btn_moved) = make_tree(
@@ -939,7 +942,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
     };
     update_with(&shared, hwnd, bounds_delta, &sample, &mut ignore);
     assert_eq!(
-        shared.state.borrow().adapter.cached_platform_node_count(),
+        shared.state.lock().unwrap().adapter.cached_platform_node_count(),
         count_after_init,
         "bounds/transform-only update must skip COM PlatformNode creation",
     );
@@ -955,7 +958,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
     };
     update_with(&shared, hwnd, label_delta, &sample, &mut ignore);
     assert!(
-        shared.state.borrow().adapter.cached_platform_node_count() > count_after_init,
+        shared.state.lock().unwrap().adapter.cached_platform_node_count() > count_after_init,
         "label change must still materialize PlatformNode and enqueue UIA property change",
     );
 }

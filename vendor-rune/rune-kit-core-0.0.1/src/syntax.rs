@@ -28,13 +28,13 @@
 //! ```
 //!
 //! **Languages.** The built-in highlighter is the one OpenCode's desktop app draws with:
-//! Pierre's Highlights ([`rune_highlights`]), 80 hand-written lexers translated to Rust at
-//! build time, under the same names and aliases (see [`known`]): C, C++, C#, Java, Kotlin, Go,
-//! Rust, Swift, Python, Ruby, PHP, Lua, shell, PowerShell, SQL, the web languages and their
-//! frameworks, data and config formats, Dockerfiles and Makefiles, and more. Unrecognized
-//! non-empty code tags and code file extensions (`.blood`, `.mojo`, `.odin`, `.lean`, `.prisma`,
-//! `.cue`, `.nu`, `.v`, ...) fall back to `"auto"` (`Lang::AUTO`), while bare fences and explicit
-//! plain/data tags (`text`, `plain`, `log`, `csv`, ...) stay plain.
+//! Pierre's Highlights ([`rune_highlights`]), 190 hand-written lexers translated to Rust offline,
+//! under the same names and aliases (see [`known`]): C, C++, C#, Java, Kotlin, Go, Rust, Swift,
+//! Python, Ruby, PHP, Lua, shell, PowerShell, SQL, the web and template languages (Twig, Jinja,
+//! Liquid, Blade, Handlebars, Haml, Pug, ERB, Razor), BSL/1C, data and config formats,
+//! Dockerfiles and Makefiles, and more. Unrecognized non-empty code tags and code file extensions
+//! (`.blood`, `.capnp`, `.purs`, ...) fall back to `"auto"` (`Lang::AUTO`), while bare fences
+//! and explicit plain tags (`text`, `plain`, `logs`, `raw`, ...) stay plain.
 //!
 //! **Kinds.** Each lexer token (a Zed capture name such as `keyword.control`) maps to the
 //! [`Syntax`] kind whose colour Desktop's theme gives it ([`kind`]), so a theme that colours
@@ -159,12 +159,12 @@ const MAX_SOURCE: usize = 128 * 1024;
 pub(crate) const MAX_TOKENS: usize = 32 * 1024;
 
 /// Whether the built-in highlighter colours `lang`, a fence's language name or alias
-/// (case-insensitive): Highlights' 80 dedicated lexers (`rust`/`rs`, `ts`/`typescript`,
-/// `c++`/`cpp`, `kotlin`/`kt`, `sh`/`bash`/`zsh`, `dockerfile`, `makefile`, `yml`, ...) plus any
-/// other non-plain code tag via [`Lang::AUTO`] (`blood`, `mojo`, `odin`, `lean`, `prisma`, ...).
-/// Empty tags and explicit plain/data tags (`text`, `txt`, `plain`, `plaintext`, `log`, `csv`,
-/// `tsv`, `raw`, `none`, `output`, `ansi`) return `false`. Returns `false` when the `syntax`
-/// feature is disabled.
+/// (case-insensitive): Highlights' 190 dedicated lexers (`rust`/`rs`, `ts`/`typescript`,
+/// `c++`/`cpp`, `kotlin`/`kt`, `sh`/`bash`/`zsh`, `dockerfile`, `makefile`, `yml`,
+/// `twig`, `bsl`/`1c`, `jinja`, `liquid`, `blade`, `hbs`, ...) plus any other non-plain code
+/// tag via [`Lang::AUTO`] (`blood`, `capnp`, `purs`, ...). Empty tags and explicit plain tags
+/// (`text`, `txt`, `plain`, `plaintext`, `logs`, `raw`, `none`, `output`, `ansi`) return
+/// `false`. Returns `false` when the `syntax` feature is disabled.
 pub fn known(lang: &str) -> bool {
     #[cfg(feature = "syntax")]
     {
@@ -376,31 +376,71 @@ struct Entry {
 
 const SHARED_SPAN_CACHE_BYTES: usize = 1 << 20;
 
-enum CachedThemedSpans {
+/// Cached themed spans for a settled source prefix: compact 24-byte [`rune::ColorSpan`]s when no
+/// emitted token configures a font weight in `theme`, or full 92-byte [`rune::Span`]s otherwise.
+#[derive(Clone)]
+pub(crate) enum ThemedSpans {
     Full(Rc<[rune::Span]>),
     Color(Rc<[rune::ColorSpan]>),
+}
+
+/// Verified append-only identity for a contiguous verbatim code slice inside a streaming source,
+/// letting the streaming lexer skip full-prefix hashing across monotonic appends.
+#[cfg_attr(not(all(feature = "syntax", any(feature = "markdown", test))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedSyntaxStream {
+    pub(crate) source_id: u64,
+    pub(crate) epoch: u64,
+    pub(crate) src_start: u32,
+    pub(crate) flags: u8,
+}
+
+#[derive(Clone)]
+enum CachedThemedSpans {
+    #[cfg(test)]
+    Full { spans: Rc<[rune::Span]>, weighted: bool },
+    #[cfg(test)]
+    Color(Rc<[rune::ColorSpan]>),
+    Certified { spans: rune::SharedSpans, weighted: bool },
+    Both { color: rune::SharedSpans, full: Rc<[rune::Span]> },
 }
 
 struct ThemedSpanEntry {
     id: u64,
     lang: Option<Box<str>>,
     theme_hash: u64,
+    theme: SyntaxTheme,
     offset: usize,
     src: Rc<SharedSource>,
     spans: CachedThemedSpans,
 }
 
+/// Clears settled highlight and shared themed-span caches (including current-commit entries) and
+/// releases idle lexer buffers once every runtime on this thread is at rest. Callers retain their
+/// own `Rc` clones of rendered spans (such as `Rc<[ColorSpan]>` inside memoized `Built` trees).
 pub(crate) fn rest_syntax_cache() {
-    CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
-    SHARED_SPAN_CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
+    CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.rest_clear();
+            }
+        })
+        .ok();
+    SHARED_SPAN_CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.rest_clear();
+            }
+        })
+        .ok();
     #[cfg(feature = "syntax")]
-    LEXERS.try_with(|l| {
-        if let Ok(mut l) = l.try_borrow_mut() { l.rest(); }
-    }).ok();
+    LEXERS
+        .try_with(|l| {
+            if let Ok(mut l) = l.try_borrow_mut() {
+                l.rest();
+            }
+        })
+        .ok();
 }
 
 /// Soft-trims syntax caches on this thread: sweeps stale entries from the settled highlight cache
@@ -419,7 +459,7 @@ pub fn trim_unused() {
     }).ok();
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure font-independent syntax highlight spans shared across windows; rested once all runtimes rest.
     static CACHE: RefCell<Budget<u64, Entry>> = {
         rune::register_thread_rest_hook(rest_syntax_cache);
@@ -474,6 +514,11 @@ pub(crate) fn shared_span_cache_stats() -> (usize, usize, usize) {
 }
 
 #[cfg(all(test, feature = "syntax"))]
+pub(crate) fn reset_stream_prefix_hash_calls() -> usize {
+    stream::PREFIX_HASH_CALLS.with(|c| c.replace(0))
+}
+
+#[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
     let code = coloured_prefix(code);
     let cache_id = cache_id_with_web_gen(0u64);
@@ -514,6 +559,7 @@ pub(crate) fn shared_span_cached_src(
                     && e.lang.as_deref() == lang
                     && e.theme_hash == theme_hash
                     && e.offset == offset
+                    && e.theme == *theme
                     && e.src.as_str() == code
             })
             .map(|e| Rc::clone(&e.src))
@@ -522,5 +568,7 @@ pub(crate) fn shared_span_cached_src(
 
 #[cfg(test)]
 mod certified_tests;
+#[cfg(test)]
+mod rest_tests;
 #[cfg(test)]
 mod tests;

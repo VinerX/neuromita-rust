@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::engine::breaker::align::FitLine;
 use crate::engine::{
     Alignment, AlignmentOptions, BreakParams as EngineBreakParams, BrokenParagraph, EngineScratch,
     LineConstraint, ShapedParagraph,
@@ -54,23 +55,40 @@ impl CapsMap {
         }
     }
 
-    fn from_pretty(pretty: Vec<((usize, usize), f32)>) -> Self {
-        let mut map = Self::default();
-        for (k, w) in pretty {
+    fn load_pretty(&mut self, pretty: &[((usize, usize), f32)]) {
+        for &(k, w) in pretty {
             let cap = LineCap::Width(w);
-            map.base.insert(k, cap);
-            map.active.insert(k, ActiveCap { cap, anchor: None });
+            self.base.insert(k, cap);
+            self.active.insert(k, ActiveCap { cap, anchor: None });
         }
-        map
     }
-
-    fn from_fit(plan: FxHashMap<(usize, usize), crate::engine::breaker::align::FitLine>) -> Self {
-        let mut map = Self::from_pretty(plan.iter().map(|(&k, l)| (k, l.cap)).collect());
-        map.set = plan.into_iter().map(|(k, l)| (k, l.width)).collect();
-        map
+    fn load_fit(&mut self, plan: &[((usize, usize), FitLine)]) {
+        for &(k, l) in plan {
+            let cap = LineCap::Width(l.cap);
+            self.base.insert(k, cap);
+            self.active.insert(k, ActiveCap { cap, anchor: None });
+            self.set.insert(k, l.width);
+        }
     }
-
-    #[inline] fn is_empty(&self) -> bool { self.active.is_empty() }
+    fn extend_drain(&mut self, src: &mut Self) {
+        if !src.base.is_empty() { self.base.extend(src.base.drain()); }
+        if !src.active.is_empty() { self.active.extend(src.active.drain()); }
+        if !src.by_anchor.is_empty() { self.by_anchor.extend(src.by_anchor.drain()); }
+        if !src.tried.is_empty() { self.tried.extend(src.tried.drain()); }
+        if !src.set.is_empty() { self.set.extend(src.set.drain()); }
+    }
+    fn clear(&mut self) {
+        self.base.clear(); self.active.clear(); self.by_anchor.clear(); self.tried.clear(); self.set.clear();
+    }
+    fn clear_and_cap(&mut self, cap: usize) -> bool {
+        pills::clear_and_cap_map(&mut self.base, cap) | pills::clear_and_cap_map(&mut self.active, cap)
+            | pills::clear_and_cap_map(&mut self.by_anchor, cap) | pills::clear_and_cap_set(&mut self.tried, cap)
+            | pills::clear_and_cap_map(&mut self.set, cap)
+    }
+    #[cfg(test)]
+    fn from_pretty(pretty: &[((usize, usize), f32)]) -> Self { let mut m = Self::default(); m.load_pretty(pretty); m }
+    #[cfg(test)]
+    fn from_fit(plan: &[((usize, usize), FitLine)]) -> Self { let mut m = Self::default(); m.load_fit(plan); m }
     #[inline] pub(super) fn get(&self, key: (usize, usize)) -> Option<LineCap> { self.active.get(&key).map(|a| a.cap) }
 
     #[inline]
@@ -89,6 +107,68 @@ impl CapsMap {
 }
 
 pub(super) type BoxMetaMap = FxHashMap<u64, (usize, usize)>;
+
+/// `'static` scratch buffers pooled per thread across pill and span-box fixup passes.
+#[derive(Default)]
+pub(super) struct LineBreakFixupScratch {
+    pub(super) caps: CapsMap,
+    pub(super) box_meta: BoxMetaMap,
+    pub(super) lines_meta: Vec<((usize, usize), f32)>,
+    pub(super) live_keys: FxHashSet<(usize, usize)>,
+    pub(super) pill_scratch: pills::PillBreakScratch,
+}
+impl LineBreakFixupScratch {
+    pub(super) fn clear(&mut self) {
+        self.caps.clear(); self.box_meta.clear(); self.lines_meta.clear();
+        self.live_keys.clear(); self.pill_scratch.clear();
+    }
+    pub(super) fn clear_and_cap(&mut self, cap: usize) -> bool {
+        self.caps.clear_and_cap(cap) | pills::clear_and_cap_map(&mut self.box_meta, cap)
+            | pills::clear_and_cap_vec(&mut self.lines_meta, cap) | pills::clear_and_cap_set(&mut self.live_keys, cap)
+            | self.pill_scratch.clear_and_cap(cap)
+    }
+}
+
+/// Inline capacity for pretty caps copied out of `pretty::with_caps` before mutably rebreaking
+/// `target` (each adjusted paragraph emits `<= 3` entries, covering `>= 10` paragraphs on stack).
+const INLINE_PRETTY_CAPS: usize = 32;
+enum PrettyCaps {
+    Inline { buf: [((usize, usize), f32); INLINE_PRETTY_CAPS], len: usize },
+    Heap(Vec<((usize, usize), f32)>),
+}
+impl PrettyCaps {
+    fn from_slice(raw: &[((usize, usize), f32)]) -> Self {
+        if raw.len() > INLINE_PRETTY_CAPS { return Self::Heap(raw.to_vec()); }
+        let mut buf = [((0, 0), 0.0); INLINE_PRETTY_CAPS];
+        buf[..raw.len()].copy_from_slice(raw);
+        Self::Inline { buf, len: raw.len() }
+    }
+    fn as_slice(&self) -> &[((usize, usize), f32)] {
+        match self { Self::Inline { buf, len } => &buf[..*len], Self::Heap(v) => v.as_slice() }
+    }
+}
+
+/// Advances `cur` over key-sorted `raw` (`partition_point` rewind on non-monotonic queries),
+/// returning the last matching value for `key` to match `FxHashMap::insert` semantics.
+#[inline]
+fn sorted_get_last<T: Copy>(raw: &[((usize, usize), T)], cur: &mut usize, key: (usize, usize)) -> Option<T> {
+    if raw.is_empty() { return None; }
+    if *cur > 0 && key <= raw[*cur - 1].0 { *cur = raw.partition_point(|&(k, _)| k < key); }
+    while *cur < raw.len() && raw[*cur].0 < key { *cur += 1; }
+    if *cur >= raw.len() || raw[*cur].0 != key { return None; }
+    while *cur + 1 < raw.len() && raw[*cur + 1].0 == key { *cur += 1; }
+    Some(raw[*cur].1)
+}
+
+#[inline]
+fn count_fixup_boxes(shaped: &ShapedParagraph) -> (usize, usize) {
+    let (mut pill_boxes, mut span_boxes) = (0usize, 0usize);
+    for b in &shaped.inline_boxes {
+        if b.inline_box.id & PILL_BOX != 0 { pill_boxes += 1; }
+        if b.inline_box.id & SPAN_BOX != 0 { span_boxes += 1; }
+    }
+    (pill_boxes, span_boxes)
+}
 
 use super::indent::{ResolvedHanging, resolve_hanging, resolve_line_box, trim_line_layouts};
 pub(crate) use super::indent::indent_px;
@@ -170,75 +250,89 @@ impl<'a> BreakSpec<'a> {
         y_frac: f64,
         line_gaps: &[(usize, f64)],
     ) {
-        let pills = shaped.inline_boxes.iter().filter(|b| b.inline_box.id & PILL_BOX != 0).count() / 2;
-        let span_boxes = shaped.inline_boxes.iter().filter(|b| b.inline_box.id & SPAN_BOX != 0).count();
-        let mut box_meta = BoxMetaMap::default();
-        if self.max_width.is_some() && (pills > 0 || span_boxes > 0) {
-            for (ord, b) in shaped.inline_boxes.iter().enumerate() {
-                box_meta.entry(b.inline_box.id).or_insert((b.inline_box.index, ord));
-            }
-        }
-        let mut lines_meta = Vec::new();
-        for _ in 0..=4 * (pills + span_boxes) {
+        let counts = count_fixup_boxes(&shaped);
+        if self.max_width.is_none() || (counts.0 < 2 && counts.1 == 0) {
             count_line_break_pass();
-            self.break_capped(scratch, target, Arc::clone(&shaped), &caps, &mut lines_meta, y_frac, line_gaps);
-            if self.max_width.is_none() || (pills == 0 && span_boxes == 0)
-                || !pills::collect_misplaced_pills(target, &box_meta, &lines_meta, self.wrap_anywhere, &mut caps)
-            {
-                return;
-            }
+            self.break_capped(scratch, target, shaped, &caps, None, y_frac, line_gaps);
+            return;
         }
+        self.break_with_blocks_fixup(scratch, target, shaped, counts, |dst| dst.extend_drain(&mut caps), y_frac, line_gaps);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn break_capped(
-        &self,
-        scratch: &mut EngineScratch,
-        target: &mut BrokenParagraph,
-        shaped: Arc<ShapedParagraph>,
-        caps: &CapsMap,
-        out: &mut Vec<((usize, usize), f32)>,
-        y_frac: f64,
-        line_gaps: &[(usize, f64)],
+    fn break_with_blocks_fixup(
+        &self, scratch: &mut EngineScratch, target: &mut BrokenParagraph, shaped: Arc<ShapedParagraph>,
+        (pill_boxes, span_boxes): (usize, usize), init_caps: impl FnOnce(&mut CapsMap), y_frac: f64, line_gaps: &[(usize, f64)],
     ) {
-        out.clear();
+        pills::with_fixup_scratch(|fixup| {
+            init_caps(&mut fixup.caps);
+            for (ord, b) in shaped.inline_boxes.iter().enumerate() {
+                fixup.box_meta.entry(b.inline_box.id).or_insert((b.inline_box.index, ord));
+            }
+            for _ in 0..=4 * (pill_boxes / 2 + span_boxes) {
+                count_line_break_pass();
+                self.break_capped(scratch, target, Arc::clone(&shaped), &fixup.caps, Some(&mut fixup.lines_meta), y_frac, line_gaps);
+                if !pills::collect_misplaced_pills(target, self.wrap_anywhere, pill_boxes > 0, span_boxes > 0, fixup) {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn break_capped(
+        &self, scratch: &mut EngineScratch, target: &mut BrokenParagraph, shaped: Arc<ShapedParagraph>,
+        caps: &CapsMap, out: Option<&mut Vec<((usize, usize), f32)>>, y_frac: f64, line_gaps: &[(usize, f64)],
+    ) {
+        self.break_with_lookup(scratch, target, shaped, out, y_frac, line_gaps, |key| (caps.get(key), caps.set.get(&key).copied()));
+    }
+
+    fn break_pretty_slice(
+        &self, scratch: &mut EngineScratch, target: &mut BrokenParagraph, shaped: Arc<ShapedParagraph>,
+        raw: &[((usize, usize), f32)], y_frac: f64, line_gaps: &[(usize, f64)],
+    ) {
+        debug_assert!(raw.windows(2).all(|w| w[0].0 <= w[1].0));
+        let mut cur = 0_usize;
+        self.break_with_lookup(scratch, target, shaped, None, y_frac, line_gaps, |key| (sorted_get_last(raw, &mut cur, key).map(LineCap::Width), None));
+    }
+
+    fn break_fit_slice(
+        &self, scratch: &mut EngineScratch, target: &mut BrokenParagraph, shaped: Arc<ShapedParagraph>,
+        plan: &[((usize, usize), FitLine)], y_frac: f64, line_gaps: &[(usize, f64)],
+    ) {
+        debug_assert!(plan.windows(2).all(|w| w[0].0 <= w[1].0));
+        let mut cur = 0_usize;
+        self.break_with_lookup(scratch, target, shaped, None, y_frac, line_gaps, |key| {
+            let entry = sorted_get_last(plan, &mut cur, key);
+            (entry.map(|l| LineCap::Width(l.cap)), entry.map(|l| l.width))
+        });
+    }
+
+    fn break_with_lookup(
+        &self, scratch: &mut EngineScratch, target: &mut BrokenParagraph, shaped: Arc<ShapedParagraph>,
+        mut out: Option<&mut Vec<((usize, usize), f32)>>, y_frac: f64, line_gaps: &[(usize, f64)],
+        mut lookup: impl FnMut((usize, usize)) -> (Option<LineCap>, Option<f32>),
+    ) {
+        if let Some(out) = out.as_deref_mut() { out.clear(); }
         let is_rtl = shaped.base_level.is_rtl();
         let params = EngineBreakParams {
-            max_width: self.max_width,
-            alignment: self.alignment,
-            alignment_options: self.alignment_options,
-            y_frac,
-            line_gaps,
-            wrap_anywhere: self.wrap_anywhere,
-            ..EngineBreakParams::default()
+            max_width: self.max_width, alignment: self.alignment, alignment_options: self.alignment_options,
+            y_frac, line_gaps, wrap_anywhere: self.wrap_anywhere, ..EngineBreakParams::default()
         };
         scratch.rebreak_into_with(target, shaped, &params, |para_idx, line_in_para| {
             let (line_x, line_max, line_nowrap, line_indent) = self.line_room(para_idx, line_in_para, is_rtl);
             let key = (para_idx, line_in_para);
-            let content_room = if line_nowrap {
-                f32::MAX
-            } else {
-                self.max_width.map_or(f32::MAX, |_| (line_max - line_indent).max(1.0))
-            };
-            out.push((key, content_room));
-            let cap = if line_nowrap { None } else { caps.get(key) };
+            if let Some(out) = out.as_deref_mut() {
+                let content_room = if line_nowrap { f32::MAX } else { self.max_width.map_or(f32::MAX, |_| (line_max - line_indent).max(1.0)) };
+                out.push((key, content_room));
+            }
+            let (cap, set) = if line_nowrap { (None, None) } else { lookup(key) };
             match cap {
                 Some(LineCap::Chars(n)) => LineConstraint {
-                    line_x,
-                    break_max: line_max,
-                    align_width: self.max_width.map(|_| line_max),
-                    indent: line_indent,
-                    char_cap: Some(n),
+                    line_x, break_max: line_max, align_width: self.max_width.map(|_| line_max),
+                    indent: line_indent, char_cap: Some(n),
                 },
                 _ => {
-                    let break_max = if line_nowrap {
-                        f32::MAX
-                    } else if let Some(LineCap::Width(c)) = cap {
-                        c + line_indent
-                    } else {
-                        line_max
-                    };
-                    let align_width = if let Some(&set) = (!line_nowrap).then(|| caps.set.get(&key)).flatten() {
+                    let break_max = if line_nowrap { f32::MAX } else if let Some(LineCap::Width(c)) = cap { c + line_indent } else { line_max };
+                    let align_width = if let Some(set) = set {
                         Some(line_indent + set)
                     } else if (line_nowrap || cap.is_some()) && self.max_width.is_some() {
                         Some(line_max)
@@ -353,16 +447,33 @@ pub(crate) fn break_new(
             (max_width.is_some() && !nowrap && line_max < f32::MAX * 0.5)
                 .then_some((line_max - line_indent).max(1.0))
         };
-        let caps = CapsMap::from_fit(super::justify::plan(&shaped, text, no_wrap_ranges, base, room));
-        spec.break_with_blocks(scratch, target, shaped, caps, 0.0, &[]);
+        let plan = super::justify::plan(&shaped, text, no_wrap_ranges, base, room);
+        let counts = count_fixup_boxes(&shaped);
+        if max_width.is_some() && (counts.0 >= 2 || counts.1 > 0) {
+            spec.break_with_blocks_fixup(scratch, target, shaped, counts, |c| c.load_fit(&plan), 0.0, &[]);
+        } else {
+            count_line_break_pass();
+            spec.break_fit_slice(scratch, target, shaped, &plan, 0.0, &[]);
+        }
         return;
     }
     if indented || !spec.line_layouts.is_empty() || spec.has_manual_hanging() {
         spec.break_with_blocks(scratch, target, Arc::clone(&shaped), CapsMap::default(), 0.0, &[]);
-        if let (true, Some(width)) = (pretty && spec.line_layouts.is_empty() && blocks.iter().all(|&b| b == crate::Block::Paragraph), max_width) {
-            let caps = CapsMap::from_pretty(super::pretty::caps(target, text, no_wrap_ranges, font_size, scale, width));
-            if !caps.is_empty() {
-                spec.break_with_blocks(scratch, target, shaped, caps, 0.0, &[]);
+        if let (true, Some(width)) = (
+            pretty
+                && target.len() >= 2
+                && spec.line_layouts.is_empty()
+                && blocks.iter().all(|&b| b == crate::Block::Paragraph),
+            max_width,
+        ) {
+            let counts = count_fixup_boxes(&shaped);
+            if let Some(raw) = pretty_caps(target, text, no_wrap_ranges, font_size, scale, width, PrettyCaps::from_slice) {
+                if counts.0 >= 2 || counts.1 > 0 {
+                    spec.break_with_blocks_fixup(scratch, target, shaped, counts, |c| c.load_pretty(raw.as_slice()), 0.0, &[]);
+                } else {
+                    count_line_break_pass();
+                    spec.break_pretty_slice(scratch, target, shaped, raw.as_slice(), 0.0, &[]);
+                }
             }
         }
         return;
@@ -377,15 +488,57 @@ pub(crate) fn break_new(
         ..EngineBreakParams::default()
     };
     scratch.rebreak_into(target, Arc::clone(&shaped), &params);
-    if let (true, Some(width)) = (pretty, max_width) {
-        let caps = CapsMap::from_pretty(super::pretty::caps(target, text, no_wrap_ranges, font_size, scale, width));
-        if !caps.is_empty() {
+    if let (true, Some(width)) = (pretty && target.len() >= 2, max_width) {
+        if let Some(raw) = pretty_caps(target, text, no_wrap_ranges, font_size, scale, width, PrettyCaps::from_slice) {
             BreakSpec { blocks: &[], code_block: crate::CodeBlockLayout::DEFAULT, line_layouts: &[], ..spec }
-                .break_capped(scratch, target, shaped, &caps, &mut Vec::new(), 0.0, &[]);
+                .break_pretty_slice(scratch, target, shaped, raw.as_slice(), 0.0, &[]);
         }
     }
 }
 
+fn pretty_caps<R>(
+    target: &BrokenParagraph, text: &str, no_wrap_ranges: &[(usize, usize)],
+    font_size: f32, scale: f32, width: f32, map: impl FnOnce(&[((usize, usize), f32)]) -> R,
+) -> Option<R> {
+    super::pretty::with_caps(target, text, no_wrap_ranges, font_size, scale, width, |raw| (!raw.is_empty()).then(|| map(raw)))
+}
+
+/// Applies `text-wrap-style: pretty` line caps to an already-greedily-broken plain (unindented,
+/// non-justified, single-paragraph) `target` when it spans at least two lines and
+/// `pretty::with_caps` requests a rebreak.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_plain_pretty(
+    scratch: &mut EngineScratch,
+    target: &mut BrokenParagraph,
+    text: &str,
+    font_size: f32,
+    scale: f32,
+    max_width: f32,
+    wrap_anywhere: bool,
+    alignment: Alignment,
+) {
+    if target.len() < 2 {
+        return;
+    }
+    let Some(raw) = pretty_caps(target, text, &[], font_size, scale, max_width, PrettyCaps::from_slice) else {
+        return;
+    };
+    let shaped = Arc::clone(&target.shaped);
+    let spec = BreakSpec {
+        blocks: &[],
+        code_block: crate::CodeBlockLayout::DEFAULT,
+        first_indent: 0.0,
+        hanging: ResolvedHanging::None,
+        line_layouts: &[],
+        font_size,
+        scale,
+        max_width: Some(max_width),
+        alignment,
+        alignment_options: super::justify::alignment(false),
+        wrap_anywhere,
+    };
+    spec.break_pretty_slice(scratch, target, shaped, raw.as_slice(), 0.0, &[]);
+}
 
 /// Re-breaks `l` in place if uniquely owned (`Rc::strong_count == 1`), else pops a recycled
 /// [`BrokenParagraph`] from `layouts` and shares `Arc::clone(&l.shaped)` with zero Stage-1 copies.
@@ -409,10 +562,16 @@ pub(crate) fn rebreak_rc_at_y_with_gaps(
     line_gaps: &[(usize, f64)],
 ) {
     let shaped = Arc::clone(&l.shaped);
+    let redacted = l.redacted.get();
     if Rc::get_mut(l).is_none() {
-        *l = layouts.take_recycled(text.len(), false).0;
+        *l = if redacted {
+            Rc::new(BrokenParagraph::default())
+        } else {
+            layouts.take_recycled(text.len(), false).0
+        };
     }
     let target = Rc::get_mut(l).expect("exclusive BrokenParagraph");
+    target.redacted.set(redacted);
     rebreak_at_y_with_gaps(
         scratch, target, shaped, text, blocks, code_block, text_indent, hanging_indent,
         line_layouts, font_size, scale, max_width, wrap_anywhere, align, y_frac, line_gaps,
@@ -425,3 +584,7 @@ mod tests;
 #[cfg(test)]
 #[path = "line_break_tests.rs"]
 mod line_break_tests;
+
+#[cfg(test)]
+#[path = "line_break/pretty_caps_tests.rs"]
+mod pretty_caps_tests;

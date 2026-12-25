@@ -4,6 +4,7 @@ use rune::machine::Effects;
 
 use super::super::auto_scroll::{can_auto_scroll, compute_auto_scroll};
 use super::super::layout::{ResolvedDragTarget, SortableLayout, is_multi_move_noop, multi_gap_to_destination_index};
+use super::super::measure::{DropOntoCsr, DropOntoFlags};
 use super::super::types::{DropOntoTarget, ReleaseGuard};
 use super::{
     DragSource, LayoutDragSource, PointerCommit, SLOP, SortableDropOnto, SortableEffect, SortableMove,
@@ -26,7 +27,8 @@ impl SortableState {
 
     /// Updates the active pointer drag's landing target (gap or drop-onto) at `point`.
     /// Returns `true` while dragging inside the configured horizontal cancel policy.
-    fn update_pointer_drag_target(&mut self, point: [f32; 2], repeat: bool, src: &impl DragSource) -> bool {
+    #[inline(never)]
+    fn update_pointer_drag_target(&mut self, point: [f32; 2], repeat: bool, src: &dyn DragSource) -> bool {
         {
             let SortablePhase::PointerDragging { item_id, from_group, from_index, pointer, .. } = &mut self.phase
             else {
@@ -75,7 +77,7 @@ impl SortableState {
     }
 
     /// Re-resolves the active pointer drag's landing target right before committing on `Phase::Up`.
-    pub(crate) fn refresh_pointer_target(&mut self, point: [f32; 2], src: &impl DragSource) {
+    pub(crate) fn refresh_pointer_target(&mut self, point: [f32; 2], src: &dyn DragSource) {
         if point[0].is_finite() && point[1].is_finite() {
             let _within_x = self.update_pointer_drag_target(point, false, src);
         } else {
@@ -85,7 +87,7 @@ impl SortableState {
 
     /// Re-resolves the active pointer drag's landing target and scroll offset after the scroll
     /// container moves beneath a stationary pointer, without resetting [`ReleaseGuard`].
-    pub(crate) fn refresh_pointer_target_on_scroll(&mut self, src: &impl DragSource) -> Option<[f32; 2]> {
+    pub(crate) fn refresh_pointer_target_on_scroll(&mut self, src: &dyn DragSource) -> Option<[f32; 2]> {
         let point = self.pointer_drag_point()?;
         if !point[0].is_finite() || !point[1].is_finite() {
             return None;
@@ -107,7 +109,8 @@ impl SortableState {
     }
 
     /// Falls back to gap / group-header target resolution after `can_drop_onto` rejects an item.
-    pub(crate) fn resolve_gap_only(&mut self, point_y: f32, src: &impl DragSource) {
+    #[inline(never)]
+    pub(crate) fn resolve_gap_only(&mut self, point_y: f32, src: &dyn DragSource) {
         let hit_policy = self.hit_policy;
         if let SortablePhase::PointerDragging { item_id, from_group, from_index, target, .. } = &mut self.phase {
             match src.resolve_target(
@@ -133,12 +136,13 @@ impl SortableState {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn step_pointer_drag_move(
         &mut self,
         point: [f32; 2],
         dt_secs: f32,
         repeat: bool,
-        src: &impl DragSource,
+        src: &dyn DragSource,
     ) -> Effects<SortableEffect> {
         if !point[0].is_finite() || !point[1].is_finite() {
             self.clear_target_if_outside_x(point[0], src.horizontal_bounds());
@@ -209,6 +213,27 @@ impl SortableState {
         layout: &SortableLayout,
         drop_onto_flags: &[Vec<bool>],
     ) -> Effects<SortableEffect> {
+        if drop_onto_flags.is_empty() {
+            return self.step_pointer_move_with_drop_onto_flags(
+                point,
+                dt_secs,
+                repeat,
+                layout,
+                DropOntoFlags::EMPTY,
+            );
+        }
+        let csr = DropOntoCsr::from_nested(drop_onto_flags);
+        self.step_pointer_move_with_drop_onto_flags(point, dt_secs, repeat, layout, csr.as_flags())
+    }
+
+    pub(crate) fn step_pointer_move_with_drop_onto_flags(
+        &mut self,
+        point: [f32; 2],
+        dt_secs: f32,
+        repeat: bool,
+        layout: &SortableLayout,
+        drop_onto_flags: DropOntoFlags<'_>,
+    ) -> Effects<SortableEffect> {
         self.step_pointer_drag_move(
             point,
             dt_secs,
@@ -217,10 +242,11 @@ impl SortableState {
         )
     }
 
+    #[inline(never)]
     pub(crate) fn finish_pointer_up(
         &mut self,
         cancelled: bool,
-        resolve_multi: impl FnOnce(&SortableTarget, &[String]) -> (usize, bool),
+        resolve_multi: &mut dyn FnMut(&SortableTarget, &[String]) -> (usize, bool),
     ) -> (Effects<SortableEffect>, PointerCommit) {
         self.guard = ReleaseGuard::default();
         let dragged_ids = std::mem::take(&mut self.dragged_ids);
@@ -273,7 +299,7 @@ impl SortableState {
         cancelled: bool,
         layout: &SortableLayout,
     ) -> (Effects<SortableEffect>, PointerCommit) {
-        self.finish_pointer_up(cancelled, |target, dragged_ids| {
+        self.finish_pointer_up(cancelled, &mut |target, dragged_ids| {
             let to_index = multi_gap_to_destination_index(layout, target.group.as_deref(), target.gap, dragged_ids);
             (to_index, is_multi_move_noop(layout, target.group.as_deref(), to_index, dragged_ids))
         })

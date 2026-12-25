@@ -139,20 +139,24 @@ fn shortcuts_serialize_for_dbusmenu_and_match_enabled_accelerators_only() {
     let nested_props = menu.properties(nested_id, &["enabled".into()]);
     assert_eq!(nested_props, vec![("enabled", DbusMenuValue::Bool(false))]);
 
-    let mods = Mods { ctrl: true, ..Mods::default() };
+    let mods = Mods {
+        ctrl: true,
+        cmd: !cfg!(any(target_os = "macos", target_os = "ios")),
+        ..Mods::default()
+    };
     let ev_s = KeyEvent { key: Key::Command('s'), mods };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyS), Some(&ev_s), mods),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyS), Some(&ev_s), mods, false),
         Some(("save", true)),
     );
     let ev_d = KeyEvent { key: Key::Command('d'), mods };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyD), Some(&ev_d), mods),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyD), Some(&ev_d), mods, false),
         None,
     );
     let ev_k = KeyEvent { key: Key::Command('k'), mods };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyK), Some(&ev_k), mods),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyK), Some(&ev_k), mods, false),
         None,
     );
 }

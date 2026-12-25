@@ -389,7 +389,7 @@ fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
     let mut marks = Vec::new();
     end_layer(&mut folded, &mut [], &mut marks, 1, 0);
     assert_eq!(folded.len(), 1 + children.len(), "disjoint faded row must fold inline");
-    assert!(folded.iter().all(|i| i.params[1] != KIND_LAYER));
+    assert!(folded.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
 
     // Explicit isolated reference stream (exact same scope + children + LayerEnd).
     let mut isolated = vec![bg, scope];
@@ -600,7 +600,7 @@ fn between_custom_layer_draws_certifies_and_admits_depth_zero_clean_span() {
     rt_ref.frame(0.0);
     let _ = render_pair(&mut rt_fast, &mut rt_ref, &mut fast, &mut ref_r);
     assert_eq!(
-        fast.layers.plan.iter().filter(|l| l.mask.is_some()).count(),
+        fast.layers_fx().plan.iter().filter(|l| l.mask.is_some()).count(),
         2,
         "scene must contain both top and bottom custom mask draws",
     );

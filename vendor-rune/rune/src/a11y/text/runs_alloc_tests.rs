@@ -1,6 +1,8 @@
 //! Parity tests for accessibility text-run capacity pre-sizing, scratch cluster reuse,
 //! owned `LocalLines` moves, `LineCache` hits, and long-field fallback (`#7499`).
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use rune_a11y::{Node as AkNode, NodeId as AkId, Role, TextDirection, TextPosition, TextSelection};
 
 use super::RUN_MAX_BYTES;
@@ -70,7 +72,7 @@ fn assert_runs_parity(tree: &rune_a11y::TreeUpdate, key: &str, expected_value: &
 }
 
 fn assert_byte_roundtrip<S: 'static>(rt: &Runtime<S>, key: &str) {
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("tree node");
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("tree node");
     let (content, lines) = rt.core().a11y_lines(i).expect("a11y_lines");
     for (k, l) in lines.iter().enumerate() {
         for c in 0..l.lengths.len() {
@@ -87,7 +89,7 @@ fn assert_byte_roundtrip<S: 'static>(rt: &Runtime<S>, key: &str) {
 }
 
 fn assert_selection_matches_byte<S: 'static>(rt: &Runtime<S>, tree: &rune_a11y::TreeUpdate, key: &str, byte: usize) {
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("tree node");
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("tree node");
     let (_, lines) = rt.core().a11y_lines(i).expect("a11y_lines");
     let (k, c) = runs::position(&lines, byte).expect("position for selection byte");
     let (_, node, runs) = run_nodes_for(tree, key);
@@ -114,12 +116,13 @@ fn multiline_60kib_typing_and_ime_preedit_commit_preserve_runs_and_selection() {
         )
     }
 
-    // ~60 KiB (< RUN_MAX_BYTES) with non-ASCII chars so every paragraph shapes eagerly into TextRuns.
-    let line = "café note line alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+    // ~60 KiB (< RUN_MAX_BYTES) with a non-Latin-1 char (U+0101, covered by bundled Inter) so
+    // every paragraph shapes eagerly into TextRuns instead of deferring via Latin-1 (#9600).
+    let line = "café\u{0101} note line alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
     let body = line.repeat(840);
     assert!(body.len() >= 60_000 && body.len() < RUN_MAX_BYTES, "len={}", body.len());
 
-    let mid = line.len() * 420 + "café ".len();
+    let mid = line.len() * 420 + "café\u{0101} ".len();
     let mut edit = TextEdit::new(body);
     edit.focused = true;
     edit.set_caret(mid);
@@ -129,7 +132,7 @@ fn multiline_60kib_typing_and_ime_preedit_commit_preserve_runs_and_selection() {
     rt.frame(0.0);
     let _ = rt.a11y_update();
 
-    let note_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("note")).unwrap();
+    let note_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("note")).unwrap();
     assert!(!rt.core().a11y_uses_long_field(note_idx), "60 KiB note must use TextRun path");
 
     let tree0 = rt.accessibility_tree();
@@ -205,7 +208,7 @@ fn mixed_bidi_combining_and_crlf_runs_preserve_directions_links_and_geometry() {
     }
 
     let (_, edit_node, edit_runs) = run_nodes_for(&tree, "bidi-edit");
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("bidi-edit")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("bidi-edit")).unwrap();
     let (_, lines) = rt.core().a11y_lines(i).unwrap();
     let (ak, ac) = runs::position(&lines, sel_a).unwrap();
     let (fk, fc) = runs::position(&lines, sel_b).unwrap();
@@ -326,7 +329,7 @@ fn line_cache_hit_and_long_field_over_64kib_fallback_preserve_parity() {
     }
 
     // Long field (> 64 KiB) falls back to `LINES_BOX_CLASS` + `LINE_CLASS` visual lines.
-    let huge_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("huge")).unwrap();
+    let huge_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("huge")).unwrap();
     assert!(rt.core().a11y_uses_long_field(huge_idx));
     let (huge_id, huge_node, huge_runs) = run_nodes_for(&warm_tree, "huge");
     assert!(huge_runs.is_empty(), "long field must not emit TextRun children");
@@ -353,4 +356,76 @@ fn line_cache_hit_and_long_field_over_64kib_fallback_preserve_parity() {
         }),
     );
     let _ = huge_id;
+}
+
+#[test]
+fn waiting_paragraphs_skip_contextual_shaping_in_fast_mode_and_preserve_exact_mode() {
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+
+    let doc: String = (0..240).map(|i| format!("{i:04} x=>x")).collect::<Vec<_>>().join("\n");
+    let scale = 1.333_f32;
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        doc.clone(),
+        |s: &String, _: &mut Cx<String>| {
+            col().size(389.0, 160.0).child(
+                text(s.as_str())
+                    .key("log")
+                    .selectable(true)
+                    .font(crate::TextStyle::new(14.0, 400.0).mono())
+                    .w(350.0)
+                    .by_line(),
+            )
+        },
+        (389.0, 160.0),
+        Env::new(true, scale),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt.frame(0.0);
+
+    let pl = {
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("log")).unwrap();
+        let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("log layout") else {
+            panic!("expected ParagraphLayout");
+        };
+        pl.clone()
+    };
+    assert!(pl.waiting(), "240-line by_line layout must remain waiting after first clipped frame");
+    let ascii = pl.waiting_ascii().expect("waiting ascii metrics");
+    let flow = crate::text::TextFlow::Paragraphs(&pl);
+    let direct = runs::lines(flow, &doc, &[], scale, [0.0, 0.0]);
+    let exact = runs::lines_with_waiting(flow, &doc, &[], scale, [0.0, 0.0], runs::WaitingShape::Exact);
+    let fast = runs::lines_with_waiting(flow, &doc, &[], scale, [0.0, 0.0], runs::WaitingShape::Fast);
+    assert!(pl.waiting(), "waiting line queries must not drain deferred paragraphs");
+    assert_eq!(exact.len(), direct.len());
+    assert_eq!(fast.len(), exact.len());
+    for (a, b) in exact.iter().zip(&direct) {
+        assert_eq!((&a.range, &a.lengths, &a.word_starts), (&b.range, &b.lengths, &b.word_starts));
+        assert_eq!(a.rect.map(f32::to_bits), b.rect.map(f32::to_bits));
+        assert_eq!(a.widths.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.widths.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+    for (f, e) in fast.iter().zip(&exact) {
+        assert_eq!((&f.range, &f.lengths, &f.word_starts), (&e.range, &e.lengths, &e.word_starts));
+        assert_eq!((f.rect[1].to_bits(), f.rect[3].to_bits()), (e.rect[1].to_bits(), e.rect[3].to_bits()));
+    }
+    let mut checked_waiting = 0usize;
+    for p in flow.pieces().filter(|p| !p.shaped) {
+        for line in fast.iter().filter(|l| l.range.start >= p.start && l.range.start < p.end) {
+            let (vis, _) = runs::strip_trailing_break(&doc[line.range.clone()], &line.lengths);
+            let wb = vis.as_bytes();
+            for (ci, &b) in wb.iter().enumerate() {
+                let expected_w = ascii.exact_char_advance(b, wb.get(ci + 1).copied()) / scale;
+                assert_eq!(line.widths[ci].to_bits(), expected_w.to_bits());
+            }
+            checked_waiting += 1;
+        }
+    }
+    assert!(checked_waiting > 0, "expected unshaped waiting lines in fast mode");
+
+    // Non-input by_line activation populates the tree without draining waiting paragraphs.
+    rt.a11y_activate("Log");
+    let _ = rt.a11y_update().expect("initial log tree");
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("log")).unwrap();
+    assert!(matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting()));
 }

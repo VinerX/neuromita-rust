@@ -146,3 +146,179 @@ fn deferred_record_reuses_reads_buffers_across_row_rebuilds() {
     Tracked::touch(&inputs[3]);
     assert!(!cache.entries["list-owner"].reads.hold());
 }
+
+#[test]
+fn region_rebuilds_reuse_reads_and_rc_shells_and_trim_drains_gauge() {
+    std::thread::spawn(|| {
+        reads::trim_reads_pool();
+        let a = Tracked::new(std::cell::Cell::new(1u32));
+        let b = Tracked::new(2u32);
+        let sel = crate::Selector::computed(|| 10u32);
+        let mut cache = MemoCache::default();
+
+        let build = |cache: &mut MemoCache| -> (usize, usize, usize) {
+            let g = scope(std::mem::take(cache));
+            drop(region("r", || {
+                let sum = a.get() + *b + *sel.read();
+                el().w(sum as f32)
+            }));
+            *cache = g.finish().0;
+            let r = cache.entries["r"].reads.get().expect("region recorded reads");
+            (std::ptr::from_ref(r).addr(), r.states.as_ptr().addr(), r.deps.as_ptr().addr())
+        };
+
+        let p1 = build(&mut cache);
+        assert_eq!(reads::reads_pool_counts(), (0, 0));
+
+        a.set(2);
+        Tracked::touch(&a);
+        let p2 = build(&mut cache);
+        assert_eq!(reads::reads_pool_counts(), (1, 1));
+        assert!(reads::reads_pool_bytes() > 0);
+        if procwatch::gauges_enabled() {
+            assert_eq!(reads::reads_pool_lease_bytes(), reads::reads_pool_bytes());
+        }
+
+        a.set(3);
+        Tracked::touch(&a);
+        let p3 = build(&mut cache);
+        a.set(4);
+        Tracked::touch(&a);
+        let p4 = build(&mut cache);
+        assert_eq!(p3, p1, "3rd rebuild reuses 1st entry's Rc<Reads> shell and Vec buffers");
+        assert_eq!(p4, p2, "4th rebuild reuses 2nd entry's Rc<Reads> shell and Vec buffers");
+        assert_eq!(cache.entries["r"].reads.states.len(), 2);
+        assert_eq!(cache.entries["r"].reads.deps.len(), 1);
+        assert!(cache.entries["r"].reads.hold());
+
+        drop(cache);
+        reads::trim_reads_pool();
+        assert_eq!(reads::reads_pool_counts(), (0, 0));
+
+        // Shared Cold<Reads> stays unpooled until its last owner drops.
+        let mut shared_r = Reads::default();
+        shared_r.states.push((1, 0));
+        let c1 = crate::cold::Cold::from_owned(shared_r);
+        let c2 = c1.clone();
+        drop(c1);
+        assert_eq!(reads::reads_pool_counts(), (0, 0));
+        drop(c2);
+        assert_eq!(reads::reads_pool_counts(), (1, 1));
+
+        // Oversized inner Vec is dropped instead of parked, while its empty Rc shell is recycled.
+        reads::trim_reads_pool();
+        let mut big = Reads::default();
+        big.states.reserve(128);
+        big.states.push((7, 0));
+        let big_cold = crate::cold::Cold::from_owned(big);
+        let big_rc = std::ptr::from_ref(big_cold.get().unwrap()).addr();
+        drop(big_cold);
+        assert_eq!(reads::reads_pool_counts(), (0, 1));
+        assert_eq!(reads::take_pooled_reads().states.capacity(), 0);
+        let mut reused = crate::cold::Cold::<Reads>::NONE;
+        {
+            let slot: &mut Reads = &mut reused;
+            assert!(slot.is_empty());
+            assert_eq!(slot.states.capacity(), 0);
+        }
+        assert_eq!(std::ptr::from_ref(reused.get().unwrap()).addr(), big_rc);
+        drop(reused);
+
+        // Both buffers and Rc shells stay capped at MAX_POOLED_READS (8).
+        reads::trim_reads_pool();
+        let mut batch = Vec::new();
+        for i in 0..16u64 {
+            let mut r = Reads::default();
+            r.states.push((i, 0));
+            batch.push(crate::cold::Cold::from_owned(r));
+        }
+        drop(batch);
+        assert_eq!(reads::reads_pool_counts(), (8, 8));
+        if procwatch::gauges_enabled() {
+            assert_eq!(reads::reads_pool_lease_bytes(), reads::reads_pool_bytes());
+        }
+
+        reads::trim_reads_pool();
+        assert_eq!(reads::reads_pool_counts(), (0, 0));
+        assert_eq!(reads::reads_pool_bytes(), 0);
+        if procwatch::gauges_enabled() {
+            assert_eq!(reads::reads_pool_lease_bytes(), 0);
+        }
+    })
+    .join()
+    .expect("region reads reuse test panicked");
+}
+
+#[test]
+fn seed_built_rc_addrs_walks_only_requested_named_and_digest_entries() {
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = scope(cache);
+    drop(memo("target", 1u32, || {
+        col()
+            .on_press(|_: &mut ()| {})
+            .child(memo("nested", 1u32, || el().on_press(|_: &mut ()| {})))
+    }));
+    drop(memo("second", 1u32, || el().on_press(|_: &mut ()| {})));
+    drop(cached((0x11, 0x22), || el().on_press(|_: &mut ()| {})));
+    drop(memo("unrelated", 1u32, || el().on_press(|_: &mut ()| {})));
+    cache = g.finish().0;
+    cache.keep_since(since, 1.0);
+
+    let target = &cache.entries["target"];
+    let nested = &cache.entries["target/nested"];
+    let second = &cache.entries["second"];
+    let unrelated = &cache.entries["unrelated"];
+    let digest = cache.digest_entries.values().next().expect("digest entry");
+
+    let addr = |entry: &Entry| std::ptr::from_ref(entry.built.root.handlers.get().unwrap()).addr();
+    let mut ids = rune_core::HashSet::default();
+    let mut seen = rune_core::HashSet::default();
+    cache.seed_built_rc_addrs(&ids, &mut seen);
+    assert!(seen.is_empty(), "empty id set must seed nothing");
+
+    ids.insert(target.built.id);
+    ids.insert(second.built.id);
+    ids.insert(digest.built.id);
+    ids.insert(u64::MAX);
+    cache.seed_built_rc_addrs(&ids, &mut seen);
+    assert!(seen.contains(&addr(target)), "target entry must be seeded");
+    assert!(seen.contains(&addr(nested)), "nested entry must be seeded");
+    assert!(seen.contains(&addr(second)), "second requested entry must be seeded");
+    assert!(seen.contains(&addr(digest)), "digest entry must be seeded");
+    assert!(!seen.contains(&addr(unrelated)), "unrelated entry must not be walked or seeded");
+}
+
+#[test]
+fn memo_accounts_and_seeds_a11y_more_rc_addrs() {
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = scope(cache);
+    drop(memo("plain", 1u32, || el().label_static("row")));
+    drop(memo("indexed", 1u32, || {
+        el().label_static("row").position_in_set(1, 5)
+    }));
+    drop(memo("full", 1u32, || {
+        el().label_static("row").description_static("details")
+    }));
+    cache = g.finish().0;
+    cache.keep_since(since, 1.0);
+
+    let plain = &cache.entries["plain"];
+    let indexed = &cache.entries["indexed"];
+    let full = &cache.entries["full"];
+    let idx_bytes = indexed.built.root.cold.a11y.heap_bytes();
+    let full_bytes = full.built.root.cold.a11y.heap_bytes();
+    assert!(idx_bytes > 0 && idx_bytes <= 64);
+    assert!(full_bytes > std::mem::size_of::<crate::el::A11yMore>());
+    assert_eq!(indexed.built.own_bytes - plain.built.own_bytes, idx_bytes);
+    assert_eq!(full.built.own_bytes - plain.built.own_bytes, full_bytes);
+
+    let idx_addr = indexed.built.root.cold.a11y.more.as_ref().unwrap();
+    let idx_addr = idx_addr.rc_addr();
+    let full_addr = full.built.root.cold.a11y.more.as_ref().unwrap().rc_addr();
+    let mut seen = rune_core::HashSet::default();
+    cache.seed_owned_rc_addrs(&mut seen);
+    assert!(seen.contains(&idx_addr));
+    assert!(seen.contains(&full_addr));
+}

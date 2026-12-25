@@ -7,7 +7,8 @@ use std::sync::Arc;
 use crate::El;
 use crate::cold::{Cold, SharedBox};
 use crate::el::{
-    ElColdSlot, ElFlags, ElPortalCold, TextFlags, TextSpec, Visual, VisualCold, VisualColdSlot,
+    ElCold, ElColdSlot, ElFlags, ElPortalCold, Flow, TextDir, TextFlags, TextSpec, Visual,
+    VisualColdSlot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,72 @@ fn snippet(s: &str) -> String {
     }
 }
 
+fn dbg_snippet(v: &impl std::fmt::Debug) -> String {
+    const MAX: usize = 48;
+    let s = format!("{v:?}");
+    match s.char_indices().nth(MAX) {
+        Some((at, _)) => [&s[..at], "…"].concat(),
+        None => s,
+    }
+}
+
+fn field_dbg(name: &str, a: &impl std::fmt::Debug, b: &impl std::fmt::Debug) -> String {
+    let da = dbg_snippet(a);
+    let db = dbg_snippet(b);
+    if da == db {
+        format!("{name} changed")
+    } else {
+        format!("{name} {da} -> {db}")
+    }
+}
+
+fn field_opt_dbg<T: std::fmt::Debug>(name: &str, a: &Option<T>, b: &Option<T>) -> String {
+    match (a, b) {
+        (Some(x), Some(y)) => field_dbg(name, x, y),
+        (None, Some(y)) => format!("{name} none -> {}", dbg_snippet(y)),
+        (Some(x), None) => format!("{name} {} -> none", dbg_snippet(x)),
+        (None, None) => format!("{name} changed"),
+    }
+}
+
+fn field_opt_dbg_redacted<T: std::fmt::Debug>(
+    name: &str,
+    a: &Option<T>,
+    b: &Option<T>,
+    redacted: bool,
+) -> String {
+    if redacted {
+        format!("{name} [redacted] -> [redacted]")
+    } else {
+        field_opt_dbg(name, a, b)
+    }
+}
+
+fn field_opt_str<S: AsRef<str>>(
+    name: &str,
+    a: &Option<S>,
+    b: &Option<S>,
+    redacted: bool,
+) -> String {
+    if redacted {
+        return format!("{name} [redacted] -> [redacted]");
+    }
+    match (a, b) {
+        (Some(x), Some(y)) => format!("{name} {} -> {}", snippet(x.as_ref()), snippet(y.as_ref())),
+        (None, Some(y)) => format!("{name} none -> {}", snippet(y.as_ref())),
+        (Some(x), None) => format!("{name} {} -> none", snippet(x.as_ref())),
+        (None, None) => format!("{name} changed"),
+    }
+}
+
+fn field_opt_changed(name: &str, a: bool, b: bool) -> String {
+    match (a, b) {
+        (false, true) => format!("{name} none -> present"),
+        (true, false) => format!("{name} present -> none"),
+        _ => format!("{name} changed"),
+    }
+}
+
 fn diff(path: &str, kind: &'static str, detail: Option<String>) -> MemoDiff {
     MemoDiff {
         path: path.to_owned(),
@@ -66,27 +133,38 @@ fn diff(path: &str, kind: &'static str, detail: Option<String>) -> MemoDiff {
 }
 
 #[doc(hidden)] pub fn diff_el(reused: &El, fresh: &El) -> Option<MemoDiff> {
+    let secure = is_secure_el(reused, fresh);
     let root_path = match reused.key.as_deref().or_else(|| fresh.key.as_deref()) {
+        Some(_) if secure => "/[redacted]".to_owned(),
         Some(k) => ["/", k].concat(),
         None => "/#0".to_owned(),
     };
-    diff_el_at(reused, fresh, &root_path)
+    diff_el_at(reused, fresh, &root_path, secure, None)
 }
 
-fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
+fn diff_el_at(
+    a: &El,
+    b: &El,
+    path: &str,
+    inherited_secure: bool,
+    inherited_flow: Option<Flow>,
+) -> Option<MemoDiff> {
+    let secure = inherited_secure || is_secure_el(a, b);
     if a.key.as_deref() != b.key.as_deref() {
-        return Some(diff(
-            path,
-            "key",
-            Some(format!("{:?} -> {:?}", a.key.as_deref(), b.key.as_deref())),
-        ));
+        let detail = if secure {
+            Some("[redacted] -> [redacted]".to_owned())
+        } else {
+            Some(format!("{:?} -> {:?}", a.key.as_deref(), b.key.as_deref()))
+        };
+        return Some(diff(path, "key", detail));
     }
     if a.role_name() != b.role_name() || a.explicit_group() != b.explicit_group() {
-        return Some(diff(
-            path,
-            "role",
-            Some(format!("{:?} -> {:?}", a.role_name(), b.role_name())),
-        ));
+        let detail = if secure {
+            Some("[redacted] -> [redacted]".to_owned())
+        } else {
+            Some(format!("{:?} -> {:?}", a.role_name(), b.role_name()))
+        };
+        return Some(diff(path, "role", detail));
     }
     let ignored_flags = ElFlags::HAS_VIRTUAL | ElFlags::HAS_PORTAL | ElFlags::HAS_RETAINED | ElFlags::MEMO_EXTENDED | ElFlags::VIRTUAL_MOUNT;
     let (mut fa, mut fb) = (a.flags, b.flags);
@@ -108,19 +186,20 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
     if a.style != b.style {
         return Some(diff(path, "style", None));
     }
-    if let Some(d) = diff_visual(&a.vis, &b.vis, path) {
+    if let Some(d) = diff_visual(&a.vis, &b.vis, secure, path) {
         return Some(d);
     }
-    if let Some(d) = diff_text(a, b, path) {
+    let flow = crate::memo::built::explicit_child_flow(a, inherited_flow);
+    if let Some(d) = diff_text(a, b, secure, flow, path) {
         return Some(d);
     }
     if !ElColdSlot::cold_ptr_eq(&a.cold, &b.cold)
-        && let Some(d) = diff_el_cold(a, b, path)
+        && let Some(d) = diff_el_cold(&a.cold, &b.cold, secure, path)
     {
         return Some(d);
     }
     if !Cold::ptr_eq(&a.handlers, &b.handlers)
-        && let Some(d) = diff_handlers(&a.handlers, &b.handlers, path)
+        && let Some(d) = diff_handlers(&a.handlers, &b.handlers, secure, path)
     {
         return Some(d);
     }
@@ -132,21 +211,20 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
         match (ca.next(), cb.next()) {
             (None, None) => return None,
             (Some(ea), Some(eb)) => {
+                let child_secure = secure || is_secure_el(ea, eb);
                 let child_path = match ea.key.as_deref().or_else(|| eb.key.as_deref()) {
+                    Some(_) if child_secure => [path, "/[redacted]"].concat(),
                     Some(k) => [path, "/", k].concat(),
                     None => format!("{path}/#{idx}"),
                 };
-                if let Some(d) = diff_el_at(ea, eb, &child_path) {
+                if let Some(d) = diff_el_at(ea, eb, &child_path, child_secure, flow) {
                     return Some(d);
                 }
                 idx += 1;
             }
             (Some(ea), None) => {
                 let a_len = idx + 1 + ca.count();
-                let extra = ea
-                    .key
-                    .as_deref()
-                    .map_or_else(|| format!("#{idx}"), str::to_owned);
+                let extra = child_key_label(ea, idx, secure);
                 return Some(diff(
                     path,
                     "children",
@@ -155,10 +233,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
             }
             (None, Some(eb)) => {
                 let b_len = idx + 1 + cb.count();
-                let extra = eb
-                    .key
-                    .as_deref()
-                    .map_or_else(|| format!("#{idx}"), str::to_owned);
+                let extra = child_key_label(eb, idx, secure);
                 return Some(diff(
                     path,
                     "children",
@@ -169,7 +244,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
     }
 }
 
-fn diff_visual(a: &Visual, b: &Visual, path: &str) -> Option<MemoDiff> {
+fn diff_visual(a: &Visual, b: &Visual, secure: bool, path: &str) -> Option<MemoDiff> {
     if a.fill != b.fill {
         return Some(diff(path, "fill", None));
     }
@@ -192,325 +267,33 @@ fn diff_visual(a: &Visual, b: &Visual, path: &str) -> Option<MemoDiff> {
             return Some(diff(path, "box paint", None));
         }
         if !VisualColdSlot::cold_ptr_eq(&a.cold, &b.cold)
-            && !same_visual_cold_semantic(&a.cold, &b.cold)
+            && let Some(detail) = diff_visual_cold(&a.cold, &b.cold, secure)
         {
-            return Some(diff(path, "visuals", None));
+            return Some(diff(path, "visuals", Some(detail)));
         }
     }
     None
 }
 
-fn same_visual_cold_semantic(a: &VisualCold, b: &VisualCold) -> bool {
-    let VisualCold {
-        rare,
-        icon,
-        clip,
-        hover_fill,
-        press_fill,
-        group_opacity,
-        clip_radius,
-        clip_axes,
-        clip_in_scroll,
-        clip_fade_while_moving,
-        clip_to_content,
-        icon_inked,
-        icon_one_color,
-        hover_alone,
-        mirror_rtl,
-    } = b;
-    a.clip == *clip
-        && a.clip_axes == *clip_axes
-        && opt_f32_eq(a.clip_radius, *clip_radius)
-        && a.clip_in_scroll == *clip_in_scroll
-        && a.clip_fade_while_moving == *clip_fade_while_moving
-        && a.clip_to_content == *clip_to_content
-        && match (&a.icon, icon) {
-            (None, None) => true,
-            (Some((ia, ca)), Some((ib, cb))) => ia.same_identity(ib) && ca == cb,
-            _ => false,
-        }
-        && a.icon_inked == *icon_inked
-        && a.icon_one_color == *icon_one_color
-        && a.group_opacity == *group_opacity
-        && a.hover_fill == *hover_fill
-        && a.press_fill == *press_fill
-        && a.hover_alone == *hover_alone
-        && a.mirror_rtl == *mirror_rtl
-        && (crate::cold::Cold::ptr_eq(&a.rare, rare) || same_visual_rare_semantic(&a.rare, rare))
+fn is_secure_node(el: &El) -> bool {
+    el.cold.a11y.secure
+        || el.text.as_ref().is_some_and(|t| t.redacted)
+        || el.cold.input.as_ref().is_some_and(|i| i.secure || i.edit.is_secure())
 }
 
-fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> bool {
-    let crate::el::VisualRare {
-        #[cfg(feature = "media")]
-        surface,
-        surface_place,
-        border_bottom,
-        border_sides,
-        border_layout,
-        border_dash,
-        border_dash_phase,
-        shadows,
-        alpha_cast,
-        shadow_outside,
-        blur_motion,
-        clip_corners,
-        cutouts,
-        icon_stroke_scale,
-        icon_anim_rate,
-        icon_playback,
-        gradient,
-        radial,
-        outline,
-        shape,
-        shape_builder,
-        grid,
-        dot_cycle,
-        pixels,
-        pixels_fit,
-        pixels_wrap,
-        pixels_tint,
-        web_image,
-        image_filter,
-        image_menu,
-        effect,
-        shader,
-        backdrop_blur,
-        backdrop_color_matrix,
-        hover_motion,
-        hover_motion_default,
-        hover_within,
-        press_motion,
-        group_color,
-        group_fill,
-        group_border,
-        hover_share,
-        hover_pointer_only,
-        group_focus,
-        group_motion,
-        icon_turn,
-        cache_key,
-        offset_motion,
-        scale_motion,
-        origin,
-        rotate_motion,
-        rotate_y_motion,
-        rotate_x_motion,
-        child_exit,
-        child_exit_motion,
-        child_exit_opacity_motion,
-        enter_delay,
-        exit_delay,
-        motion_intent,
-        instant_motion,
-        flight_fit,
-        flight_in_place,
-        launch_fill,
-        hold_landing,
-        row_face,
-        adaptive_stream,
-        press_color,
-        hover_border,
-        press_border,
-        brightness,
-        hover_brightness,
-        press_brightness,
-        hover_scale,
-        group_scale,
-        hover_radius,
-        group_radius,
-        brightness_motion,
-        color_matrix,
-        ignores_invert_colors,
-        blend_mode,
-        paint_contain,
-        motion_snaps,
-        reflow_motion,
-        reflow_turn,
-        glide_wrap,
-        hairline,
-        no_offset_snap,
-        growth_card,
-        offset,
-        paint_alpha,
-        layer_opacity,
-        blur,
-        rotate,
-        rotate_y,
-        rotate_x,
-        perspective,
-        slant,
-        affine,
-        transform_3d,
-        mask,
-        motion_blur,
-        mark,
-        paint_order,
-        screen_units,
-        screen_box,
-    } = b;
-    ({
-        #[cfg(feature = "media")]
-        match (&a.surface, surface) {
-            (None, None) => true,
-            (Some((sa, fa)), Some((sb, fb))) => sa.key() == sb.key() && fa == fb,
-            _ => false,
-        }
-        #[cfg(not(feature = "media"))]
-        {
-            true
-        }
-    }) && a.surface_place == *surface_place
-        && a.border_bottom == *border_bottom
-        && a.border_sides == *border_sides
-        && a.border_layout == *border_layout
-        && a.border_dash == *border_dash
-        && f32_eq(a.border_dash_phase, *border_dash_phase)
-        && a.shadows == *shadows
-        && a.alpha_cast == *alpha_cast
-        && a.shadow_outside == *shadow_outside
-        && opt_box_eq(&a.blur_motion, blur_motion)
-        && a.clip_corners == *clip_corners
-        && a.cutouts == *cutouts
-        && f32_eq(a.icon_stroke_scale, *icon_stroke_scale)
-        && a.icon_anim_rate == *icon_anim_rate
-        && a.icon_playback == *icon_playback
-        && opt_box_eq(&a.gradient, gradient)
-        && opt_box_eq(&a.radial, radial)
-        && a.outline == *outline
-        && a.shape == *shape
-        && a.shape_builder.is_some() == shape_builder.is_some()
-        && match (&a.grid, grid) {
-            (None, None) => true,
-            (Some(x), Some(y)) => {
-                Rc::ptr_eq(x, y)
-                    || (x.cols == y.cols
-                        && x.cell == y.cell
-                        && x.caret == y.caret
-                        && x.rows.len() == y.rows.len()
-                        && x.rows.iter().zip(&y.rows).all(|(p, q)| {
-                            Rc::ptr_eq(p, q)
-                                || (p.wraps == q.wraps
-                                    && p.byte_order == q.byte_order
-                                    && p.line.content == q.line.content
-                                    && p.cells.len() == q.cells.len()
-                                    && p.fills.len() == q.fills.len())
-                        }))
-            }
-            _ => false,
-        }
-        && opt_box_eq(&a.dot_cycle, dot_cycle)
-        && match (&a.pixels, pixels) {
-            (None, None) => true,
-            (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.source, &pb.source),
-            _ => false,
-        }
-        && a.pixels_fit == *pixels_fit
-        && a.pixels_wrap == *pixels_wrap
-        && a.pixels_tint == *pixels_tint
-        && a.web_image == *web_image
-        && a.image_filter == *image_filter
-        && a.image_menu.is_some() == image_menu.is_some()
-        && a.effect == *effect
-        && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)
-        && f32_eq(a.backdrop_blur, *backdrop_blur)
-        && opt_box_eq(&a.backdrop_color_matrix, backdrop_color_matrix)
-        && match (&a.hover_motion, hover_motion) {
-            (None, None) => true,
-            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
-            _ => false,
-        }
-        && a.hover_motion_default == *hover_motion_default
-        && match (&a.hover_within, hover_within) {
-            (None, None) => true,
-            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
-            _ => false,
-        }
-        && match (&a.press_motion, press_motion) {
-            (None, None) => true,
-            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
-            _ => false,
-        }
-        && a.group_color == *group_color
-        && a.group_fill == *group_fill
-        && a.group_border == *group_border
-        && a.hover_share == *hover_share
-        && a.hover_pointer_only == *hover_pointer_only
-        && a.group_focus == *group_focus
-        && match (&a.group_motion, group_motion) {
-            (None, None) => true,
-            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
-            _ => false,
-        }
-        && f32_eq(a.icon_turn, *icon_turn)
-        && a.cache_key == *cache_key
-        && opt_box_eq(&a.offset_motion, offset_motion)
-        && opt_box_eq(&a.scale_motion, scale_motion)
-        && a.origin == *origin
-        && opt_box_eq(&a.rotate_motion, rotate_motion)
-        && opt_box_eq(&a.rotate_y_motion, rotate_y_motion)
-        && opt_box_eq(&a.rotate_x_motion, rotate_x_motion)
-        && opt_box_eq(&a.child_exit, child_exit)
-        && opt_box_eq(&a.child_exit_motion, child_exit_motion)
-        && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion)
-        && f32_eq(a.enter_delay, *enter_delay)
-        && f32_eq(a.exit_delay, *exit_delay)
-        && a.motion_intent == *motion_intent
-        && a.instant_motion == *instant_motion
-        && a.flight_fit == *flight_fit
-        && a.flight_in_place == *flight_in_place
-        && a.launch_fill == *launch_fill
-        && a.hold_landing == *hold_landing
-        && a.row_face == *row_face
-        && opt_f32_eq(a.adaptive_stream, *adaptive_stream)
-        && a.press_color == *press_color
-        && a.hover_border == *hover_border
-        && a.press_border == *press_border
-        && f32_eq(a.brightness, *brightness)
-        && opt_f32_eq(a.hover_brightness, *hover_brightness)
-        && opt_f32_eq(a.press_brightness, *press_brightness)
-        && opt_f32_eq(a.hover_scale, *hover_scale)
-        && opt_f32_eq(a.group_scale, *group_scale)
-        && opt_f32_eq(a.hover_radius, *hover_radius)
-        && opt_f32_eq(a.group_radius, *group_radius)
-        && opt_box_eq(&a.brightness_motion, brightness_motion)
-        && opt_box_eq(&a.color_matrix, color_matrix)
-        && a.ignores_invert_colors == *ignores_invert_colors
-        && a.blend_mode == *blend_mode
-        && a.paint_contain == *paint_contain
-        && a.motion_snaps == *motion_snaps && a.reflow_motion == *reflow_motion && opt_box_eq(&a.reflow_turn, reflow_turn)
-        && a.glide_wrap == *glide_wrap
-        && a.hairline == *hairline
-        && a.no_offset_snap == *no_offset_snap
-        && a.growth_card == *growth_card
-        && a.offset == *offset
-        && f32_eq(a.paint_alpha, *paint_alpha)
-        && f32_eq(a.layer_opacity, *layer_opacity)
-        && f32_eq(a.blur, *blur)
-        && f32_eq(a.rotate, *rotate)
-        && f32_eq(a.rotate_y, *rotate_y)
-        && f32_eq(a.rotate_x, *rotate_x)
-        && f32_eq(a.perspective, *perspective)
-        && f32_eq(a.slant, *slant)
-        && opt_box_eq(&a.affine, affine)
-        && opt_box_eq(&a.transform_3d, transform_3d)
-        && opt_box_eq(&a.mask, mask)
-        && opt_box_eq(&a.motion_blur, motion_blur)
-        && a.mark == *mark
-        && a.paint_order == *paint_order
-        && a.screen_units == *screen_units
-        && a.screen_box == *screen_box
+pub(super) fn is_secure_el(a: &El, b: &El) -> bool {
+    is_secure_node(a) || is_secure_node(b)
 }
 
-fn is_secure_el(a: &El, b: &El) -> bool {
-    a.cold.a11y.secure
-        || b.cold.a11y.secure
-        || a.text.as_ref().is_some_and(|t| t.redacted)
-        || b.text.as_ref().is_some_and(|t| t.redacted)
-        || a.cold.input.as_ref().is_some_and(|i| i.edit.is_secure())
-        || b.cold.input.as_ref().is_some_and(|i| i.edit.is_secure())
+fn child_key_label(el: &El, idx: usize, parent_secure: bool) -> String {
+    match el.key.as_deref() {
+        Some(_) if parent_secure || is_secure_node(el) => "[redacted]".to_owned(),
+        Some(k) => k.to_owned(),
+        None => format!("#{idx}"),
+    }
 }
 
-fn diff_text(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
+fn diff_text(a: &El, b: &El, secure: bool, flow: Option<Flow>, path: &str) -> Option<MemoDiff> {
     let (ta, tb) = match (&a.text, &b.text) {
         (None, None) => return None,
         (Some(_), None) => return Some(diff(path, "text", Some("present -> none".to_owned()))),
@@ -520,6 +303,24 @@ fn diff_text(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
     if SharedBox::ptr_eq(ta, tb) && a.cold.input.is_none() && b.cold.input.is_none() {
         return None;
     }
+    // Cold path: align a memo-sealed text whose pending isolates were eagerly folded at
+    // `Built::new` time against a fresh unsealed `El` carrying those same pending isolates.
+    let can_norm = a.cold.input.is_none() && b.cold.input.is_none();
+    let norm_b = (can_norm
+        && ta.flags.has_sealed_isolates()
+        && ta.cold.get().is_none_or(|c| c.isolates_slice().is_empty())
+        && tb.can_seal_isolates())
+    .then(|| tb.clone_with_isolates(None))
+    .flatten();
+    let norm_a = (can_norm
+        && norm_b.is_none()
+        && tb.flags.has_sealed_isolates()
+        && tb.cold.get().is_none_or(|c| c.isolates_slice().is_empty())
+        && ta.can_seal_isolates())
+    .then(|| ta.clone_with_isolates(None))
+    .flatten();
+    let (ta, tb): (&TextSpec, &TextSpec) =
+        (norm_a.as_ref().unwrap_or(ta), norm_b.as_ref().unwrap_or(tb));
     let same_live = match (&ta.cold.live, &tb.cold.live) {
         (None, None) => false,
         (Some(la), Some(lb)) => {
@@ -534,7 +335,7 @@ fn diff_text(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
         let ca = ta.display_str(a.cold.input.as_deref());
         let cb = tb.display_str(b.cold.input.as_deref());
         if ca != cb {
-            let detail = if is_secure_el(a, b) {
+            let detail = if secure {
                 Some("[redacted] -> [redacted]".to_owned())
             } else {
                 Some(format!("{} -> {}", snippet(ca), snippet(cb)))
@@ -559,9 +360,27 @@ fn diff_text(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
         return Some(diff(path, "text spans", None));
     }
     let ignored_text_flags = TextFlags::SHAPE_KEYED | TextFlags::INPUT_PLAIN_CONTENT;
-    let (mut tfa, mut tfb) = (ta.flags, tb.flags);
+    let (mut tfa, mut tfb) = if norm_a.is_some() || norm_b.is_some() {
+        (ta.flags.without_sealed_isolates(), tb.flags.without_sealed_isolates())
+    } else {
+        (ta.flags, tb.flags)
+    };
     tfa.set(ignored_text_flags, false);
     tfb.set(ignored_text_flags, false);
+    if let Some(f) = flow
+        && !ta.redacted
+        && !tb.redacted
+        && a.cold.input.is_none()
+        && b.cold.input.is_none()
+    {
+        let fixed = TextDir::Fixed(f);
+        if tfa.dir() == TextDir::Auto {
+            tfa.set_dir(fixed);
+        }
+        if tfb.dir() == TextDir::Auto {
+            tfb.set_dir(fixed);
+        }
+    }
     if tfa != tfb
         || !f32_eq(ta.reveal, tb.reveal)
         || ta.max_lines != tb.max_lines
@@ -596,7 +415,9 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         || a.mono_tab_columns != b.mono_tab_columns
         || a.secure_revealed != b.secure_revealed
         || a.secure_concealed != b.secure_concealed
+        || a.no_drag_selection != b.no_drag_selection
         || a.lang != b.lang
+        || a.isolates_slice() != b.isolates_slice()
     {
         return false;
     }
@@ -622,6 +443,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.hanging_indent == rb.hanging_indent
         && ra.line_layouts == rb.line_layouts
         && ra.middle_truncate == rb.middle_truncate
+        && opt_box_eq(&ra.middle_truncate_options, &rb.middle_truncate_options)
         && ra.strikes == rb.strikes
         && ra.double_strikes == rb.double_strikes
         && ra.double_underlines == rb.double_underlines
@@ -647,7 +469,6 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.line_fills == rb.line_fills
         && ra.soft_breaks == rb.soft_breaks
         && ra.pills.len() == rb.pills.len()
-        && ra.isolates == rb.isolates
         && ra.pill_colors == rb.pill_colors
         && ra.rich_style == rb.rich_style
         && ra.text_stroke == rb.text_stroke
@@ -659,20 +480,17 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
             (Some(pa), Some(pb)) => pa.eq_bits(pb),
             _ => false,
         }
+        && ra.grid_cell_extras == rb.grid_cell_extras
 }
 
-fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
-    let (a, b) = (&*el_a.cold, &*el_b.cold);
+fn diff_el_cold(a: &ElCold, b: &ElCold, secure: bool, path: &str) -> Option<MemoDiff> {
     if a.label != b.label {
-        return Some(diff(
-            path,
-            "label",
-            Some(format!(
-                "{:?} -> {:?}",
-                a.label.as_deref(),
-                b.label.as_deref()
-            )),
-        ));
+        let detail = if secure {
+            Some("[redacted] -> [redacted]".to_owned())
+        } else {
+            Some(format!("{:?} -> {:?}", a.label.as_deref(), b.label.as_deref()))
+        };
+        return Some(diff(path, "label", detail));
     }
     if a.focus.disabled != b.focus.disabled {
         return Some(diff(
@@ -682,12 +500,12 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
         ));
     }
     if a.a11y != b.a11y {
-        return Some(diff(path, "a11y", None));
+        return Some(diff(path, "a11y", diff_a11y(&a.a11y, &b.a11y, secure)));
     }
     if !Cold::ptr_eq(&a.focus, &b.focus) && !same_focus_semantic(&a.focus, &b.focus) {
         return Some(diff(path, "focus", None));
     }
-    if let Some(d) = diff_input(&a.input, &b.input, is_secure_el(el_a, el_b), path) {
+    if let Some(d) = diff_input(&a.input, &b.input, secure, path) {
         return Some(d);
     }
     if a.help != b.help
@@ -713,21 +531,20 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
             Some(format!("{vr_a:?} -> {vr_b:?}")),
         ));
     }
-    if let Some(d) = diff_portal(&a.portal, &b.portal, path) {
+    if let Some(d) = diff_portal(&a.portal, &b.portal, secure, path) {
         return Some(d);
     }
     if a.live.len() != b.live.len()
-        || !a.live.iter().zip(&b.live).all(|(x, y)| {
-            Arc::ptr_eq(&x.source, &y.source)
-                && x.property == y.property
-                && x.enter == y.enter
-                && x.leave == y.leave
-        })
+        || !a
+            .live
+            .iter()
+            .zip(&b.live)
+            .all(|(x, y)| x.matches_for_diff(y))
     {
         return Some(diff(path, "live binding", None));
     }
-    if !same_el_cold_other(a, b) {
-        return Some(diff(path, "element properties", None));
+    if let Some(detail) = diff_el_cold_other(a, b, secure) {
+        return Some(diff(path, "element properties", Some(detail)));
     }
     None
 }
@@ -735,6 +552,7 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
 fn diff_portal(
     a: &Option<Box<ElPortalCold>>,
     b: &Option<Box<ElPortalCold>>,
+    secure: bool,
     path: &str,
 ) -> Option<MemoDiff> {
     match (a, b) {
@@ -758,7 +576,8 @@ fn diff_portal(
                 if ea.target != eb.target {
                     return Some(diff(path, "portal target", None));
                 }
-                if let Some(d) = diff_el_at(&ea.content, &eb.content, &format!("{path}/portal#{i}"))
+                if let Some(d) =
+                    diff_el_at(&ea.content, &eb.content, &format!("{path}/portal#{i}"), secure, None)
                 {
                     return Some(d);
                 }
@@ -769,6 +588,252 @@ fn diff_portal(
     }
 }
 
+macro_rules! cmp_eq {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if lhs != rhs {
+            return Some(super::field_dbg($name, lhs, rhs));
+        }
+    }};
+}
+
+macro_rules! cmp_opt_eq {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if lhs != rhs {
+            return Some(super::field_opt_dbg($name, lhs, rhs));
+        }
+    }};
+    ($a:expr, $b:expr, $name:literal, $redacted:expr) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if lhs != rhs {
+            return Some(super::field_opt_dbg_redacted($name, lhs, rhs, $redacted));
+        }
+    }};
+}
+
+macro_rules! cmp_f32 {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if !super::f32_eq(*lhs, *rhs) {
+            return Some(super::field_dbg($name, lhs, rhs));
+        }
+    }};
+}
+
+macro_rules! cmp_opt_f32 {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if !super::opt_f32_eq(*lhs, *rhs) {
+            return Some(super::field_opt_dbg($name, lhs, rhs));
+        }
+    }};
+}
+
+macro_rules! cmp_opt_box {
+    ($a:expr, $b:expr, $name:literal) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if !super::opt_box_eq(lhs, rhs) {
+            return Some(super::field_opt_dbg($name, lhs, rhs));
+        }
+    }};
+}
+
+macro_rules! cmp_opt_str {
+    ($a:expr, $b:expr, $name:literal, $redacted:expr) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if lhs != rhs {
+            return Some(super::field_opt_str($name, lhs, rhs, $redacted));
+        }
+    }};
+}
+
+#[path = "diff/a11y.rs"]
+mod a11y;
 #[path = "diff/handlers.rs"]
 mod handlers;
-use handlers::{diff_handlers, diff_input, same_el_cold_other, same_focus_semantic};
+#[path = "diff/props.rs"]
+mod props;
+#[path = "diff/visuals.rs"]
+mod visuals;
+use a11y::diff_a11y;
+use handlers::{diff_handlers, diff_input, same_focus_semantic};
+use props::diff_el_cold_other;
+use visuals::diff_visual_cold;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Direction;
+    use crate::el::{OverlayTarget, col, text, text_input};
+    use crate::memo::Built;
+
+    #[test]
+    fn diff_el_accepts_sealed_explicit_dir_and_rejects_real_dir_changes() {
+        const POPOVERS: OverlayTarget = OverlayTarget::new("verify-dir-popovers");
+        let build = || {
+            col()
+                .dir(Direction::Ltr)
+                .portal(POPOVERS, text("portal"))
+                .child(text("plain").key("p"))
+                .child(text("rtl").dir(Direction::Rtl).key("r"))
+                .child(text("auto").dir(Direction::Auto).key("a"))
+        };
+        let (built, _) = Built::new(build(), 1.0, false, None);
+        assert_eq!(built.children.children[0].text.as_deref().unwrap().dir(), TextDir::Fixed(Flow::Ltr));
+        let reused = built.placeholder(Some(Rc::from("m")));
+        super::super::verify_memo_hit(&reused, &built, "m", true, std::panic::Location::caller(), &mut || build());
+
+        // Explicit-dir memo root and shared (unsealed) `TextSpec` both match unsealed `fresh`.
+        let (rb, _) = Built::new(text("root").dir(Direction::Rtl), 1.0, false, None);
+        assert_eq!(diff_el(&rb.placeholder(None), &text("root").dir(Direction::Rtl)), None);
+
+        let mut shared_el = text("shared");
+        shared_el.text.as_mut().unwrap().key_shape(1.0);
+        let _keep = shared_el.text.as_ref().unwrap().clone();
+        let (sb, _) = Built::new(col().dir(Direction::Ltr).child(shared_el), 1.0, false, None);
+        assert_eq!(sb.children.children[0].text.as_deref().unwrap().dir(), TextDir::Auto);
+        assert_eq!(diff_el(&sb.placeholder(None), &col().dir(Direction::Ltr).child(text("shared"))), None);
+
+        // Real `TextDir` mismatches under explicit `dir(Ltr)` must still fail with `"text options"`.
+        let (ltr_built, _) = Built::new(col().dir(Direction::Ltr).child(text("plain")), 1.0, false, None);
+        let ltr_reused = ltr_built.placeholder(None);
+        assert_eq!(
+            diff_el(&ltr_reused, &col().dir(Direction::Ltr).child(text("plain").dir_by_paragraph())).map(|d| d.kind),
+            Some("text options"),
+        );
+        assert_eq!(
+            diff_el(&ltr_reused, &col().dir(Direction::Ltr).child(text("plain").text_byte_order(true))).map(|d| d.kind),
+            Some("text options"),
+        );
+        let mut rtl_leaf = text("plain");
+        rtl_leaf.text.as_mut().unwrap().set_dir(TextDir::Fixed(Flow::Rtl));
+        assert_eq!(
+            diff_el(&ltr_reused, &col().dir(Direction::Ltr).child(rtl_leaf)).map(|d| d.kind),
+            Some("text options"),
+        );
+
+        // Portals reset inherited flow to `None`, so `Auto -> Fixed(Ltr | Rtl)` is rejected.
+        let (pb, _) = Built::new(col().dir(Direction::Ltr).portal(POPOVERS, text("portal")), 1.0, false, None);
+        let p_reused = pb.placeholder(None);
+        for target in [Flow::Ltr, Flow::Rtl] {
+            let mut p_leaf = text("portal");
+            p_leaf.text.as_mut().unwrap().set_dir(TextDir::Fixed(target));
+            assert_eq!(
+                diff_el(&p_reused, &col().dir(Direction::Ltr).portal(POPOVERS, p_leaf)).map(|d| d.kind),
+                Some("text options"),
+            );
+        }
+
+        // Redacted and `InputSpec` leaves are never normalized.
+        let mut red_leaf = text("plain");
+        red_leaf.text.as_mut().unwrap().redacted = true;
+        assert_eq!(
+            diff_el(&ltr_reused, &col().dir(Direction::Ltr).child(red_leaf)).map(|d| d.kind),
+            Some("text options"),
+        );
+        let edit = crate::edit::TextEdit::new("field");
+        let st = crate::tok::TextStyle::new(14.0, 400.0);
+        let inp_a = col().dir(Direction::Ltr).child(text_input(&edit, st));
+        let mut inp_b_leaf = text_input(&edit, st);
+        inp_b_leaf.text.as_mut().unwrap().set_dir(TextDir::Fixed(Flow::Ltr));
+        assert_eq!(
+            diff_el(&inp_a, &col().dir(Direction::Ltr).child(inp_b_leaf)).map(|d| d.kind),
+            Some("text options"),
+        );
+    }
+
+    #[test]
+    fn diff_el_accepts_sealed_isolates_and_rejects_real_changes() {
+        use crate::el::rich;
+        use crate::memo::{MemoVerifyMode, clear_verify_mode, set_verify_mode};
+        use crate::text::Span;
+
+        let build = || {
+            col().dir(Direction::Ltr).child(
+                rich("run npm now", vec![Span::new(4, 7).bold()])
+                    .isolate(4..7, Direction::Ltr)
+                    .key("cmd"),
+            )
+        };
+        let (built, _) = Built::new(build(), 1.0, false, None);
+        let reused = built.placeholder(Some(Rc::from("iso")));
+        let leaf = built.children.children[0].text.as_deref().unwrap();
+        assert!(leaf.flags.has_sealed_isolates());
+        assert!(leaf.cold.get().unwrap().isolates.is_none());
+
+        set_verify_mode(MemoVerifyMode::STRICT);
+        super::super::verify_memo_hit(
+            &reused,
+            &built,
+            "iso",
+            true,
+            std::panic::Location::caller(),
+            &mut || build(),
+        );
+        clear_verify_mode();
+        assert_eq!(diff_el(&reused, &build().key("iso")), None);
+
+        // Changed isolate range, direction, removal, addition, content, and span are rejected.
+        let wrong_range = col().dir(Direction::Ltr).child(
+            rich("run npm now", vec![Span::new(4, 7).bold()])
+                .isolate(0..3, Direction::Ltr)
+                .key("cmd"),
+        );
+        assert!(diff_el(&reused, &wrong_range.key("iso")).is_some());
+        let wrong_dir = col().dir(Direction::Ltr).child(
+            rich("run npm now", vec![Span::new(4, 7).bold()])
+                .isolate(4..7, Direction::Rtl)
+                .key("cmd"),
+        );
+        assert!(diff_el(&reused, &wrong_dir.key("iso")).is_some());
+        let removed = col().dir(Direction::Ltr).child(
+            rich("run npm now", vec![Span::new(4, 7).bold()]).key("cmd"),
+        );
+        assert!(diff_el(&reused, &removed.key("iso")).is_some());
+        let wrong_text = col().dir(Direction::Ltr).child(
+            rich("run npx now", vec![Span::new(4, 7).bold()])
+                .isolate(4..7, Direction::Ltr)
+                .key("cmd"),
+        );
+        assert!(diff_el(&reused, &wrong_text.key("iso")).is_some());
+        let wrong_span = col().dir(Direction::Ltr).child(
+            rich("run npm now", vec![Span::new(0, 3).bold()])
+                .isolate(4..7, Direction::Ltr)
+                .key("cmd"),
+        );
+        assert!(diff_el(&reused, &wrong_span.key("iso")).is_some());
+
+        // Plain sealed text rejects an added isolate, and literal unsealed marks are not equated.
+        let (plain_built, _) = Built::new(text("run npm now"), 1.0, false, None);
+        assert!(diff_el(&plain_built.placeholder(None), &text("run npm now").isolate(4..7, Direction::Ltr)).is_some());
+        let literal = text("run \u{2066}npm\u{2069} now").uncopied(4..7).uncopied(10..13);
+        assert!(diff_el(&literal, &text("run npm now").isolate(4..7, Direction::Ltr)).is_some());
+
+        // Unsealed isolate inside `.secure()` matches itself and rejects direction drift.
+        let sec_fresh = || col().secure().child(text("run npm now").isolate(4..7, Direction::Ltr));
+        let (sec_built, _) = Built::new(sec_fresh(), 1.0, false, None);
+        assert_eq!(diff_el(&sec_built.placeholder(None), &sec_fresh()), None);
+        assert!(diff_el(
+            &sec_built.placeholder(None),
+            &col().secure().child(text("run npm now").isolate(4..7, Direction::Rtl)),
+        ).is_some());
+
+        // Bug #5: sealed `.isolate()` rejects a fresh node with identical literal marks + uncopied.
+        let (inner_built, _) = Built::new(text("run npm now").isolate(4..7, Direction::Ltr), 1.0, false, None);
+        assert!(diff_el(&inner_built.placeholder(None), &literal).is_some());
+
+        // Nested memo sealed outside `.secure()` matches fresh unsealed isolate inside `.secure()`.
+        let wrapped = col().secure().child(inner_built.placeholder(None));
+        assert_eq!(diff_el(&wrapped, &sec_fresh()), None);
+
+        // Bug #6: OOB-only `cold.isolates` is left unsealed and does not false-positive in `diff_el`.
+        let make_oob = || {
+            let mut e = text("hi");
+            e.text.as_mut().unwrap().cold.isolates = Some(Box::new(vec![(0, 99, Direction::Ltr)]));
+            e
+        };
+        let (oob_built, _) = Built::new(make_oob(), 1.0, false, None);
+        assert_eq!(diff_el(&oob_built.placeholder(None), &make_oob()), None);
+    }
+}

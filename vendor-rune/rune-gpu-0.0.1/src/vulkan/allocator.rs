@@ -14,9 +14,9 @@
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::collections::HashMap;
 use std::sync::Mutex;
 
+use rune_core::FxHashMap;
 use super::vk_ffi as vk;
 
 use super::{VulkanError, lock_unpoison};
@@ -72,7 +72,7 @@ pub fn compute_non_coherent_range(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MemoryClass { GpuOnly, HostUpload, HostReadback }
+pub enum MemoryClass { GpuOnly, Transient, HostUpload, HostReadback }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocationKind { Buffer(vk::Buffer), Image(vk::Image) }
@@ -459,7 +459,7 @@ impl VulkanAllocation {
 
 struct AllocatorState {
     next_slab_id: u64,
-    pools: HashMap<SlabPoolKey, Vec<Slab>>,
+    pools: FxHashMap<SlabPoolKey, Vec<Slab>>,
     dedicated_bytes: u64,
 }
 
@@ -495,31 +495,35 @@ impl VulkanAllocator {
             dedicated_host_buffer_cap: dedicated_host_buffer_cap(max_alloc),
             dedicated_device_images: AtomicU32::new(0),
             dedicated_device_image_cap: dedicated_device_image_cap(max_alloc),
-            state: Mutex::new(AllocatorState { next_slab_id: 1, pools: HashMap::new(), dedicated_bytes: 0 }),
+            state: Mutex::new(AllocatorState { next_slab_id: 1, pools: FxHashMap::default(), dedicated_bytes: 0 }),
         }
     }
 
+    #[inline] #[must_use]
+    pub(crate) const fn non_coherent_atom_size(&self) -> u64 { self.non_coherent_atom_size }
+
     pub fn find_memory_type(&self, type_bits: u32, class: MemoryClass) -> Option<(u32, bool)> {
         let types = self.mem_props.memory_types_as_slice();
-        let pick = |req: vk::MemoryPropertyFlags, pref: vk::MemoryPropertyFlags| {
+        let (none, dev, lazy) = (vk::MemoryPropertyFlags::empty(), vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::LAZILY_ALLOCATED);
+        let (vis, coh, cached) = (vk::MemoryPropertyFlags::HOST_VISIBLE, vk::MemoryPropertyFlags::HOST_COHERENT, vk::MemoryPropertyFlags::HOST_CACHED);
+        let pick = |req: vk::MemoryPropertyFlags, pref: vk::MemoryPropertyFlags, forbid: vk::MemoryPropertyFlags| {
             let mut fallback = None;
             for (idx, ty) in types.iter().enumerate() {
-                if (type_bits & (1u32 << idx)) == 0 || !ty.property_flags.contains(req) { continue; }
-                let coherent = ty.property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+                if (type_bits & (1u32 << idx)) == 0 || !ty.property_flags.contains(req) || ty.property_flags.intersects(forbid) { continue; }
+                let coherent = ty.property_flags.contains(coh);
                 if ty.property_flags.contains(pref) { return Some((idx as u32, coherent)); }
                 fallback.get_or_insert((idx as u32, coherent));
             }
             fallback
         };
         match class {
-            MemoryClass::GpuOnly => pick(vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                .or_else(|| pick(vk::MemoryPropertyFlags::empty(), vk::MemoryPropertyFlags::empty())),
-            MemoryClass::HostUpload => pick(vk::MemoryPropertyFlags::HOST_VISIBLE, vk::MemoryPropertyFlags::HOST_COHERENT),
-            MemoryClass::HostReadback => pick(
-                vk::MemoryPropertyFlags::HOST_VISIBLE,
-                vk::MemoryPropertyFlags::HOST_CACHED | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )
-            .or_else(|| pick(vk::MemoryPropertyFlags::HOST_VISIBLE, vk::MemoryPropertyFlags::HOST_CACHED)),
+            MemoryClass::GpuOnly => pick(dev, dev, lazy).or_else(|| pick(none, none, lazy)),
+            MemoryClass::Transient => pick(dev | lazy, dev | lazy, none)
+                .or_else(|| pick(lazy, lazy, none))
+                .or_else(|| pick(dev, dev, none))
+                .or_else(|| pick(none, none, none)),
+            MemoryClass::HostUpload => pick(vis, coh, lazy),
+            MemoryClass::HostReadback => pick(vis, cached | coh, lazy).or_else(|| pick(vis, cached, lazy)),
         }
     }
 
@@ -531,7 +535,7 @@ impl VulkanAllocator {
         let (memory_type_index, is_coherent) = self
             .find_memory_type(reqs.memory_type_bits, class)
             .ok_or(VulkanError::Unsupported("no compatible Vulkan memory type"))?;
-        let wants_map = class != MemoryClass::GpuOnly;
+        let wants_map = matches!(class, MemoryClass::HostUpload | MemoryClass::HostReadback);
         let size = reqs.size.max(1);
         let align = reqs.alignment.max(1);
         let slab_cap = if wants_map { HOST_SLAB_SIZE } else { GPU_ONLY_SLAB_SIZE };

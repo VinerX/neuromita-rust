@@ -86,12 +86,10 @@ fn uses_vector_symbols_truth_table_and_vector_shape() {
         rt.frame(0.0);
         let vec_idx = rt
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("vec"))
+            .find_slot(|n| n.key.as_deref() == Some("vec"))
             .expect("missing vector symbol node");
         assert!(
-            rt.tree.nodes[vec_idx]
+            rt.tree.node(vec_idx)
                 .vis
                 .cold
                 .get()
@@ -193,17 +191,13 @@ fn flat_caption_symbols_match_vector_bounds_and_preserve_ink() {
 
                 let flat_idx = rt
                     .tree
-                    .nodes
-                    .iter()
-                    .position(|n| n.key.as_deref() == Some("flat"))
+                    .find_slot(|n| n.key.as_deref() == Some("flat"))
                     .expect("missing flat symbol node");
                 let vec_idx = rt
                     .tree
-                    .nodes
-                    .iter()
-                    .position(|n| n.key.as_deref() == Some("vec"))
+                    .find_slot(|n| n.key.as_deref() == Some("vec"))
                     .expect("missing vector symbol node");
-                assert!(rt.tree.nodes[flat_idx].a11y.hidden, "{button:?} max={maximized}: must be a11y_hidden");
+                assert!(rt.tree.node(flat_idx).a11y.hidden, "{button:?} max={maximized}: must be a11y_hidden");
 
                 let flat_box = rt.core().drawn_box(flat_idx);
                 let vec_box = rt.core().drawn_box(vec_idx);
@@ -215,11 +209,11 @@ fn flat_caption_symbols_match_vector_bounds_and_preserve_ink() {
                 }
 
                 let mut painted_leaves = 0usize;
-                for (i, n) in rt.tree.nodes.iter().enumerate() {
+                for (i, n) in rt.tree.walk_nodes() {
                     let mut cur = i;
                     let mut in_flat = cur == flat_idx;
                     while !in_flat {
-                        let Some(parent) = rt.tree.nodes[cur].parent() else { break };
+                        let Some(parent) = rt.tree.node(cur).parent() else { break };
                         cur = parent;
                         if cur == flat_idx {
                             in_flat = true;
@@ -296,7 +290,7 @@ fn flat_caption_symbols_leave_vector_and_layer_hooks_unregistered_child() {
         "flat caption symbols and chrome must keep USED_VECTOR unlatched",
     );
     assert!(
-        !rune_render::layers::layer_effects_registered(),
+        !rune_render_fx::layers::layer_effects_registered(),
         "flat caption symbols and no_transition chrome must keep LAYER_EFFECTS_HOOK unregistered",
     );
     println!("{HOOK_PROBE_SENTINEL}");
@@ -325,4 +319,92 @@ fn flat_caption_symbols_leave_vector_and_layer_hooks_unregistered() {
         stdout.contains("running 1 test") && stdout.contains(HOOK_PROBE_SENTINEL),
         "isolated caption hook probe did not execute exactly 1 child test:\nstdout:\n{stdout}\nstderr:\n{stderr}",
     );
+}
+
+#[test]
+fn linux_round_caption_close_keeps_path_and_a11y_node_id_across_layout_changes() {
+    use crate::a11y::{ActionRequest, SemanticActionFence};
+    use rune_a11y::{Action as Ak, TreeId};
+
+    let floating = linux::WindowState {
+        maximized: false,
+        full_screen: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        tiled: linux::Sides::NONE,
+    };
+    let make_caption = |spec: &str| {
+        let layout = linux::ButtonLayout::parse(spec);
+        Caption { mirrored: layout.leading, ..Caption::own_frame(44.0, layout, floating) }
+    };
+    let close_a11y_id = |rt: &Runtime<()>| {
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.author_id() == Some("rune-caption-close")).then_some(*id))
+            .expect("rune-caption-close a11y node")
+    };
+    let close_slot_and_path = |rt: &Runtime<()>| {
+        let slot = rt
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some("rune-caption-close"))
+            .expect("rune-caption-close tree slot");
+        let n = rt.tree.node(slot);
+        (n.id, n.path.clone())
+    };
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| el().key("root"), (400.0, 240.0), Env::new(true, 1.0));
+    rt.set_caption(Some(make_caption("appmenu:minimize,maximize,close")));
+    rt.frame(0.0);
+    rt.a11y_activate("CaptionTest");
+    let _ = rt.a11y_update().expect("initial a11y tree");
+    let initial_rev = rt.a11y_revision();
+    let (id_before, path_before) = close_slot_and_path(&rt);
+    let a11y_before = close_a11y_id(&rt);
+
+    // Every wrapper cell under `rune-caption` carries a distinct stable key.
+    let bar_slot = rt
+        .tree
+        .find_slot(|n| n.key.as_deref() == Some(BUTTONS_KEY))
+        .expect("caption bar mounted");
+    let cell_keys: Vec<Option<&str>> = rt
+        .tree
+        .children(bar_slot)
+        .map(|c| rt.tree.node(c).key.as_deref())
+        .collect();
+    assert_eq!(
+        cell_keys,
+        vec![
+            Some("rune-caption-cell-minimize"),
+            Some("rune-caption-cell-maximize"),
+            Some("rune-caption-cell-close"),
+        ],
+    );
+
+    // Shrinking to `[Close]` (like GNOME portal `appmenu:close` arriving after launch) preserves
+    // the close button's element id, path, and accessibility `NodeId`.
+    rt.set_caption(Some(make_caption("appmenu:close")));
+    rt.frame(1.0 / 60.0);
+    let (id_after_shrink, path_after_shrink) = close_slot_and_path(&rt);
+    assert_eq!((id_after_shrink, &path_after_shrink), (id_before, &path_before));
+    assert_eq!(close_a11y_id(&rt), a11y_before);
+
+    // An AT-SPI Click targeting the pre-update `NodeId` and revision still succeeds and requests close.
+    let req = ActionRequest {
+        action: Ak::Click,
+        target_tree: TreeId::ROOT,
+        target_node: a11y_before,
+        data: None,
+    };
+    assert_eq!(rt.a11y_action_fenced(&req, SemanticActionFence::Generation(initial_rev)), Ok(()));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core_mut().take_user_close_request(), "pre-update a11y NodeId click must request close");
+
+    // Flipping to leading side (`close,minimize,maximize:appmenu`) also preserves identity.
+    rt.set_caption(Some(make_caption("close,minimize,maximize:appmenu")));
+    rt.frame(1.0 / 60.0);
+    let (id_after_flip, path_after_flip) = close_slot_and_path(&rt);
+    assert_eq!((id_after_flip, &path_after_flip), (id_before, &path_before));
+    assert_eq!(close_a11y_id(&rt), a11y_before);
 }

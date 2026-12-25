@@ -138,7 +138,14 @@ mod web;
 mod queue;
 pub use queue::{Queue, queue};
 mod reply;
-pub use reply::{Reply, ReplyError, spawn_reply};
+pub use reply::{Reply, ReplyError, ReplySender, reply_channel, spawn_reply};
+
+/// Returns `true` when [`spawn`] and [`serve`] run on background OS threads rather than sharing
+/// the UI thread (`true` on native targets, `false` on `wasm32-unknown-unknown`).
+#[inline]
+pub const fn runs_off_thread() -> bool {
+    !cfg!(all(target_arch = "wasm32", target_os = "unknown"))
+}
 
 /// Sets an explicit idle-worker floor for the shared native task pool
 /// (`App::task_pool_keep_threads`), overriding the default policy (up to 2 warm workers that
@@ -322,9 +329,25 @@ pub fn can_wait() -> bool {
 }
 
 /// Runs a future to completion on the current thread by parking it until woken.
+#[inline]
 pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let mut output = None;
+    let mut poll = |cx: &mut std::task::Context<'_>| match fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(value) => {
+            output = Some(value);
+            true
+        }
+        std::task::Poll::Pending => false,
+    };
+    block_on_inner(&mut poll);
+    output.expect("block_on_inner returns only after poll yields Ready")
+}
+
+#[inline(never)]
+fn block_on_inner(poll: &mut dyn FnMut(&mut std::task::Context<'_>) -> bool) {
     use std::sync::{Arc, Condvar, Mutex};
-    use std::task::{Context, Poll, Wake, Waker};
+    use std::task::{Context, Wake, Waker};
 
     struct Signal {
         notified: Mutex<bool>,
@@ -349,21 +372,15 @@ pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
     });
     let waker = Waker::from(Arc::clone(&signal));
     let mut cx = Context::from_waker(&waker);
-    let mut fut = std::pin::pin!(fut);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => {
-                let mut notified = crate::sync::lock_unpoisoned(&signal.notified);
-                while !*notified {
-                    notified = signal
-                        .condvar
-                        .wait(notified)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
-                *notified = false;
-            }
+    while !poll(&mut cx) {
+        let mut notified = crate::sync::lock_unpoisoned(&signal.notified);
+        while !*notified {
+            notified = signal
+                .condvar
+                .wait(notified)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+        *notified = false;
     }
 }
 

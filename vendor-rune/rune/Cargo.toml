@@ -29,6 +29,13 @@ a11y-tree = [
     "dep:rune-a11y",
     "rune-el/a11y-tree",
     "rune-runtime/a11y-tree",
+    "rune-runtime-a11y/a11y-tree",
+    "rune-runtime-paint/a11y-tree",
+    "rune-host/a11y-tree",
+]
+aat = [
+    "text-full",
+    "rune-text/aat",
 ]
 accessibility = [
     "a11y-tree",
@@ -38,31 +45,67 @@ accessibility = [
     "rune-a11y?/android",
     "rune-el/accessibility",
     "rune-runtime/accessibility",
+    "rune-runtime-a11y/accessibility",
+    "rune-host/accessibility",
 ]
 alloc-sites = [
-    "procwatch/alloc-sites",
+    "procwatch?/alloc-sites",
     "rune-gpu/test-gpu-counters",
-    "rune-render/alloc-sites",
+    "rune-render-core?/alloc-sites",
+    "rune-render-fx?/alloc-sites",
+    "rune-host?/alloc-sites",
 ]
-animated = ["rune-image/animated"]
+animated = ["rune-image?/animated"]
+animated-icons = [
+    "icons",
+    "rune-runtime-paint/animated-icons",
+]
+app-drag = [
+    "full-runtime",
+    "rune-runtime-paint/app-drag",
+]
+apple-private-apis = [
+    "rune-text/apple-private-apis",
+    "rune-window/apple-private-apis",
+]
 audio-decode = [
     "media",
-    "rune-media?/audio-decode",
+    "rune-media-av?/audio-decode",
 ]
-avif = ["rune-image/avif"]
-bmp = ["rune-image/bmp"]
-cpu-boot = ["full-runtime"]
+autohint = [
+    "text-full",
+    "rune-text/autohint",
+]
+avif = ["rune-image?/avif"]
+bmp = ["rune-image?/bmp"]
+cpu-boot = [
+    "full-runtime",
+    "dep:rune-cpu-boot",
+    "rune-host/cpu-boot",
+    "rune-devtools/cpu-boot",
+]
+css-grid = [
+    "full-runtime",
+    "rune-layout/css-grid",
+]
 dbus = [
     "dep:rune-dbus",
-    "rune-el/dbus",
-    "rune-runtime/dbus",
+    "rune-el?/dbus",
+    "rune-runtime?/dbus",
+    "rune-host?/dbus",
+    "rune-shell?/dbus",
 ]
 default = [
     "a11y-tree",
+    "aat",
     "accessibility",
     "animated",
+    "animated-icons",
+    "app-drag",
+    "autohint",
     "bmp",
     "cpu-boot",
+    "css-grid",
     "dbus",
     "desktop-shell",
     "devtools",
@@ -73,6 +116,7 @@ default = [
     "hunspell",
     "icc",
     "ico",
+    "icons",
     "jpeg",
     "json",
     "jspi",
@@ -80,6 +124,7 @@ default = [
     "macos-media",
     "macos-standard-menus",
     "media",
+    "memory-inspect",
     "metal-backend",
     "metal-wgsl-compiler",
     "partial-damage",
@@ -89,9 +134,11 @@ default = [
     "spellcheck",
     "svg",
     "svg-raster",
+    "terminal-grid",
     "text-edit",
     "text-full",
     "text-selection",
+    "tt-hinting",
     "uber-shaders",
     "virtual-list",
     "wayland-csd-frame",
@@ -105,36 +152,54 @@ default = [
     "rune-core/default",
     "rune-edit?/default",
     "rune-gpu/default",
-    "rune-image/default",
-    "rune-media?/default",
-    "rune-present/default",
-    "rune-render/default",
+    "rune-image?/default",
+    "rune-media-av?/default",
+    "rune-media-surface?/default",
+    "rune-present?/default",
+    "rune-render-core?/default",
+    "rune-render-fx?/default",
     "rune-text/default",
-    "rune-transfer/default",
+    "rune-transfer?/default",
 ]
 desktop-shell = [
     "full-runtime",
+    "uber-shaders",
+    "animated-icons",
+    "app-drag",
+    "css-grid",
+    "terminal-grid",
+    "memory-inspect",
     "rune-el/desktop-shell",
     "rune-runtime/desktop-shell",
+    "rune-runtime-paint/desktop-shell",
+    "rune-host/desktop-shell",
+    "rune-shell/desktop-shell",
 ]
 devtools = [
-    "dep:rune-preview",
     "headless",
     "json",
     "rune-el/devtools",
     "rune-runtime/devtools",
+    "rune-runtime-a11y/devtools",
+    "rune-runtime-paint/devtools",
+    "rune-host/devtools",
+    "rune-shell/devtools",
+    "rune-devtools/devtools",
 ]
 direct-dx12 = [
     "rune-gpu/direct-dx12",
-    "rune-render/direct-dx12",
+    "rune-render-core?/direct-dx12",
+    "rune-render-fx?/direct-dx12",
 ]
 direct-metal = [
     "metal-backend",
-    "rune-render/direct-metal",
+    "rune-render-core?/direct-metal",
+    "rune-render-fx?/direct-metal",
 ]
 direct-vulkan = [
     "rune-gpu/direct-vulkan",
-    "rune-render/direct-vulkan",
+    "rune-render-core?/direct-vulkan",
+    "rune-render-fx?/direct-vulkan",
 ]
 embedded-fonts = [
     "text-full",
@@ -151,38 +216,80 @@ embedded-sans = [
     "text-full",
     "rune-text/embedded-sans",
 ]
-exr = ["rune-image/exr"]
-flat-core = ["text-system-core"]
+exr = ["rune-image?/exr"]
+flat-core = [
+    "text-system-core",
+    "dep:rune-layout",
+    "dep:rune-motion",
+]
 frame-profile = [
-    "tooling",
-    "rune-render/frame-profile",
+    "full-runtime",
+    "rune-render-core/frame-profile",
+    "rune-render-fx?/frame-profile",
     "rune-el/frame-profile",
     "rune-runtime/frame-profile",
+    "rune-runtime-paint/frame-profile",
+    "rune-host/frame-profile",
+    "rune-devtools?/frame-profile",
 ]
-full-runtime = []
-gif = ["rune-image/gif"]
+full-runtime = [
+    "dep:procwatch",
+    "dep:raw-window-handle",
+    "dep:rune-devtools",
+    "dep:rune-el",
+    "dep:rune-host",
+    "dep:rune-image",
+    "dep:rune-layout",
+    "dep:rune-motion",
+    "dep:rune-present",
+    "dep:rune-render-core",
+    "dep:rune-runtime",
+    "dep:rune-runtime-a11y",
+    "dep:rune-runtime-paint",
+    "dep:rune-shape",
+    "dep:rune-shell",
+    "dep:rune-staging",
+    "dep:rune-transfer",
+    "dep:rune-vector",
+    "rune-text/lite-api",
+]
+gif = ["rune-image?/gif"]
 gles = []
 headless = [
     "full-runtime",
+    "static-html-snapshot",
+    "uber-shaders",
     "rune-el/headless",
     "rune-runtime/headless",
+    "rune-runtime-a11y/headless",
+    "rune-runtime-paint/headless",
+    "rune-host/headless",
+    "rune-devtools/headless",
 ]
-heif = ["rune-image/heif"]
+heif = ["rune-image?/heif"]
 hot = [
-    "dep:subsecond",
     "devtools",
-    "rune-preview/hot",
     "rune-runtime/hot",
+    "rune-runtime-paint/hot",
+    "rune-host/hot",
+    "rune-shell/hot",
+    "rune-devtools/hot",
 ]
 hunspell = [
     "spellcheck",
     "rune-spell?/hunspell",
     "rune-runtime/hunspell",
+    "rune-runtime-paint/hunspell",
 ]
-icc = ["rune-image/icc"]
-ico = ["rune-image/ico"]
-jpeg = ["rune-image/jpeg"]
-jpeg-encode = ["rune-image/jpeg-encode"]
+icc = ["rune-image?/icc"]
+ico = ["rune-image?/ico"]
+icons = [
+    "text-full",
+    "rune-text/icons",
+    "rune-runtime-paint/icons",
+]
+jpeg = ["rune-image?/jpeg"]
+jpeg-encode = ["rune-image?/jpeg-encode"]
 json = [
     "full-runtime",
     "dep:rune-json",
@@ -191,67 +298,110 @@ json = [
     "rune-image/json",
     "rune-el/json",
     "rune-runtime/json",
+    "rune-runtime-a11y/json",
+    "rune-runtime-paint/json",
+    "rune-host/json",
+    "rune-shell/json",
+    "rune-devtools/json",
     "rune-vector/json",
 ]
 jspi = ["rune-core/jspi"]
-jxl = ["rune-image/jxl"]
-keys-overlay = ["tooling"]
+jxl = ["rune-image?/jxl"]
+keys-overlay = [
+    "tooling",
+    "rune-host/keys-overlay",
+]
 layer-effects = [
     "uber-shaders",
+    "rune-cpu-boot?/layer-effects",
     "rune-gpu/effects-shaders",
-    "rune-present/retained-layers",
-    "rune-render/layer-effects",
+    "dep:rune-render-fx",
+    "rune-render-fx/uber-shaders",
+    "rune-host/layer-effects",
 ]
-macos-backdrop = ["desktop-shell"]
-macos-background-cursor = ["desktop-shell"]
+macos-backdrop = [
+    "desktop-shell",
+    "rune-shell/macos-backdrop",
+]
+macos-background-cursor = [
+    "desktop-shell",
+    "rune-host/macos-background-cursor",
+]
 macos-media = [
     "media",
-    "rune-media?/macos-media",
+    "rune-media-av?/macos-media",
 ]
-macos-standard-menus = ["desktop-shell"]
+macos-standard-menus = [
+    "desktop-shell",
+    "rune-host/macos-standard-menus",
+]
 media = [
-    "full-runtime",
-    "dep:rune-media",
-    "rune-render/media",
-    "rune-el/media",
-    "rune-runtime/media",
+    "native-surface",
+    "dep:rune-media-av",
+    "rune-host/media",
+    "rune-devtools/media",
 ]
+memory-inspect = ["full-runtime"]
 metal-backend = [
     "rune-gpu/metal-backend",
-    "rune-media?/metal-backend",
-    "rune-render/metal-backend",
-    "uber-shaders",
+    "rune-media-surface?/metal-backend",
+    "rune-media-av?/metal-backend",
+    "rune-render-core?/metal-backend",
+    "rune-render-fx?/metal-backend",
+    "rune-host?/metal-backend",
 ]
 metal-ray-query = []
 metal-wgsl-compiler = [
     "wgsl-compiler",
     "rune-gpu/metal-wgsl-compiler",
-    "rune-render/metal-wgsl-compiler",
+    "rune-media-surface?/metal-wgsl-compiler",
+    "rune-media-av?/metal-wgsl-compiler",
+    "rune-render-core?/metal-wgsl-compiler",
+    "rune-render-fx?/metal-wgsl-compiler",
 ]
 native-file-dialog = [
     "desktop-shell",
     "dbus",
     "rune-el/native-file-dialog",
+    "rune-host/native-file-dialog",
+    "rune-shell/native-file-dialog",
+]
+native-surface = [
+    "full-runtime",
+    "dep:rune-media-surface",
+    "rune-render-core/media",
+    "rune-render-fx?/media",
+    "rune-el/media",
+    "rune-runtime/media",
+    "rune-runtime-paint/media",
+    "rune-host/native-surface",
+    "rune-devtools/native-surface",
 ]
 ogg-audio = [
     "macos-media",
-    "rune-media?/ogg-audio",
+    "rune-media-av?/ogg-audio",
 ]
 partial-damage = [
     "full-runtime",
-    "rune-render/partial-damage",
+    "rune-render-core/partial-damage",
+    "rune-host/partial-damage",
 ]
-pdf-preview = ["rune-image/pdf-preview"]
+pdf-preview = ["rune-image?/pdf-preview"]
 png = [
     "text-full",
     "rune-image/png",
     "rune-text/png",
     "rune-transfer/png",
     "dep:rune-codecs",
+    "rune-host/png",
+    "rune-shell/png",
+    "rune-devtools/png",
 ]
 retained-paint = [
     "full-runtime",
     "rune-runtime/retained-paint",
+    "rune-runtime-paint/retained-paint",
+    "rune-host/retained-paint",
 ]
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 speech = ["dep:rune-speech"]
@@ -260,10 +410,18 @@ spellcheck = [
     "dep:rune-spell",
     "rune-el/spellcheck",
     "rune-runtime/spellcheck",
+    "rune-runtime-paint/spellcheck",
 ]
 split = ["dep:rune-split-macro"]
+static-html-snapshot = [
+    "full-runtime",
+    "rune-el/static-html-snapshot",
+    "rune-runtime/static-html-snapshot",
+    "rune-runtime-a11y/static-html-snapshot",
+]
 svg = [
     "text-full",
+    "icons",
     "rune-image/svg",
     "rune-text/svg",
 ]
@@ -274,15 +432,24 @@ svg-raster = [
 svg-text = [
     "svg",
     "rune-image/svg-text",
+    "rune-host?/svg-text",
+]
+terminal-grid = [
+    "full-runtime",
+    "rune-runtime-paint/terminal-grid",
 ]
 test-gpu-counters = [
     "rune-gpu/test-gpu-counters",
-    "rune-render/test-gpu-counters",
+    "rune-render-core?/test-gpu-counters",
+    "rune-render-fx?/test-gpu-counters",
 ]
 test-gpu-noop = [
     "rune-gpu/test-gpu-noop",
-    "rune-render/test-gpu-noop",
+    "rune-render-core?/test-gpu-noop",
+    "rune-render-fx?/test-gpu-noop",
+    "rune-host?/test-gpu-noop",
 ]
+test-hooks = ["rune-text/test-hooks"]
 test-support = [
     "full-runtime",
     "rune-el/test-support",
@@ -291,6 +458,7 @@ test-support = [
 text-compare = [
     "png",
     "json",
+    "rune-host/text-compare",
 ]
 text-edit = [
     "full-runtime",
@@ -298,60 +466,106 @@ text-edit = [
     "dep:rune-edit",
     "rune-el/text-edit",
     "rune-runtime/text-edit",
+    "rune-runtime-a11y/text-edit",
+    "rune-runtime-paint/text-edit",
+    "rune-host/text-edit",
+    "rune-shell/text-edit",
 ]
 text-full = [
     "full-runtime",
     "rune-text/text-full",
     "rune-runtime/text-full",
+    "rune-host/text-full",
 ]
 text-selection = [
     "full-runtime",
     "rune-runtime/text-selection",
+    "rune-runtime-paint/text-selection",
+    "rune-host/text-selection",
 ]
 text-system = ["rune-text/text-system"]
 text-system-core = ["rune-text/text-system-core"]
 tooling = [
     "devtools",
     "headless",
+    "uber-shaders",
     "rune-el/tooling",
     "rune-runtime/tooling",
+    "rune-runtime-a11y/tooling",
+    "rune-runtime-paint/tooling",
+    "rune-host/tooling",
+    "rune-shell/tooling",
+    "rune-devtools/tooling",
+]
+tt-hinting = [
+    "text-full",
+    "rune-text/tt-hinting",
 ]
 uber-shaders = [
     "full-runtime",
     "rune-gpu/uber-shaders",
-    "rune-render/uber-shaders",
+    "rune-render-core/uber-shaders",
+    "rune-render-fx?/uber-shaders",
 ]
 virtual-list = [
     "full-runtime",
     "rune-runtime/virtual-list",
+    "rune-host/virtual-list",
 ]
 wayland-csd-frame = []
 wayland-csd-title = ["wayland-csd-frame"]
+wayland-hdr10 = [
+    "full-runtime",
+    "native-surface",
+    "rune-gpu/effects-shaders",
+    "rune-host/wayland-hdr10",
+]
+web-audio = [
+    "media",
+    "rune-media-av?/web-audio",
+]
 web-browser = [
     "text-full",
+    "icons",
+    "uber-shaders",
     "rune-image/web-browser",
     "rune-text/web-browser",
 ]
+web-surface = [
+    "native-surface",
+    "rune-media-surface?/web-surface",
+    "rune-host/web-surface",
+]
 web-video = [
+    "web-audio",
+    "web-surface",
     "media",
-    "rune-media?/web-video",
+    "rune-media-surface?/web-video",
+    "rune-media-av?/web-video",
     "rune-runtime/web-video",
+    "rune-runtime-paint/web-video",
+    "rune-host/web-video",
 ]
 webgl = []
-webp = ["rune-image/webp"]
-wgpu-metal-fallback = []
+webp = ["rune-image?/webp"]
+wgpu-metal-fallback = ["rune-host?/wgpu-metal-fallback"]
 wgsl-compiler = [
     "rune-gpu/wgsl-compiler",
-    "rune-media?/wgsl-compiler",
-    "rune-render/wgsl-compiler",
+    "rune-media-surface?/wgsl-compiler",
+    "rune-media-av?/wgsl-compiler",
+    "rune-render-core?/wgsl-compiler",
+    "rune-render-fx?/wgsl-compiler",
 ]
 windows-media = [
     "media",
-    "rune-media?/windows-media",
+    "rune-media-av?/windows-media",
 ]
 windows-system-material = [
     "desktop-shell",
     "rune-runtime/windows-system-material",
+    "rune-runtime-paint/windows-system-material",
+    "rune-host/windows-system-material",
+    "rune-shell/windows-system-material",
 ]
 woff2 = [
     "text-full",
@@ -360,7 +574,9 @@ woff2 = [
 x11 = [
     "dep:rune-x11",
     "rune-window/x11",
-    "rune-transfer/x11",
+    "rune-transfer?/x11",
+    "rune-host?/x11",
+    "rune-shell?/x11",
 ]
 
 [lib]
@@ -375,6 +591,7 @@ required-features = ["frame-profile"]
 [[example]]
 name = "canvas_input"
 path = "examples/canvas_input.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "coretext_compare"
@@ -384,38 +601,47 @@ required-features = ["text-compare"]
 [[example]]
 name = "cpu_vs_software_gpu_bench"
 path = "examples/cpu_vs_software_gpu_bench/main.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "custom_titlebar"
 path = "examples/custom_titlebar.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "dock_menu_probe"
 path = "examples/dock_menu_probe.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "effect_damage_cost"
 path = "examples/effect_damage_cost.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "effect_warm_bench"
 path = "examples/effect_warm_bench.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "embed_cost"
 path = "examples/embed_cost.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "embed_window"
 path = "examples/embed_window.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "expressive_press"
 path = "examples/expressive_press.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "gradient_triangle_parity"
 path = "examples/gradient_triangle_parity/main.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "growth_reorder"
@@ -425,14 +651,12 @@ required-features = ["virtual-list"]
 [[example]]
 name = "hold_layout"
 path = "examples/hold_layout.rs"
-
-[[example]]
-name = "independent_present"
-path = "examples/independent_present.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "interaction_cost"
 path = "examples/interaction_cost.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "keep_stuck"
@@ -442,6 +666,7 @@ required-features = ["virtual-list"]
 [[example]]
 name = "live_resize_check"
 path = "examples/live_resize_check.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "long_note"
@@ -454,43 +679,55 @@ required-features = [
 [[example]]
 name = "matched_zoom"
 path = "examples/matched_zoom.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "material_check"
 path = "examples/material_check.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "menu_probe"
 path = "examples/menu_probe.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "menu_repeat_profile"
 path = "examples/menu_repeat_profile.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "metal_dispatch"
 path = "examples/metal_dispatch.rs"
-required-features = ["metal-backend"]
+required-features = [
+    "full-runtime",
+    "metal-backend",
+]
 
 [[example]]
 name = "one_snap"
 path = "examples/one_snap.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "one_snap_proof"
 path = "examples/one_snap_proof.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "overlay_hud_cost"
 path = "examples/overlay_hud_cost.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "pacing"
 path = "examples/pacing.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "pacing_overlay"
 path = "examples/pacing_overlay.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "pinch_bench"
@@ -505,6 +742,7 @@ required-features = ["desktop-shell"]
 [[example]]
 name = "popup_menu"
 path = "examples/popup_menu.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "regen_dxbc"
@@ -524,6 +762,7 @@ required-features = ["devtools"]
 [[example]]
 name = "scroll_anchor"
 path = "examples/scroll_anchor.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "scroll_commits"
@@ -536,26 +775,32 @@ required-features = [
 [[example]]
 name = "scroll_keys"
 path = "examples/scroll_keys.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "shortcut_probe"
 path = "examples/shortcut_probe.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "slow_click"
 path = "examples/slow_click.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "spaces_probe"
 path = "examples/spaces_probe.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "split_lazy"
 path = "examples/split_lazy.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "sticky"
 path = "examples/sticky.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "streaming_commit_bench"
@@ -568,18 +813,22 @@ required-features = [
 [[example]]
 name = "text_coverage"
 path = "examples/text_coverage.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "text_glide"
 path = "examples/text_glide.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "text_gpu"
 path = "examples/text_gpu.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "text_quality"
 path = "examples/text_quality.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "tree_swap"
@@ -592,7 +841,10 @@ required-features = [
 [[example]]
 name = "upload_bench"
 path = "examples/upload_bench.rs"
-required-features = ["test-gpu-counters"]
+required-features = [
+    "full-runtime",
+    "test-gpu-counters",
+]
 
 [[example]]
 name = "virtual_items_bench"
@@ -602,18 +854,22 @@ required-features = ["virtual-list"]
 [[example]]
 name = "window-panel"
 path = "examples/window-panel.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "window_resize"
 path = "examples/window_resize.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "window_scroll_cost"
 path = "examples/window_scroll_cost.rs"
+required-features = ["full-runtime"]
 
 [[example]]
 name = "zoom_sweep"
 path = "examples/zoom_sweep.rs"
+required-features = ["full-runtime"]
 
 [[test]]
 name = "alloc"
@@ -621,13 +877,47 @@ path = "tests/alloc.rs"
 required-features = ["virtual-list"]
 
 [[test]]
+name = "credentials_full_runtime"
+path = "tests/credentials_full_runtime.rs"
+required-features = ["full-runtime"]
+
+[[test]]
 name = "gui_harness"
 path = "tests/gui_harness/main.rs"
 harness = false
+required-features = ["full-runtime"]
 
 [[test]]
 name = "heap_trim_custom_alloc"
 path = "tests/heap_trim_custom_alloc.rs"
+required-features = ["full-runtime"]
+
+[[test]]
+name = "host_app_input"
+path = "tests/host_app_input.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
 
 [[test]]
 name = "integration"
@@ -677,9 +967,144 @@ path = "tests/pixel_stability.rs"
 required-features = ["devtools"]
 
 [[test]]
+name = "platform_desktop"
+path = "tests/platform_desktop.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "platform_mobile"
+path = "tests/platform_mobile.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "platform_web_math"
+path = "tests/platform_web_math.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
 name = "public_api"
 path = "tests/public_api/main.rs"
 required-features = [
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "render_core"
+path = "tests/render_core.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "render_suites"
+path = "tests/render_suites.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
     "text-selection",
     "virtual-list",
 ]
@@ -690,8 +1115,225 @@ path = "tests/rising_launch.rs"
 required-features = ["devtools"]
 
 [[test]]
+name = "runtime_commit"
+path = "tests/runtime_commit.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "runtime_input"
+path = "tests/runtime_input.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "runtime_misc"
+path = "tests/runtime_misc.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "runtime_paint"
+path = "tests/runtime_paint.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "runtime_scroll_sel_web"
+path = "tests/runtime_scroll_sel_web.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "runtime_tests"
+path = "tests/runtime_tests.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "shell_desktop"
+path = "tests/shell_desktop.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
 name = "stationary_fold_paint_stability"
 path = "tests/stationary_fold_paint_stability.rs"
+required-features = ["full-runtime"]
+
+[[test]]
+name = "tooling_devtools"
+path = "tests/tooling_devtools.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
 
 [[test]]
 name = "transcript_reading_virtual_tests"
@@ -701,6 +1343,61 @@ required-features = ["virtual-list"]
 [[test]]
 name = "transcript_wheel_fold_tests"
 path = "tests/transcript_wheel_fold_tests.rs"
+required-features = ["full-runtime"]
+
+[[test]]
+name = "window_core"
+path = "tests/window_core.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
+
+[[test]]
+name = "window_host_surface"
+path = "tests/window_host_surface.rs"
+required-features = [
+    "a11y-tree",
+    "accessibility",
+    "animated",
+    "cpu-boot",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "gif",
+    "icons",
+    "json",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "spellcheck",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+]
 
 [dependencies.bytemuck]
 version = "1.25"
@@ -708,9 +1405,11 @@ features = ["min_const_generics"]
 
 [dependencies.procwatch]
 path = '..\procwatch'
+optional = true
 
 [dependencies.raw-window-handle]
 version = "0.6"
+optional = true
 
 [dependencies.rune-a11y]
 path = '..\rune-a11y'
@@ -725,6 +1424,15 @@ default-features = false
 path = '..\rune-core'
 default-features = false
 
+[dependencies.rune-cpu-boot]
+path = '..\rune-cpu-boot'
+optional = true
+
+[dependencies.rune-devtools]
+path = '..\rune-devtools'
+optional = true
+default-features = false
+
 [dependencies.rune-edit]
 path = '..\rune-edit'
 optional = true
@@ -732,14 +1440,21 @@ default-features = false
 
 [dependencies.rune-el]
 path = '..\rune-el'
+optional = true
 default-features = false
 
 [dependencies.rune-gpu]
 path = '..\rune-gpu'
 default-features = false
 
+[dependencies.rune-host]
+path = '..\rune-host'
+optional = true
+default-features = false
+
 [dependencies.rune-image]
 path = '..\rune-image'
+optional = true
 default-features = false
 
 [dependencies.rune-json]
@@ -748,36 +1463,65 @@ optional = true
 
 [dependencies.rune-layout]
 path = '..\rune-layout'
+features = ["block-layout"]
+optional = true
+default-features = false
 
-[dependencies.rune-media]
-path = '..\rune-media'
+[dependencies.rune-media-av]
+path = '..\rune-media-av'
+optional = true
+default-features = false
+
+[dependencies.rune-media-surface]
+path = '..\rune-media-surface'
 optional = true
 default-features = false
 
 [dependencies.rune-motion]
 path = '..\rune-motion'
+optional = true
 
 [dependencies.rune-paint]
 path = '..\rune-paint'
 
 [dependencies.rune-present]
 path = '..\rune-present'
+optional = true
 default-features = false
 
-[dependencies.rune-preview]
-path = '..\rune-preview'
+[dependencies.rune-render-core]
+path = '..\rune-render-core'
 optional = true
+default-features = false
 
-[dependencies.rune-render]
-path = '..\rune-render'
+[dependencies.rune-render-fx]
+path = '..\rune-render-fx'
+optional = true
 default-features = false
 
 [dependencies.rune-runtime]
 path = '..\rune-runtime'
+optional = true
+default-features = false
+
+[dependencies.rune-runtime-a11y]
+path = '..\rune-runtime-a11y'
+optional = true
+default-features = false
+
+[dependencies.rune-runtime-paint]
+path = '..\rune-runtime-paint'
+optional = true
 default-features = false
 
 [dependencies.rune-shape]
 path = '..\rune-shape'
+optional = true
+
+[dependencies.rune-shell]
+path = '..\rune-shell'
+optional = true
+default-features = false
 
 [dependencies.rune-speech]
 path = '..\rune-speech'
@@ -794,26 +1538,28 @@ optional = true
 
 [dependencies.rune-staging]
 path = '..\rune-staging'
+optional = true
 
 [dependencies.rune-text]
 path = '..\rune-text'
-features = ["lite-api"]
 default-features = false
 
 [dependencies.rune-transfer]
 path = '..\rune-transfer'
+optional = true
 default-features = false
 
 [dependencies.rune-vector]
 path = '..\rune-vector'
-default-features = false
-
-[dependencies.subsecond]
-version = "=0.7.10"
 optional = true
+default-features = false
 
 [dev-dependencies.rune-a11y]
 path = '..\rune-a11y'
+
+[dev-dependencies.rune-cpu-boot]
+path = '..\rune-cpu-boot'
+features = ["test-hooks"]
 
 [dev-dependencies.rune-el]
 path = '..\rune-el'
@@ -827,15 +1573,30 @@ default-features = false
 
 [dev-dependencies.rune-font]
 path = '..\rune-font'
+default-features = false
 
 [dev-dependencies.rune-json]
 path = '..\rune-json'
 
+[dev-dependencies.rune-layout]
+path = '..\rune-layout'
+features = [
+    "block-layout",
+    "css-grid",
+    "test-helpers",
+]
+default-features = false
+
 [dev-dependencies.rune-log]
 path = '..\rune-log'
 
-[dev-dependencies.rune-render]
-path = '..\rune-render'
+[dev-dependencies.rune-render-core]
+path = '..\rune-render-core'
+features = ["test-hooks"]
+default-features = false
+
+[dev-dependencies.rune-render-fx]
+path = '..\rune-render-fx'
 features = ["test-hooks"]
 default-features = false
 
@@ -852,6 +1613,28 @@ features = [
 ]
 default-features = false
 
+[dev-dependencies.rune-runtime-a11y]
+path = '..\rune-runtime-a11y'
+features = [
+    "a11y-tree",
+    "devtools",
+    "headless",
+    "test-helpers",
+]
+default-features = false
+
+[dev-dependencies.rune-runtime-paint]
+path = '..\rune-runtime-paint'
+features = [
+    "a11y-tree",
+    "devtools",
+    "headless",
+    "retained-paint",
+    "test-helpers",
+    "text-selection",
+]
+default-features = false
+
 [dev-dependencies.rune-svg]
 path = '..\rune-svg'
 default-features = false
@@ -861,9 +1644,6 @@ path = '..\rune-wgsl'
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies.libc]
 version = "0.2.191"
-
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.rune-unix]
-path = '..\rune-unix'
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.rune-wayland]
 path = '..\rune-wayland'
@@ -888,8 +1668,29 @@ optional = true
 path = '..\rune-codecs'
 default-features = false
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.rune-devtools]
+path = '..\rune-devtools'
+features = ["test-hooks"]
+default-features = false
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.rune-host]
+path = '..\rune-host'
+features = ["test-hooks"]
+default-features = false
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.rune-shell]
+path = '..\rune-shell'
+features = ["test-hooks"]
+default-features = false
+
 [target.'cfg(target_arch = "wasm32")'.dependencies.js-sys]
 version = "0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.rune-host]
+path = '..\rune-host'
+features = ["wasm-facade-bootstrap"]
+optional = true
+default-features = false
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.rune-json]
 path = '..\rune-json'
@@ -907,6 +1708,7 @@ version = "0.3"
 features = [
     "Window",
     "Document",
+    "DocumentFragment",
     "Element",
     "HtmlElement",
     "HtmlCanvasElement",
@@ -915,6 +1717,7 @@ features = [
     "CssStyleDeclaration",
     "MediaQueryList",
     "Node",
+    "ShadowRoot",
     "console",
 ]
 

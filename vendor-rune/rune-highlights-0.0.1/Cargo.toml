@@ -19,9 +19,14 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Pierre's Highlights (the code highlighter OpenCode's desktop app draws with): pre-translated offline from WebAssembly to Rust on native targets and executed natively via browser WebAssembly on wasm32."
+description = "Pierre's Highlights (the code highlighter OpenCode's desktop app draws with): pre-translated offline from WebAssembly to Rust on native targets (or optionally interpreted via wasmi) and executed natively via browser WebAssembly on wasm32."
 readme = false
 license = "MIT AND Apache-2.0"
+
+[features]
+default = ["generated"]
+generated = []
+wasmi = ["dep:wasmi"]
 
 [lib]
 name = "rune_highlights"
@@ -51,6 +56,12 @@ features = [
     "Response",
     "Window",
 ]
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.wasmi]
+version = "1.1"
+features = ["simd"]
+optional = true
+default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"

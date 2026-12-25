@@ -1,4 +1,4 @@
-//! Validation and reflection helpers for WGSL `@interpolate`, `@invariant`, and entry-point I/O.
+//! Validation and reflection helpers for WGSL `@builtin`, `@interpolate`, `@invariant`, and entry-point I/O.
 //!
 //! [`FieldBinding`] keeps its existing variant shapes (`Location { location, blend_src }` and
 //! `Builtin(String)`) so downstream backends and callers stay source-compatible; interpolation,
@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::ast::{
     AccessMode, AttrArg, Attribute, Expr, FnDecl, Module, TemplateArg, TypeExpr, is_entry_point_fn,
@@ -207,6 +207,80 @@ pub(super) fn parse_io_attrs(
     Ok(out)
 }
 
+fn validate_builtin_name(name: &str, span: Span) -> Result<(), WgslError> {
+    match name {
+        "vertex_index"
+        | "instance_index"
+        | "position"
+        | "front_facing"
+        | "frag_depth"
+        | "sample_index"
+        | "sample_mask"
+        | "local_invocation_id"
+        | "local_invocation_index"
+        | "global_invocation_id"
+        | "workgroup_id"
+        | "num_workgroups" => Ok(()),
+        "subgroup_size" | "subgroup_invocation_id" | "subgroup_id" | "num_subgroups" => {
+            Err(WgslError::at(
+                span,
+                format!(
+                    "unsupported @builtin value '{name}': subgroup built-ins are not yet \
+                     implemented in `rune-wgsl`"
+                ),
+            ))
+        }
+        other => Err(WgslError::at(span, format!("unknown @builtin value '{other}'"))),
+    }
+}
+
+fn parse_builtin_attr(attrs: &[Attribute]) -> Result<Option<(String, Span)>, WgslError> {
+    let mut found: Option<(String, Span)> = None;
+    for attr in attrs {
+        if attr.name != "builtin" {
+            continue;
+        }
+        if found.is_some() {
+            return Err(WgslError::at(attr.span, "duplicate @builtin attribute"));
+        }
+        let [arg] = attr.args.as_slice() else {
+            return Err(WgslError::at(attr.span, "@builtin requires exactly 1 argument"));
+        };
+        let AttrArg::Ident(name) = arg else {
+            return Err(WgslError::at(attr.span, "@builtin argument must be an identifier"));
+        };
+        validate_builtin_name(name, attr.span)?;
+        found = Some((name.clone(), attr.span));
+    }
+    Ok(found)
+}
+
+fn reject_location_builtin_conflict(attrs: &[Attribute], span: Span) -> Result<(), WgslError> {
+    if attrs.iter().any(|a| a.name == "location") {
+        return Err(WgslError::at(span, "cannot combine @location and @builtin attributes"));
+    }
+    Ok(())
+}
+
+fn validate_helper_builtin_attrs(attrs: &[Attribute], span: Span) -> Result<(), WgslError> {
+    let Some((_, builtin_span)) = parse_builtin_attr(attrs)? else {
+        return Ok(());
+    };
+    reject_location_builtin_conflict(attrs, span)?;
+    Err(WgslError::at(
+        builtin_span,
+        "@builtin is only valid on entry-point parameters, return values, and struct fields",
+    ))
+}
+
+/// Validates and rejects direct `@builtin(...)` attributes on non-entry-point signatures.
+pub(super) fn validate_helper_builtins(f: &FnDecl) -> Result<(), WgslError> {
+    for p in &f.params {
+        validate_helper_builtin_attrs(&p.attrs, p.span)?;
+    }
+    validate_helper_builtin_attrs(&f.return_attrs, f.span)
+}
+
 /// Resolves `@location` / `@blend_src` / `@builtin` plus `@interpolate` / `@invariant` on an I/O item.
 pub(super) fn resolve_io_item(
     ctx: &CheckCtx,
@@ -218,10 +292,13 @@ pub(super) fn resolve_io_item(
     if blend_src.is_some() && !ctx.dual_enabled {
         return Err(WgslError::at(span, "@blend_src requires `enable dual_source_blending;`"));
     }
-    let binding = if let Some(location) = ctx.attr_u32(attrs, "location")? {
-        Some(FieldBinding::Location { location, blend_src })
+    let location = ctx.attr_u32(attrs, "location")?;
+    let builtin = parse_builtin_attr(attrs)?;
+    let binding = if let Some((name, _)) = builtin {
+        reject_location_builtin_conflict(attrs, span)?;
+        Some(FieldBinding::Builtin(name))
     } else {
-        ctx.attr_ident(attrs, "builtin").map(FieldBinding::Builtin)
+        location.map(|location| FieldBinding::Location { location, blend_src })
     };
     let io = parse_io_attrs(attrs, binding.as_ref(), ty)?;
     Ok((binding, io))
@@ -293,18 +370,99 @@ pub(super) fn collect_entry_point(
     })
 }
 
+/// Flat CSR storage for per-function referenced globals and called user-function indices.
+///
+/// Uses a single SipHash `HashMap` over WGSL function names with last-wins insertion order to
+/// preserve duplicate-name lookup semantics while avoiding per-function `Vec` allocations.
+pub(super) struct FnUsageCsr<'a> {
+    global_offsets: Vec<u32>,
+    used_globals: Vec<usize>,
+    callee_offsets: Vec<u32>,
+    callees: Vec<u32>,
+    fn_index: HashMap<&'a str, u32>,
+}
+
+impl<'a> FnUsageCsr<'a> {
+    /// Allocates CSR offset tables and builds the last-wins name-to-index map for `functions`.
+    pub(super) fn new(functions: &'a [FnDecl]) -> Self {
+        let mut fn_index = HashMap::with_capacity(functions.len());
+        for (idx, f) in functions.iter().enumerate() {
+            let idx = u32::try_from(idx).expect("WGSL function count exceeds u32::MAX");
+            fn_index.insert(f.name.as_str(), idx);
+        }
+        let mut global_offsets = Vec::with_capacity(functions.len() + 1);
+        global_offsets.push(0);
+        let mut callee_offsets = Vec::with_capacity(functions.len() + 1);
+        callee_offsets.push(0);
+        Self {
+            global_offsets,
+            used_globals: Vec::new(),
+            callee_offsets,
+            callees: Vec::new(),
+            fn_index,
+        }
+    }
+
+    /// Appends referenced globals and resolved callee indices for the next function in `functions`.
+    pub(super) fn push(&mut self, used_globals: &[usize], callees: &[u32]) {
+        self.used_globals.extend_from_slice(used_globals);
+        let g_end = u32::try_from(self.used_globals.len())
+            .expect("WGSL global usage table exceeds u32::MAX");
+        self.global_offsets.push(g_end);
+        self.callees.extend_from_slice(callees);
+        let c_end =
+            u32::try_from(self.callees.len()).expect("WGSL call usage table exceeds u32::MAX");
+        self.callee_offsets.push(c_end);
+    }
+
+    #[inline]
+    fn fn_count(&self) -> usize {
+        self.global_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn index_of(&self, name: &str) -> Option<u32> {
+        self.fn_index.get(name).copied()
+    }
+
+    #[inline]
+    fn globals(&self, idx: u32) -> &[usize] {
+        let i = idx as usize;
+        &self.used_globals[self.global_offsets[i] as usize..self.global_offsets[i + 1] as usize]
+    }
+
+    #[inline]
+    fn callees(&self, idx: u32) -> &[u32] {
+        let i = idx as usize;
+        &self.callees[self.callee_offsets[i] as usize..self.callee_offsets[i + 1] as usize]
+    }
+}
+
+/// Marks bit `idx` in `visited` and returns `true` when it transitions from unset to set.
+#[inline]
+fn mark_visited(visited: &mut [u64], idx: u32) -> bool {
+    let i = idx as usize;
+    let word = &mut visited[i >> 6];
+    let bit = 1u64 << (i & 63);
+    if (*word & bit) != 0 {
+        return false;
+    }
+    *word |= bit;
+    true
+}
+
 /// Validates that no entry point statically references two distinct globals with the same
 /// `(@group, @binding)` coordinates, per WGSL's entry-point resource interface rules.
-pub(super) fn validate_entry_point_bindings<'a>(
-    ast: &'a Module,
+pub(super) fn validate_entry_point_bindings(
+    ast: &Module,
     globals: &[GlobalBindingInfo],
-    fn_usage: &HashMap<&'a str, (Vec<usize>, Vec<&'a str>)>,
+    fn_usage: &FnUsageCsr<'_>,
 ) -> Result<(), WgslError> {
     if globals.len() < 2 {
         return Ok(());
     }
-    let mut visited: HashSet<&'a str> = HashSet::new();
-    let mut stack: Vec<&'a str> = Vec::new();
+    let mut visited = vec![0u64; fn_usage.fn_count().div_ceil(64)];
+    let mut stack: Vec<u32> = Vec::new();
     let mut reachable_globals = vec![false; globals.len()];
     let mut seen_bindings: HashMap<(u32, u32), usize> = HashMap::new();
 
@@ -312,23 +470,23 @@ pub(super) fn validate_entry_point_bindings<'a>(
         if !is_entry_point_fn(ep) {
             continue;
         }
-        visited.clear();
+        let Some(start) = fn_usage.index_of(ep.name.as_str()) else {
+            continue;
+        };
+        visited.fill(0);
         stack.clear();
         reachable_globals.fill(false);
         seen_bindings.clear();
 
-        let ep_name = ep.name.as_str();
-        visited.insert(ep_name);
-        stack.push(ep_name);
-        while let Some(fn_name) = stack.pop() {
-            let Some((used, callees)) = fn_usage.get(fn_name) else {
-                continue;
-            };
-            for &g_idx in used {
+        if mark_visited(&mut visited, start) {
+            stack.push(start);
+        }
+        while let Some(fn_idx) = stack.pop() {
+            for &g_idx in fn_usage.globals(fn_idx) {
                 reachable_globals[g_idx] = true;
             }
-            for &callee in callees {
-                if visited.insert(callee) {
+            for &callee in fn_usage.callees(fn_idx) {
+                if mark_visited(&mut visited, callee) {
                     stack.push(callee);
                 }
             }
@@ -356,16 +514,16 @@ pub(super) fn validate_entry_point_bindings<'a>(
 
 /// Validates that no `@vertex` or `@compute` entry point statically reaches a helper function
 /// calling a fragment-only derivative builtin.
-pub(super) fn validate_entry_point_derivatives<'a>(
-    ast: &'a Module,
-    fn_usage: &HashMap<&'a str, (Vec<usize>, Vec<&'a str>)>,
-    deriv_fns: &HashMap<&'a str, (String, Span)>,
+pub(super) fn validate_entry_point_derivatives(
+    ast: &Module,
+    fn_usage: &FnUsageCsr<'_>,
+    deriv_fns: &HashMap<&str, (String, Span)>,
 ) -> Result<(), WgslError> {
     if deriv_fns.is_empty() {
         return Ok(());
     }
-    let mut visited: HashSet<&'a str> = HashSet::new();
-    let mut stack: Vec<&'a str> = Vec::new();
+    let mut visited = vec![0u64; fn_usage.fn_count().div_ceil(64)];
+    let mut stack: Vec<u32> = Vec::new();
     for ep in &ast.functions {
         let Some(stage) = ep.attrs.iter().find_map(|a| match a.name.as_str() {
             "vertex" => Some("vertex"),
@@ -374,12 +532,16 @@ pub(super) fn validate_entry_point_derivatives<'a>(
         }) else {
             continue;
         };
-        visited.clear();
+        let Some(start) = fn_usage.index_of(ep.name.as_str()) else {
+            continue;
+        };
+        visited.fill(0);
         stack.clear();
-        let ep_name = ep.name.as_str();
-        visited.insert(ep_name);
-        stack.push(ep_name);
-        while let Some(fn_name) = stack.pop() {
+        if mark_visited(&mut visited, start) {
+            stack.push(start);
+        }
+        while let Some(fn_idx) = stack.pop() {
+            let fn_name = ast.functions[fn_idx as usize].name.as_str();
             if let Some((builtin, span)) = deriv_fns.get(fn_name) {
                 return Err(WgslError::at(
                     *span,
@@ -389,11 +551,8 @@ pub(super) fn validate_entry_point_derivatives<'a>(
                     ),
                 ));
             }
-            let Some((_, callees)) = fn_usage.get(fn_name) else {
-                continue;
-            };
-            for &callee in callees {
-                if visited.insert(callee) {
+            for &callee in fn_usage.callees(fn_idx) {
+                if mark_visited(&mut visited, callee) {
                     stack.push(callee);
                 }
             }

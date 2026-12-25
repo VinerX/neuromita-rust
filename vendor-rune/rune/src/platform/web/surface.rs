@@ -297,7 +297,6 @@ impl Running {
             self.last_presented = None;
             if let Some(side) = self.draw.gpu_mut() {
                 side.damage.reset();
-                side.renderer.disarm_pose();
                 let _ = gpu::unconfigure_surface(side);
             }
             self.reset_idle_surface();
@@ -342,8 +341,7 @@ impl Running {
                     side.config.width = kept.0;
                     side.config.height = kept.1;
                     side.damage.reset();
-                    side.renderer.disarm_pose();
-                    gpu::configure_surface(side);
+                        gpu::configure_surface(side);
                     self.last_presented = None;
                     reconfigured = true;
                 }
@@ -351,16 +349,14 @@ impl Running {
                     side.config.width = kept.0;
                     side.config.height = kept.1;
                     side.damage.reset();
-                    side.renderer.disarm_pose();
-                    gpu::on_covered_resized(side);
+                        gpu::on_covered_resized(side);
                     self.last_presented = None;
                     reconfigured = true;
                 }
                 web_math::WebResizeSurfaceAction::Keep => {
                     if scale_changed || current != prev_size {
                         side.damage.reset();
-                        side.renderer.disarm_pose();
-                        self.last_presented = None;
+                                self.last_presented = None;
                     }
                 }
             }
@@ -402,6 +398,25 @@ impl Running {
         self.resize_surface_changed(window, window.inner_size(), scale)
     }
 
+    /// Clears a suspended `0x0` state when the canvas now has a visible, non-zero layout box
+    /// (for example after a transient `0x0` startup or reveal before `ResizeObserver` fires).
+    pub(in crate::platform::web) fn resume_if_laid_out(&mut self, window: &Window) -> bool {
+        if !self.suspended {
+            return false;
+        }
+        let Some(c) = window.html_canvas() else { return false };
+        let css = (c.client_width().max(0) as f32, c.client_height().max(0) as f32);
+        if web_math::initial_web_suspended(
+            super::health::canvas_hidden_or_detached(&c),
+            css,
+            self.input.fit_height,
+        ) {
+            return false;
+        }
+        let _ = self.sync_surface_scale(window);
+        !self.suspended
+    }
+
     /// Unconfigures this canvas's WebGPU `GPUCanvasContext` if configured, invalidating cached
     /// presentation state so the next visible reveal forces a full repaint.
     pub(in crate::platform::web) fn unconfigure_webgpu_surface(&mut self) -> bool {
@@ -422,7 +437,6 @@ impl Running {
             && gpu::is_unconfigured(side)
         {
             side.damage.reset();
-            side.renderer.disarm_pose();
             gpu::configure_surface(side);
             self.frame_touch.mark_full();
             self.last_presented = None;
@@ -638,12 +652,10 @@ impl Running {
         }
         if let gpu::Draw::Gpu(side) = &mut self.draw {
             side.damage.reset();
-            side.renderer.disarm_pose();
             gpu::configure_surface(side);
         }
         self.frame_touch.mark_full();
         self.last_presented = None;
-        self.clear_retained_present_pending();
         (true, touch_was_untouched)
     }
 
@@ -679,7 +691,6 @@ impl Running {
             && !rt.text.families_behind()
             && !rt.text.full_faces_behind()
             && !rt.text.async_fallbacks_ready()
-            && !rt.has_busy_retained_layers()
             && !self.app.compositor_animating()
             && !self.in_canvas.wants_redraw()
             && !self.native_views.has_pending_focus_events()

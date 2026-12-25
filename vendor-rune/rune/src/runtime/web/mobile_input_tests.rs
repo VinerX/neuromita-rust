@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use rune_json::json;
 
@@ -32,10 +34,8 @@ fn enter_key_hint_variants_html_tokens_and_size_locks() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(
-            std::mem::size_of::<Node>(),
-            136,
-            "Node must remain 136 bytes"
+        assert!(std::mem::size_of::<Node>() <= 104,
+            "Node must remain <= 104 bytes"
         );
     }
 }
@@ -104,8 +104,8 @@ fn enter_key_hint_syncs_to_web_mirror_and_detects_changes() {
     rt.frame(0.0);
     let path_of = |rt: &Runtime<Form>, k: &str| {
         rt.tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap()
             .path
@@ -199,8 +199,8 @@ fn web_edit_handles_optimistic_burst_and_preserves_clamped_caret() {
     rt.frame(0.0);
     let key = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("input"))
         .unwrap()
         .path
@@ -244,8 +244,8 @@ fn web_edit_handles_optimistic_burst_and_preserves_clamped_caret() {
     rt.frame(0.0);
     let cap_key = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("capped"))
         .unwrap()
         .path
@@ -308,8 +308,8 @@ fn web_edit_preserves_selection_on_equal_utf8_byte_rejected_replacement() {
     rt.frame(0.0);
     let key = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("capped"))
         .unwrap()
         .path
@@ -354,8 +354,8 @@ fn web_key_drives_undo_and_redo_for_ios_and_non_mac_history_chords() {
     rt.frame(0.0);
     let key = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("input"))
         .unwrap()
         .path
@@ -472,8 +472,8 @@ fn autocapitalize_and_autocorrect_tokens_and_web_mirror_sync() {
     rt.frame(0.0);
     let path = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("field"))
         .unwrap()
         .path
@@ -518,4 +518,56 @@ fn autocapitalize_and_autocorrect_tokens_and_web_mirror_sync() {
     assert!(rt.web_context(&mut mirror));
     assert_eq!(mirror.autocapitalize, None);
     assert_eq!(mirror.autocorrect, None);
+}
+
+#[test]
+fn web_edit_rejects_stale_prefix_at_end_and_recovers_after_empty_preedit() {
+    fn view(edit: &crate::TextEdit, _: &mut Cx<crate::TextEdit>) -> El {
+        crate::text_input(edit, crate::tok::type_::BODY).key("input").on_edit(|s: &mut crate::TextEdit| s)
+    }
+    let mut rt = Runtime::new(crate::TextEdit::new(""), view, (300.0, 100.0), Env::default());
+    rt.frame(0.0);
+    let key = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    rt.set_focus(Some(key.to_string()), true);
+    rt.frame(0.0);
+    let mut mirror = Mirror::default();
+    assert!(rt.web_context(&mut mirror));
+
+    // Commit "Anyt"; mirror tracks at_end == true so stale prefix edits cannot insert before it.
+    let commit = json!({"kind": "edit", "key": key.as_str(), "base": 0, "expected": "", "start": 0, "end": 0, "text": "Anyt", "anchor": 4, "focus": 4});
+    rt.web_edit(&commit, &mut mirror);
+    assert_eq!(rt.state.text, "Anyt");
+    assert_eq!(rt.web_edit_context(&mut mirror), Some(true));
+    assert!(!mirror.stale);
+    rt.frame(0.0);
+
+    for stale in [
+        commit.clone(),
+        json!({"kind": "edit", "key": key.as_str(), "base": 0, "expected": "An", "start": 2, "end": 2, "text": "x", "anchor": 3, "focus": 3}),
+        json!({"kind": "selection", "key": key.as_str(), "base": 0, "expected": "", "anchor": 0, "focus": 0}),
+    ] {
+        rt.web_edit(&stale, &mut mirror);
+        assert_eq!(rt.state.text, "Anyt");
+        assert_eq!((rt.state.anchor, rt.state.focus), (4, 4));
+        assert!(mirror.stale, "rejected stale prefix must invalidate mirror for resync");
+        assert_eq!(rt.web_edit_context(&mut mirror), Some(true));
+        assert_eq!(mirror.text, "Anyt");
+    }
+
+    // Explicit at_end: true also rejects a strict prefix even on an unsynced Mirror::default().
+    let mut fresh = Mirror::default();
+    rt.web_edit(&json!({"kind": "edit", "key": key.as_str(), "base": 0, "expected": "Any", "at_end": true, "start": 3, "end": 3, "text": "!", "anchor": 4, "focus": 4}), &mut fresh);
+    assert_eq!(rt.state.text, "Anyt");
+
+    // Empty preedit on active composition followed by a newer replacement clears the soft reset.
+    rt.update(|s, _| s.replace_text(""));
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    rt.web_edit(&json!({"kind": "preedit", "key": key.as_str(), "base": 0, "expected": "", "start": 0, "end": 0, "text": "Anyt", "anchor": 4, "focus": 4}), &mut mirror);
+    rt.web_edit(&json!({"kind": "preedit", "key": key.as_str(), "base": 0, "expected": "", "start": 0, "end": 0, "text": "", "anchor": 0, "focus": 0}), &mut mirror);
+    assert!(rt.core().edit.ime_reset);
+    rt.web_edit(&json!({"kind": "preedit", "key": key.as_str(), "base": 0, "expected": "", "start": 0, "end": 0, "text": "Anything ", "anchor": 9, "focus": 9}), &mut mirror);
+    assert!(!rt.core().edit.ime_reset);
+    rt.web_edit(&json!({"kind": "edit", "key": key.as_str(), "base": 0, "expected": "", "start": 0, "end": 0, "text": "Anything ", "anchor": 9, "focus": 9}), &mut mirror);
+    assert_eq!(rt.state.text, "Anything ");
 }

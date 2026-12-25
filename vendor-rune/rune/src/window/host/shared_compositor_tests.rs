@@ -450,11 +450,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
             s.revision = 42.0;
             s.term3_watch = Some(Arc::clone(&log));
             let spec = SharedWindowSpec::new("term-3", "Term 3", (40.0, 30.0), term_view)
-                .options(WindowOptions {
-                    borderless: true,
-                    position: Some((20, 150)),
-                    ..Default::default()
-                })
+                .options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((20, 150)); __o })
                 .poll(term3_poll)
                 .compositor(PaintComp::new(WGPU_YELLOW, log, None));
             drop(tx.open_shared_window(spec));
@@ -474,7 +470,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
         .compositor(PaintComp::new(WGPU_BLUE, Arc::clone(&headless_main_log), None));
     let _t2 = app.shared_window(
         SharedWindowSpec::new("term-2", "Term 2", (80.0, 60.0), term_view)
-            .options(WindowOptions { borderless: true, ..Default::default() })
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o })
             .compositor(PaintComp::new(WGPU_GREEN, Arc::clone(&headless_t2_log), None)),
     );
     app.args(
@@ -518,11 +514,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
     let mut spec = AppSpec::new("Main", (120.0, 100.0), SharedTerm::default, term_view);
     spec.poll = Some(main_poll);
     let mut desktop_app = App::new(spec)
-        .window_options(WindowOptions {
-            borderless: true,
-            position: Some((20, 40)),
-            ..Default::default()
-        })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((20, 40)); __o })
         .compositor(PaintComp::new(
             WGPU_BLUE,
             Arc::clone(&main_log),
@@ -537,11 +529,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
     });
     let _t2_h = desktop_app.shared_window(
         SharedWindowSpec::new("term-2", "Term 2", (120.0, 100.0), term_view)
-            .options(WindowOptions {
-                borderless: true,
-                position: Some((220, 40)),
-                ..Default::default()
-            })
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((220, 40)); __o })
             .compositor(PaintComp::new(
                 WGPU_GREEN,
                 Arc::clone(&term2_log),
@@ -550,11 +538,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
     );
     let _kept_h = desktop_app.shared_window(
         SharedWindowSpec::new("kept", "Kept", (40.0, 30.0), term_view)
-            .options(WindowOptions {
-                borderless: true,
-                position: Some((350, 150)),
-                ..Default::default()
-            })
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((350, 150)); __o })
             .keep_running()
             .poll(kept_poll)
             .compositor(PaintComp::new(WGPU_WHITE, Arc::clone(&kept_log), None)),
@@ -631,9 +615,9 @@ fn offscreen_copy_dst(gpu: &Gpu, size: (u32, u32), label: &str) -> Offscreen {
 
 struct CompositorStepResult {
     active: bool,
-    slots: rune_render::damaged::Slots,
+    slots: rune_render_core::damaged::Slots,
     drawn: Result<crate::render::KeptDraw, &'static str>,
-    copy_plan: Option<rune_render::damaged::CopyPlan>,
+    copy_plan: Option<rune_render_core::damaged::CopyPlan>,
     scroll_blit: Option<crate::render::ScrollBlit>,
     seeded: u8,
     is_seeded: bool,
@@ -732,7 +716,7 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
     use crate::frame::stage::{FrameStage, StageBoundary, StageGuard, new_host_observability};
     use crate::render::{CopyRingTarget, KeptDraw};
     use crate::window::surface::damage::Damage;
-    use rune_render::damaged::{CopyPlan, Slots};
+    use rune_render_core::damaged::{CopyPlan, Slots};
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let gpu = Arc::new(gpu);
@@ -798,6 +782,7 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
     let mut app = TypedWindowApp::from_app(app_spec, Arc::new(|| {}));
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
+    renderer.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
     let targets = [offscreen_copy_dst(&gpu, size, "quiet-bb0"), offscreen_copy_dst(&gpu, size, "quiet-bb1"), offscreen_copy_dst(&gpu, size, "quiet-bb2")];
     let mut damage = Damage::default();
     let preserving = CopyRingTarget::Preserving { generation: 1, buffer_count: 3 };
@@ -841,7 +826,12 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
         let out = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[step % 3], size, preserving);
         assert_eq!(renderer.core.uploads.prefix_stats.frames_total - before, 1);
         if out.scroll_blit.is_some() {
-            assert_eq!(out.drawn, Ok(KeptDraw::Partial));
+            let expected = if matches!(out.copy_plan, Some(CopyPlan::SubRects(_))) {
+                Ok(KeptDraw::Partial)
+            } else {
+                Ok(KeptDraw::PartialWholePresent)
+            };
+            assert_eq!(out.drawn, expected);
             saw_scroll_blit = true;
         }
     }
@@ -874,7 +864,7 @@ fn compositor_mid_session_transition_resets_copy_ring_and_reseeds_before_subrect
     use crate::render::{CopyRingTarget, KeptDraw};
     use crate::window::host::render::is_compositor_active;
     use crate::window::surface::damage::Damage;
-    use rune_render::damaged::{CopyPlan, Slots};
+    use rune_render_core::damaged::{CopyPlan, Slots};
 
     const FX_MARK: u32 = 42;
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
@@ -918,6 +908,7 @@ fn compositor_mid_session_transition_resets_copy_ring_and_reseeds_before_subrect
     app.rt_mut().track_marks = true;
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
+    renderer.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
     let targets = [offscreen_copy_dst(&gpu, size, "dyn-bb0"), offscreen_copy_dst(&gpu, size, "dyn-bb1"), offscreen_copy_dst(&gpu, size, "dyn-bb2")];
     let mut damage = Damage::default();
     let preserving = CopyRingTarget::Preserving { generation: 1, buffer_count: 3 };

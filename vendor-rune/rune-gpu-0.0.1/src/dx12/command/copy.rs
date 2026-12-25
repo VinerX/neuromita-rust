@@ -45,7 +45,7 @@ fn footprint_copy_location(
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: offset,
+                Offset: buf.base_offset + offset,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                     Format: format,
                     Width: width,
@@ -189,7 +189,9 @@ impl Dx12CommandEncoder {
         dst_offset: u64,
         size: u64,
     ) -> Result<(), Dx12Error> {
-        if src.identity() == dst.identity() || ptr::eq(src.resource.as_raw(), dst.resource.as_raw()) {
+        if src.identity() == dst.identity()
+            || (dst.heap_type != D3D12_HEAP_TYPE_UPLOAD && ptr::eq(src.resource.as_raw(), dst.resource.as_raw()))
+        {
             return Err(Dx12Error::InvalidArgument(
                 "copy_buffer_to_buffer source and destination must be distinct buffers".into(),
             ));
@@ -217,12 +219,13 @@ impl Dx12CommandEncoder {
             return Err(Dx12Error::InvalidArgument("copy_buffer_to_buffer out of bounds".into()));
         }
         self.queue_buffer_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.queue_buffer_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.retained.buffers.push(src.clone());
-        self.retained.buffers.push(dst.clone());
+        self.queue_buffer_overwrite_transition(dst);
+        self.retained_mut().retain_buffer(src);
+        self.retained_mut().retain_buffer(dst);
         let list = self.ensure_list()?;
         // SAFETY: validated buffer copy region on open command list.
-        unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, &src.resource, src_offset, size) };
+        unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, &src.resource, src.base_offset + src_offset, size) };
+        self.record_buffer_overwrite(dst, dst_offset, size);
         self.stats.commands += 1;
         Ok(())
     }
@@ -327,8 +330,8 @@ impl Dx12CommandEncoder {
             return Ok(());
         }
         self.queue_buffer_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.retained.textures.push(src.clone());
-        self.retained.buffers.push(dst.clone());
+        self.retained_mut().retain_texture(src);
+        self.retained_mut().retain_buffer(dst);
 
         if src.dimension == types::TextureDimension::D3 {
             self.record_subresource_use(src, mip_level, 0)?;
@@ -435,8 +438,8 @@ impl Dx12CommandEncoder {
             return Ok(());
         }
         self.queue_buffer_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.retained.buffers.push(src.clone());
-        self.retained.textures.push(dst.clone());
+        self.retained_mut().retain_buffer(src);
+        self.retained_mut().retain_texture(dst);
         let skip_init = can_skip_non_rtds_init(dst, false, mip_ext, origin, size);
 
         if dst.dimension == types::TextureDimension::D3 {
@@ -683,8 +686,8 @@ impl Dx12CommandEncoder {
                 self.queue_texture_subresource(dst, sub, D3D12_RESOURCE_STATE_COPY_DEST);
             }
         }
-        self.retained.textures.push(src.clone());
-        self.retained.textures.push(dst.clone());
+        self.retained_mut().retain_texture(src);
+        self.retained_mut().retain_texture(dst);
         let list = self.ensure_list()?;
         let use_subrects = !requires_full
             && plane_len == 1

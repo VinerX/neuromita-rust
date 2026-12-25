@@ -1,6 +1,7 @@
 //! Fold-aware bounded cache and shared empty `Rc` slices for [`super::GutterPlan`].
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -15,37 +16,37 @@ pub(super) const MAX_PLAN_CACHE_BYTES: usize = 256 * 1024;
 pub(in crate::code_editor::gutter) const TEST_MAX_PLAN_CACHE_BYTES: usize = MAX_PLAN_CACHE_BYTES;
 
 pub(super) fn empty_rows() -> Rc<[usize]> {
-    thread_local! { static E: Rc<[usize]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[usize]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_row_ys() -> Rc<[f32]> {
-    thread_local! { static E: Rc<[f32]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[f32]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_aligned_lines() -> Rc<[AlignedGutterLine]> {
-    thread_local! { static E: Rc<[AlignedGutterLine]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[AlignedGutterLine]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_num_ranges() -> Rc<[(u32, u32)]> {
-    thread_local! { static E: Rc<[(u32, u32)]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[(u32, u32)]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_line_bounds() -> Rc<[(f32, f32, f32)]> {
-    thread_local! { static E: Rc<[(f32, f32, f32)]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[(f32, f32, f32)]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_fold_markers() -> Rc<[FoldMarker]> {
-    thread_local! { static E: Rc<[FoldMarker]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[FoldMarker]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
 pub(super) fn empty_collapsed_fold_ends() -> Rc<[(usize, usize)]> {
-    thread_local! { static E: Rc<[(usize, usize)]> = Rc::from([]); }
+    rune_core::tls::thread_local! { static E: Rc<[(usize, usize)]> = Rc::from([]); }
     E.with(Rc::clone)
 }
 
@@ -110,7 +111,7 @@ impl CachedGutterPlan {
 
 #[derive(Default)]
 pub(in crate::code_editor::gutter) struct GutterPlanCache {
-    entries: Vec<CachedGutterPlan>,
+    entries: VecDeque<CachedGutterPlan>,
     bytes: usize,
 }
 
@@ -139,10 +140,12 @@ impl GutterPlanCache {
             .iter()
             .position(|e| e.matches(first_line, vis_count, line_px, folds_sig, line_metrics))?;
         let last = self.entries.len() - 1;
-        if pos != last {
-            self.entries.swap(pos, last);
+        if pos != last
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
         }
-        self.entries.last().cloned()
+        self.entries.back().cloned()
     }
 
     pub(super) fn insert(&mut self, entry: CachedGutterPlan) {
@@ -152,16 +155,16 @@ impl GutterPlanCache {
         let line_px = f32::from_bits(entry.line_px_bits);
         if let Some(pos) = self.entries.iter().position(|e| {
             e.matches(entry.first_line, entry.vis_count, line_px, entry.folds_sig, &entry.line_metrics)
-        }) {
-            let old = self.entries.remove(pos);
+        }) && let Some(old) = self.entries.remove(pos)
+        {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         self.bytes = self.bytes.saturating_add(entry.bytes);
-        self.entries.push(entry);
-        while self.entries.len() > MAX_PLAN_CACHE_ENTRIES
-            || (self.bytes > MAX_PLAN_CACHE_BYTES && self.entries.len() > 1)
+        self.entries.push_back(entry);
+        while (self.entries.len() > MAX_PLAN_CACHE_ENTRIES
+            || (self.bytes > MAX_PLAN_CACHE_BYTES && self.entries.len() > 1))
+            && let Some(dropped) = self.entries.pop_front()
         {
-            let dropped = self.entries.remove(0);
             self.bytes = self.bytes.saturating_sub(dropped.bytes);
         }
     }

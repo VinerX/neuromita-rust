@@ -5,7 +5,8 @@ use crate::el::ElFlags;
 #[doc(hidden)] pub mod virtuals;
 #[cfg(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))))]
 #[doc(hidden)] pub use crate::runtime::virtual_list::measure_stub as virtuals;
-#[doc(hidden)] pub use virtuals::{collect_virtual_inputs, resize_proportion::ResizeProportions};
+#[doc(hidden)] pub use virtuals::{collect_virtual_focus, collect_virtual_inputs, resize_proportion::ResizeProportions};
+pub(super) mod scratch;
 
 /// Which measurement pass a commit is on. The first pass trusts the last commit's geometry; a
 /// retry measures again because a virtual window fell short; past eight retries the pass is
@@ -46,17 +47,6 @@ impl Pass {
     }
 }
 
-thread_local! {
-    static EMPTY_LAYOUT_RECTS: layout_read::LayoutRects = layout_read::LayoutRects::default();
-}
-
-/// Returns a shared empty `LayoutRects` without allocating fresh `Rc` boxes on every
-/// `MeasureMode::Light` live-resize pass.
-#[inline]
-fn empty_layout_rects() -> layout_read::LayoutRects {
-    EMPTY_LAYOUT_RECTS.with(Clone::clone)
-}
-
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub enum MeasureMode<'a> {
     Full {
@@ -73,9 +63,8 @@ fn empty_layout_rects() -> layout_read::LayoutRects {
 
 struct ViewMeasured {
     #[doc(hidden)] pub layout: LayoutEngine,
-    #[doc(hidden)] pub nodes: Vec<Node>,
     pending: Vec<memo_reuse::PendingFlat>,
-    reused: Vec<memo_reuse::ReusedSpan>,
+    memo_reused_count: usize,
     above_fit_styles: Vec<(usize, CompactStyle)>,
     root_authored_height: Option<Dimension>,
     carried_non_reused: bool,
@@ -96,23 +85,28 @@ impl RuntimeCore {
     }
 
     fn measure_from(&mut self, app: &dyn ViewDriver, tx: &Tx, committing: bool, passes: usize) -> Measured {
-        if committing { self.commit.note_view_commit(); }
+        if committing { self.restore_scoped_anchor_keeps(); self.commit.note_view_commit(); }
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::runtime::host_hooks::scroll_bars_scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         let _focus_keys = self.scope_focus_target_keys();
         let selection = self.selection_by_path();
-        let (m, text) = self.measurement(app, committing);
-        Measured { selection, ..m.finish_from(text, tx, passes) }
+        let measured = self.with_layout_fallback(committing, passes, |this| {
+            let (m, text) = this.measurement(app, committing);
+            Measured { selection, ..m.finish_from(text, tx, passes) }
+        });
+        if committing { self.tree.flush_pending_scene_unmounts(&mut self.scene); }
+        measured
     }
 
     #[doc(hidden)] pub fn measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, committing: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let hold_windows = self.checking_live_only();
         let summary_ok = self.commit.apply_scratch.prev_summary.matches(
             self.tree.nodes_gen(),
-            self.commit.memo.present_len,
-            self.tree.nodes.len(),
-            self.tree.nodes.as_ptr() as usize,
+            self.tree.present_count(),
+            self.tree.live_len(),
+            self.tree.slot_cap(),
+            self.tree.storage_ptr(),
         );
         self.advance_measure_nodes_gen();
         if summary_ok {
@@ -134,24 +128,31 @@ impl RuntimeCore {
         ) = match mode {
             MeasureMode::Full { app, committing, hold_windows } => (
                 app, committing, hold_windows, true, self.host.content_sizing,
-                (
-                    self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
-                    self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
-                ),
+                (self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)), self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k))),
                 self.cx_viewport_metrics(),
                 self.edit.caret.clone(),
                 crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
                 self.commit.layout_seen.rects.clone(),
-                self.host.a11y().is_some(),
-                std::mem::take(&mut self.commit.state_unchanged),
+                self.host.a11y_slot().is_some() || cfg!(target_arch = "wasm32"),
+                if committing { std::mem::take(&mut self.commit.state_unchanged) } else { self.commit.state_unchanged },
             ),
             MeasureMode::Light { app, content_sizing, content_limits } => (
                 app, true, false, false, content_sizing, content_limits,
                 self.cx_viewport_metrics(),
-                None, None, empty_layout_rects(), false, true,
+                None, None, scratch::empty_layout_rects(), false, true,
             ),
         };
         let selection_active = full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
+        let (windowed, kept_lists) = if full { self.commit.memo_reuse.take_measure_scratch() } else { (HashMap::default(), Vec::new()) };
+        let probe_tree = (!committing).then(|| {
+            let mut st = self.commit.spare_tree.take().unwrap_or_else(|| Box::new(types::TreeState::new()));
+            st.clear_keep_cap();
+            st
+        });
+        let mut delta = std::mem::take(&mut self.commit.delta_scratch);
+        delta.clear();
+        let mut undo = std::mem::take(&mut self.commit.undo_scratch);
+        undo.clear();
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
             selection_active, eager_scroll_cull_disabled: self.commit.eager_scroll_cull.disabled(),
@@ -159,22 +160,25 @@ impl RuntimeCore {
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false, window_focused_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, shortcuts_inhibit_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), shader_reads_epoch: std::cell::Cell::new(None), network_status_read: false, shortcuts_inhibit_status_read: false, blur_allowed_read: false, system_screen_reader_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
-            nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
-            layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
-            path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
-            memo_reuse: &mut self.commit.memo_reuse,
-            next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
+            tree: match probe_tree {
+                Some(st) => measurement::MeasureTree::Owned(st),
+                None => measurement::MeasureTree::Borrowed(&mut self.tree),
+            },
+            delta, undo, committing,
+            layout: &mut self.commit.layout, spare_layout: &mut self.commit.spare_layout,
+            memo: &mut self.commit.memo, memo_reuse: &mut self.commit.memo_reuse,
+            scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
             resize_proportions: &mut self.commit.resize_proportions, touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals, recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items, retained: &mut self.commit.retained,
-            virtual_culled: &mut self.commit.virtual_culled, virtual_inputs: &mut self.commit.virtual_inputs,
+            virtual_culled: &mut self.commit.virtual_culled, virtual_inputs: &mut self.commit.virtual_inputs, virtual_focus: &mut self.commit.virtual_focus,
             stats: &mut self.stats, key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: (full && committing).then_some(&mut self.commit.portal_warnings),
             focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows,
-            windowed: HashMap::default(), kept_lists: Vec::new(),
+            windowed, kept_lists,
             released_layouts: &mut self.commit.apply_scratch.released_layouts, departing_glides: &mut self.commit.apply_scratch.departing_glides,
             panic: &mut self.commit.panic, frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
             reflow_widths: full.then_some(&self.motion.reflow_widths), motion: full.then_some(&self.motion),
@@ -183,27 +187,30 @@ impl RuntimeCore {
             (m.window_key, m.window_title, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None, None);
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
             (m.titlebar_inset, m.defaults) = (0.0, cx::ViewDefaults::default());
-            m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         }
+        if !committing { m.arm_probe_rollback(); }
         (m, &mut self.text)
     }
 }
 
 impl Measurement<'_> {
     #[doc(hidden)] pub fn node_id(&mut self, path: &str) -> NodeId {
-        if let Some(&id) = self.path_ids.get(path) { return id; }
-        let id = NodeId(*self.next_id);
-        *self.next_id += 1;
-        self.path_ids.insert(types::NodePath::from(path), id);
+        if let Some(&id) = self.tree.path_ids.get(path) { return id; }
+        let id = NodeId(self.tree.next_id);
+        self.tree.next_id += 1;
+        self.tree.path_ids.insert(types::NodePath::from(path), id);
         id
     }
 
     /// Builds a fresh `CxCore` initialized from this measurement's window and system facts.
     #[doc(hidden)] pub fn fresh_cx(&self) -> cx::CxCore {
+        let (shader_status_reads, shader_epoch) = scratch::take_shader_status_reads();
+        if self.shader_reads_epoch.get().is_none() { self.shader_reads_epoch.set(shader_epoch); }
         cx::CxCore {
             env: self.env,
             window_key: self.window_key.clone(),
             current_url: self.current_url.clone(),
+            current_url_gen: self.current_url_gen.clone(),
             a11y_active: self.a11y_active,
             a11y_read: Default::default(),
             titlebar_inset: self.titlebar_inset,
@@ -256,14 +263,14 @@ impl Measurement<'_> {
             safe_area: self.safe_area,
             keyboard_inset: self.keyboard_inset,
             keyboard_inset_target: self.keyboard_inset_target,
-            keyboard_inset_read: self.keyboard_inset_read.clone(),
+            keyboard_inset_read: scratch::acquire_keyboard_inset_read(),
             popup_fallback_open: self.popup_fallback_open.clone(),
             keymap: self.keymap.clone(),
             edr_headroom: self.edr_headroom.clone(),
             edr_headroom_read: std::cell::Cell::new(false),
             shader_statuses: self.shader_statuses.clone(),
-            shader_status_reads: Default::default(),
-            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false), shortcuts_inhibit_status: self.shortcuts_inhibit_status.clone(), shortcuts_inhibit_status_read: std::cell::Cell::new(false),
+            shader_status_reads: std::cell::RefCell::new(shader_status_reads),
+            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false), shortcuts_inhibit_status: self.shortcuts_inhibit_status.clone(), shortcuts_inhibit_status_read: std::cell::Cell::new(false), blur_allowed: self.blur_allowed.clone(), blur_allowed_read: std::cell::Cell::new(false), system_screen_reader: self.system_screen_reader.clone(), system_screen_reader_read: std::cell::Cell::new(false),
             clock_generation: self.clock_generation.clone(), clock_generation_read: std::cell::Cell::new(false),
             wall_now_ns: self.wall_now_ns.clone(),
             wall_wake: std::cell::Cell::new(None),
@@ -306,7 +313,10 @@ impl Measurement<'_> {
     /// playground around its stage).
     fn root_view(&self, cx: cx::CxCore) -> (El, cx::CxCore) {
         let cues = self.keyboard_cues;
-        let (root, cx) = input::focus::access_keys::with_keyboard_cues(cues, || self.app.view(cx, self.viewport));
+        let menubar = self.has_native_menubar;
+        let (root, cx) = input::focus::access_keys::with_keyboard_cues(cues, || {
+            input::focus::access_keys::with_native_menubar(menubar, || self.app.view(cx, self.viewport))
+        });
         self.wrap_root_chrome(root, cx)
     }
 
@@ -331,7 +341,7 @@ impl Measurement<'_> {
         payload: Box<dyn std::any::Any + Send>,
     ) {
         *self.memo = emptied;
-        *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+        self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree), None); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
         self.abandon_build_staging();
         let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
         let context = panic_recovery::format_panic_context(self.window_key.as_deref(), element_context);
@@ -342,9 +352,9 @@ impl Measurement<'_> {
     /// the kept lists, the culled row paths, the offscreen focused fields and the picked windows,
     /// and any staged `virtual_items` window a retry would otherwise commit into its tree.
     #[doc(hidden)] pub fn abandon_build_staging(&mut self) {
-        self.kept_lists.clear();
+        self.kept_lists.clear(); self.parked_scroll_seed = None;
         self.virtual_culled.clear();
-        self.virtual_inputs.clear();
+        self.virtual_inputs.clear(); *self.virtual_focus = None;
         self.windowed.clear(); self.windowed_pass = false;
         self.virtual_items.clear_staged();
         self.retained.clear_staged();
@@ -355,7 +365,7 @@ impl Measurement<'_> {
             cache, self.env, self.system_accent, self.system_reduced_motion,
             self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen,
             crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size,
-            self.viewport_metrics, self.window_focused, cx.caret.clone(), cx.layout.clone(),
+            self.viewport_metrics, self.window_focused, self.a11y_active, cx.caret.clone(), cx.layout.clone(),
         )
     }
 
@@ -369,7 +379,7 @@ impl Measurement<'_> {
     }
 
     fn build_root(&mut self, text: &mut TextSystem, cx: cx::CxCore, tx: &Tx, force_all: bool, keep_windows: bool) -> (El, cx::CxCore) {
-        self.with_view_reads(|this| this.lend_built(text, tx, force_all, keep_windows, |this| this.root_view(cx)))
+        self.with_view_reads(|this| this.with_layout_fallback_build(|this| this.lend_built(text, tx, force_all, keep_windows, |this| this.with_committed_layout_fallback(|| this.root_view(cx)))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -390,37 +400,39 @@ impl Measurement<'_> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *self, &mut *text))) {
             Ok((root, cx)) => {
                 drop(loc_guard);
-                self.panic.note_healthy_build(self.clock);
+                if self.committing { self.panic.note_healthy_build(self.clock); }
                 (root, cx, memo)
             }
             Err(payload) => {
                 let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
                 drop(loc_guard);
                 drop(memo);
-                *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+                if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree), None); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
                 self.abandon_build_staging();
-                let context = panic_recovery::format_panic_context(self.window_key.as_deref(), None);
-                let report = self.panic.note_view_panic(
-                    panic_recovery::panic_message(&*payload),
-                    location,
-                    context,
-                    self.clock,
-                );
+                let (msg, ctx) = (panic_recovery::panic_message(&*payload), panic_recovery::format_panic_context(self.window_key.as_deref(), None));
+                let report = if self.committing {
+                    self.panic.note_view_panic(msg, location, ctx, self.clock)
+                } else {
+                    panic_recovery::PanicReport::with_meta(panic_recovery::PanicPhase::View, msg, 1, false, self.clock, location, ctx)
+                };
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, fallback_cache, fresh_cx)
             }
         }
     }
 
-    fn recycle_pass(&mut self, taffy: LayoutEngine, mut nodes: Vec<Node>, pending: Vec<memo_reuse::PendingFlat>, mut reused: Vec<memo_reuse::ReusedSpan>) {
-        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
-        nodes.clear();
-        *self.spare_nodes = nodes;
-        reused.clear();
-        self.memo_reuse.pending_scratch = pending;
-        self.memo_reuse.reused_scratch = reused;
+    fn recycle_pass(&mut self, mut taffy: LayoutEngine, mut pending: Vec<memo_reuse::PendingFlat>) {
+        taffy.abort_full_commit();
+        self.tree.rollback_undo(&mut self.undo);
+        self.delta.clear();
         if self.committing {
-            *self.layout = taffy;
+            flatten::plain_reuse::restore_deferred_text_undo(&mut *self.tree, &mut self.memo_reuse.defer_patch_undo, &mut taffy);
+            measurement::restore_departing_glides(&mut *self.tree, self.departing_glides);
         }
+        self.parked_scroll_seed = None;
+        self.memo_reuse.parked.rollback_spliced(self.committing.then_some(&mut taffy), self.committing.then_some(&*self.tree));
+        pending.clear();
+        self.memo_reuse.pending_scratch = pending;
+        self.return_layout(taffy);
     }
 
     /// Builds the app's custom panic fallback view (falling back to Rune's built-in recovery
@@ -451,7 +463,7 @@ impl Measurement<'_> {
                 return (root, cx, memo);
             }
             drop(memo);
-            *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+            if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree), None); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
             self.abandon_build_staging();
             cx = fresh_cx(self);
             memo = self.enter_memo(fallback_emptied, &cx);
@@ -492,26 +504,34 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn finish(self, text: &mut TextSystem, tx: &Tx) -> Measured { self.finish_from(text, tx, 0) }
 
     #[doc(hidden)] pub fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
-        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height, carried_non_reused } = loop {
-            passes += 1;
-            self.pass = Pass::of(passes);
-            self.abandon_build_staging();
-            // Degenerate zero-height runs fall back to a full measurement instead of
-            // an unbounded retry loop. Normal transcripts need one pass.
-            let vm = self.measure_view(text, tx, self.pass.forced());
-            if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom(), Some(tx)) { break vm; }
-            self.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
+        let had_memo_cull_overlap = flatten::plain_reuse::DeferTextPatchGuard::has_memo_cull_overlap(&self);
+        let ViewMeasured { layout, pending: memo_pending, memo_reused_count, above_fit_styles, root_authored_height, carried_non_reused } = {
+            let mut guard = measurement::ProbeRollbackGuard::new(&mut self);
+            let vm = loop {
+                passes += 1; guard.m.pass = Pass::of(passes); let forced = guard.m.pass.forced();
+                guard.m.abandon_build_staging();
+                // Degenerate zero-height runs fall back to a full measurement instead of
+                // an unbounded retry loop. Normal transcripts need one pass.
+                let vm = guard.m.measure_view(text, tx, forced, had_memo_cull_overlap);
+                if !guard.m.measure_virtuals(&vm.layout, tx.commit.pins_bottom(), Some(tx)) || forced { break vm; }
+                guard.m.recycle_pass(vm.layout, vm.pending);
+            };
+            guard.disarm(); vm
         };
         if self.committing {
             self.stats.layout_commit_kind = Some("rebuild");
         }
+        self.recycle_windowed_scratch();
         // Exiting virtual subtrees still use their origin and measured extent while
         // fading. Runtime prunes this metadata with the retained scene nodes.
         Measured {
             kind: relayout::CommitKind::Rebuild,
             layout,
             owns_layout: self.committing,
-            nodes,
+            delta: self.delta, undo: self.undo,
+            commit_phase: measurement::LayoutCommitPhase::Full,
+            probe_tree: self.tree.into_owned(),
+            memo_reused_count,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -522,14 +542,13 @@ impl Measurement<'_> {
             wm_state_read: Some(self.wm_state_read), window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
-            shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
-            clock_generation_read: Some(self.clock_generation_read),
+            shader_status_reads: Some(self.shader_status_reads), shader_reads_epoch: self.shader_reads_epoch.get(),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read), system_screen_reader_read: Some(self.system_screen_reader_read),
+            clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
             memo_flattened: Some(memo_pending),
-            memo_reused,
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height,
@@ -537,13 +556,13 @@ impl Measurement<'_> {
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
-            virtual_splice_rollback: None,
+            virtual_splice_rollback: self.splice_undo.take().map(Box::new),
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }
     }
 
-    fn measure_view(&mut self, text: &mut TextSystem, tx: &Tx, force_all: bool) -> ViewMeasured {
+    fn measure_view(&mut self, text: &mut TextSystem, tx: &Tx, force_all: bool, had_memo_cull_overlap: bool) -> ViewMeasured {
         let scale = self.env.scale;
         let fresh_cx = |this: &Self| this.fresh_cx();
         let mut keep_windows = true;
@@ -553,16 +572,17 @@ impl Measurement<'_> {
                 // worker invalidations arriving mid-build survive for the next frame.
                 self.retained.clear_pending();
             }
-            let cx = fresh_cx(self);
+            self.recycle_shader_reads_scratch(); let cx = fresh_cx(self);
             let recover = self.panic.enabled();
-            let emptied = (cfg!(feature = "hot") || recover).then(|| self.memo.emptied());
+            let emptied = (cfg!(feature = "hot") || recover).then(|| if self.committing { self.memo.emptied() } else { crate::memo::MemoCache::default() });
             let view_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::View);
+            let boundaries = self.enter_boundaries(true);
             let (mut root, cx, memo) = if let Some(report) = self.panic.report().cloned() {
                 // Already in panic recovery: render the fallback UI instead of calling `view`.
-                let cache = std::mem::take(self.memo);
+                let cache = if self.committing { std::mem::take(self.memo) } else { crate::memo::MemoCache::default() };
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, cache, fresh_cx)
             } else {
-                let cache = std::mem::take(self.memo);
+                let cache = if self.committing { std::mem::take(self.memo) } else { crate::memo::MemoCache::default() };
                 let memo = self.enter_memo(cache, &cx);
                 // The view and the rows it builds measure text with the window's own text system.
                 // Index-built rows run the app's closures in `build_tree`, so panics there recover
@@ -579,7 +599,7 @@ impl Measurement<'_> {
                 #[cfg(feature = "hot")]
                 let built = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_root(&mut *text, cx, tx, force_all, keep_windows))) {
                     Ok((root, cx)) => {
-                        if recover { self.panic.note_healthy_build(self.clock); }
+                        if recover && self.committing { self.panic.note_healthy_build(self.clock); }
                         (root, cx, memo)
                     }
                     Err(_) => {
@@ -587,7 +607,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
-                        *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+                        if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree), None); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
                         self.clear_view_reads(); self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
@@ -613,10 +633,11 @@ impl Measurement<'_> {
             };
             // Both paths finish the memo here, after the rows are built.
             let (memo, replayed) = memo.finish();
+            boundaries.finish(self.panic);
             drop(view_time);
             self.restore_memo(memo);
             if let Some(read) = &mut self.a11y_view
-                && (read.is_some() || cx.a11y_read.get())
+                && (read.is_some() || cx.a11y_read.get() || replayed.a11y_active)
             {
                 **read = Some(cx.a11y_active);
             }
@@ -624,6 +645,9 @@ impl Measurement<'_> {
             self.time_scale = cx.time_scale;
             self.zoom = cx.zoom;
             self.defaults = cx.defaults;
+            // Derive from `replayed.keyboard_shift` (rolled back by `panic_boundary` on unwind) so
+            // a panicked subtree cannot leak a stale `cx.defaults.keyboard_shift` over `Auto`.
+            self.defaults.keyboard_shift = replayed.keyboard_shift.unwrap_or(crate::KeyboardShift::Auto);
             self.titlebar = cx.titlebar;
             // Reads made by memos this build reused count as made again.
             self.caret_read = cx.caret_read.get() || replayed.caret;
@@ -635,8 +659,8 @@ impl Measurement<'_> {
             let mut shader_reads = cx.shader_status_reads.into_inner();
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
-            self.network_status_read = cx.network_status_read.get() || replayed.network_status; self.shortcuts_inhibit_status_read = cx.shortcuts_inhibit_status_read.get() || replayed.shortcuts_inhibit_status;
-            self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation;
+            self.network_status_read = cx.network_status_read.get() || replayed.network_status; self.shortcuts_inhibit_status_read = cx.shortcuts_inhibit_status_read.get() || replayed.shortcuts_inhibit_status; self.blur_allowed_read = cx.blur_allowed_read.get() || replayed.blur_allowed; self.system_screen_reader_read = cx.system_screen_reader_read.get() || replayed.system_screen_reader;
+            self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation; self.keyboard_inset_read = cx.keyboard_inset_read.get() || replayed.keyboard_inset;
             self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -645,97 +669,74 @@ impl Measurement<'_> {
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
 
-            let mut taffy = if self.committing {
-                std::mem::replace(self.layout, LayoutEngine::with_capacity(0))
-            } else {
-                LayoutEngine::with_capacity(self.nodes.len().max(32))
-            };
+            let mut taffy = self.take_or_alloc_layout();
+            if !self.tree.topo_is_synced() {
+                self.tree.sync_topo();
+            }
+            self.tree.save_commit_scalars(&mut self.undo);
+            self.delta.clear();
             taffy.begin_commit();
-            let mut nodes = std::mem::take(self.spare_nodes);
-            nodes.clear();
-            types::reserve_quarter_octave(&mut nodes, self.nodes.len().max(32));
             // Root constraints are part of the retained style, not a dirty write after flattening.
             // A window that fits its content lays the root out at its natural height.
             let root_authored_height = Some(root.style.size().height);
             relayout::apply_root_sizing(&mut root.style, self.viewport, self.content_sizing, self.content_limits);
-            let (mut pending, reused, root_id, missed_virtual_memo) = {
+            let (pending, memo_reused_count, root_id, missed_virtual_memo) = {
                 let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
                 pending.clear();
-                let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
-                reused.clear();
                 let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
                 path_buf.clear();
                 self.memo_reuse.parked.begin_flatten();
+                let defer_patch = flatten::plain_reuse::DeferTextPatchGuard::for_measurement(self, had_memo_cull_overlap);
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
-                    old_nodes: &mut *self.nodes,
-                    old_present_len: self.memo.present_len,
-                    old_node_index: &*self.node_index,
-                    old_cursor: 0,
                     committing: self.committing,
                     committed: &self.memo_reuse.flattened,
                     committed_lists: &self.memo_reuse.flattened_lists,
                     committed_siblings: Some(&self.memo_reuse.flattened_siblings),
-                    parked: Some((&self.memo_reuse.parked, self.text_epoch)),
+                    parked: self.committing.then_some((&self.memo_reuse.parked, self.text_epoch)),
                     retained: Some(&*self.retained),
                     pending,
-                    reused,
-                    path_ids: &mut *self.path_ids,
-                    next_id: &mut *self.next_id,
-                    tables: &mut *self.tables,
                     foreground: self.defaults.foreground,
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: tx.commit.lands(),
                     missed_virtual_memo: false,
                     frozen_texts: self.frozen_texts,
                     frozen_applied: 0,
+                    reused_count: 0,
+                    scope_parent: None,
                 };
                 let (root_id, _) = flatten::flatten_with_buf(
                     root,
                     flatten::Place::root(),
-                    &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale, memo_ctx: &mut memo_ctx },
+                    &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, tree: &mut *self.tree, delta: &mut self.delta, undo: &mut self.undo, scale, memo_ctx: &mut memo_ctx },
                 );
-                let (pending, reused, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.missed_virtual_memo);
+                let (pending, memo_reused_count, missed) = (memo_ctx.pending, memo_ctx.reused_count, memo_ctx.missed_virtual_memo);
                 path_buf.clear();
-                self.memo_reuse.path_scratch = path_buf;
-                (pending, reused, root_id, missed)
+                self.memo_reuse.path_scratch = path_buf; defer_patch.finish(&mut self.memo_reuse.defer_patch_undo);
+                (pending, memo_reused_count, root_id, missed)
             };
             if missed_virtual_memo && keep_windows {
                 // A memo placeholder that `keeps_windows` left unexpanded wasn't reused during
                 // flattening (e.g. inherited flatten state, pixel aspect or Taffy reuse changed),
-                // so its virtual lists stayed empty. Restore moved nodes and expand once.
-                taffy.finish_flatten();
-                pending.clear();
-                self.recycle_pass(taffy, nodes, pending, reused);
+                // so its virtual lists stayed empty. Roll back in-place edits and expand once.
+                self.recycle_pass(taffy, pending);
                 self.abandon_build_staging();
                 keep_windows = false;
                 continue;
             }
-            // Rows of a list kept with its memo came from the last commit's nodes: mark which mount
-            // quietly, as `populate_virtual_children` marks a list's rows.
-            for (path, quiet) in self.kept_lists.drain(..) {
-                let old_idx = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)).copied();
-                let list = old_idx
-                    .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path))
-                    .or_else(|| {
-                        let oi = old_idx?;
-                        reused.iter().find_map(|s| {
-                            (oi >= s.old_start && oi < s.old_start + s.len)
-                                .then(|| s.new_start + (oi - s.old_start))
-                        }).filter(|&i| nodes.get(i).is_some_and(|n| n.path == path))
-                    })
-                    .or_else(|| nodes.iter().position(|n| n.path == path));
-                let Some(list) = list else { continue };
-                for (n, quiet) in nodes[list + 1..].iter_mut().take_while(|n| n.parent() >= Some(list)).filter(|n| n.parent() == Some(list)).zip(quiet) {
-                    n.set_virtual_mount(quiet);
-                }
-            }
+            let root_slot = root_id.0 as usize;
+            let new_root = self.tree.is_present(root_slot).then_some(root_slot);
+            self.tree.set_root_slot(new_root);
+            taffy.stage_unvisited_retire();
             if self.committing {
-                memo_reuse::stage_unmounted_for_park(self.memo_reuse, self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
-                release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
+                memo_reuse::stage_unmounted_for_park(
+                    self.memo_reuse, self.memo, &mut *self.tree, &mut self.undo, &mut taffy, text,
+                    &pending, self.virtuals, self.text_epoch, self.commits, &mut self.delta,
+                );
+                text_layout::release_kept_layouts(&mut *self.tree, &mut self.undo, &self.delta, &taffy, text, self.released_layouts);
             }
-            taffy.finish_flatten();
-            let (taffy, nodes, above_fit_styles, carried_non_reused) = self.solve(text, taffy, root_id, nodes, &reused);
-            break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height, carried_non_reused };
+            self.retire_unvisited_and_kept(&taffy);
+            let (taffy, above_fit_styles, carried_non_reused) = self.solve(text, taffy, root_id);
+            break ViewMeasured { layout: taffy, pending, memo_reused_count, above_fit_styles, root_authored_height, carried_non_reused };
         }
     }
 }
@@ -760,7 +761,11 @@ impl Measurement<'_> {
     #[doc(hidden)] pub layout: LayoutEngine,
     /// Whether `layout` was moved out of `CommitState::layout` and must be restored on discard.
     #[doc(hidden)] pub owns_layout: bool,
-    #[doc(hidden)] pub nodes: Vec<Node>,
+    #[doc(hidden)] pub delta: types::CommitDelta,
+    #[doc(hidden)] pub undo: types::CommitUndo,
+    #[doc(hidden)] pub commit_phase: measurement::LayoutCommitPhase,
+    #[doc(hidden)] pub probe_tree: Option<Box<types::TreeState>>,
+    #[doc(hidden)] pub memo_reused_count: usize,
     #[doc(hidden)] pub reduced_motion: bool,
     #[doc(hidden)] pub time_scale: f32,
     #[doc(hidden)] pub zoom: f32,
@@ -770,15 +775,13 @@ impl Measurement<'_> {
     #[doc(hidden)] pub window_size_read: Option<cx::WindowSizeRead>,
     #[doc(hidden)] pub wm_state_read: Option<bool>, #[doc(hidden)] pub window_focused_read: Option<bool>,
     #[doc(hidden)] pub primary_pointer_read: Option<bool>, #[doc(hidden)] pub edr_headroom_read: Option<bool>,
-    #[doc(hidden)] pub shader_status_reads: Option<Vec<u64>>,
-    #[doc(hidden)] pub network_status_read: Option<bool>, #[doc(hidden)] pub shortcuts_inhibit_status_read: Option<bool>,
-    #[doc(hidden)] pub clock_generation_read: Option<bool>, #[doc(hidden)] pub view_wall_wake: Option<Option<i128>>,
+    #[doc(hidden)] pub shader_status_reads: Option<Vec<u64>>, pub(super) shader_reads_epoch: Option<scratch::ScratchEpoch>,
+    #[doc(hidden)] pub network_status_read: Option<bool>, #[doc(hidden)] pub shortcuts_inhibit_status_read: Option<bool>, #[doc(hidden)] pub blur_allowed_read: Option<bool>, #[doc(hidden)] pub system_screen_reader_read: Option<bool>,
+    #[doc(hidden)] pub clock_generation_read: Option<bool>, #[doc(hidden)] pub keyboard_inset_read: Option<bool>, #[doc(hidden)] pub view_wall_wake: Option<Option<i128>>,
     #[doc(hidden)] pub app_drag_read: Option<AppDragCommitRead>,
     #[doc(hidden)] pub layout_reads: layout_read::LayoutReads,
     #[doc(hidden)] pub memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
-    #[doc(hidden)] pub memo_reused: Vec<memo_reuse::ReusedSpan>,
-    /// The selection as the measure began, before reused `memo` subtrees left the last
-    /// commit's nodes.
+    /// The selection as the measure began, before in-place mutations updated `TreeState`.
     #[doc(hidden)] pub selection: Vec<layout_read::SelectedRange>,
     /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
     /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.

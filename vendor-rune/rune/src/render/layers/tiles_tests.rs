@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use super::super::plan::{Disposition, Layer, Planned};
 use super::*;
@@ -22,7 +22,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
-        isolated: false,
+        isolated: false, filter: crate::render::LayerFilter::Linear, mips: false,
         blur: 0.0,
         blur_atlas: false,
         shader: None,
@@ -193,7 +193,7 @@ fn visible_tile_residency_detects_hits_misses_sig_and_size_drift() {
     assert!(!all_visible_tiles_resident(&coords, &empty_grid));
 
     // Map lookup validates signature, tile_size, and exact layer_size (1-px drift guard).
-    let mut map: HashMap<u64, ResidentTileEntry> = HashMap::new();
+    let mut map: HashMap<u64, ResidentTileEntry> = Default::default();
     map.insert(7, (99, 512, [1500, 8000], coords));
     assert!(tiled_cache_resident(&map, 7, 99, edges, vis));
     assert!(!tiled_cache_resident(&map, 7, 100, edges, vis), "wrong signature");
@@ -540,9 +540,9 @@ fn gpu_drop_shadow_cached_layer_and_descendant_are_rejected_from_tiled() {
     let mut ren_child = Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
     ren_child.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt_child);
     assert!(
-        ren_child.layers.planner.dispositions.iter().all(|d| !matches!(d, Disposition::Tiled { .. })),
+        ren_child.layers_fx().planner.dispositions.iter().all(|d| !matches!(d, Disposition::Tiled { .. })),
         "cached scope containing a drop_shadow descendant must never route to Disposition::Tiled: {:?}",
-        ren_child.layers.planner.dispositions,
+        ren_child.layers_fx().planner.dispositions,
     );
 
     // 2. Same-element .cache().drop_shadow(..): runtime emits the drop_shadow wrapper outside the
@@ -564,15 +564,15 @@ fn gpu_drop_shadow_cached_layer_and_descendant_are_rejected_from_tiled() {
     let mut ren_same = Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
     ren_same.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt_same);
     let ds_idx = ren_same
-        .layers
+        .layers_fx()
         .plan
         .iter()
         .position(|l| l.drop_shadow.is_some())
         .expect("same-element .cache().drop_shadow() must emit outer drop_shadow layer");
     assert!(
-        matches!(ren_same.layers.planner.dispositions[ds_idx], Disposition::Render { .. }),
+        matches!(ren_same.layers_fx().planner.dispositions[ds_idx], Disposition::Render { .. }),
         "outer drop_shadow wrapper must render offscreen, not tile: {:?}",
-        ren_same.layers.planner.dispositions,
+        ren_same.layers_fx().planner.dispositions,
     );
     let img = target.read(&gpu.device);
     let shadow_idx = ((60 * W + 152) * 4) as usize;
@@ -620,9 +620,9 @@ fn gpu_warm_tiled_cache_stays_visible_when_ancestor_activates_scroll_fade_blur()
         rt.frame(0.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         assert!(
-            renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
+            renderer.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
             "at scroll 0 (blur inactive) cache should tile first (oversized={oversized}): {:?}",
-            renderer.layers.planner.dispositions,
+            renderer.layers_fx().planner.dispositions,
         );
         assert!(
             !rt.text.atlas.resident_cache_tiles.is_empty(),
@@ -634,14 +634,14 @@ fn gpu_warm_tiled_cache_stays_visible_when_ancestor_activates_scroll_fade_blur()
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         assert!(
-            renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::ScrollFadeBlur { .. })),
+            renderer.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::ScrollFadeBlur { .. })),
             "scrolled outer viewport must activate ScrollFadeBlur (oversized={oversized}): {:?}",
-            renderer.layers.planner.dispositions,
+            renderer.layers_fx().planner.dispositions,
         );
         assert!(
-            renderer.layers.planner.dispositions.iter().all(|d| !matches!(d, Disposition::Tiled { .. })),
+            renderer.layers_fx().planner.dispositions.iter().all(|d| !matches!(d, Disposition::Tiled { .. })),
             "warm tiled cache must fall off Disposition::Tiled under active ScrollFadeBlur (oversized={oversized}): {:?}",
-            renderer.layers.planner.dispositions,
+            renderer.layers_fx().planner.dispositions,
         );
         let img = target.read(&gpu.device);
         let idx = ((36 * W + 120) * 4) as usize;
@@ -691,14 +691,14 @@ fn gpu_cached_child_inside_scroll_fade_blur_is_not_tiled_and_stays_visible() {
         }
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         assert!(
-            renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::ScrollFadeBlur { .. })),
+            renderer.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::ScrollFadeBlur { .. })),
             "outer scroll container must keep ScrollFadeBlur (oversized={oversized}): {:?}",
-            renderer.layers.planner.dispositions,
+            renderer.layers_fx().planner.dispositions,
         );
         assert!(
-            renderer.layers.planner.dispositions.iter().all(|d| !matches!(d, Disposition::Tiled { .. })),
+            renderer.layers_fx().planner.dispositions.iter().all(|d| !matches!(d, Disposition::Tiled { .. })),
             "El::cache inside ScrollFadeBlur must never route to Disposition::Tiled (oversized={oversized}): {:?}",
-            renderer.layers.planner.dispositions,
+            renderer.layers_fx().planner.dispositions,
         );
         let img = target.read(&gpu.device);
         let idx = ((36 * W + 120) * 4) as usize;

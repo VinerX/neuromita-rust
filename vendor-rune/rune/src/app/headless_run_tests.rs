@@ -1,18 +1,18 @@
 use super::*;
 
 fn sample_run(scale: f32, fps: f64, size: (f32, f32)) -> HeadlessRun {
-    HeadlessRun {
-        script: None,
-        events: Vec::new(),
+    HeadlessRun::from_parts(
+        None,
+        Vec::new(),
         scale,
         fps,
         size,
-        start: 0.0,
-        frames: 0,
-        end: 0.0,
-        desktop: None,
-        windows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-    }
+        0.0,
+        0,
+        0.0,
+        None,
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    )
 }
 
 #[test]
@@ -32,6 +32,29 @@ fn publish_replaces_current_run_while_earlier_references_stay_valid() {
 #[should_panic(expected = "test_turn()")]
 fn publish_without_test_turn_panics() {
     publish(sample_run(1.0, 60.0, (100.0, 100.0)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn process_examples_can_publish_with_dev_dependencies() {
+    use crate::app::RunScope;
+    use rune_devtools::tooling::enter_headless_scope;
+
+    assert!(!TEST_TURN_HELD.with(std::cell::Cell::get));
+    let before = headless_run().map(std::ptr::from_ref);
+    {
+        let _scope = enter_headless_scope(RunScope::Process);
+        publish(sample_run(1.0, 120.0, (420.0, 360.0)));
+        assert_eq!(headless_run().unwrap().fps(), 120.0);
+    }
+    assert_eq!(headless_run().map(std::ptr::from_ref), before);
+
+    let _turn = test_turn();
+    {
+        let _scope = enter_headless_scope(RunScope::Process);
+        publish(sample_run(1.0, 60.0, (420.0, 360.0)));
+    }
+    assert_eq!(headless_run().unwrap().fps(), 60.0);
 }
 
 #[test]
@@ -279,11 +302,7 @@ fn try_run_windows_with_args_report_returns_published_report_for_sequential_nest
             ]
             .map(String::from),
             |_| {
-                [crate::WindowSpec::new("alpha", spec()).options(crate::WindowOptions {
-                    position: Some((10, 10)),
-                    physical_size: Some((80, 60)),
-                    ..Default::default()
-                })]
+                [crate::WindowSpec::new("alpha", spec()).options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((10, 10)); __o.physical_size = Some((80, 60)); __o })]
             },
         )
         .expect("first desktop run should succeed")
@@ -348,11 +367,7 @@ fn try_run_windows_with_args_report_returns_published_report_for_sequential_nest
                         "nested run inside init must restore outer active headless_run()",
                     );
                 });
-                [crate::WindowSpec::from_app("beta", beta_app).options(crate::WindowOptions {
-                    position: Some((20, 20)),
-                    physical_size: Some((40, 30)),
-                    ..Default::default()
-                })]
+                [crate::WindowSpec::from_app("beta", beta_app).options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((20, 20)); __o.physical_size = Some((40, 30)); __o })]
             },
         )
         .expect("second desktop run should succeed")

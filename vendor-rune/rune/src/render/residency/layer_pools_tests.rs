@@ -177,7 +177,7 @@ fn capture(renderer: &Renderer, what: &str) -> LayerSurfacePools {
         "{what}: class sums must equal owners.layer_surfaces: {pools:?}",
     );
 
-    let layers = &renderer.layers;
+    let layers = renderer.layers_fx();
     let count = |c: C| pools.class(c).allocations as usize;
     let active_tiles: usize = layers.tiled.active.iter().map(|al| al.tiles.len()).sum();
     assert_eq!(
@@ -628,11 +628,11 @@ fn scroll_fade_blur_layer_portion_reconciles_and_keeps_blur_scratch_out() {
         (sfb.pinned_bytes, sfb.used_bytes),
         (sfb.allocated_bytes, sfb.allocated_bytes)
     );
-    // Each strip keeps one source texture here and its 4 blur scratch allocations in
-    // `BlurSurfaces`; no class counts the scratch.
+    // Each strip keeps one source texture here and its 2 blur scratch allocations (tmp texture +
+    // packed uniform buffer) plus 1 shared `quad_slab` in `BlurSurfaces`; no class counts scratch.
     let blur = renderer.residency().owner(ResourceOwner::BlurSurfaces);
     assert!(
-        blur.allocations >= 4 * sfb.allocations,
+        blur.allocations >= 2 * sfb.allocations + 1,
         "strip blur scratch must stay in BlurSurfaces: blur={blur:?} sfb={sfb:?}",
     );
 }

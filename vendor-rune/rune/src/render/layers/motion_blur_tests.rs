@@ -7,9 +7,7 @@ use super::motion_blur::{
 };
 use crate::color::srgb_decode;
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
-use crate::render::{
-    Gpu, Instance, KIND_LAYER, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_u64_f32,
-};
+use crate::render::{Gpu, Instance, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_u64_f32};
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, Live, MotionBlur, Runtime, Spring, Tx, el};
 
@@ -30,7 +28,7 @@ fn approx(a: f32, b: f32, eps: f32) -> bool {
 fn size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
@@ -242,7 +240,7 @@ fn noop_and_stationary_motion_blur_skip_cold_alloc_and_layers() {
         rt.frame(0.0);
         assert!(rt.layer_motion_blurs().is_empty(), "stationary {spec:?} must emit no draw");
         assert!(
-            !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER),
+            !rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)),
             "stationary {spec:?} must emit no Kind::Layer marker"
         );
     }
@@ -257,7 +255,7 @@ fn noop_and_stationary_motion_blur_skip_cold_alloc_and_layers() {
     rt_empty.set_system_reduced_motion(false);
     rt_empty.frame(0.0);
     assert!(rt_empty.layer_motion_blurs().is_empty(), "empty container leaves no orphan draw");
-    assert!(!rt_empty.instances.iter().any(|i| i.params[1] == KIND_LAYER));
+    assert!(!rt_empty.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)));
 
     // same_visual distinguishes motion_blur specs for memoization reuse.
     let a = el().motion_blur(MotionBlur::shutter(12.0, 0.0));
@@ -297,7 +295,7 @@ fn reduced_motion_disables_motion_blur_cleanly() {
         "reduced_motion must disable all shutter motion blur"
     );
     assert!(
-        !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER),
+        !rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)),
         "reduced_motion must emit zero motion-blur layers"
     );
 }
@@ -345,7 +343,7 @@ fn live_motion_blur_updates_state_hash_and_returns_to_zero_overhead() {
     aff.set([0.0, 0.0, 0.0, 0.0]);
     rt.frame(0.048);
     assert!(rt.layer_motion_blurs().is_empty());
-    assert!(!rt.instances.iter().any(|i| i.params[1] == KIND_LAYER));
+    assert!(!rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)));
 }
 
 #[test]
@@ -385,7 +383,7 @@ fn auto_motion_blur_reads_analytic_spring_velocity_and_clears_at_rest() {
         rt.frame(1.0 / 60.0);
     }
     assert!(rt.layer_motion_blurs().is_empty(), "settled spring returns to zero layers");
-    assert!(!rt.instances.iter().any(|i| i.params[1] == KIND_LAYER));
+    assert!(!rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)));
 }
 
 #[test]
@@ -410,7 +408,7 @@ fn cpu_fallback_scaled_paint_and_subtree_capture() {
     // CPU fallback reports degradable LayerMotionBlur and paints cleanly in degraded mode.
     let mut painter = CpuPainter::new(1);
     let mut pixels = vec![0u8; 120 * 60 * 4];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (120, 60), [0.0, 0.0, 0.0, 1.0]);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (120, 60), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt.spatial_nodes());
     assert!(NeedsGpu::LayerMotionBlur.is_degradable());
     assert_eq!(NeedsGpu::LayerMotionBlur.name(), "LayerMotionBlur");
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::LayerMotionBlur));

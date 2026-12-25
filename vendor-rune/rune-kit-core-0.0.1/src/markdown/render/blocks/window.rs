@@ -12,6 +12,10 @@ use std::rc::Rc;
 
 use rune::{El, col, el};
 
+mod keys;
+pub(in crate::markdown) mod math;
+
+use keys::{default_block_key_cow, default_block_key_rc};
 use super::copy::{block_has_selectable_text, copy_windowed_range};
 use super::estimate::{
     estimate_top_block_height, estimates_version_digest, style_estimates_digest, top_level_margin_top,
@@ -19,7 +23,7 @@ use super::estimate::{
 use super::stack::RenderFrame;
 use super::{cap_prose_width, is_prose_block};
 use crate::budget::Budget;
-use crate::markdown::render::{ChunkIndex, Flow, Renderer, hash_of, rendered_keys};
+use crate::markdown::render::{ChunkIndex, Flow, Renderer, VerifiedStream, hash_of, rendered_keys};
 use crate::markdown::table::WINDOW_TABLE_MIN_ROWS;
 use crate::markdown::{
     Block, BlockMap, CopySourceOwner, Markdown, MarkdownStyle, Source, TaskState, bidi, cache, memo, plain,
@@ -39,24 +43,6 @@ const BLOCK_MIRROR_CACHE_BYTES: usize = 4 << 20;
 /// Distinct memo tag for windowed top-level blocks (which apply collapsed top margins as outer
 /// `.pt(top)` padding rather than `.mt(top)` so `Node::local.h` matches virtual height estimates).
 const WINDOWED_BLOCK_MEMO_TAG: u8 = 9;
-
-/// Static default block keys `"b0"`..`"b63"` to avoid `format!` allocations in `key_fn`.
-const BLOCK_KEYS: [&str; 64] = [
-    "b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12", "b13", "b14", "b15",
-    "b16", "b17", "b18", "b19", "b20", "b21", "b22", "b23", "b24", "b25", "b26", "b27", "b28", "b29", "b30", "b31",
-    "b32", "b33", "b34", "b35", "b36", "b37", "b38", "b39", "b40", "b41", "b42", "b43", "b44", "b45", "b46", "b47",
-    "b48", "b49", "b50", "b51", "b52", "b53", "b54", "b55", "b56", "b57", "b58", "b59", "b60", "b61", "b62", "b63",
-];
-
-#[inline]
-pub(super) fn default_block_key_cow(i: usize) -> Cow<'static, str> {
-    BLOCK_KEYS.get(i).map_or_else(|| Cow::Owned(format!("b{i}")), |&s| Cow::Borrowed(s))
-}
-
-#[inline]
-fn default_block_key_rc(i: usize) -> Rc<str> {
-    BLOCK_KEYS.get(i).map_or_else(|| Rc::from(format!("b{i}")), |&s| Rc::from(s))
-}
 
 fn hash_sources_slice(sources: &[Source]) -> (u64, u64) {
     if sources.is_empty() { return (0, 0); }
@@ -105,7 +91,9 @@ pub(super) struct MirroredBlock {
     pre_digest: (u64, u64),
     sources_digest: (u64, u64),
     tasks_digest: (u64, u64),
+    verified_stream: Option<VerifiedStream>,
     pub(super) skipped_empty_code: bool,
+    has_math: bool,
     heap_bytes: usize,
 }
 
@@ -117,7 +105,7 @@ impl MirroredBlock {
         (src_at, src_n): (usize, usize), (diff_at, diff_n): (usize, usize), (task_at, task_n): (usize, usize),
         all_sources: &[Source], all_tasks: &[Option<(TaskState, usize)>],
         empty_sources: &Rc<Vec<Source>>, empty_tasks: &Rc<Vec<Option<(TaskState, usize)>>>,
-        streaming: bool,
+        streaming: bool, verified_stream: Option<VerifiedStream>,
     ) -> Self {
         let local_sources = all_sources.get(src_at..src_at.saturating_add(src_n)).unwrap_or(&[]);
         let local_tasks = all_tasks.get(task_at..task_at.saturating_add(task_n)).unwrap_or(&[]);
@@ -131,6 +119,7 @@ impl MirroredBlock {
         let skipped_empty_code = streaming
             && matches!(b, Block::Code(c) if c.is_empty())
             && local_sources.first().is_some_and(|s| s.open && s.len == 0);
+        let has_math = math::block_has_math(b, pre.map(Rc::as_ref), local_sources);
         let heap_bytes = size_of::<Self>()
             + cache::block_heap_bytes(b)
             + cache::block_map_heap_bytes(map)
@@ -141,7 +130,7 @@ impl MirroredBlock {
         Self {
             block: b.clone(), map: map.clone(), pre: retain_pre.then(|| pre.cloned()).flatten(),
             key, start, inherited_dir, src_at, src_n, diff_at, diff_n, task_at, task_n,
-            sources, tasks, pre_digest, sources_digest, tasks_digest, skipped_empty_code, heap_bytes,
+            sources, tasks, pre_digest, sources_digest, tasks_digest, verified_stream, skipped_empty_code, has_math, heap_bytes,
         }
     }
 }
@@ -176,6 +165,7 @@ struct MirroredChunk {
     last_start: usize,
     /// Cumulative heap bytes of `chunks[0..=c]` so prefix byte accounting is `O(1)`.
     prefix_bytes: usize,
+    prefix_has_math: bool,
 }
 
 /// Chunked `Rc`-shared top-level block mirror decoupled from `cache::Parsed`.
@@ -190,6 +180,7 @@ pub(super) struct MirroredBlocks {
     settled_blocks: usize,
     has_custom_keys: bool,
     streaming: bool,
+    has_math: bool,
     /// Bumps on non-append prefix edits, key changes, or shrinks (staying constant across pure
     /// streaming tail appends and open-tail token growth).
     prefix_epoch: u64,
@@ -299,6 +290,7 @@ fn freeze_tail_chunk(
     let cbytes = *tail_bytes;
     *tail_bytes = 0;
     let prev_prefix_bytes = out_chunks.last().map_or(0, |c| c.prefix_bytes);
+    let prefix_has_math = out_chunks.last().is_some_and(|c| c.prefix_has_math) || frozen.iter().any(|b| b.has_math);
     let leaf_digest = leaves.get(chunk_idx).map(|l| l.leaf_digest());
     let prev_leaf_hash = out_chunks.last().and_then(|c| c.prefix_leaf_hash);
     let prefix_leaf_hash = match (out_chunks.is_empty(), prev_leaf_hash, leaf_digest) {
@@ -321,6 +313,7 @@ fn freeze_tail_chunk(
         first_start,
         last_start,
         prefix_bytes: prev_prefix_bytes + cbytes,
+        prefix_has_math,
     });
 }
 
@@ -328,7 +321,7 @@ fn freeze_tail_chunk(
 fn sync_mirrored_blocks(
     slot_key: Option<(u64, u64)>, blocks: &[Block], pre: Option<&[Rc<memo::PreBlock>]>,
     chunks: Option<&ChunkIndex>, sources: &[Source], tasks: &[Option<(TaskState, usize)>],
-    starts: &[usize], maps: &[BlockMap], keys: &[String], streaming: bool,
+    starts: &[usize], maps: &[BlockMap], keys: &[String], streaming: bool, verified_stream: Option<VerifiedStream>,
 ) -> Rc<MirroredBlocks> {
     const EMPTY_MAP: &BlockMap = &BlockMap::None;
     let has_custom_keys = !keys.is_empty();
@@ -494,7 +487,7 @@ fn sync_mirrored_blocks(
         let blk = Rc::new(MirroredBlock::from_block(
             b, m, pb, retain_pre, key, st, prev_dir,
             (src_at, src_n), (diff_at, diff_n), (task_at, task_n),
-            sources, tasks, &empty_sources, &empty_tasks, streaming,
+            sources, tasks, &empty_sources, &empty_tasks, streaming, verified_stream,
         ));
         src_at += src_n;
         diff_at += diff_n;
@@ -509,8 +502,9 @@ fn sync_mirrored_blocks(
         + out_chunks.last().map_or(0, |c| c.prefix_bytes)
         + tail_bytes;
 
+    let has_math = out_chunks.last().is_some_and(|c| c.prefix_has_math) || tail.iter().any(|b| b.has_math);
     let mirrored = Rc::new(MirroredBlocks {
-        chunks: out_chunks, tail, len: blocks.len(), settled_blocks, has_custom_keys, streaming,
+        chunks: out_chunks, tail, len: blocks.len(), settled_blocks, has_custom_keys, streaming, has_math,
         prefix_epoch, est_epoch, doc_edit_epoch, est_cache, heap_bytes,
     });
     if let (Some(k), Some(cache)) = (slot_key, cache) {
@@ -520,11 +514,11 @@ fn sync_mirrored_blocks(
 }
 
 fn finish_windowed_block_el(
-    child_el: El, dir: Option<rune::Direction>, prose_width: Option<f32>, prose_center: bool, top: f32,
+    child_el: El, dir: Option<rune::Direction>, s: &MarkdownStyle, capped: bool, prose: bool, top: f32,
 ) -> El {
     let drawn = if child_el.key_ref().is_some() { col().w_full().child(child_el) } else { child_el };
     let drawn = bidi::directed(drawn, dir);
-    let inner = cap_prose_width(drawn, prose_width, prose_center);
+    let inner = cap_prose_width(drawn, s, capped, prose);
     // Apply collapsed inter-block margin as outer `.pt(top)` padding rather than `.mt(top)` so
     // `Node::local.h` includes the spacing and virtual row measurement stays drift-free.
     if top > 0.0 { col().w_full().pt(top).child(inner) } else { inner }
@@ -537,9 +531,11 @@ struct WindowedBlocks {
     style_est_ver: (u64, u64),
     doc_id: Option<u64>,
     fence_doc: Option<u64>,
+    verified_stream: Option<VerifiedStream>,
     tail_para_closed: bool,
     settled_greedy_tail: bool,
     copy_src: Option<Rc<CopySourceOwner>>,
+    math: math::WindowMathScope,
 }
 
 impl WindowedBlocks {
@@ -559,8 +555,12 @@ impl WindowedBlocks {
         r.next_task.set(blk.task_at);
         r.current_top_block.set(i);
         r.current_block_key.replace(Rc::clone(&blk.key));
+        r.block_tables.set(0);
         r.doc_id = self.doc_id;
         r.fence_doc = self.fence_doc;
+        // Expose `verified_stream` only when this snapshot (its `map` and `sources`) came from the
+        // same epoch; blocks reused across epochs via an explicit `Markdown::key` fall back to hashing.
+        r.verified_stream = blk.verified_stream.filter(|&s| Some(s) == self.verified_stream);
         r.tail_para_closed = self.tail_para_closed;
         r.settled_greedy_tail = self.settled_greedy_tail;
         r
@@ -601,7 +601,7 @@ impl WindowedBlocks {
         let top = top_level_margin_top(&blk.block, i, prev, &self.style);
         let r = self.renderer_for(blk, i);
         let dirs = bidi::Dirs::default();
-        memo::with_renderer(&r, || {
+        self.math.run(|| memo::with_renderer(&r, || {
             let (b, map, pb) = (&blk.block, &blk.map, blk.pre.as_deref());
             let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
             let cap_prose = is_prose_block(b) || (r.s.prose_center && !matches!(b, Block::Table(_)));
@@ -610,7 +610,6 @@ impl WindowedBlocks {
             let child_open_tail = is_last && (r.streaming || r.reveal_lines.is_some() || r.settled_greedy_tail);
             let is_deep_tail = matches!((b, map), (Block::Para(_), BlockMap::DeepTail { .. }));
             let can_memo_here = !child_open_tail && !(r.streaming && is_deep_tail);
-            let prose_width = r.s.prose_width.filter(|_| cap_prose);
 
             if can_memo_here
                 && let Some(digest) = r.settled_block_digest(
@@ -624,9 +623,10 @@ impl WindowedBlocks {
                     r.next_source.set(blk.src_at);
                     r.next_diff.set(blk.diff_at);
                     r.next_task.set(blk.task_at);
+                    r.block_tables.set(0);
                     let mut sub_qpc = plain::QuotePlainCache::default();
                     let child_el = r.unmemoised_block(b, pb, map, &dirs, &mut sub_qpc, true);
-                    finish_windowed_block_el(child_el, dir, prose_width, r.s.prose_center, top)
+                    finish_windowed_block_el(child_el, dir, r.s, cap_prose, is_prose_block(b), top)
                 });
             }
 
@@ -662,7 +662,21 @@ impl WindowedBlocks {
                     el
                 }
             };
-            finish_windowed_block_el(child_el, dir, prose_width, r.s.prose_center, top)
+            finish_windowed_block_el(child_el, dir, r.s, cap_prose, is_prose_block(b), top)
+        }))
+    }
+
+    fn build_block_with_trailing(&self, i: usize, gap: f32, trailing_child: El) -> El {
+        let Some(blk) = self.blocks.block(i) else { return el() };
+        let prev = self.blocks.prev_non_skipped(i);
+        let top = top_level_margin_top(&blk.block, i, prev, &self.style);
+        let r = self.renderer_for(blk, i);
+        memo::with_renderer(&r, || {
+            let (b, map, pb) = (&blk.block, &blk.map, blk.pre.as_deref());
+            let cap_prose = is_prose_block(b) || r.s.prose_center;
+            let dir = blk.inherited_dir.or(r.tentative);
+            let child_el = r.leaf_block(b, pb, map, true, false, &blk.key).trailing_on_last_line(gap, trailing_child);
+            finish_windowed_block_el(child_el, dir, r.s, cap_prose, is_prose_block(b), top)
         })
     }
 
@@ -683,15 +697,26 @@ impl Renderer<'_> {
             h.finish128()
         });
         let mirrored = sync_mirrored_blocks(
-            slot_key, blocks, pre, chunks, &self.sources, &self.tasks, starts, maps, keys, self.streaming,
+            slot_key, blocks, pre, chunks, &self.sources, &self.tasks, starts, maps, keys, self.streaming, self.verified_stream,
         );
-        let block_count = mirrored.len;
+        let trailing_para = if mirrored.len > 0
+            && !self.streaming
+            && self.reveal_lines.is_none()
+            && blocks.last().is_some_and(|b| matches!(b, Block::Para(_)))
+            && self.trailing_last_line.borrow().is_some()
+        {
+            self.trailing_last_line.borrow_mut().take()
+        } else {
+            None
+        };
+        let block_count = if trailing_para.is_some() { mirrored.len - 1 } else { mirrored.len };
         let uniform_est = (self.s.body.line_px() * 2.0 + self.s.paragraph_margin[1]).max(1.0);
-        let prefix_ver = (self.doc_id.or(self.fence_doc), mirrored.prefix_epoch);
+        let (math_scope, math_ver) = math::WindowMathScope::capture(mirrored.has_math);
+        let prefix_ver = (self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, trailing_para.is_some(), math_ver);
         let style_est_ver = style_estimates_digest(self.cfg, self.s);
         let est_ver = estimates_version_digest(mirrored.est_epoch, mirrored.prefix_epoch, style_est_ver);
         let copy_rev = hash_of((
-            8u8, self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, mirrored.doc_edit_epoch, self.copy_source,
+            8u8, self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, mirrored.doc_edit_epoch, self.copy_source, trailing_para.is_some(),
         )).max(1);
 
         let snap = Rc::new(WindowedBlocks {
@@ -701,13 +726,16 @@ impl Renderer<'_> {
             style_est_ver,
             doc_id: self.doc_id,
             fence_doc: self.fence_doc,
+            verified_stream: self.verified_stream,
             tail_para_closed: self.tail_para_closed,
             settled_greedy_tail: self.settled_greedy_tail,
             copy_src,
+            math: math_scope,
         });
         let key_snap = Rc::clone(&snap);
         let build_snap = Rc::clone(&snap);
         let est_snap = Rc::clone(&snap);
+        let tail_snap = trailing_para.is_some().then(|| Rc::clone(&snap));
         let copy_snap = snap;
 
         // Use `virtual_row_heights_erased` + `virtual_row_heights_version` paired with
@@ -717,21 +745,30 @@ impl Renderer<'_> {
         // - Width/style changes and same-width edits to previously measured off-screen blocks bump
         //   `est_ver` (and `prefix_ver` on settled edits), clearing stale off-screen measured
         //   heights for every block whose height changed while leaving untouched rows measured.
-        let mut vblocks = col()
-            .key("vblocks")
-            .w_full()
-            .transition(rune::Transition::none())
-            .growth(rune::GrowthSpec::default())
-            .virtual_selection_skip_eager(true)
-            .virtual_rows_erased(
-                block_count,
-                uniform_est,
-                move |_, i| key_snap.block_key(i),
-                move |_, i| build_snap.build_block(i),
-            )
+        // Capture `RowSource::tracked = true` even when built inside a plain `rune::memo` (whose
+        // `Paused` guard suppresses raw reads). The closures ignore `StateRef` and read immutable
+        // `Rc` snapshots, while `Deferred::record(_, true, _)` still records any `Tracked` read in
+        // unmemoized block builders/callbacks so live and parked nested reuse stay sound.
+        let mut vblocks = {
+            let _tracked = rune_core::tracked::ReadScope::new();
+            col()
+                .key("vblocks")
+                .w_full()
+                .transition(rune::Transition::none())
+                .growth(rune::GrowthSpec::default())
+                .exact_rows()
+                .virtual_selection_skip_eager(true)
+                .virtual_rows_erased(
+                    block_count,
+                    uniform_est,
+                    move |_, i| key_snap.block_key(i),
+                    move |_, i| build_snap.build_block(i),
+                )
+        }
             .virtual_rows_version(prefix_ver)
             .virtual_rows_prefix_version(prefix_ver)
             .virtual_rows_append_only()
+            .virtual_initial_quiet_prefix(if self.streaming { WINDOW_BLOCKS_MIN.min(block_count) } else { 0 })
             .virtual_row_heights_erased(move |_, i| est_snap.estimate_block(i))
             .virtual_row_heights_version(est_ver);
 
@@ -741,11 +778,90 @@ impl Renderer<'_> {
 
         // Plain non-growth wrapper prevents `RemountBlocker::DirectInGrowth` even when an
         // enclosing growth container wraps the Markdown document.
-        let wrapper = col()
+        let mut wrapper = col()
             .w_full()
             .transition(rune::Transition::none())
             .child_exit(rune::Transition::none())
             .child(vblocks);
+        if let (Some((gap, trailing_child)), Some(tail_snap)) = (trailing_para, tail_snap) {
+            let tail_key = tail_snap.block_key(block_count);
+            let tail_el = tail_snap.build_block_with_trailing(block_count, gap, trailing_child).key(tail_key.into_owned());
+            wrapper = wrapper.child(tail_el);
+        }
         self.append_unattached_trailing(wrapper, blocks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::{Dialect, parser::parse_doc_with};
+
+    fn windowed(blocks: Rc<MirroredBlocks>, verified_stream: Option<VerifiedStream>) -> WindowedBlocks {
+        WindowedBlocks {
+            cfg: Markdown::new(""),
+            style: MarkdownStyle::neutral(true),
+            blocks,
+            style_est_ver: (0, 0),
+            doc_id: None,
+            fence_doc: None,
+            verified_stream,
+            tail_para_closed: false,
+            settled_greedy_tail: false,
+            copy_src: None,
+            math: math::WindowMathScope::default(),
+        }
+    }
+
+    #[test]
+    fn reused_mirrored_blocks_do_not_inherit_new_verified_stream_epoch() {
+        let e1 = VerifiedStream { source_id: 77, epoch: 1, dialect: Dialect::default(), streaming: true };
+        let e2 = VerifiedStream { epoch: 2, ..e1 };
+
+        // 1. Full-plan hit and `block_matches_prev` reuse when the fence info string shortens
+        //    across epochs while keeping identical code and block start offset.
+        let slot = Some((0x57A1_E001, 0x57A1_E002));
+        let s1 = "```rust title=long_info\nabc\nz\n```\n";
+        let s2 = "```rust\nabc\nz\n```                \n";
+        let s3 = "```rust\nabc\nz\n```                \n\ntail\n";
+        let (b1, src1, t1, _, st1, m1) = parse_doc_with(s1, Dialect::default());
+        let (b2, src2, t2, _, st2, m2) = parse_doc_with(s2, Dialect::default());
+        let (b3, src3, t3, _, st3, m3) = parse_doc_with(s3, Dialect::default());
+        let mir1 = sync_mirrored_blocks(slot, &b1, None, None, &src1, &t1, &st1, &m1, &[], true, Some(e1));
+        assert_eq!(windowed(Rc::clone(&mir1), Some(e1)).renderer_for(mir1.block(0).unwrap(), 0).verified_stream, Some(e1));
+        let mir2 = sync_mirrored_blocks(slot, &b2, None, None, &src2, &t2, &st2, &m2, &[], true, Some(e2));
+        assert!(Rc::ptr_eq(&mir1, &mir2));
+        assert_eq!(windowed(Rc::clone(&mir2), Some(e2)).renderer_for(mir2.block(0).unwrap(), 0).verified_stream, None);
+        let mir3 = sync_mirrored_blocks(slot, &b3, None, None, &src3, &t3, &st3, &m3, &[], true, Some(e2));
+        let wb3 = windowed(Rc::clone(&mir3), Some(e2));
+        assert_eq!(wb3.renderer_for(mir3.block(0).unwrap(), 0).verified_stream, None);
+        assert_eq!(wb3.renderer_for(mir3.block(1).unwrap(), 1).verified_stream, Some(e2));
+
+        // 2. Frozen 32-block chunk reused via `ChunkIndex` leaf prefix hash retains `e1` on its
+        //    reused blocks (so `renderer_for` yields `None` under `e2`), while a fresh tail gets `e2`.
+        let mut big1 = String::from("```rust title=long_info\nabc\nz\n```\n\n");
+        let mut big2 = String::from("```rust\nabc\nz\n```                \n\n");
+        assert_eq!(big1.len(), big2.len());
+        for i in 1..=MIRROR_CHUNK {
+            let line = format!("paragraph {i}\n\n");
+            big1.push_str(&line);
+            big2.push_str(&line);
+        }
+        big2.push_str("fresh tail\n");
+        let (bb1, bs1, bt1, _, bst1, bm1) = parse_doc_with(&big1, Dialect::default());
+        let (bb2, bs2, bt2, _, bst2, bm2) = parse_doc_with(&big2, Dialect::default());
+        let pre1: Vec<_> = bb1.iter().enumerate().map(|(i, b)| memo::precompute_block(b, bm1.get(i))).collect();
+        let pre2: Vec<_> = bb2.iter().enumerate().map(|(i, b)| memo::precompute_block(b, bm2.get(i))).collect();
+        let (mut ci1, mut ci2) = (ChunkIndex::default(), ChunkIndex::default());
+        ci1.sync(0, &bb1, &pre1, &bs1, &bt1, &bm1);
+        ci2.sync(0, &bb2, &pre2, &bs2, &bt2, &bm2);
+        let chunk_slot = Some((0x57A1_E003, 0x57A1_E004));
+        let cm1 = sync_mirrored_blocks(chunk_slot, &bb1, Some(&pre1), Some(&ci1), &bs1, &bt1, &bst1, &bm1, &[], true, Some(e1));
+        let cm2 = sync_mirrored_blocks(chunk_slot, &bb2, Some(&pre2), Some(&ci2), &bs2, &bt2, &bst2, &bm2, &[], true, Some(e2));
+        assert!(Rc::ptr_eq(&cm1.chunks[0].blocks, &cm2.chunks[0].blocks));
+        let wb_chunk = windowed(Rc::clone(&cm2), Some(e2));
+        assert_eq!(wb_chunk.renderer_for(cm2.block(0).unwrap(), 0).verified_stream, None);
+        assert_eq!(wb_chunk.renderer_for(cm2.block(bb2.len() - 1).unwrap(), bb2.len() - 1).verified_stream, Some(e2));
+        window_plan_cache_slot().borrow_mut().docs.rest();
     }
 }

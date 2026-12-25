@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use rune_a11y::{
     Action as Ak, ActionData, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler,
-    Node, NodeId, Point, Rect, TextDirection, Toggled, TreeId, TreeUpdate,
+    Node, NodeId, Point, Rect, Role, TextDirection, Toggled, TreeId, TreeUpdate,
 };
 use rune_core::fx::FxHashMap;
 
@@ -286,20 +286,41 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
         (250.0, 150.0),
     );
     let ids = ["left", "right", "out", "touch", "sibling"].map(|k| mirror.by_key(k).unwrap().0);
-    let [run_id, rtl_id, grid_id] =
+    let [text_child_id, rtl_id, grid_id] =
         ["text", "rtl", "grid"].map(|k| mirror.by_key(k).unwrap().1.children()[0]);
-    let ltr_x = |node: &Node| node.bounds().unwrap().x0 + f64::from(node.character_positions().unwrap()[0]);
-    let original_char_x = ltr_x(&mirror.nodes[&run_id]);
-    let original_link = mirror.by_key("inline").unwrap().1.bounds().unwrap();
-    let rtl_x = |node: &Node| {
+    let (inline_id, inline_node) = mirror.by_key("inline").unwrap();
+    assert_eq!((text_child_id, inline_node.role()), (inline_id, Role::Link));
+    let run_id = inline_node.children()[0];
+    assert_eq!(mirror.nodes[&run_id].role(), Role::TextRun);
+    let parent_tx = |mirror: &TreeMirror, mut id: NodeId| {
+        let mut tx = 0.0;
+        while let Some(&p) = mirror.parent.get(&id) {
+            if let Some(t) = mirror.nodes.get(&p).and_then(|n| n.transform()) {
+                tx += t.as_coeffs()[4];
+            }
+            id = p;
+        }
+        tx
+    };
+    let ltr_x = |mirror: &TreeMirror, id: NodeId| {
+        let node = &mirror.nodes[&id];
+        parent_tx(mirror, id)
+            + node.bounds().unwrap().x0
+            + f64::from(node.character_positions().unwrap()[0])
+    };
+    let original_char_x = ltr_x(&mirror, run_id);
+    let original_link_x0 = parent_tx(&mirror, inline_id) + inline_node.bounds().unwrap().x0;
+    let rtl_x = |mirror: &TreeMirror, id: NodeId| {
+        let node = &mirror.nodes[&id];
+        let tx = parent_tx(mirror, id);
         assert_eq!(node.text_direction(), Some(TextDirection::RightToLeft));
         node.character_positions()
             .unwrap()
             .iter()
-            .map(|&x| node.bounds().unwrap().x1 - f64::from(x))
+            .map(|&x| tx + node.bounds().unwrap().x1 - f64::from(x))
             .collect::<Vec<_>>()
     };
-    let original_rtl_x = rtl_x(&mirror.nodes[&rtl_id]);
+    let original_rtl_x = rtl_x(&mirror, rtl_id);
 
     rt.update(|s, tx| {
         s.clip = true;
@@ -329,12 +350,12 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     assert_eq!(mirror.by_key("disjoint-zero").unwrap().1.bounds(), None);
     assert_eq!(mirror.by_key("rule").unwrap().1.bounds(), Some(Rect::new(60.0, 30.0, 70.0, 30.0)));
     assert_eq!(mirror.nodes[&run_id].bounds().unwrap().x0, 40.0);
-    assert_eq!(ltr_x(&mirror.nodes[&run_id]), original_char_x);
-    assert!(original_link.x0 < 40.0);
+    assert_eq!(ltr_x(&mirror, run_id), original_char_x);
+    assert!(original_link_x0 < 40.0);
     assert_eq!(mirror.by_key("inline").unwrap().1.bounds().unwrap().x0, 40.0);
     let rtl = &mirror.nodes[&rtl_id];
     assert_eq!(rtl.bounds().map(|r| (r.x0, r.x1)), Some((40.0, 140.0)));
-    let clipped_x = rtl_x(rtl);
+    let clipped_x = rtl_x(&mirror, rtl_id);
     assert_eq!(clipped_x.len(), original_rtl_x.len());
     assert!(clipped_x.iter().zip(original_rtl_x).all(|(a, b)| (a - b).abs() < 1e-4));
     assert_eq!(mirror.nodes[&grid_id].bounds(), Some(Rect::new(40.0, 85.0, 140.0, 100.0)));
@@ -358,21 +379,21 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     assert_eq!(mirror.by_key("left").unwrap().1.bounds().unwrap().x0, 50.0);
 
     use crate::text::TextLayout::Paragraphs;
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("long")).unwrap();
-    let spec = rt.tree.nodes[i].text().cloned().unwrap();
-    let input = rt.tree.nodes[i].input.clone();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("long")).unwrap();
+    let spec = rt.tree.node(i).text().cloned().unwrap();
+    let input = rt.tree.node(i).input.clone();
     let Paragraphs(waiting) = rt
         .text
         .layout_text(&spec.as_text_input_with(input.as_deref(), 1.0), true, 1.0, Some(120.0), crate::text::Alignment::Start, None)
     else {
         panic!("expected paragraph layout");
     };
-    rt.core_mut().tree.nodes[i].set_text_layout(Some(Paragraphs(waiting.clone())));
+    rt.core_mut().tree.node_mut(i).set_text_layout(Some(Paragraphs(waiting.clone())));
     mirror.apply(rt.a11y_update().unwrap());
     let (filled, _) =
         rt.text.fill_paragraphs(&waiting, std::time::Duration::ZERO, (0.0, 100.0), f32::INFINITY).unwrap();
     assert!(filled.waiting());
-    rt.core_mut().tree.nodes[i].set_text_layout(Some(Paragraphs(filled)));
+    rt.core_mut().tree.node_mut(i).set_text_layout(Some(Paragraphs(filled)));
     let delta = rt.a11y_update().expect("lazy fill delta");
     assert!(delta.nodes.iter().any(|(_, n)| {
         n.class_name() == Some(super::tree::LINE_CLASS) && n.bounds().is_some_and(|b| b.x0 == 50.0)
@@ -496,7 +517,7 @@ fn a11y_selected_sets_selected_on_selectable_roles_and_buttons_without_focus_gro
     assert_eq!(mirror.by_key("heading").unwrap().1.is_selected(), None);
 
     // Does not mutate focus.selected on runtime nodes.
-    let btn_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap();
+    let btn_node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap();
     assert!(!btn_node.focus.selected);
 
     rt.update(|sel, _| *sel = false);
@@ -789,7 +810,7 @@ fn a11y_actions_delegates_explicit_set_keeps_custom_actions_and_expires_stale() 
     assert!(!rt.a11y_action(&click));
     let nid = super::tree::split_id(stale_id).0;
     let (core, mut app) = rt.split_mut();
-    let path = core.tree.nodes.iter().find(|n| n.id == nid).unwrap().path.clone();
+    let path = core.tree.iter_nodes().find(|n| n.id == nid).unwrap().path.clone();
     assert!(!core.run_a11y(
         &mut app,
         path.to_string(),
@@ -808,4 +829,119 @@ fn a11y_actions_delegates_explicit_set_keeps_custom_actions_and_expires_stale() 
     rt.update(|s, _| s.covered = true);
     rt.frame(0.0);
     assert!(!rt.a11y_action(&ActionRequest { action: Ak::Focus, ..click }));
+}
+
+#[test]
+fn cx_a11y_active_inside_memo_and_retained_region_rebuilds_on_toggle() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use crate::{RetainedRegion, memo};
+
+    struct S {
+        tick: u32,
+        outer_builds: Arc<AtomicUsize>,
+        inner_builds: Arc<AtomicUsize>,
+        region: RetainedRegion,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        let outer = memo("a11y-outer", 0u32, || {
+            s.outer_builds.fetch_add(1, Ordering::Relaxed);
+            el().size(40.0, 20.0).child(memo("a11y-inner", 0u32, || {
+                s.inner_builds.fetch_add(1, Ordering::Relaxed);
+                let child = if cx.a11y_active() {
+                    el().key("proxy").role("button").label("Proxy").size(40.0, 20.0)
+                } else {
+                    el().key("plain").size(40.0, 20.0)
+                };
+                el().size(40.0, 20.0).child(child)
+            }))
+        });
+        let reg = el()
+            .key("rhost")
+            .size(40.0, 20.0)
+            .retained(&s.region, |_: &S, rcx| {
+                memo("a11y-reg-memo", 0u32, || {
+                    let child = if rcx.a11y_active() {
+                        el().key("rproxy").size(40.0, 20.0)
+                    } else {
+                        el().key("rplain").size(40.0, 20.0)
+                    };
+                    el().size(40.0, 20.0).child(child)
+                })
+            });
+        col()
+            .key("root")
+            .size(200.0, 120.0)
+            .child(el().key(format!("tick-{}", s.tick)).size(1.0, 1.0))
+            .child(outer)
+            .child(reg)
+    }
+
+    let outer_builds = Arc::new(AtomicUsize::new(0));
+    let inner_builds = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        S {
+            tick: 0,
+            outer_builds: Arc::clone(&outer_builds),
+            inner_builds: Arc::clone(&inner_builds),
+            region: RetainedRegion::new(),
+        },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!((outer_builds.load(Ordering::Relaxed), inner_builds.load(Ordering::Relaxed)), (1, 1));
+    assert_eq!(rt.core().commit.a11y_view(), Some(false));
+    assert!(rt.find("plain").is_some() && rt.find("proxy").is_none());
+    assert!(rt.find("rplain").is_some() && rt.find("rproxy").is_none());
+
+    // Unrelated root rebuild reuses both nested memos and preserves `a11y_view`.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((outer_builds.load(Ordering::Relaxed), inner_builds.load(Ordering::Relaxed)), (1, 1));
+    assert_eq!(rt.core().commit.a11y_view(), Some(false));
+
+    // Activating a11y (`false -> true`) invalidates the view and rebuilds memos with constant keys.
+    rt.core_mut().a11y_activate("Window");
+    assert!(rt.stale());
+    rt.frame(2.0 / 60.0);
+    assert_eq!((outer_builds.load(Ordering::Relaxed), inner_builds.load(Ordering::Relaxed)), (2, 2));
+    assert_eq!(rt.core().commit.a11y_view(), Some(true));
+    assert!(rt.find("proxy").is_some() && rt.find("plain").is_none());
+    assert!(rt.find("rproxy").is_some() && rt.find("rplain").is_none());
+
+    // Wait for exit transitions from replacing keyed nodes to prune before testing an isolated
+    // retained splice, which intentionally falls back while exiting nodes remain active.
+    let settled = (0..120).any(|_| !rt.frame(1.0 / 60.0));
+    assert!(
+        settled,
+        "activation exit transitions did not settle within 120 frames"
+    );
+
+    // Isolated retained splice reusing `a11y-reg-memo` keeps `a11y_view` at `Some(true)`.
+    rt.update_retained(|s, _| {
+        s.region.invalidate();
+    });
+    rt.frame(3.0 / 60.0);
+    let stats = rt.retained_stats();
+    assert_eq!(
+        (stats.splices, stats.fallbacks),
+        (1, 0),
+        "unexpected retained fallback: {:?}",
+        stats.last_fallback,
+    );
+    assert_eq!(rt.core().commit.a11y_view(), Some(true));
+    assert!(rt.find("rproxy").is_some() && rt.find("rplain").is_none());
+
+    // Deactivating a11y (`true -> false`) invalidates and rebuilds memos back to plain output.
+    rt.core_mut().a11y_deactivate();
+    assert!(rt.stale());
+    rt.frame(4.0 / 60.0);
+    assert_eq!((outer_builds.load(Ordering::Relaxed), inner_builds.load(Ordering::Relaxed)), (3, 3));
+    assert_eq!(rt.core().commit.a11y_view(), Some(false));
+    assert!(rt.find("plain").is_some() && rt.find("proxy").is_none());
+    assert!(rt.find("rplain").is_some() && rt.find("rproxy").is_none());
 }

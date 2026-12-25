@@ -17,6 +17,7 @@ use std::rc::{Rc, Weak};
 
 
 use super::api::TurnScope;
+#[doc(hidden)] pub use super::core_prefix::split::SplitRuntime;
 use super::{AppDriver, AppRefMut, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker};
 
 struct SharedPeer {
@@ -107,6 +108,7 @@ impl SharedStateCore {
         if seen_revision.get() != rev {
             seen_revision.set(rev);
             core.commit.dirty = true;
+            core.commit.note_state_mutated();
             true
         } else {
             false
@@ -141,6 +143,63 @@ impl SharedStateCore {
     if let Some(payload) = payload.take() {
         core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+trait UpdateTarget {
+    fn view(&self) -> &dyn super::ViewDriver;
+    fn driver_mut(&mut self) -> &mut dyn AppDriver;
+    fn run(&mut self, tx: &mut Tx) -> bool;
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct AppUpdateAdapter<'a, 'b, 'f, S: 'static> {
+    app: &'a mut AppRefMut<'b, S>,
+    f: &'a mut (dyn FnMut(&mut S, &mut Tx) -> bool + 'f),
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl<S: 'static> UpdateTarget for AppUpdateAdapter<'_, '_, '_, S> {
+    fn view(&self) -> &dyn super::ViewDriver { self.app }
+    fn driver_mut(&mut self) -> &mut dyn AppDriver { self.app }
+    fn run(&mut self, tx: &mut Tx) -> bool { (self.f)(self.app.state, tx) }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline(never)]
+fn run_update_unscoped(
+    core: &mut RuntimeCore,
+    target: &mut dyn UpdateTarget,
+    ordered: bool,
+) -> (bool, Option<NonZeroU64>) {
+    let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Update);
+    let (mut one, stall) = core.begin_update(target.view());
+    if core.panic_recovery_enabled() {
+        let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+            core.panic_location_capture_enabled(),
+        );
+        let mut changed = false;
+        match catch_unwind_erased(&mut || {
+            changed = target.run(&mut one);
+        }) {
+            None => core.finish_update(target.driver_mut(), stall, one, changed, ordered),
+            Some(payload) => finish_shared_update_panic(core, target.driver_mut(), one, stall, payload),
+        }
+    } else {
+        let changed = target.run(&mut one);
+        core.finish_update(target.driver_mut(), stall, one, changed, ordered)
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn update_app_unscoped_dyn<S: 'static>(
+    core: &mut RuntimeCore,
+    app: &mut AppRefMut<'_, S>,
+    f: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
+    ordered: bool,
+) -> (bool, Option<NonZeroU64>) {
+    run_update_unscoped(core, &mut AppUpdateAdapter { app, f }, ordered)
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -289,45 +348,118 @@ impl Drop for PeerSubscription {
     }
 }
 
-/// One window's retained tree, lent to a temporary `Runtime<S>` only for the synchronous
-/// [`SharedRuntime::with_runtime_temporarily_dyn`]. It derefs to the tree, so a host that holds a
-/// window keeps reading `window.core.…`, and unwraps to nothing only while lent: a lend moves
-/// the tree out and back, so no placeholder `RuntimeCore` (and no `TextSystem`) is built.
-#[doc(hidden)] pub struct CoreSlot(Option<RuntimeCore>);
+/// Drops a boxed [`RuntimeCore`] slot inside one non-generic, non-inlined function so generic
+/// owners ([`CoreSlot`], [`SharedRuntime<S>`], [`SplitRuntime<S>`], `SharedIslandRuntime<S>`)
+/// share a single copy of `RuntimeCore`'s field drop glue across all state types `S` and codegen
+/// units.
+#[cold]
+#[inline(never)]
+fn drop_boxed_core(slot: Option<Box<Option<RuntimeCore>>>) {
+    drop(slot);
+}
+
+/// Drops a live [`RuntimeCore`] in place inside one non-generic, non-inlined function when
+/// [`CoreSlot::put`] overwrites an occupied slot, retaining its backing heap box.
+#[cold]
+#[inline(never)]
+fn clear_core(slot: &mut Option<RuntimeCore>) {
+    *slot = None;
+}
+
+/// One window's retained tree, held in `Option<Box<Option<RuntimeCore>>>` so dropping a generic
+/// owner clears the outer null-pointer niche and forwards teardown to [`drop_boxed_core`] instead
+/// of duplicating `RuntimeCore`'s drop glue per `S`. Temporary lends empty only the inner
+/// `Option<RuntimeCore>`, retaining the heap allocation across [`Self::take`] / [`Self::put`]
+/// without reallocating. It derefs to the tree, so a host that holds a window keeps reading
+/// `window.core.…`, and builds no placeholder `RuntimeCore` (and no `TextSystem`) while lent.
+#[doc(hidden)] pub struct CoreSlot(Option<Box<Option<RuntimeCore>>>);
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl CoreSlot {
-    #[inline(always)]
+    #[inline(never)]
     #[doc(hidden)] pub fn new(core: RuntimeCore) -> Self {
-        Self(Some(core))
+        Self(Some(Box::new(Some(core))))
     }
 
-    /// Moves the tree into a temporary `Runtime<S>`; [`Self::put`] hands it back.
+    /// Moves a heap-allocated [`RuntimeCore`] into a new slot inside one non-generic frame so
+    /// generic callers (such as [`SplitRuntime::from_boxed_runtime`]) do not place `RuntimeCore`
+    /// on `S`-generic stack frames.
+    #[inline(never)]
+    #[doc(hidden)] pub fn from_boxed(core: Box<RuntimeCore>) -> Self {
+        Self(Some(Box::new(Some(*core))))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_some(&self) -> bool {
+        self.as_ref().is_some()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_none(&self) -> bool {
+        self.as_ref().is_none()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn as_ref(&self) -> Option<&RuntimeCore> {
+        self.0.as_deref().and_then(Option::as_ref)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn as_mut(&mut self) -> Option<&mut RuntimeCore> {
+        self.0.as_deref_mut().and_then(Option::as_mut)
+    }
+
+    /// Moves the tree into a temporary `Runtime<S>` while retaining its heap allocation;
+    /// [`Self::put`] hands it back into the same box.
     #[inline(always)]
     #[doc(hidden)] pub fn take(&mut self) -> RuntimeCore {
-        self.0.take().expect("shared runtime core is already lent")
+        self.try_take().expect("shared runtime core is already lent")
     }
 
+    /// Takes the tree if present, returning `None` while already lent and retaining its heap
+    /// allocation for the subsequent [`Self::put`].
     #[inline(always)]
-    fn put(&mut self, core: RuntimeCore) {
-        self.0 = Some(core);
+    #[doc(hidden)] pub fn try_take(&mut self) -> Option<RuntimeCore> {
+        self.0.as_deref_mut().and_then(Option::take)
+    }
+
+    /// Restores `core` into the retained heap box without reallocating; if the slot is already
+    /// occupied, drops the previous [`RuntimeCore`] in place via [`clear_core`] and reuses the
+    /// same allocation.
+    #[inline(never)]
+    #[doc(hidden)] pub fn put(&mut self, core: RuntimeCore) {
+        if let Some(slot) = self.0.as_deref_mut() {
+            if slot.is_some() {
+                clear_core(slot);
+            }
+            *slot = Some(core);
+        } else {
+            self.0 = Some(Box::new(Some(core)));
+        }
+    }
+}
+
+impl Drop for CoreSlot {
+    #[inline(always)]
+    fn drop(&mut self) {
+        drop_boxed_core(self.0.take());
     }
 }
 
 impl std::ops::Deref for CoreSlot {
     type Target = RuntimeCore;
     #[inline(always)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn deref(&self) -> &RuntimeCore {
-        self.0.as_ref().expect("shared runtime core is lent to a temporary Runtime<S>")
+        self.as_ref().expect("shared runtime core is lent to a temporary Runtime<S>")
     }
 }
 
 impl std::ops::DerefMut for CoreSlot {
     #[inline(always)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn deref_mut(&mut self) -> &mut RuntimeCore {
-        self.0.as_mut().expect("shared runtime core is lent to a temporary Runtime<S>")
+        self.as_mut().expect("shared runtime core is lent to a temporary Runtime<S>")
     }
 }
 
@@ -387,7 +519,7 @@ impl<S: 'static> SharedRuntime<S> {
 
     /// The tree, the shared state, and the hooks a driver needs, borrowed at once.
     #[inline(always)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn parts_mut(&mut self) -> (&mut RuntimeCore, RefMut<'_, S>, &mut RuntimeHooks<S>) {
         let core = &mut *self.core;
         let hooks = self.hooks.as_mut().expect("shared runtime hooks are lent to a temporary Runtime<S>");
@@ -435,50 +567,26 @@ impl<S: 'static> SharedRuntime<S> {
             f(self);
             return;
         };
-        let key = self.core.window_key_rc();
-        self.run_turn_scope_hook(scope, key.as_deref(), true);
-        struct Guard<'a, S: 'static> {
-            rt: &'a mut SharedRuntime<S>,
-            scope: TurnScope<S>,
-            key: Option<Rc<str>>,
-        }
-        impl<S: 'static> Drop for Guard<'_, S> {
-            fn drop(&mut self) {
-                if let Some(h) = self.rt.hooks.as_mut() {
-                    h.turn_scope_open = false;
-                }
-                self.rt.run_turn_scope_hook(self.scope, self.key.as_deref(), false);
-            }
-        }
-        if let Some(h) = self.hooks.as_mut() {
-            h.turn_scope_open = true;
-        }
-        let guard = Guard { rt: self, scope, key };
-        f(guard.rt);
+        run_in_turn_scope_cold(&mut SharedTurnScopeHost { rt: self, scope, f });
     }
 
     #[inline(never)]
-    fn run_turn_scope_hook(&mut self, scope: TurnScope<S>, key: Option<&str>, enter: bool) {
-        let invoke = |state: &mut S| {
-            if enter {
-                scope.enter(state, key);
-            } else {
-                scope.leave(state, key);
-            }
-        };
-        if self.core.panic_recovery_enabled() {
-            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
-                self.core.panic_location_capture_enabled(),
-            );
-            let mut payload = catch_unwind_erased(&mut || invoke(&mut self.shared.borrow_mut()));
-            if payload.is_some() {
-                self.with_driver_unscoped(&mut |core, driver| {
-                    report_caught_update_panic(core, driver, &mut payload);
-                });
-            }
-        } else {
-            invoke(&mut self.shared.borrow_mut());
+    fn with_app_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut AppRefMut<'_, S>)) {
+        self.sync_shared_revision();
+        let (poll, on_key) = (self.poll, self.on_key);
+        let mut mutated = false;
+        {
+            let (core, mut state, hooks) = self.parts_mut();
+            let mut app = AppRefMut {
+                state: &mut *state,
+                poll,
+                on_key,
+                hooks,
+                state_mutated: Some(&mut mutated),
+            };
+            f(core, &mut app);
         }
+        self.note_mutated(mutated);
     }
 
     #[inline(never)]
@@ -488,21 +596,7 @@ impl<S: 'static> SharedRuntime<S> {
 
     #[inline(never)]
     fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        self.sync_shared_revision();
-        let (poll, on_key) = (self.poll, self.on_key);
-        let mut mutated = false;
-        {
-            let (core, mut state, hooks) = self.parts_mut();
-            let mut driver = AppRefMut {
-                state: &mut *state,
-                poll,
-                on_key,
-                hooks,
-                state_mutated: Some(&mut mutated),
-            };
-            f(core, &mut driver);
-        }
-        self.note_mutated(mutated);
+        self.with_app_unscoped(&mut |core, app| f(core, app));
     }
 
     #[inline(never)]
@@ -520,36 +614,10 @@ impl<S: 'static> SharedRuntime<S> {
         f: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
         ordered: bool,
     ) -> (bool, Option<NonZeroU64>) {
-        self.sync_shared_revision();
-        let (poll, on_key) = (self.poll, self.on_key);
-        let mut mutated = false;
-        let out = {
-            let (core, mut state, hooks) = self.parts_mut();
-            let mut app = AppRefMut {
-                state: &mut *state,
-                poll,
-                on_key,
-                hooks,
-                state_mutated: Some(&mut mutated),
-            };
-            let (mut one, stall) = core.begin_update(&app);
-            if core.panic_recovery_enabled() {
-                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
-                    core.panic_location_capture_enabled(),
-                );
-                let mut changed = false;
-                match catch_unwind_erased(&mut || {
-                    changed = f(app.state, &mut one);
-                }) {
-                    None => core.finish_update(&mut app, stall, one, changed, ordered),
-                    Some(payload) => finish_shared_update_panic(core, &mut app, one, stall, payload),
-                }
-            } else {
-                let changed = f(app.state, &mut one);
-                core.finish_update(&mut app, stall, one, changed, ordered)
-            }
-        };
-        self.note_mutated(mutated);
+        let mut out = (false, None);
+        self.with_app_unscoped(&mut |core, app| {
+            out = update_app_unscoped_dyn(core, app, f, ordered);
+        });
         out
     }
 
@@ -589,7 +657,7 @@ impl<S: 'static> SharedRuntime<S> {
         // no `RuntimeCore::new`, whose headless clock resets would wipe an active recording.
         // The shared state is another window's too, so it is taken first: a peer's lend makes
         // `take_state` panic, and an unwind there must leave this window's tree and hooks whole.
-        assert!(self.core.0.is_some() && self.hooks.is_some(), "shared runtime is already lent");
+        assert!(self.core.is_some() && self.hooks.is_some(), "shared runtime is already lent");
         let state = self.shared.take_state();
         let core = self.core.take();
         let hooks = self.hooks.take().expect("shared runtime hooks are already lent");
@@ -597,4 +665,80 @@ impl<S: 'static> SharedRuntime<S> {
         let mut guard = Guard { slot: self, rt: Some(rt) };
         guard.rt.as_mut().expect("temporary runtime present").in_turn_scope(f);
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+trait TurnScopeHost {
+    fn panic_capture_location(&self) -> Option<bool>;
+    fn window_key_rc(&self) -> Option<Rc<str>>;
+    fn set_open(&mut self, open: bool);
+    fn invoke(&mut self, key: Option<&str>, enter: bool);
+    fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
+    fn run_body(&mut self);
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct SharedTurnScopeHost<'a, 'f, S: 'static> {
+    rt: &'a mut SharedRuntime<S>,
+    scope: TurnScope<S>,
+    f: &'a mut (dyn FnMut(&mut SharedRuntime<S>) + 'f),
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl<S: 'static> TurnScopeHost for SharedTurnScopeHost<'_, '_, S> {
+    fn panic_capture_location(&self) -> Option<bool> {
+        self.rt.core.panic_recovery_enabled().then(|| self.rt.core.panic_location_capture_enabled())
+    }
+    fn window_key_rc(&self) -> Option<Rc<str>> { self.rt.core.window_key_rc() }
+    fn set_open(&mut self, open: bool) {
+        if let Some(h) = self.rt.hooks.as_mut() { h.turn_scope_open = open; }
+    }
+    fn invoke(&mut self, key: Option<&str>, enter: bool) {
+        let mut state = self.rt.shared.borrow_mut();
+        if enter { self.scope.enter(&mut state, key); } else { self.scope.leave(&mut state, key); }
+    }
+    fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+        self.rt.with_driver_unscoped(f);
+    }
+    fn run_body(&mut self) { (self.f)(self.rt); }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl dyn TurnScopeHost + '_ {
+    #[cold]
+    #[inline(never)]
+    fn run_hook(&mut self, key: Option<&str>, enter: bool) {
+        if let Some(capture_loc) = self.panic_capture_location() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
+            let mut payload = catch_unwind_erased(&mut || self.invoke(key, enter));
+            if payload.is_some() {
+                self.with_driver_unscoped(&mut |core, driver| {
+                    report_caught_update_panic(core, driver, &mut payload);
+                });
+            }
+        } else {
+            self.invoke(key, enter);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn run_in_turn_scope_cold(host: &mut dyn TurnScopeHost) {
+    let key = host.window_key_rc();
+    host.run_hook(key.as_deref(), true);
+    struct Guard<'a> {
+        host: &'a mut dyn TurnScopeHost,
+        key: Option<Rc<str>>,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.host.set_open(false);
+            self.host.run_hook(self.key.as_deref(), false);
+        }
+    }
+    host.set_open(true);
+    let guard = Guard { host, key };
+    guard.host.run_body();
 }

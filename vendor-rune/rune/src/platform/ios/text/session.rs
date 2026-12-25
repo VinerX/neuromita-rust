@@ -9,10 +9,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::edit::ImeText;
-use crate::runtime::selection::field_lines::FieldLine;
+use crate::runtime::selection::field_lines::{FieldLine, FieldLinesStamp};
+use crate::runtime::selection::field_lines_lazy::{FocusedFieldLinesOrLazy, WeakParagraphLayout};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, RuntimeCore};
 
 use super::doc::{DocKind, TextDoc};
+use super::geometry::{self, SelectionRect};
+use super::lazy_lines::LazyFieldLines;
 use super::traits::TextTraits;
 
 /// Globally unique session identifier across all `RuneView` instances and focus transitions.
@@ -41,7 +44,25 @@ pub(crate) struct SessionSnapshot {
     pub(crate) secure_nonempty: bool,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
+    lines_lazy: Option<LazyFieldLines>,
+    /// Non-owning stamp paired with an exact snapshot of the non-secure display bytes when fresh
+    /// eager lines are eligible for reuse on subsequent frames (`None` when reused, lazy, or ineligible).
+    lines_reuse: Option<(FieldLinesStamp, Box<[u8]>)>,
+    /// Set to `Some((prev.id, stamp))` when `sample_runtime_for` verified `prev`'s lines and exact
+    /// display bytes are still equal so `SessionManager::sync` retains `cur.lines` in place.
+    lines_reused_from: Option<(SessionId, FieldLinesStamp, Option<WeakParagraphLayout>)>,
     pub(crate) field_tap: bool,
+}
+
+#[cfg(test)]
+impl SessionSnapshot {
+    pub(crate) fn reused_lines(&self) -> bool {
+        self.lines_reused_from.is_some()
+    }
+
+    pub(crate) fn is_lazy_lines(&self) -> bool {
+        self.lines_lazy.is_some()
+    }
 }
 
 /// Declarative UIKit side effects emitted by [`SessionManager::sync`] and responder callbacks.
@@ -64,6 +85,12 @@ pub(crate) enum SessionEffect {
     DismissResponder { id: SessionId },
     /// Apply updated `UITextInputTraits` on `id` and call `reloadInputViews`.
     ReloadTraits { id: SessionId, traits: TextTraits },
+    /// Immediately disable Writing Tools on `id` and detach its coordinator without calling
+    /// `reloadInputViews` (used when Writing Tools opts out during active composition).
+    DisableWritingTools { id: SessionId },
+    /// Immediately disable `supportsAdaptiveImageGlyph` on `id` without calling `reloadInputViews`
+    /// (used when `El::on_adaptive_glyph` is removed during active composition).
+    DisableAdaptiveImageGlyph { id: SessionId },
     /// Notify `id`'s `UITextInputDelegate` that document text or selection changed externally.
     NotifyDocumentChanged { id: SessionId },
 }
@@ -81,6 +108,9 @@ pub(crate) struct SyncOutput {
 pub(crate) struct ResponderOutcome {
     pub(crate) target: KeyboardTarget,
     pub(crate) edits: Vec<KeyboardEdit>,
+    /// Whether the shadow document's terminal sentinel changed synchronously when a deferred
+    /// trait transition unlocked (emit `NotifyDocumentChanged` before `ReloadTraits`).
+    pub(crate) notify_document_changed: bool,
     /// Deferred traits reload unlocked now that composition ended.
     pub(crate) reload_traits: Option<(SessionId, TextTraits)>,
 }
@@ -101,7 +131,97 @@ pub(crate) struct ActiveSession {
     pub(crate) doc: TextDoc,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
+    lines_lazy: Option<LazyFieldLines>,
+    lines_reuse: Option<(FieldLinesStamp, Box<[u8]>)>,
     responder: ResponderState,
+}
+
+impl ActiveSession {
+    fn reuse_ref(&self) -> Option<(FieldLinesStamp, &[u8])> {
+        if let Some(lazy) = &self.lines_lazy {
+            Some((lazy.stamp(), lazy.content_bytes()))
+        } else {
+            self.lines_reuse.as_ref().map(|(s, b)| (*s, b.as_ref()))
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn first_rect_for_range(&self, start_u16: usize, end_u16: usize) -> [f32; 4] {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.first_rect_for_range(&self.doc, self.caret_rect, start_u16, end_u16),
+            None => geometry::first_rect_for_range(&self.doc, &self.lines, self.caret_rect, start_u16, end_u16),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn caret_rect_for_position(&self, pos_u16: usize) -> [f32; 4] {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.caret_rect_for_position(&self.doc, self.caret_rect, pos_u16),
+            None => geometry::caret_rect_for_position(&self.doc, &self.lines, self.caret_rect, pos_u16),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn selection_rects_for_range(&self, start_u16: usize, end_u16: usize) -> Vec<SelectionRect> {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.selection_rects_for_range(&self.doc, start_u16, end_u16),
+            None => geometry::selection_rects_for_range(&self.doc, &self.lines, start_u16, end_u16),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn closest_position_to_point(&self, point: (f32, f32), clamp_range: Option<(usize, usize)>) -> usize {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.closest_position_to_point(&self.doc, point, clamp_range),
+            None => geometry::closest_position_to_point(&self.doc, &self.lines, point, clamp_range),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn character_range_at_point(&self, point: (f32, f32)) -> Option<(usize, usize)> {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.character_range_at_point(&self.doc, point),
+            None => geometry::character_range_at_point(&self.doc, &self.lines, point),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_lazy_lines(&self) -> bool { self.lines_lazy.is_some() }
+
+    #[cfg(test)]
+    pub(crate) fn lazy_lines(&self) -> Option<&LazyFieldLines> { self.lines_lazy.as_ref() }
+
+    #[cfg(test)]
+    pub(crate) fn has_no_lines(&self) -> bool { self.lines.is_empty() && self.lines_lazy.is_none() }
+
+    #[cfg(test)]
+    pub(crate) fn lines_ptr(&self) -> usize {
+        self.lines_lazy.as_ref().map_or(self.lines.as_ptr() as usize, LazyFieldLines::identity_ptr)
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn needs_layout_rebind(&self) -> bool {
+        self.lines_lazy.as_ref().is_some_and(LazyFieldLines::needs_layout_rebind)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn materialized_line_count(&self) -> usize {
+        self.lines_lazy.as_ref().map_or(self.lines.len(), LazyFieldLines::materialized_line_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_slice_count(&self) -> usize {
+        self.lines_lazy.as_ref().map_or(0, LazyFieldLines::cached_slice_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_lines(&self) -> std::borrow::Cow<'_, [FieldLine]> {
+        match &self.lines_lazy {
+            Some(lazy) => std::borrow::Cow::Owned(lazy.materialize_all()),
+            None => std::borrow::Cow::Borrowed(&self.lines),
+        }
+    }
 }
 
 /// Owns the currently active iOS text-input session (at most one per `RuneView`).
@@ -110,8 +230,19 @@ pub(crate) struct SessionManager {
     active: Option<ActiveSession>,
 }
 
-/// Samples a [`SessionSnapshot`] from `rt` after a frame.
+/// Samples a [`SessionSnapshot`] from `rt` after a frame, always building fresh line geometry.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
+    sample_runtime_for(rt, None)
+}
+
+/// Samples a [`SessionSnapshot`] from `rt` after a frame, skipping the full `Vec<FieldLine>`
+/// rebuild when `previous` is the same non-secure focused field and both its verified
+/// [`FieldLinesStamp`] and exact live display bytes match.
+pub(crate) fn sample_runtime_for(
+    rt: &mut RuntimeCore,
+    previous: Option<&ActiveSession>,
+) -> SessionSnapshot {
     let field_tap = rt.take_field_tap();
     let Some(target) = rt.keyboard_target() else {
         return SessionSnapshot {
@@ -122,6 +253,9 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
             secure_nonempty: false,
             caret_rect: [0.0; 4],
             lines: Vec::new(),
+            lines_lazy: None,
+            lines_reuse: None,
+            lines_reused_from: None,
             field_tap,
         };
     };
@@ -137,6 +271,9 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                     secure_nonempty: false,
                     caret_rect: [0.0; 4],
                     lines: Vec::new(),
+                    lines_lazy: None,
+                    lines_reuse: None,
+                    lines_reused_from: None,
                     field_tap,
                 };
             };
@@ -145,6 +282,10 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
             let autofill = rt.focused_editable_autofill();
             let autocapitalize = rt.focused_editable_autocapitalize();
             let autocorrect = rt.focused_editable_autocorrect();
+            let writing_tools = rt
+                .focused_editable_writing_tools()
+                .unwrap_or(crate::WritingTools::None);
+            let adaptive_glyph = !secure && rt.focused_editable_accepts_adaptive_glyph();
             let traits = TextTraits::from_field_with_overrides(
                 mode,
                 single_line,
@@ -154,7 +295,11 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 autofill,
                 autocapitalize,
                 autocorrect,
-            );
+            )
+            .map(|t| {
+                t.with_writing_tools(mode, writing_tools)
+                    .with_adaptive_image_glyph(adaptive_glyph)
+            });
             let ime_text = if secure { None } else { rt.ime_text() };
             let preedit = if secure {
                 None
@@ -166,10 +311,26 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 .ime_area
                 .or_else(|| rt.edit.caret_rect())
                 .unwrap_or([0.0, 0.0, 2.0, 18.0]);
-            let lines = if secure {
-                Vec::new()
+            let plain_active = !secure && traits.is_some_and(|t| !t.secure_text_entry);
+            let prev_reuse = previous.filter(|_| plain_active).and_then(|prev| {
+                if prev.target == target && !prev.traits.secure_text_entry {
+                    let is_lazy = prev.lines_lazy.is_some();
+                    prev.reuse_ref().map(|(stamp, bytes)| (prev.id, stamp, bytes, is_lazy))
+                } else {
+                    None
+                }
+            });
+            let (lines, lines_lazy, lines_reuse, lines_reused_from) = if !plain_active {
+                (Vec::new(), None, None, None)
             } else {
-                rt.focused_field_lines().unwrap_or_default()
+                match rt.focused_field_lines_with_reuse_or_lazy(prev_reuse.map(|(_, s, b, l)| (s, b, l))) {
+                    FocusedFieldLinesOrLazy::None => (Vec::new(), None, None, None),
+                    FocusedFieldLinesOrLazy::Reused { stamp, layout } => {
+                        (Vec::new(), None, None, prev_reuse.map(|(id, _, _, _)| (id, stamp, layout)))
+                    }
+                    FocusedFieldLinesOrLazy::Fresh { lines, reuse } => (lines, None, reuse, None),
+                    FocusedFieldLinesOrLazy::Lazy(src) => (Vec::new(), Some(LazyFieldLines::new(src)), None, None),
+                }
             };
             SessionSnapshot {
                 target: traits.map(|_| target),
@@ -179,15 +340,27 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 secure_nonempty,
                 caret_rect,
                 lines,
+                lines_lazy,
+                lines_reuse,
+                lines_reused_from,
                 field_tap,
             }
         }
         KeyboardTarget::App { .. } => {
-            let traits = Some(TextTraits::for_app(rt.edit.ime_purpose));
-            let preedit = rt
-                .edit
-                .app_preedit()
-                .map(|s| (s.to_owned(), Some((s.len(), s.len()))));
+            let secure = rt.focused_ime_is_secure();
+            let purpose = if secure {
+                crate::ImePurpose::Password
+            } else {
+                rt.edit.ime_purpose
+            };
+            let traits = Some(TextTraits::for_app(purpose));
+            // `AppComposition` stores only preedit text, not cursor; pass `None` so `TextDoc`
+            // preserves any interior marked-text selection across frames.
+            let preedit = if secure {
+                None
+            } else {
+                rt.edit.app_preedit().map(|s| (s.to_owned(), None))
+            };
             let caret_rect = rt.ime_area.unwrap_or([0.0, 0.0, 2.0, 18.0]);
             SessionSnapshot {
                 target: Some(target),
@@ -197,6 +370,9 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 secure_nonempty: false,
                 caret_rect,
                 lines: Vec::new(),
+                lines_lazy: None,
+                lines_reuse: None,
+                lines_reused_from: None,
                 field_tap,
             }
         }
@@ -221,9 +397,31 @@ impl SessionManager {
 
     /// Returns the active session only if its id matches `id` (rejecting retired responders).
     #[inline]
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) fn active_for(&self, id: SessionId) -> Option<&ActiveSession> {
         self.active.as_ref().filter(|s| s.id == id)
+    }
+
+    /// Detaches any weak layout handle held by the active lazy session so `Rc::weak_count` stays
+    /// zero across a runtime frame step (allowing in-place fill and eviction).
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn detach_layout_refs(&self) {
+        if let Some(lazy) = self.active.as_ref().and_then(|s| s.lines_lazy.as_ref()) {
+            lazy.detach_layout();
+        }
+    }
+
+    /// Re-attaches the active lazy session's weak layout handle from `rt` when stamp and exact
+    /// display bytes still match (used when a query runs after a skipped frame).
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn rebind_active_from(&self, id: SessionId, rt: &RuntimeCore) {
+        if let Some(lazy) = self.active_for(id).and_then(|s| s.lines_lazy.as_ref())
+            && lazy.needs_layout_rebind()
+            && let Some(weak) = rt.focused_field_lines_weak_for(lazy.stamp(), lazy.content_bytes())
+        {
+            lazy.rebind_layout(weak);
+        }
     }
 
     /// Reconciles the session state machine against a post-frame [`SessionSnapshot`].
@@ -263,7 +461,7 @@ impl SessionManager {
                     .preedit
                     .as_ref()
                     .map(|(s, c)| (s.as_str(), *c));
-                let doc = TextDoc::new(
+                let mut doc = TextDoc::new(
                     kind,
                     traits.single_line,
                     traits.return_inserts_newline,
@@ -271,6 +469,15 @@ impl SessionManager {
                     preedit_ref,
                     snapshot.secure_nonempty,
                 );
+                if traits.delete_sentinel {
+                    let _ = doc.set_delete_sentinel(true);
+                }
+                let (lines, lines_lazy, lines_reuse) =
+                    if traits.secure_text_entry || snapshot.lines_reused_from.is_some() {
+                        (Vec::new(), None, None)
+                    } else {
+                        (snapshot.lines, snapshot.lines_lazy, snapshot.lines_reuse)
+                    };
                 self.active = Some(ActiveSession {
                     id,
                     target,
@@ -278,7 +485,9 @@ impl SessionManager {
                     pending_traits: None,
                     doc,
                     caret_rect: snapshot.caret_rect,
-                    lines: snapshot.lines,
+                    lines,
+                    lines_lazy,
+                    lines_reuse,
                     responder: ResponderState::Active,
                 });
                 out.effects.push(SessionEffect::OpenResponder { id, traits });
@@ -295,26 +504,69 @@ impl SessionManager {
         };
 
         cur.caret_rect = snapshot.caret_rect;
-        cur.lines = snapshot.lines;
+        let had_reused_from = snapshot.lines_reused_from.is_some();
+        if let Some((from_id, stamp, weak_pl)) = snapshot.lines_reused_from
+            && from_id == cur.id
+            && !next_traits.secure_text_entry
+            && cur.reuse_ref().is_some_and(|(cur_stamp, _)| cur_stamp == stamp)
+        {
+            if let (Some(lazy), Some(w)) = (&cur.lines_lazy, weak_pl) {
+                lazy.rebind_layout(w.into_inner());
+            }
+        } else {
+            cur.lines = snapshot.lines;
+            if next_traits.secure_text_entry || had_reused_from {
+                cur.lines_lazy = None;
+                cur.lines_reuse = None;
+            } else {
+                cur.lines_lazy = snapshot.lines_lazy;
+                cur.lines_reuse = snapshot.lines_reuse;
+            }
+        }
         let preedit_ref = snapshot
             .preedit
             .as_ref()
             .map(|(s, c)| (s.as_str(), *c));
-        let doc_changed = cur.doc.reconcile(
+        let reconciled = cur.doc.reconcile(
             next_traits.single_line,
             next_traits.return_inserts_newline,
             snapshot.ime_text.as_ref(),
             preedit_ref,
             snapshot.secure_nonempty,
         );
-        if doc_changed {
+        // Defer sentinel transitions while marked text is active so UIKit's composition offsets
+        // never shift out from under an open IME session (matching `pending_traits` below).
+        let sentinel_changed =
+            !cur.doc.is_composing() && cur.doc.set_delete_sentinel(next_traits.delete_sentinel);
+        if reconciled || sentinel_changed {
             out.effects
                 .push(SessionEffect::NotifyDocumentChanged { id: cur.id });
         }
 
         if next_traits != cur.traits {
             if cur.doc.is_composing() {
-                cur.pending_traits = Some(next_traits);
+                // Never retain an enabled Writing Tools trait across a mid-composition opt-out;
+                // detach any plain-field coordinator right away without reloading input views
+                // (which would abort the open IME composition).
+                if cur.traits.writing_tools_enabled() && !next_traits.writing_tools_enabled() {
+                    cur.traits.writing_tools_behavior = next_traits.writing_tools_behavior;
+                    cur.traits.allowed_writing_tools_result_options =
+                        next_traits.allowed_writing_tools_result_options;
+                    if cur.doc.kind() == DocKind::PlainField {
+                        out.effects
+                            .push(SessionEffect::DisableWritingTools { id: cur.id });
+                    }
+                }
+                if cur.traits.adaptive_image_glyph_enabled()
+                    && !next_traits.adaptive_image_glyph_enabled()
+                {
+                    cur.traits.supports_adaptive_image_glyph = false;
+                    if cur.doc.kind() == DocKind::PlainField {
+                        out.effects
+                            .push(SessionEffect::DisableAdaptiveImageGlyph { id: cur.id });
+                    }
+                }
+                cur.pending_traits = (next_traits != cur.traits).then_some(next_traits);
             } else {
                 cur.traits = next_traits;
                 cur.pending_traits = None;
@@ -362,11 +614,13 @@ impl SessionManager {
     {
         let cur = self.active.as_mut().filter(|s| s.id == id)?;
         let edits = f(&mut cur.doc);
+        let mut notify_document_changed = false;
         let reload_traits = if !cur.doc.is_composing()
             && let Some(pending) = cur.pending_traits.take()
             && pending != cur.traits
         {
             cur.traits = pending;
+            notify_document_changed = cur.doc.set_delete_sentinel(pending.delete_sentinel);
             Some((id, pending))
         } else {
             None
@@ -374,6 +628,7 @@ impl SessionManager {
         Some(ResponderOutcome {
             target: cur.target.clone(),
             edits,
+            notify_document_changed,
             reload_traits,
         })
     }

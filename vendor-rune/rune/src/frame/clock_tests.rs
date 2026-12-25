@@ -189,7 +189,7 @@ fn one_presented_frame_is_one_runtime_pass() {
     let (trace, buffer) = rune_motion::MotionTrace::in_memory(&rune_motion::TraceHeader {
         launch: "frames".into(), width: 400.0, height: 50.0, hz: 60.0, scale: 1.0,
     });
-    rt.scene.set_trace(Some(trace));
+    rt.set_trace(Some(trace));
     clock.advance(&mut rt, start, false);
     rt.update(|s, _| s.a = 212.0);
     for k in 1..=3 { clock.advance(&mut rt, start + k * FRAME, false); }
@@ -358,7 +358,7 @@ fn animated_image_playback_tracks_wall_clock_with_and_without_high_rate_hover() 
         let inst = rt
             .instances
             .iter()
-            .find(|i| i.params[1] == crate::render::KIND_IMAGE)
+            .find(|i| i.kind() == Some(crate::render::Kind::Image))
             .expect("animated GIF emits a KIND_IMAGE instance");
         let page = &rt.images.pages[inst.params[0] as usize];
         let x = inst.uv[0] as u32;

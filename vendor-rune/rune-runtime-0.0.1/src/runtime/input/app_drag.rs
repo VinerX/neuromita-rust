@@ -5,7 +5,7 @@
 //! cancelled, escaped, or completed remotely in another window).
 
 use rune_el::app_drag::{
-    AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn, PayloadDragOutcome, PayloadHoverFn,
+    ActiveAppDragInfo, AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn, PayloadDragOutcome, PayloadHoverFn,
 };
 use crate::machine::Effects;
 
@@ -24,14 +24,14 @@ use super::*;
     Idle,
     /// Primary press landed on an `app_drag` source; waiting to cross `threshold`.
     Pending {
-        path: String,
+        path: types::NodePath,
         origin: (f32, f32),
         threshold: f32,
     },
     /// Threshold crossed; payload drag session `id` is published in the process-global slot.
     Dragging {
         id: AppDragId,
-        source_path: String,
+        source_path: types::NodePath,
         payload: DragPayload,
         source_window: AppDragWindowId,
     },
@@ -41,7 +41,7 @@ use super::*;
 #[derive(Clone, Debug)]
 #[doc(hidden)] pub enum AppDragEvent {
     /// Primary press landed on an `app_drag` source at `origin`.
-    Arm { path: String, origin: (f32, f32), threshold: f32 },
+    Arm { path: types::NodePath, origin: (f32, f32), threshold: f32 },
     /// Pointer moved while armed.
     Move { at: (f32, f32) },
     /// Source element returned `Some(payload)` after crossing threshold.
@@ -64,13 +64,13 @@ use super::*;
 #[derive(Clone, Debug)]
 #[doc(hidden)] pub enum AppDragEffect {
     /// Ask the runtime to evaluate the source element's payload builder at `path`.
-    RequestStart { path: String },
+    RequestStart { path: types::NodePath },
     /// Drag session started: notify `on_payload_drag_start`.
-    NotifyStart { source_path: String, payload: DragPayload },
+    NotifyStart { source_path: types::NodePath, payload: DragPayload },
     /// Release arrived in this window while dragging: resolve drop locally.
-    ResolveLocalDrop { id: AppDragId, source_path: String, payload: DragPayload },
+    ResolveLocalDrop { id: AppDragId, source_path: types::NodePath, payload: DragPayload },
     /// Drag ended without a local drop (escaped, cancelled, or finished remotely).
-    Finish { id: AppDragId, source_path: String, outcome: PayloadDragOutcome },
+    Finish { id: AppDragId, source_path: types::NodePath, outcome: PayloadDragOutcome },
 }
 
 /// Pure transition function for an in-app payload drag owned by one window.
@@ -152,7 +152,7 @@ use super::*;
 /// Queued in-app drag actions drained on the next frame.
 #[doc(hidden)] pub enum AppDragAction {
     Start {
-        path: String,
+        path: types::NodePath,
         payload: DragPayload,
     },
     HoverMove {
@@ -168,10 +168,10 @@ use super::*;
         outside: bool,
         screen: Option<(i32, i32)>,
         source_window: AppDragWindowId,
-        source_path: String,
+        source_path: types::NodePath,
     },
     End {
-        path: String,
+        path: types::NodePath,
         outcome: PayloadDragOutcome,
     },
 }
@@ -179,7 +179,7 @@ use super::*;
 /// Currently hovered in-app drop target in this window, with a fallback handler so `Leave` still
 /// fires if the target unmounts mid-drag.
 struct HoveredAppDrop {
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: types::NodePath,
     #[doc(hidden)] pub id: AppDragId,
     #[doc(hidden)] pub payload: DragPayload,
     on_hover: Option<PayloadHoverFn>,
@@ -193,7 +193,7 @@ struct HoveredAppDrop {
     #[doc(hidden)] pub hovered: Option<HoveredAppDrop>,
     handoff: Option<handoff::DualDragOut>,
     fallbacks: handoff::HandoffFallbacks,
-    #[doc(hidden)] pub preview: super::paint::build::drag_preview::AppDragPreviewState,
+    #[doc(hidden)] pub preview: super::paint::state::AppDragPreviewState,
 }
 
 impl AppDragState {
@@ -211,15 +211,16 @@ impl AppDragState {
 
     #[inline] #[doc(hidden)] pub fn is_idle(&self) -> bool { matches!(self.phase, AppDragPhase::Idle) }
     #[inline] #[doc(hidden)] pub fn is_pending(&self) -> bool { matches!(self.phase, AppDragPhase::Pending { .. }) }
-    #[inline] #[doc(hidden)] pub fn pending_path(&self) -> Option<&str> { match &self.phase { AppDragPhase::Pending { path, .. } => Some(path), _ => None } }
+    #[inline] #[doc(hidden)] pub fn pending_path(&self) -> Option<&str> { match &self.phase { AppDragPhase::Pending { path, .. } => Some(path.as_str()), _ => None } }
     #[inline] #[doc(hidden)] pub fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if global::is_global_id(*id)) }
     #[inline] #[doc(hidden)] pub fn has_hover(&self) -> bool { self.hovered.is_some() }
+    #[inline] #[doc(hidden)] pub fn hovered_path(&self) -> Option<&types::NodePath> { self.hovered.as_ref().map(|h| &h.path) }
 
     #[doc(hidden)] pub fn rebind_path(&mut self, old: &str, next: &str) {
         if let AppDragPhase::Pending { path, .. } = &mut self.phase
-            && path == old
+            && path.as_str() == old
         {
-            *path = next.to_owned();
+            *path = types::NodePath::from(next);
         }
     }
 
@@ -247,6 +248,28 @@ impl Drop for AppDragState {
 }
 
 impl RuntimeCore {
+    /// Read-only snapshot of the currently active in-app payload drag session, if any.
+    pub fn active_app_drag(&self) -> Option<ActiveAppDragInfo> {
+        crate::app_drag::active_info_at(self.app_drag_window_pointer().map(|(x, y)| [x, y]))
+    }
+
+    /// Logical rect `[x, y, w, h]` of the in-app drag preview drawn on the last frame, if any.
+    #[inline]
+    pub fn app_drag_preview_rect(&self) -> Option<[f32; 4]> {
+        self.pointer.app_drag.preview.drawn_rect()
+    }
+
+    /// Logical `[x, y, w, h]` of `node_idx` from the latest paint (falling back to layout target).
+    #[doc(hidden)] pub fn source_drag_rect(&self, node_idx: usize) -> Option<[f32; 4]> {
+        if let Some(d) = self.paint.drawn.get(node_idx).copied() && (d[2] > 0.0 || d[3] > 0.0) {
+            return Some(self.spatial_offset_xywh(node_idx, d));
+        }
+        let _ = self.tree.get_node(node_idx)?;
+        let t = self.node_target(node_idx);
+        let (w, h) = ((t[2] - t[0]).max(0.0), (t[3] - t[1]).max(0.0));
+        (w > 0.0 || h > 0.0).then_some([t[0], t[1], w, h])
+    }
+
     /// Reconciles cross-window drag outcomes and stale hovers at the start of a frame.
     /// Zero lock acquisition when this window is neither dragging nor hovering a drop target.
     #[doc(hidden)] pub fn sync_remote_app_drag(&mut self) {

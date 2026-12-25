@@ -10,7 +10,7 @@ pub(super) use piece::{inside, move_line_columns, no_wrap_ranges_in, pills_in, s
 pub(crate) use pool::clear_paragraph_vec_pool;
 pub(super) use pool::{recycle_paragraph_vec, reserve_paragraph_growth, take_paragraph_vec};
 pub use shifts::{ResolvedParagraph, ResolvedParagraphs};
-pub(super) use shifts::{SAFE_F32_MONO_LIMIT, ShiftCursor, ShiftDelta, ShiftTable, materialize_prefix};
+pub(super) use shifts::{SAFE_F32_MONO_LIMIT, ShiftCursor, ShiftDelta, ShiftTable, fill_anchor, fill_band, materialize_prefix, pick_in_fill_band};
 
 /// A text node's layout: one paragraph layout, a multi-column flow over one layout, or a
 /// by-paragraph field's stack of them.
@@ -234,7 +234,6 @@ impl ParagraphLayoutId {
 }
 
 /// A by-paragraph field's paragraphs, top to bottom, in device px.
-#[derive(Clone)]
 pub struct ParagraphLayout {
     /// Process-monotonic non-zero identity stamped on every built, filled, or re-proven layout.
     pub(super) id: ParagraphLayoutId,
@@ -311,6 +310,19 @@ impl ParagraphLayout {
         last_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
     ) {
         super::keying::note_preedit_hint(ptr, len, model_id, rev, text_hash, preedit, last_edit);
+    }
+
+    /// Attaches the immediately preceding single-range edit splice to an existing hint for
+    /// `(ptr, len, model_id, rev)` so layout can splice two disjoint edits in one frame.
+    #[doc(hidden)]
+    pub fn note_prev_edit_hint(
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        prev_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        super::keying::note_prev_edit_hint(ptr, len, model_id, rev, prev_edit);
     }
 
     /// Binds a commit-certified `shape_key` to a previously noted edit or preedit hint for
@@ -698,6 +710,7 @@ impl Paragraph {
     #[inline] pub(super) fn set_bytes(&mut self, start: usize, end: usize) { self.raw_start = Self::sat_u32(start); self.raw_end = Self::sat_u32(end); }
     #[inline] pub(super) fn set_placement(&mut self, y: f32, y_frac: f32, line_offset: u32) { self.raw_y = y; self.y_frac = y_frac; self.raw_line_offset = line_offset; }
     #[doc(hidden)] #[inline] pub fn set_raw_y_for_test(&mut self, y: f32) { self.raw_y = y; }
+    #[inline] pub(super) const fn raw_span_y(&self) -> (u32, u32, u32) { (self.raw_start, self.raw_end, self.raw_y.to_bits()) }
 
     /// Resolved base direction of this paragraph.
     #[inline] pub const fn flow(&self) -> Flow { if self.flags & Self::FLAG_RTL != 0 { Flow::Rtl } else { Flow::Ltr } }

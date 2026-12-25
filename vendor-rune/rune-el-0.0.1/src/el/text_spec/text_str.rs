@@ -36,11 +36,28 @@ impl InlineTextStr {
         Self { len: s.len() as u8, buf }
     }
 
+    /// Borrows the inline UTF-8 bytes without re-validating UTF-8.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len()]
+    }
+
+    /// Returns the length of the inline string in UTF-8 bytes.
+    #[inline]
+    pub fn len(&self) -> usize {
+        (self.len as usize).min(INLINE_CAP)
+    }
+
+    /// Returns `true` if the inline string has a byte length of zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Borrows the inline UTF-8 string slice.
     #[inline]
     pub fn as_str(&self) -> &str {
-        let len = (self.len as usize).min(INLINE_CAP);
-        std::str::from_utf8(&self.buf[..len]).unwrap_or("")
+        std::str::from_utf8(self.as_bytes()).unwrap_or("")
     }
 
     #[inline]
@@ -193,6 +210,34 @@ impl TextStr {
         }
     }
 
+    /// Borrows the underlying UTF-8 bytes without re-validating inline storage.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s.as_bytes(),
+            Self::Shared(rc) => rc.as_bytes(),
+            Self::Owned(b) => b.as_bytes(),
+            Self::Inline(inline) => inline.as_bytes(),
+        }
+    }
+
+    /// Returns the length of this string in UTF-8 bytes without re-validating inline storage.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Static(s) => s.len(),
+            Self::Shared(rc) => rc.len(),
+            Self::Owned(b) => b.len(),
+            Self::Inline(inline) => inline.len(),
+        }
+    }
+
+    /// Returns `true` if this string has a byte length of zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Heap byte capacity uniquely owned by this `TextStr` (`0` for `Static`, `Inline`, or shared
     /// `Rc<str>` with `strong_count > 1`).
     #[inline]
@@ -327,7 +372,7 @@ impl AsRef<str> for TextStr {
 
 impl AsRef<[u8]> for TextStr {
     #[inline(always)]
-    fn as_ref(&self) -> &[u8] { self.as_str().as_bytes() }
+    fn as_ref(&self) -> &[u8] { self.as_bytes() }
 }
 
 impl Borrow<str> for TextStr {
@@ -339,9 +384,14 @@ impl PartialEq for TextStr {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Inline(a), Self::Inline(b)) => {
+                debug_assert!(a.buf[a.len()..].iter().all(|&x| x == 0));
+                debug_assert!(b.buf[b.len()..].iter().all(|&x| x == 0));
+                a.len == b.len && a.buf == b.buf
+            }
             (Self::Shared(a), Self::Shared(b)) if Rc::ptr_eq(a, b) => true,
             (Self::Static(a), Self::Static(b)) if std::ptr::eq(*a, *b) => true,
-            _ => self.as_str() == other.as_str(),
+            _ => self.as_bytes() == other.as_bytes(),
         }
     }
 }
@@ -355,10 +405,11 @@ impl PartialOrd for TextStr {
 
 impl Ord for TextStr {
     #[inline]
-    fn cmp(&self, other: &Self) -> Ordering { self.as_str().cmp(other.as_str()) }
+    fn cmp(&self, other: &Self) -> Ordering { self.as_bytes().cmp(other.as_bytes()) }
 }
 
 impl Hash for TextStr {
+    // Delegate to `str::hash` (not `[u8]::hash`) so `Borrow<str>` stays valid across all `Hasher`s.
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) { self.as_str().hash(state); }
 }
@@ -375,42 +426,42 @@ impl fmt::Debug for TextStr {
 
 impl PartialEq<str> for TextStr {
     #[inline]
-    fn eq(&self, other: &str) -> bool { self.as_str() == other }
+    fn eq(&self, other: &str) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<&str> for TextStr {
     #[inline]
-    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+    fn eq(&self, other: &&str) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<TextStr> for str {
     #[inline]
-    fn eq(&self, other: &TextStr) -> bool { self == other.as_str() }
+    fn eq(&self, other: &TextStr) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<TextStr> for &str {
     #[inline]
-    fn eq(&self, other: &TextStr) -> bool { *self == other.as_str() }
+    fn eq(&self, other: &TextStr) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<String> for TextStr {
     #[inline]
-    fn eq(&self, other: &String) -> bool { self.as_str() == other.as_str() }
+    fn eq(&self, other: &String) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<TextStr> for String {
     #[inline]
-    fn eq(&self, other: &TextStr) -> bool { self.as_str() == other.as_str() }
+    fn eq(&self, other: &TextStr) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<Cow<'_, str>> for TextStr {
     #[inline]
-    fn eq(&self, other: &Cow<'_, str>) -> bool { self.as_str() == other.as_ref() }
+    fn eq(&self, other: &Cow<'_, str>) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<TextStr> for Cow<'_, str> {
     #[inline]
-    fn eq(&self, other: &TextStr) -> bool { self.as_ref() == other.as_str() }
+    fn eq(&self, other: &TextStr) -> bool { self.as_bytes() == other.as_bytes() }
 }
 impl PartialEq<Rc<str>> for TextStr {
     #[inline]
     fn eq(&self, other: &Rc<str>) -> bool {
         match self {
             Self::Shared(rc) if Rc::ptr_eq(rc, other) => true,
-            _ => self.as_str() == other.as_ref(),
+            _ => self.as_bytes() == other.as_bytes(),
         }
     }
 }
@@ -436,7 +487,6 @@ impl From<&mut str> for TextStr {
     fn from(s: &mut str) -> Self { Self::from(&*s) }
 }
 impl From<String> for TextStr {
-    #[inline]
     fn from(s: String) -> Self {
         if s.is_empty() {
             if s.capacity() > 0 {
@@ -556,4 +606,74 @@ impl IntoTextStr for char {
 impl IntoTextStr for fmt::Arguments<'_> {
     #[inline]
     fn into_text_str(self) -> TextStr { TextStr::from_args(self) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_zero_padded(s: &TextStr) {
+        if let TextStr::Inline(inline) = s {
+            assert!(
+                inline.buf[inline.len()..].iter().all(|&b| b == 0),
+                "InlineTextStr trailing bytes must be zero for len={}",
+                inline.len()
+            );
+        }
+    }
+
+    #[test]
+    fn inline_text_str_zero_padding_and_eq() {
+        const ALPHA: &str = "abcdefghijklmnopqrstuvwxyz012345";
+
+        let empty_inline = TextStr::Inline(InlineTextStr::from_short(""));
+        assert_zero_padded(&empty_inline);
+        assert_eq!(empty_inline, TextStr::EMPTY);
+        assert_eq!(empty_inline, TextStr::Inline(InlineTextStr::from_short("")));
+
+        for len in 1..=32usize {
+            let slice = &ALPHA[..len];
+            let from_ref = TextStr::from(slice);
+            let from_owned = TextStr::from(String::from(slice));
+            let from_fmt = TextStr::from_args(format_args!("{slice}"));
+            let mid = len / 2;
+            let from_split = TextStr::from_args(format_args!("{}{}", &slice[..mid], &slice[mid..]));
+            let cloned = from_ref.clone();
+            assert_eq!(from_ref.is_inline(), len <= INLINE_CAP);
+            assert_eq!(from_fmt.is_inline(), len <= INLINE_CAP);
+            assert_eq!(from_split.is_inline(), len <= INLINE_CAP);
+
+            for candidate in [&from_ref, &from_owned, &from_fmt, &from_split, &cloned] {
+                assert_zero_padded(candidate);
+                assert_eq!(*candidate, from_ref);
+                assert_eq!(*candidate, TextStr::from_static(slice));
+                assert_eq!(*candidate, TextStr::owned_from_str(slice));
+                assert_eq!(*candidate, TextStr::from_shared(Rc::from(slice)));
+            }
+
+            let shorter = TextStr::from(&ALPHA[..len - 1]);
+            assert_ne!(from_ref, shorter);
+
+            let mut bytes = slice.as_bytes().to_vec();
+            for pos in [0, len / 2, len - 1] {
+                bytes[pos] = if bytes[pos] == b'Z' { b'Y' } else { b'Z' };
+                let diff = TextStr::from(std::str::from_utf8(&bytes).unwrap());
+                assert_zero_padded(&diff);
+                assert_ne!(from_ref, diff);
+                bytes[pos] = slice.as_bytes()[pos];
+            }
+        }
+
+        for ch in ['a', 'é', '中', '🦀'] {
+            let s = TextStr::from(ch);
+            assert!(s.is_inline());
+            assert_zero_padded(&s);
+        }
+
+        let mut wiped = InlineTextStr::from_short(&ALPHA[..INLINE_CAP]);
+        wiped.wipe();
+        assert_eq!(wiped.len(), 0);
+        assert!(wiped.buf.iter().all(|&b| b == 0));
+        assert_eq!(TextStr::Inline(wiped), empty_inline);
+    }
 }

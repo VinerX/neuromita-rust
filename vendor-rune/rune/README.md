@@ -3,7 +3,7 @@
 Rune's core crate: views, layout, animation, GPU rendering, text, native platform bridges, and
 headless agent tooling. Apps depend on `rune` alone; it re-exports the public APIs of the
 foundation crates beneath it (`rune-core`, `rune-motion`, `rune-gpu`, `rune-image`, `rune-text`,
-`rune-edit`, `rune-spell`, `rune-media`).
+`rune-edit`, `rune-spell`, `rune-media-surface`, `rune-media-av`).
 
 - **How it works internally:** [`ARCHITECTURE.md`](../../ARCHITECTURE.md) (crate layering,
   single-thread frame pipeline, `RuntimeCore` state ownership, hosts, and shader variants).
@@ -295,6 +295,11 @@ text_input(&state.body, type_::BODY)
     .on_edit(|s: &mut State| &mut s.body)
 ```
 
+In rich multi-line fields, unmodified `Tab` inserts `\t` inside code blocks and indents list items
+by default, while `Shift+Tab` outdents nested list items (and exits backward at depth `0` or outside
+lists); `Escape` blurs the field when no composition, extra caret, popover, or modal claims it. Set
+`.indent_with_tab(false)` so `Tab` and `Shift+Tab` always move focus (WCAG 2.1.2).
+
 ### Key routing
 
 OS keys (after global shortcuts and native menu key equivalents) route to the first step that
@@ -317,8 +322,11 @@ consumes them:
 7. **Field `on_input_key` & popovers:** runs on the focused editor; then unmodified `Escape`
    closes the topmost `El::on_escape` surface not behind a modal.
 8. **Unfocused `App::on_key`:** runs when `tx.focused()` is `None`.
-9. **Built-in focus navigation:** `Escape` dismisses the active modal (whole-window or
-   `.modal_scope(host)`); `Tab`/`Shift+Tab` (and opt-in `Option+Tab`) move focus; arrows/Home/End/Page
+9. **Built-in focus navigation:** before moving focus, an editable multi-line rich field consumes
+   unmodified `Tab` in code blocks and list items (and `Shift+Tab` in nested lists above depth `0`)
+   unless `.indent_with_tab(false)` is set; otherwise `Escape` dismisses the active modal
+   (whole-window or `.modal_scope(host)`), `Tab`/`Shift+Tab` (and opt-in `Option+Tab`) move focus,
+   arrows/Home/End/Page
    keys drive sliders and `focus_group`s; `Space` activates controls; `Return` activates
    `press_on_return()` items, rows, and links.
 10. **Focused `TextEdit` editor:** handles typing, caret motion, selection, and clipboard shortcuts.
@@ -351,7 +359,7 @@ consumes them:
   an Apple `CAMetalLayer` on macOS and iOS.
 - **Images, video, and audio:** `Pixels` updates dynamic RGBA buffers without re-running `view`;
   `NativeSurface` imports zero-copy GPU video frames (macOS `IOSurface` via `CVMetalTextureCache`,
-  Windows D3D shared textures, Linux dmabufs; see `examples/video-tiles`); `rune-media` provides
+  Windows D3D shared textures, Linux dmabufs; see `examples/video-tiles`, via `rune-media-surface`); `rune-media-av` provides
   `Player`, `Thumbnails`, `Recorder`, and `AudioOutput`.
 
 ## Accessibility
@@ -385,7 +393,8 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
 - **CPU-first startup (`CpuFirst`):** on Windows, Linux, and full-window web pages, opaque windows
   paint frame 1 immediately on `CpuPainter` / 2D canvas and hand over to the GPU in the background
   (`CpuFirst::Auto`, overridable via `RUNE_CPU_FIRST`), staying on `CpuPainter` at idle when only
-  software adapters (WARP, lavapipe) exist.
+  software adapters (WARP, lavapipe) exist (requires the default-on `cpu-boot` feature when using
+  `default-features = false`).
 - **Defer non-visual startup to `on_ready`:** network, indexing, tray icons, and secondary windows
   belong in `App::on_ready`, which runs after frame 1. Land post-launch state within the first
   second via `tx.instant()` so startup stays still and holds at most two drawables.

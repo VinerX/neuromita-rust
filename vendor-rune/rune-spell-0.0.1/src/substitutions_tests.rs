@@ -32,6 +32,7 @@ fn test_override_guards_restore_previous_state_on_drop() {
             smart_quotes: true,
             smart_dashes: true,
             text_replacement: true,
+            smart_period: true,
         });
         assert_eq!(
             system_substitution_prefs(),
@@ -39,6 +40,7 @@ fn test_override_guards_restore_previous_state_on_drop() {
                 smart_quotes: true,
                 smart_dashes: true,
                 text_replacement: true,
+                smart_period: true,
             }
         );
     }
@@ -66,4 +68,31 @@ fn test_override_guards_restore_previous_state_on_drop() {
             ])
         );
     }
+}
+
+#[test]
+fn merge_replacement_pairs_preserves_order_and_dedups_checker() {
+    let defaults = vec![
+        ("z".into(), "Z1".into(), true),
+        ("a".into(), "A1".into(), true),
+        ("m".into(), "off".into(), false),
+        ("a".into(), "A2".into(), true),
+    ];
+    let checker = vec![
+        ("b".into(), "B1".into()),
+        ("".into(), "empty".into()),
+        ("m".into(), "stale".into()),
+        ("b".into(), "B2".into()),
+        ("c".into(), "C1".into()),
+        ("z".into(), "Z2".into()),
+    ];
+    assert_eq!(
+        merge_replacement_pairs(defaults, checker),
+        vec![
+            ("z".into(), "Z1".into()),
+            ("a".into(), "A1".into()),
+            ("b".into(), "B1".into()),
+            ("c".into(), "C1".into()),
+        ]
+    );
 }

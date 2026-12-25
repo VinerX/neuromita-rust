@@ -12,12 +12,13 @@ use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
+use super::super::color::{ColorAction, NclxColor, parse_av1_seq_hdr_color, resolve_cicp};
 use super::super::limits::too_large;
-use super::convert::{apply_alpha, picture_to_rgba};
+use super::convert::{apply_alpha, extract_alpha, picture_to_rgba};
 use super::dynlib::DynLib;
-use super::picture::seq_hdr;
+use super::picture::{picture_color, seq_hdr};
 use super::{BackendError, DecodedAvif, avif_err, invalid};
-use crate::{ImageError, ImageLimits};
+use crate::{ColorGamut, ImageError, ImageLimits};
 
 /// Required `libdav1d` C API major version (`DAV1D_API_VERSION_MAJOR`, matching `libdav1d.so.7`).
 const EXPECTED_API_MAJOR: c_uint = 7;
@@ -71,8 +72,8 @@ struct Dav1dContext {
 
 /// Prefix of C `struct Dav1dSequenceHeader` (`dav1d/headers.h`, API 7.x).
 ///
-/// Only `mtrx` and `color_range` are read through shared pointers owned by `Dav1dPicture`; every
-/// field in the full C struct has alignment `<= align_of::<c_int>()`.
+/// Only `pri`, `trc`, `mtrx`, and `color_range` are read through shared pointers owned by
+/// `Dav1dPicture`; every field in the full C struct has alignment `<= align_of::<c_int>()`.
 #[repr(C)]
 #[allow(dead_code)]
 pub(super) struct Dav1dSequenceHeader {
@@ -343,48 +344,60 @@ fn resolve(lib: DynLib) -> Result<LibDav1d, String> {
     }
 }
 
-/// Decodes an AVIF still using `rune-avif-parse` + runtime-loaded `libdav1d` API 7.x.
+/// Decodes a pre-validated AVIF still using runtime-loaded `libdav1d` API 7.x.
 pub(super) fn decode_avif(
-    bytes: &[u8],
+    mut avif: rune_avif_parse::AvifData,
     limits: ImageLimits,
     frame_size_limit: u32,
+    has_icc: bool,
 ) -> Result<DecodedAvif, BackendError> {
     let lib = load().map_err(BackendError::Unavailable)?;
-    let parse_limits = rune_avif_parse::ParseLimits::new().with_ignore_oversized_icc(true);
-    let mut avif = rune_avif_parse::read_avif_with_limits(bytes, parse_limits)
-        .map_err(|e| BackendError::Fatal(avif_err(&e)))?;
-    if avif.file_type.major_brand == rune_avif_parse::FourCc::AVIS {
-        return Err(BackendError::Fatal(invalid(
-            "animated AVIF is not supported",
-        )));
-    }
-    if avif.file_type.major_brand != rune_avif_parse::FourCc::AVIF {
-        return Err(BackendError::Fatal(invalid(
-            "ftyp major brand must be avif",
-        )));
-    }
-    if avif.grid.is_some() || avif.alpha_grid.is_some() {
-        return Err(BackendError::Fatal(invalid(
-            "grid-based AVIF collage is not supported",
-        )));
-    }
-    if avif.primary_item_type != Some(rune_avif_parse::FourCc::AV01) {
-        return Err(BackendError::Fatal(invalid(
-            "primary_item_id missing or type is not av01 in iinf box",
-        )));
-    }
-
     let mut decoder = Dav1dDecoder::open(lib, frame_size_limit).map_err(BackendError::Fatal)?;
+    let container_nclx = avif.nclx().map(NclxColor::from_parsed);
+    let mut alpha_buf = if avif.premultiplied_alpha
+        && !has_icc
+        && let Some(alpha_av1) = avif.alpha_item.take()
+    {
+        let alpha = decoder
+            .decode_still(&alpha_av1)
+            .map_err(BackendError::Fatal)?;
+        Some(extract_alpha(alpha, limits).map_err(BackendError::Fatal)?)
+    } else {
+        None
+    };
     let primary_av1 = std::mem::take(&mut avif.primary_item);
     let primary = decoder
         .decode_still(&primary_av1)
         .map_err(BackendError::Fatal)?;
     let color_mc = seq_hdr(primary).map(|h| h.mtrx);
+    let seq_color = picture_color(primary).or_else(|| parse_av1_seq_hdr_color(&primary_av1));
+    let effective = resolve_cicp(container_nclx, seq_color);
+    let cicp_override = container_nclx.map(|_| effective);
+    let (transform, gamut, color_applied) = if has_icc {
+        (None, ColorGamut::Srgb, false)
+    } else {
+        match effective.action() {
+            ColorAction::SrgbFastPath => (None, ColorGamut::Srgb, true),
+            ColorAction::PreserveGamut(gamut) => (None, gamut, true),
+            ColorAction::Transform(tf) => (Some(tf), tf.output_gamut(), true),
+        }
+    };
+    let premul_alpha = if transform.is_some() {
+        alpha_buf.take()
+    } else {
+        None
+    };
     let (width, height, mut pixels) =
-        picture_to_rgba(primary, limits).map_err(BackendError::Fatal)?;
+        picture_to_rgba(primary, limits, cicp_override, transform, premul_alpha.as_ref())
+            .map_err(BackendError::Fatal)?;
+    drop(premul_alpha);
     drop(primary_av1);
 
-    if let Some(alpha_av1) = avif.alpha_item.take() {
+    if let Some(alpha) = alpha_buf {
+        alpha
+            .apply(width, height, &mut pixels, color_mc)
+            .map_err(BackendError::Fatal)?;
+    } else if let Some(alpha_av1) = avif.alpha_item.take() {
         let alpha = decoder
             .decode_still(&alpha_av1)
             .map_err(BackendError::Fatal)?;
@@ -402,8 +415,10 @@ pub(super) fn decode_avif(
         width,
         height,
         pixels,
-        icc_applied: false,
+        color_applied,
         orientation_applied: false,
+        gamut,
+        cicp: effective,
     })
 }
 
@@ -418,7 +433,7 @@ pub(super) fn decode_av1_frame_with_limit(
     let pic = decoder
         .decode_still(av1_bytes)
         .map_err(BackendError::Fatal)?;
-    picture_to_rgba(pic, limits).map_err(BackendError::Fatal)
+    picture_to_rgba(pic, limits, None, None, None).map_err(BackendError::Fatal)
 }
 
 struct Dav1dDecoder {
@@ -432,9 +447,7 @@ impl Dav1dDecoder {
         if frame_size_limit == 0 {
             return Err(too_large());
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .min(32);
+        let threads = crate::decode::cached_parallelism_or(4).min(32);
         let mut settings = MaybeUninit::<Dav1dSettings>::zeroed();
         // SAFETY: `settings` points to valid writable storage for API-7 `Dav1dSettings`, which
         // `dav1d_default_settings` initializes completely.

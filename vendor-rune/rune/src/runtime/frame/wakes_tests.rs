@@ -1,5 +1,7 @@
 //! Timer wake scheduling, keyed wake replacement/cancellation, and zero-drift no-op re-requests.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::time::Duration;
 
 use crate::{Cx, El, Env, ManualClock, Runtime, Tx, WakeKey};
@@ -506,9 +508,6 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
                 crate::el()
                     .key("retained")
                     .size(200.0, 48.0)
-                    .retained_layer(crate::present::RetainedLayerSpec::new(
-                        crate::present::RetainedLayerId(77),
-                    ))
                     .child(crate::el::text("Retained label").key("retained_label")),
             )
     }
@@ -516,7 +515,7 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     fn glyph_quads(instances: &[crate::render::Instance]) -> Vec<([f32; 4], [f32; 4], [f32; 4])> {
         instances
             .iter()
-            .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
             .map(|i| (i.rect, i.uv, i.params))
             .collect()
     }
@@ -536,7 +535,7 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     let entries_1x = rt.core().text.atlas.glyph_entries();
     let icons_1x = rt.core().text.atlas.icon_entries();
     assert!(entries_1x > 0 && icons_1x > 0, "1x frame populated glyph and icon masks");
-    assert!(rt.core().paint.text_quads.len() > 0);
+    assert!(rt.core().paint.text_quads.or_init().len() > 0);
     assert_eq!(rt.core().text.atlas.backing(), crate::text::AtlasBacking::Gpu);
     assert_eq!(rt.core().text.atlas.resets(), 0);
 
@@ -566,8 +565,8 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     assert_eq!(rt.core().text.atlas.icon_entries(), 0);
     assert_eq!(rt.core().text.atlas.page_count(), 1);
     assert_eq!(rt.core().text.atlas.page_rows(0), 0);
-    assert_eq!(rt.core().paint.text_quads.len(), 0);
-    assert_eq!(rt.core().paint.gradient_glyphs.len(), 0);
+    assert_eq!(rt.core().paint.text_quads.or_init().len(), 0);
+    assert_eq!(rt.core().paint.gradient_glyphs.or_init().len(), 0);
     assert!(rt.core().text.atlas.resident_caches.is_empty());
     assert!(rt.core().text.atlas.clock() > clock_before);
     assert!(rt.core().text.atlas.outlines.generation() > outlines_before);
@@ -580,10 +579,6 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     assert!(rt.core().text.atlas.data.is_empty() && rt.core().text.atlas.data.capacity() == 0);
     assert_eq!(rt.core().text.atlas.page_count(), 1);
     assert_eq!(rt.paint_keep_mismatches(), 0, "PaintKeep stays clean after ScaleFactorChanged");
-    let ret_2x = rt
-        .present_layer_content(crate::present::RetainedLayerId(77))
-        .expect("retained layer re-captured at 2x");
-    assert_eq!(ret_2x.dpi_scale, 2.0);
 
     let mut fresh_2x = Runtime::new(ScaleState { zoom: 1.0 }, scale_view, (420.0, 220.0), Env::new(true, 2.0));
     fresh_2x.frame(0.0);
@@ -607,10 +602,6 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     assert!(rt.core().text.atlas.data.is_empty() && rt.core().text.atlas.data.capacity() == 0);
     assert_eq!(rt.core().text.atlas.page_count(), 1);
     assert_eq!(rt.paint_keep_mismatches(), 0, "PaintKeep stays clean after Cx::zoom");
-    let ret_3x = rt
-        .present_layer_content(crate::present::RetainedLayerId(77))
-        .expect("retained layer re-captured at 3x");
-    assert_eq!(ret_3x.dpi_scale, 3.0);
 
     let mut fresh_3x = Runtime::new(ScaleState { zoom: 1.5 }, scale_view, (420.0, 220.0), Env::new(true, 2.0));
     fresh_3x.frame(0.0);

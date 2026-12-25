@@ -34,6 +34,7 @@ pub const WHOLE_SIZE: u64 = !0;
 pub const MAX_EXTENSION_NAME_SIZE: usize = 256;
 pub const MAX_PHYSICAL_DEVICE_NAME_SIZE: usize = 256;
 pub const UUID_SIZE: usize = 16;
+pub const LUID_SIZE: usize = 8;
 pub const MAX_MEMORY_TYPES: usize = 32;
 pub const MAX_MEMORY_HEAPS: usize = 16;
 
@@ -60,11 +61,14 @@ pub const EXT_SWAPCHAIN_COLORSPACE_NAME: &CStr = c"VK_EXT_swapchain_colorspace";
 pub const EXT_DEBUG_UTILS_NAME: &CStr = c"VK_EXT_debug_utils";
 pub const LUNARG_DIRECT_DRIVER_LOADING_NAME: &CStr = c"VK_LUNARG_direct_driver_loading";
 
-// Device extension names (19)
+// Device extension names (23)
 pub const KHR_SWAPCHAIN_NAME: &CStr = c"VK_KHR_swapchain";
+pub const KHR_16BIT_STORAGE_NAME: &CStr = c"VK_KHR_16bit_storage";
+pub const KHR_SHADER_FLOAT16_INT8_NAME: &CStr = c"VK_KHR_shader_float16_int8";
 pub const KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME: &CStr = c"VK_KHR_swapchain_mutable_format";
 pub const KHR_IMAGE_FORMAT_LIST_NAME: &CStr = c"VK_KHR_image_format_list";
 pub const KHR_INCREMENTAL_PRESENT_NAME: &CStr = c"VK_KHR_incremental_present";
+pub const GOOGLE_DISPLAY_TIMING_NAME: &CStr = c"VK_GOOGLE_display_timing";
 pub const KHR_MAINTENANCE1_NAME: &CStr = c"VK_KHR_maintenance1";
 pub const KHR_GET_MEMORY_REQUIREMENTS2_NAME: &CStr = c"VK_KHR_get_memory_requirements2";
 pub const KHR_BIND_MEMORY2_NAME: &CStr = c"VK_KHR_bind_memory2";

@@ -1,12 +1,18 @@
-use std::collections::HashSet;
+use std::collections::VecDeque;
 
-use rune_x11::{CURRENT_TIME, xinput::Fp3232};
+use rune_core::FxHashSet;
+use rune_x11::{CURRENT_TIME, Event as XrbEvent, xinput::Fp3232, xkb, xproto};
 
 use crate::dpi::{LogicalSize, PhysicalSize, Size};
-use crate::event::{Modifiers, WindowEvent};
+use crate::event::{ElementState, Modifiers, WindowEvent};
+use crate::keyboard::{Key, ModifiersState, NamedKey};
+use crate::unix::xkb::{KeyboardContext, XkbContext, xkb_state_component};
+use crate::unix::x11::connection::xkb_select_events_masks;
+use crate::unix::x11::event_loop::pop_next_xcb_event;
 use crate::unix::x11::hints::{adjust_size_for_dpi, cast_size_to_hint, dpi_normal_hints};
 use crate::unix::x11::input::{DeviceValuators, ScrollAxis, ValuatorInfo};
 use crate::unix::x11::make_window_id;
+use crate::unix::x11::xim::x11_key_state_from_xlib;
 use crate::unix::x11::monitor::{
     MAX_X11_SCALE_FACTOR, calc_dpi_factor, is_valid_x11_scale_factor,
 };
@@ -15,9 +21,13 @@ use crate::window::WindowId;
 
 use super::input::{
     FocusHandoff, apply_focus_in, apply_focus_out, clear_destroyed_window_focus,
-    decode_xi_raw_valuators, decode_xi_scroll_valuators, xi_valuator_index,
+    decode_xi_raw_valuators, decode_xi_scroll_valuators, push_xkb_key_event_with_state,
+    sync_active_window_modifiers, xi_valuator_index,
 };
-use super::{PendingDndRequest, matches_pending_dnd_request};
+use super::{
+    PendingDndRequest, dispatch_xim_replayed_key, is_keyboard_mapping_notify,
+    is_keymap_reload_event, matches_pending_dnd_request,
+};
 
 fn fp(integral: i32) -> Fp3232 {
     Fp3232 { integral, frac: 0 }
@@ -179,7 +189,7 @@ fn hints_and_x11_scale_guards_reject_non_normal_huge_and_negative_inputs() {
 
 #[test]
 fn pending_dnd_request_ignores_stale_window_source_target_and_time_replies() {
-    let req = PendingDndRequest { requestor: 2, source: 10, target: 42, time: 200 };
+    let req = PendingDndRequest { requestor: 2, source: 10, target: 42, time: 200, for_drop: false };
     assert!(matches_pending_dnd_request(Some(req), Some(10), 2, 42, 200));
     assert!(!matches_pending_dnd_request(Some(req), Some(10), 1, 42, 200));
     assert!(!matches_pending_dnd_request(Some(req), Some(20), 2, 42, 200));
@@ -194,6 +204,14 @@ fn pending_dnd_request_ignores_stale_window_source_target_and_time_replies() {
     assert!(matches_pending_dnd_request(Some(current), Some(10), 2, 42, 250));
     assert!(!matches_pending_dnd_request(Some(current), Some(10), 2, 99, CURRENT_TIME));
     assert!(!matches_pending_dnd_request(Some(current), Some(10), 1, 42, CURRENT_TIME));
+
+    let drop_req = PendingDndRequest { for_drop: true, time: 512, ..req };
+    assert!(matches_pending_dnd_request(Some(drop_req), Some(10), 2, 42, 512));
+    assert!(!matches_pending_dnd_request(Some(drop_req), Some(10), 2, 42, 513));
+    assert!(!matches_pending_dnd_request(Some(drop_req), Some(10), 2, 42, CURRENT_TIME));
+    let drop_v0 = PendingDndRequest { time: CURRENT_TIME, ..drop_req };
+    assert!(matches_pending_dnd_request(Some(drop_v0), Some(10), 2, 42, CURRENT_TIME));
+    assert!(matches_pending_dnd_request(Some(drop_v0), Some(10), 2, 42, 999));
 }
 
 fn drain_window_events(sink: &mut EventSink) -> Vec<(WindowId, WindowEvent)> {
@@ -213,8 +231,8 @@ fn focus_handoff_defocuses_previous_window_and_clears_destroyed_active_window() 
     let wid_b = make_window_id(WIN_B);
 
     let mut active = None;
-    let mut pressed = HashSet::new();
-    let mut composing = HashSet::new();
+    let mut pressed = FxHashSet::default();
+    let mut composing = FxHashSet::default();
     let mut sink = EventSink::new();
 
     // FocusIn(A) activates A; duplicate FocusIn(A) is a no-op.
@@ -291,4 +309,477 @@ fn focus_handoff_defocuses_previous_window_and_clears_destroyed_active_window() 
             (wid_a, WindowEvent::Focused(false)),
         ],
     );
+}
+
+#[test]
+fn x11_key_event_reconciles_ev_state_and_inactive_window_without_clobbering_xkb() {
+    const KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "test" {
+            minimum = 8;
+            maximum = 255;
+            <LCTL> = 37;
+            <AC01> = 38;
+            <LFSH> = 50;
+            <CAPS> = 66;
+            <INS>  = 118;
+        };
+        xkb_types "test" {
+            type "ONE_LEVEL" {
+                modifiers = none;
+                level_name[Level1] = "Any";
+            };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "test" {};
+        xkb_symbols "test" {
+            key <LCTL> { [ Control_L ] };
+            key <AC01> { type = "TWO_LEVEL", [ a, A ] };
+            key <LFSH> { [ Shift_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            key <INS>  { [ Insert ] };
+            modifier_map Shift { <LFSH> };
+            modifier_map Lock { <CAPS> };
+            modifier_map Control { <LCTL> };
+        };
+    };"#;
+    const COMPOSE: &str = "<dead_acute> <a> : \"á\" aacute\n";
+    const SHIFT: u16 = 0x01;
+    const LOCK: u16 = 0x02;
+    const CTRL: u16 = 0x04;
+    const BUTTON1: u16 = 0x0100;
+    const WIN_A: u32 = 10;
+    const KC_A: u32 = 38;
+    const KC_INS: u32 = 118;
+
+    if XkbContext::new().is_none() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "libxkbcommon.so must be loadable on Linux CI",
+        );
+        return;
+    }
+    let mut xkb = KeyboardContext::from_in_memory(KEYMAP, COMPOSE, "en_US.UTF-8")
+        .expect("compile in-memory keymap");
+    let mut pressed = FxHashSet::default();
+    let mut sink = EventSink::new();
+    let wid_a = make_window_id(WIN_A);
+
+    // 1. Focused window with CapsLock locked; ev.state adds Shift (plus Button1Mask, ignored).
+    xkb.state_mut().unwrap().update_mask(0, 0, u32::from(LOCK), 0, 0, 0);
+    push_xkb_key_event_with_state(
+        &mut xkb,
+        &mut pressed,
+        Some(WIN_A),
+        &mut sink,
+        WIN_A,
+        KC_INS,
+        true,
+        SHIFT | LOCK | BUTTON1,
+    );
+    let evs = drain_window_events(&mut sink);
+    assert_eq!(evs.len(), 3);
+    assert_eq!(
+        evs[0],
+        (wid_a, WindowEvent::ModifiersChanged(Modifiers::from(ModifiersState::SHIFT | ModifiersState::CAPS_LOCK)))
+    );
+    assert!(matches!(
+        &evs[1],
+        (w, WindowEvent::KeyboardInput { event, .. })
+            if *w == wid_a && event.logical_key == Key::Named(NamedKey::Insert)
+    ));
+    assert_eq!(
+        evs[2],
+        (wid_a, WindowEvent::ModifiersChanged(Modifiers::from(ModifiersState::CAPS_LOCK)))
+    );
+    let st = xkb.state_mut().unwrap();
+    assert_eq!(st.serialize_mods(xkb_state_component::XKB_STATE_MODS_DEPRESSED), 0);
+    assert_eq!(st.serialize_mods(xkb_state_component::XKB_STATE_MODS_LATCHED), 0);
+    assert_eq!(st.serialize_mods(xkb_state_component::XKB_STATE_MODS_LOCKED), u32::from(LOCK));
+
+    // 2. Divergent ev.state clears stuck Ctrl/CapsLock temporarily, decodes shifted `A`, and
+    // restores exact depressed/latched/locked XKB masks afterward.
+    st.update_mask(u32::from(CTRL), u32::from(SHIFT), u32::from(LOCK), 0, 0, 0);
+    push_xkb_key_event_with_state(
+        &mut xkb,
+        &mut pressed,
+        Some(WIN_A),
+        &mut sink,
+        WIN_A,
+        KC_A,
+        true,
+        SHIFT,
+    );
+    let evs = drain_window_events(&mut sink);
+    assert_eq!(evs.len(), 3);
+    assert_eq!(evs[0], (wid_a, WindowEvent::ModifiersChanged(Modifiers::from(ModifiersState::SHIFT))));
+    assert!(matches!(
+        &evs[1],
+        (w, WindowEvent::KeyboardInput { event, .. })
+            if *w == wid_a && matches!(&event.logical_key, Key::Character(s) if s.as_str() == "A")
+    ));
+    assert_eq!(
+        evs[2],
+        (
+            wid_a,
+            WindowEvent::ModifiersChanged(Modifiers::from(
+                ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::CAPS_LOCK
+            ))
+        )
+    );
+    let st = xkb.state_mut().unwrap();
+    assert_eq!(st.serialize_mods(xkb_state_component::XKB_STATE_MODS_DEPRESSED), u32::from(CTRL));
+    assert_eq!(st.serialize_mods(xkb_state_component::XKB_STATE_MODS_LATCHED), u32::from(SHIFT));
+    assert_eq!(st.serialize_mods(xkb_state_component::XKB_STATE_MODS_LOCKED), u32::from(LOCK));
+
+    // 3. Inactive window (`active_window == None`): XKB already matches Shift, host assumed empty.
+    st.update_mask(u32::from(SHIFT), 0, 0, 0, 0, 0);
+    push_xkb_key_event_with_state(
+        &mut xkb,
+        &mut pressed,
+        None,
+        &mut sink,
+        WIN_A,
+        KC_INS,
+        false,
+        SHIFT,
+    );
+    let evs = drain_window_events(&mut sink);
+    assert_eq!(evs.len(), 3);
+    assert_eq!(evs[0], (wid_a, WindowEvent::ModifiersChanged(Modifiers::from(ModifiersState::SHIFT))));
+    assert_eq!(evs[2], (wid_a, WindowEvent::ModifiersChanged(Modifiers::default())));
+    assert_eq!(xkb.state_mut().unwrap().modifiers(), ModifiersState::SHIFT);
+
+    // 4. Focused window with matching ev.state emits no extra `ModifiersChanged`.
+    push_xkb_key_event_with_state(
+        &mut xkb,
+        &mut pressed,
+        Some(WIN_A),
+        &mut sink,
+        WIN_A,
+        KC_INS,
+        true,
+        SHIFT,
+    );
+    let evs = drain_window_events(&mut sink);
+    assert_eq!(evs.len(), 1);
+    assert!(matches!(
+        &evs[0],
+        (w, WindowEvent::KeyboardInput { event, .. })
+            if *w == wid_a && event.logical_key == Key::Named(NamedKey::Insert)
+    ));
+}
+
+#[test]
+fn x11_key_reconcile_preserves_unknown_initial_group_and_keymap_reload_syncs_modifiers() {
+    const TWO_GROUP_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "two_group" {
+            minimum = 8;
+            maximum = 255;
+            <AC01> = 38;
+            <LFSH> = 50;
+            <CAPS> = 66;
+        };
+        xkb_types "two_group" {
+            type "ONE_LEVEL" {
+                modifiers = none;
+                level_name[Level1] = "Any";
+            };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "two_group" {};
+        xkb_symbols "two_group" {
+            key <AC01> {
+                type[group1] = "TWO_LEVEL",
+                type[group2] = "TWO_LEVEL",
+                symbols[group1] = [ a, A ],
+                symbols[group2] = [ b, B ]
+            };
+            key <LFSH> { [ Shift_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            modifier_map Shift { <LFSH> };
+            modifier_map Lock { <CAPS> };
+        };
+    };"#;
+    const COMPOSE: &str = "<dead_acute> <a> : \"á\" aacute\n";
+    const SHIFT: u16 = 0x01;
+    const LOCK: u16 = 0x02;
+    const WIN_A: u32 = 10;
+    const KC_A: u32 = 38;
+
+    if XkbContext::new().is_none() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "libxkbcommon.so must be loadable on Linux CI",
+        );
+        return;
+    }
+    let mut xkb = KeyboardContext::from_in_memory(TWO_GROUP_KEYMAP, COMPOSE, "en_US.UTF-8")
+        .expect("compile two-group in-memory keymap");
+    let mut pressed = FxHashSet::default();
+    let mut sink = EventSink::new();
+    let wid_a = make_window_id(WIN_A);
+
+    // Simulate `XkbState::new_x11` starting on group 1 (or right after keymap reload) before any
+    // `XkbStateNotify` has populated cached layout groups.
+    let st = xkb.state_mut().unwrap();
+    st.update_mask(0, 0, 0, 0, 0, 1);
+    st.clear_cached_layouts_for_test();
+
+    // Baseline: unshifted press decodes from original group 1 (`"b"`).
+    push_xkb_key_event_with_state(&mut xkb, &mut pressed, Some(WIN_A), &mut sink, WIN_A, KC_A, true, 0);
+    let evs = drain_window_events(&mut sink);
+    assert!(matches!(
+        &evs[0],
+        (_, WindowEvent::KeyboardInput { event, .. })
+            if matches!(&event.logical_key, Key::Character(s) if s.as_str() == "b")
+    ));
+
+    // Reconcile a divergent `ev.state` carrying `SHIFT` with inferred group 0 (bits 13..14 = 0):
+    // it decodes temporarily under group 0 (`"A"`), then restores the untouched group-1 state.
+    push_xkb_key_event_with_state(&mut xkb, &mut pressed, Some(WIN_A), &mut sink, WIN_A, KC_A, false, SHIFT);
+    let evs = drain_window_events(&mut sink);
+    assert_eq!(evs.len(), 3);
+    assert!(matches!(
+        &evs[1],
+        (_, WindowEvent::KeyboardInput { event, .. })
+            if matches!(&event.logical_key, Key::Character(s) if s.as_str() == "A")
+    ));
+
+    // Subsequent unshifted press still decodes from the untouched original group 1 (`"b"`).
+    push_xkb_key_event_with_state(&mut xkb, &mut pressed, Some(WIN_A), &mut sink, WIN_A, KC_A, true, 0);
+    let evs = drain_window_events(&mut sink);
+    assert_eq!(evs.len(), 1);
+    assert!(matches!(
+        &evs[0],
+        (_, WindowEvent::KeyboardInput { event, .. })
+            if matches!(&event.logical_key, Key::Character(s) if s.as_str() == "b")
+    ));
+
+    // Keymap-reload modifier sync: no-op without an active window, emits fresh modifiers when active.
+    xkb.state_mut().unwrap().update_mask(0, 0, u32::from(LOCK), 0, 0, 0);
+    sync_active_window_modifiers(&mut xkb, None, &mut sink);
+    assert!(drain_window_events(&mut sink).is_empty());
+
+    sync_active_window_modifiers(&mut xkb, Some(WIN_A), &mut sink);
+    assert_eq!(
+        drain_window_events(&mut sink),
+        vec![(wid_a, WindowEvent::ModifiersChanged(Modifiers::from(ModifiersState::CAPS_LOCK)))],
+    );
+
+    // If keymap reload leaves `xkb` without a state, sync resets the active window to empty.
+    let mut empty_xkb = KeyboardContext::new().expect("create empty keyboard context");
+    sync_active_window_modifiers(&mut empty_xkb, Some(WIN_A), &mut sink);
+    assert_eq!(
+        drain_window_events(&mut sink),
+        vec![(wid_a, WindowEvent::ModifiersChanged(Modifiers::default()))],
+    );
+}
+
+#[test]
+fn keymap_reload_events_match_and_coalesce_without_crossing_key_events() {
+    let (events, map_parts) = xkb_select_events_masks();
+    assert_eq!(
+        events,
+        xkb::EventType::NEW_KEYBOARD_NOTIFY
+            | xkb::EventType::MAP_NOTIFY
+            | xkb::EventType::STATE_NOTIFY,
+    );
+    assert_eq!(map_parts, xkb::MapPart::ALL);
+    assert_ne!(map_parts.0 & xkb::MapPart::KEY_SYMS.0, 0);
+    assert_ne!(map_parts.0 & xkb::MapPart::MODIFIER_MAP.0, 0);
+
+    let map_ev = |request| xproto::MappingNotifyEvent { request, ..Default::default() };
+    assert!(is_keyboard_mapping_notify(&map_ev(xproto::Mapping::MODIFIER.0)));
+    assert!(is_keyboard_mapping_notify(&map_ev(xproto::Mapping::KEYBOARD.0)));
+    assert!(!is_keyboard_mapping_notify(&map_ev(xproto::Mapping::POINTER.0)));
+    assert!(!is_keyboard_mapping_notify(&map_ev(3)));
+    assert!(!is_keyboard_mapping_notify(&map_ev(u8::MAX)));
+
+    let mapping = |request| XrbEvent::MappingNotify(map_ev(request));
+    let xkb_map = || XrbEvent::XkbMapNotify(xkb::MapNotifyEvent::default());
+    let xkb_nkn = || XrbEvent::XkbNewKeyboardNotify(xkb::NewKeyboardNotifyEvent::default());
+    let xkb_state = || XrbEvent::XkbStateNotify(xkb::StateNotifyEvent::default());
+    let kp = |detail| XrbEvent::KeyPress(xproto::KeyPressEvent { detail, ..Default::default() });
+
+    assert!(is_keymap_reload_event(&xkb_nkn()));
+    assert!(is_keymap_reload_event(&xkb_map()));
+    assert!(is_keymap_reload_event(&mapping(xproto::Mapping::KEYBOARD.0)));
+    assert!(is_keymap_reload_event(&mapping(xproto::Mapping::MODIFIER.0)));
+    assert!(!is_keymap_reload_event(&mapping(xproto::Mapping::POINTER.0)));
+    assert!(!is_keymap_reload_event(&xkb_state()));
+    assert!(!is_keymap_reload_event(&kp(255)));
+
+    // Consecutive reload notifications coalesce into one synchronous reload before KeyPress.
+    let mut burst = VecDeque::from([
+        xkb_nkn(),
+        xkb_map(),
+        mapping(xproto::Mapping::KEYBOARD.0),
+        mapping(xproto::Mapping::MODIFIER.0),
+        kp(255),
+    ]);
+    assert_eq!(pop_next_xcb_event(&mut burst), Some(xkb_nkn()));
+    assert_eq!(pop_next_xcb_event(&mut burst), Some(kp(255)));
+    assert_eq!(pop_next_xcb_event(&mut burst), None);
+
+    // Reloads separated by KeyPress or XkbStateNotify are never merged across them.
+    let mut interleaved = VecDeque::from([xkb_map(), kp(255), xkb_map(), kp(254)]);
+    assert_eq!(pop_next_xcb_event(&mut interleaved), Some(xkb_map()));
+    assert_eq!(pop_next_xcb_event(&mut interleaved), Some(kp(255)));
+    assert_eq!(pop_next_xcb_event(&mut interleaved), Some(xkb_map()));
+    assert_eq!(pop_next_xcb_event(&mut interleaved), Some(kp(254)));
+    assert_eq!(pop_next_xcb_event(&mut interleaved), None);
+
+    let mut with_state = VecDeque::from([
+        mapping(xproto::Mapping::KEYBOARD.0),
+        xkb_state(),
+        mapping(xproto::Mapping::KEYBOARD.0),
+    ]);
+    assert_eq!(pop_next_xcb_event(&mut with_state), Some(mapping(xproto::Mapping::KEYBOARD.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_state), Some(xkb_state()));
+    assert_eq!(pop_next_xcb_event(&mut with_state), Some(mapping(xproto::Mapping::KEYBOARD.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_state), None);
+
+    // Pointer MappingNotify does not trigger or get swallowed by reload coalescing.
+    let mut with_pointer = VecDeque::from([
+        mapping(xproto::Mapping::KEYBOARD.0),
+        mapping(xproto::Mapping::POINTER.0),
+        mapping(xproto::Mapping::KEYBOARD.0),
+    ]);
+    assert_eq!(pop_next_xcb_event(&mut with_pointer), Some(mapping(xproto::Mapping::KEYBOARD.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_pointer), Some(mapping(xproto::Mapping::POINTER.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_pointer), Some(mapping(xproto::Mapping::KEYBOARD.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_pointer), None);
+}
+
+#[test]
+fn xim_replayed_key_preserves_event_modifier_state_after_xkb_clears() {
+    const KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "test" {
+            minimum = 8;
+            maximum = 255;
+            <AE12> = 21;
+            <LCTL> = 37;
+            <AC01> = 38;
+            <LFSH> = 50;
+            <AB04> = 55;
+            <NMLK> = 77;
+        };
+        xkb_types "test" {
+            type "ONE_LEVEL" {
+                modifiers = none;
+                level_name[Level1] = "Any";
+            };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "test" {};
+        xkb_symbols "test" {
+            key <AE12> { [ dead_acute ] };
+            key <LCTL> { [ Control_L ] };
+            key <AC01> { type = "TWO_LEVEL", [ a, A ] };
+            key <LFSH> { [ Shift_L ] };
+            key <AB04> { type = "TWO_LEVEL", [ v, V ] };
+            key <NMLK> { [ Num_Lock ] };
+            modifier_map Shift { <LFSH> };
+            modifier_map Control { <LCTL> };
+            modifier_map Mod2 { <NMLK> };
+        };
+    };"#;
+    const COMPOSE: &str = "<dead_acute> <a> : \"á\" aacute\n";
+    const SHIFT: u16 = 0x01;
+    const CTRL: u16 = 0x04;
+    const MOD2: u16 = 0x10;
+    const IBUS_HANDLED: u32 = 1 << 24;
+    const IBUS_IGNORED: u32 = 1 << 25;
+    const WIN: u32 = 42;
+    const KC_DEAD: u32 = 21;
+    const KC_A: u32 = 38;
+    const KC_V: u32 = 55;
+
+    // Upper IM-private bits are masked out; low 16 bits (modifiers + XKB group) remain intact.
+    assert_eq!(x11_key_state_from_xlib(0x15 | IBUS_HANDLED | IBUS_IGNORED), SHIFT | CTRL | MOD2);
+    assert_eq!(x11_key_state_from_xlib(0x2015 | IBUS_IGNORED), 0x2015);
+
+    if XkbContext::new().is_none() {
+        assert!(std::env::var_os("CI").is_none(), "libxkbcommon.so must be loadable on Linux CI");
+        return;
+    }
+    let mut xkb = KeyboardContext::from_in_memory(KEYMAP, COMPOSE, "en_US.UTF-8")
+        .expect("compile in-memory keymap");
+    let mut pressed = FxHashSet::default();
+    let mut composing = FxHashSet::default();
+    let wid = make_window_id(WIN);
+    // Simulate XTest Ctrl+Shift+V (state = 0x15 with NumLock) replayed by IBus after Shift↑/Ctrl↑
+    // already cleared live XKB state back to locked Mod2 (NumLock) only.
+    xkb.state_mut().unwrap().update_mask(0, 0, u32::from(MOD2), 0, 0, 0);
+    let mut evs = Vec::new();
+    dispatch_xim_replayed_key(
+        &mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, true,
+        x11_key_state_from_xlib(0x15 | IBUS_IGNORED), |w, ev| evs.push((w, ev)),
+    );
+    let chord = ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::NUM_LOCK;
+    assert_eq!(evs.len(), 3);
+    assert_eq!(evs[0], (wid, WindowEvent::ModifiersChanged(Modifiers::from(chord))));
+    assert!(matches!(
+        &evs[1],
+        (w, WindowEvent::KeyboardInput { event, .. })
+            if *w == wid && event.state == ElementState::Pressed
+                && matches!(&event.logical_key, Key::Character(s) if s.as_str() == "V")
+    ));
+    assert_eq!(evs[2], (wid, WindowEvent::ModifiersChanged(Modifiers::from(ModifiersState::NUM_LOCK))));
+    let st = xkb.state_mut().unwrap();
+    assert_eq!(st.modifiers(), ModifiersState::NUM_LOCK);
+    assert_eq!(st.serialize_mods(xkb_state_component::XKB_STATE_MODS_DEPRESSED), 0);
+    assert_eq!(st.serialize_mods(xkb_state_component::XKB_STATE_MODS_LOCKED), u32::from(MOD2));
+
+    // Replayed release also brackets with the event's state and releases the key cleanly.
+    evs.clear();
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, false, 0x15, |w, ev| evs.push((w, ev)));
+    assert_eq!(evs.len(), 3);
+    assert!(!pressed.contains(&KC_V));
+
+    // Without NumLock (live state empty): brackets with Control|Shift and restores empty.
+    xkb.state_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+    evs.clear();
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, true, SHIFT | CTRL, |w, ev| evs.push((w, ev)));
+    assert_eq!(evs[0], (wid, WindowEvent::ModifiersChanged(Modifiers::from(ModifiersState::CONTROL | ModifiersState::SHIFT))));
+    assert_eq!(evs[2], (wid, WindowEvent::ModifiersChanged(Modifiers::default())));
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, false, SHIFT | CTRL, |_, _| {});
+
+    // Physical key whose live XKB state already matches emits no extra ModifiersChanged.
+    xkb.state_mut().unwrap().update_mask(u32::from(SHIFT | CTRL), 0, u32::from(MOD2), 0, 0, 0);
+    evs.clear();
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, true, 0x15, |w, ev| evs.push((w, ev)));
+    assert_eq!(evs.len(), 1);
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, false, 0x15, |_, _| {});
+
+    // Dead-key compose sequence through replayed keys continues to compose cleanly.
+    xkb.state_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+    evs.clear();
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_DEAD, true, 0, |w, ev| evs.push((w, ev)));
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_A, true, 0, |w, ev| evs.push((w, ev)));
+    assert!(matches!(&evs[0], (_, WindowEvent::KeyboardInput { event, .. }) if matches!(event.logical_key, Key::Dead(_))));
+    assert!(matches!(&evs[1], (_, WindowEvent::KeyboardInput { event, .. }) if matches!(&event.logical_key, Key::Character(s) if s.as_str() == "á")));
+
+    // Composing window, missing window, or keycode 0 emits nothing.
+    evs.clear();
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), false, WIN, KC_V, true, 0x15, |w, ev| evs.push((w, ev)));
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, 0, false, 0x15, |w, ev| evs.push((w, ev)));
+    composing.insert(WIN);
+    dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, true, 0x15, |w, ev| evs.push((w, ev)));
+    assert!(evs.is_empty());
 }

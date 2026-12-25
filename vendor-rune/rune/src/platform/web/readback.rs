@@ -1,8 +1,8 @@
 //! Hand-over pixel drift readback, GPU queue completion barriers, and WebGL2 `requestAnimationFrame`
 //! sync polling.
 
-use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
-use wasm_bindgen::JsCast;
+use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}, time::Duration};
+use wasm_bindgen::{JsCast, closure::Closure};
 use rune_window::event_loop::EventLoopProxy;
 use crate::time::Instant;
 use super::{Wake, gpu::GpuSide};
@@ -66,7 +66,7 @@ impl Readback {
             list.push(&row);
         });
         if let Some(device) = poll_device {
-            poll_until_done(device, &done, Instant::now() + FINISH_LIMIT);
+            poll_until_done(device, &done, FINISH_LIMIT, None);
         }
     }
 }
@@ -76,10 +76,122 @@ pub(super) fn drift_wanted() -> bool {
     js_sys::Reflect::get(&js_sys::global(), &"__runeDrift".into()).is_ok_and(|v| js_sys::Array::is_array(&v))
 }
 
+type TimeoutCleanup = RefCell<Option<super::panic_hook::CleanupGuard>>;
+
+struct TimeoutSlot {
+    handle: Cell<Option<rune_core::time::web_timers::WebTimerCancel>>,
+    active: Cell<bool>,
+    uncancelled: Cell<bool>,
+    pending: Cell<Option<(EventLoopProxy<Wake>, Wake)>>,
+    cleanup: TimeoutCleanup,
+}
+
+impl TimeoutSlot {
+    fn cancel_handle(&self) {
+        self.active.set(false);
+        let _ = self.pending.take();
+        if let Some(timer) = self.handle.take() && !timer.cancel() {
+            self.uncancelled.set(true);
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancel_handle();
+        if let Ok(mut slot) = self.cleanup.try_borrow_mut() {
+            let _ = slot.take();
+        }
+    }
+}
+
+struct BarrierTimeoutCancel {
+    slot: Rc<TimeoutSlot>,
+}
+
+impl BarrierTimeoutCancel {
+    fn cancel(&self) {
+        self.slot.cancel();
+    }
+}
+
+/// One-shot WebGPU barrier timeout cancelled when the barrier resolves, drops, or panics.
+struct BarrierTimeout {
+    slot: Rc<TimeoutSlot>,
+    closure: Option<Closure<dyn FnMut()>>,
+}
+
+impl BarrierTimeout {
+    fn arm(
+        done: &Rc<Cell<bool>>,
+        timeout: Duration,
+        proxy: EventLoopProxy<Wake>,
+        wake: Wake,
+    ) -> Option<Self> {
+        if super::panic_hook::is_panicked() {
+            return None;
+        }
+        let window = web_sys::window()?;
+        let slot = Rc::new(TimeoutSlot {
+            handle: Cell::new(None),
+            active: Cell::new(true),
+            uncancelled: Cell::new(false),
+            pending: Cell::new(Some((proxy, wake))),
+            cleanup: RefCell::new(None),
+        });
+        let weak_done: Weak<Cell<bool>> = Rc::downgrade(done);
+        let cb_slot = Rc::clone(&slot);
+        let closure = Closure::<dyn FnMut()>::new(move || {
+            let _ = cb_slot.handle.take();
+            if let Ok(mut guard) = cb_slot.cleanup.try_borrow_mut() {
+                let _ = guard.take();
+            }
+            let pending = cb_slot.pending.take();
+            if !cb_slot.active.get() || super::panic_hook::is_panicked() {
+                return;
+            }
+            // Leave `done` false so `on_handover_built_timeout` sees the barrier still pending
+            // (and still ignores this wake if `on_submitted_work_done` races ahead before dispatch).
+            if weak_done.upgrade().is_some_and(|flag| !flag.get())
+                && let Some((proxy, wake)) = pending
+            {
+                proxy.send_event(wake).ok();
+            }
+        });
+        let delay_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let timer = rune_core::time::web_timers::set_timeout(
+            window.as_ref(),
+            closure.as_ref(),
+            delay_ms,
+        )?;
+        slot.handle.set(Some(timer));
+        let cleanup_slot = Rc::clone(&slot);
+        *slot.cleanup.borrow_mut() = Some(super::panic_hook::register_cleanup(move || {
+            cleanup_slot.cancel_handle();
+        }));
+        Some(Self { slot, closure: Some(closure) })
+    }
+
+    fn cancel_handle(&self) -> BarrierTimeoutCancel {
+        BarrierTimeoutCancel { slot: Rc::clone(&self.slot) }
+    }
+}
+
+impl Drop for BarrierTimeout {
+    fn drop(&mut self) {
+        self.slot.cancel();
+        if let Some(closure) = self.closure.take() {
+            rune_core::time::web_timers::drop_or_disarm_closure(
+                !self.slot.uncancelled.get(),
+                closure,
+            );
+        }
+    }
+}
+
 /// Keeps an active `on_submitted_work_done` callback barrier alive. Dropping it cancels any
-/// further WebGL2 rAF polling for that barrier.
+/// pending WebGL2 rAF polling or WebGPU timeout timer and suppresses stale wake delivery.
 pub(super) struct DoneBarrier {
     done: Rc<Cell<bool>>,
+    _timeout: Option<BarrierTimeout>,
 }
 
 impl DoneBarrier {
@@ -88,34 +200,87 @@ impl DoneBarrier {
     }
 }
 
+impl Drop for DoneBarrier {
+    fn drop(&mut self) {
+        // The queue callback retains its own `Rc` clone until it runs or the device drops, so
+        // flip the shared flag here before `_timeout` drops to cancel pending polling/timers.
+        self.done.set(true);
+    }
+}
+
 /// A barrier the GPU's queue marks done once the work submitted so far finishes, waking the loop.
 /// On WebGL2 (`wgpu-core`), schedules non-blocking `Device::poll(PollType::Poll)` checks on
-/// `requestAnimationFrame` via `GlSyncPoll` until the callback fires or `FINISH_LIMIT` passes;
-/// on WebGPU the browser resolves it from its task queue.
+/// `requestAnimationFrame` via `GlSyncPoll` until the callback fires or `FINISH_LIMIT` of active
+/// animation-frame polling passes; on WebGPU the browser resolves it from its task queue.
 pub(super) fn when_done(side: &GpuSide, proxy: &EventLoopProxy<Wake>, event: Wake) -> DoneBarrier {
+    when_done_with_timeout(side, proxy, event, None)
+}
+
+/// Like [`when_done`], and sends `timeout` on `proxy` if the barrier does not resolve within
+/// `FINISH_LIMIT` (active animation-frame polling on WebGL2, or a cancellable browser timer on
+/// WebGPU).
+pub(super) fn when_done_or_timeout(
+    side: &GpuSide,
+    proxy: &EventLoopProxy<Wake>,
+    event: Wake,
+    timeout: Wake,
+) -> DoneBarrier {
+    when_done_with_timeout(side, proxy, event, Some((proxy.clone(), timeout)))
+}
+
+fn when_done_with_timeout(
+    side: &GpuSide,
+    proxy: &EventLoopProxy<Wake>,
+    event: Wake,
+    on_timeout: Option<(EventLoopProxy<Wake>, Wake)>,
+) -> DoneBarrier {
+    use super::web_math::handover_machine::{BarrierWaitKind, barrier_wait_kind};
     let done = Rc::new(Cell::new(false));
-    let set = PageOnly((done.clone(), proxy.clone()));
+    let wait_kind = barrier_wait_kind(side.backend, on_timeout.is_some());
+    let (timeout, poll_timeout) = match wait_kind {
+        BarrierWaitKind::Timer => (
+            on_timeout.and_then(|(timeout_proxy, wake)| {
+                BarrierTimeout::arm(&done, FINISH_LIMIT, timeout_proxy, wake)
+            }),
+            None,
+        ),
+        BarrierWaitKind::DevicePoll => (None, on_timeout),
+        BarrierWaitKind::None => (None, None),
+    };
+    let cancel = timeout.as_ref().map(BarrierTimeout::cancel_handle);
+    let set = PageOnly((done.clone(), proxy.clone(), cancel));
     side.gpu.queue.on_submitted_work_done(move || {
-        let PageOnly((done, proxy)) = &set;
-        done.set(true);
-        proxy.send_event(event).ok();
+        let PageOnly((done, proxy, cancel)) = &set;
+        if !done.replace(true) {
+            if let Some(cancel) = cancel {
+                cancel.cancel();
+            }
+            proxy.send_event(event).ok();
+        }
     });
-    if super::web_math::needs_device_poll(side.backend) {
-        poll_until_done(side.gpu.device.clone(), &done, Instant::now() + FINISH_LIMIT);
+    if wait_kind == BarrierWaitKind::DevicePoll {
+        poll_until_done(side.gpu.device.clone(), &done, FINISH_LIMIT, poll_timeout);
     }
-    DoneBarrier { done }
+    DoneBarrier { done, _timeout: timeout }
 }
 
 /// Drives `wgpu-core` callbacks on WebGL2 from `requestAnimationFrame` turns (WebGL2 sync
 /// objects only transition to `SIGNALED` across browser turns, and polling on rAF stays
-/// phase-locked to display vsync instead of drifting on a fixed timer). Stops as soon as `flag`
-/// flips, is dropped, the device reports an error, or `deadline` passes.
-pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, deadline: Instant) {
+/// phase-locked to display vsync instead of drifting on a fixed timer). Anchors `timeout` on the
+/// first delivered animation frame and always polls before stopping on timeout, sending
+/// `on_timeout` when `timeout` expires without completion or a device error.
+pub(super) fn poll_until_done(
+    device: rune_gpu::Device,
+    flag: &Rc<Cell<bool>>,
+    timeout: Duration,
+    on_timeout: Option<(EventLoopProxy<Wake>, Wake)>,
+) {
     use super::web_math::handover_machine::{GlSyncPoll, GlSyncPollEffect, GlSyncPollEvent};
 
     struct PollLoop {
         device: rune_gpu::Device,
         weak: std::rc::Weak<Cell<bool>>,
+        on_timeout: Option<(EventLoopProxy<Wake>, Wake)>,
         seq: RefCell<crate::machine::Seq>,
         state: RefCell<GlSyncPoll>,
     }
@@ -126,13 +291,11 @@ pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, d
                 GlSyncPollEffect::RequestAnimationFrame { attempt } => {
                     if super::panic_hook::is_panicked() { return; }
                     let Some(window) = web_sys::window() else { return };
-                    let lp_cb = std::panic::AssertUnwindSafe(Rc::clone(lp));
-                    let cleanup_slot: Rc<RefCell<Option<super::panic_hook::CleanupGuard>>> = Rc::default();
-                    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
-                    let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
-                        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
-                        let std::panic::AssertUnwindSafe(lp_cb) = lp_cb;
-                        let _ = cb_slot.borrow_mut().take();
+                    let lp_cb = Rc::clone(lp);
+                    let cleanup_slot: Rc<Cell<Option<super::panic_hook::CleanupGuard>>> = Rc::default();
+                    let cb_slot = Rc::clone(&cleanup_slot);
+                    match rune_core::time::web_timers::OneShotTimer::animation_frame(window.as_ref(), move || {
+                        let _ = cb_slot.take();
                         if super::panic_hook::is_panicked() { return; }
                         let event = match lp_cb.weak.upgrade() {
                             Some(flag) if !flag.get() => {
@@ -142,15 +305,12 @@ pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, d
                         };
                         let eff = lp_cb.state.borrow_mut().step(&mut lp_cb.seq.borrow_mut(), event);
                         apply(&lp_cb, eff);
-                    });
-                    match window.request_animation_frame(cb.unchecked_ref()) {
-                        Ok(raf_id) => {
-                            let cleanup_win = window.clone();
-                            *cleanup_slot.borrow_mut() = Some(super::panic_hook::register_cleanup(move || {
-                                cleanup_win.cancel_animation_frame(raf_id).ok();
-                            }));
+                    }) {
+                        Some(raf) if raf.is_pending() && !super::panic_hook::is_panicked() => {
+                            cleanup_slot.set(Some(super::panic_hook::register_cleanup(move || drop(raf))));
                         }
-                        Err(_) => {
+                        Some(_) => {}
+                        None => {
                             let _ = lp.state.borrow_mut().step(&mut lp.seq.borrow_mut(), GlSyncPollEvent::Cancel);
                         }
                     }
@@ -169,6 +329,13 @@ pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, d
                     );
                     apply(lp, eff);
                 }
+                GlSyncPollEffect::TimedOut => {
+                    if let Some((proxy, wake)) = &lp.on_timeout {
+                        if lp.weak.upgrade().is_some_and(|flag| !flag.get()) {
+                            proxy.send_event(*wake).ok();
+                        }
+                    }
+                }
             }
         }
     }
@@ -176,12 +343,13 @@ pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, d
     let lp = Rc::new(PollLoop {
         device,
         weak: Rc::downgrade(flag),
+        on_timeout,
         seq: RefCell::new(crate::machine::Seq::default()),
         state: RefCell::new(GlSyncPoll::default()),
     });
     let eff = lp.state.borrow_mut().step(
         &mut lp.seq.borrow_mut(),
-        GlSyncPollEvent::Start { deadline },
+        GlSyncPollEvent::Start { timeout },
     );
     apply(&lp, eff);
 }

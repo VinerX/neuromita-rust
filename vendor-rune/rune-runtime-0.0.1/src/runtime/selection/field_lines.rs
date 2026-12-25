@@ -51,8 +51,8 @@ impl RuntimeCore {
     /// Caret line `[x, y, w, h]` in window points for text field `i` at `display_caret` /
     /// `affinity` (focused or not, including non-empty selections), applying presented scale and
     /// rotation transforms when present.
-    #[doc(hidden)] pub fn input_caret_rect_for(
-        &self, nodes: &[Node], i: usize, inp: &crate::el::InputSpec,
+    pub(super) fn input_caret_rect_for(
+        &self, nodes: Option<&[Node]>, i: usize, inp: &crate::el::InputSpec,
         spec: &crate::el::TextSpec, display_caret: usize, affinity: crate::text::Affinity,
     ) -> Option<[f32; 4]> {
         self.input_caret_rect_with(nodes, i, inp, spec, display_caret, affinity, false)
@@ -60,17 +60,15 @@ impl RuntimeCore {
 
     #[allow(clippy::too_many_arguments)]
     fn input_caret_rect_with(
-        &self, nodes: &[Node], i: usize, inp: &crate::el::InputSpec,
+        &self, nodes: Option<&[Node]>, i: usize, inp: &crate::el::InputSpec,
         spec: &crate::el::TextSpec, display_caret: usize, affinity: crate::text::Affinity,
         prefer_drawn: bool,
     ) -> Option<[f32; 4]> {
         let style = inp.caret_style;
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-        let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
+        let half = crate::runtime::paint::state::caret_center_offset_px(style, width_pt);
         let s = self.env.scale;
-        let applied = std::ptr::eq(nodes, self.tree.nodes.as_slice())
-            && self.tree.built
-            && self.paint.drawn.len() == self.tree.nodes.len();
+        let applied = nodes.is_none() && self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let turn = applied.then(|| self.turn_of(i)).flatten();
         let z = if applied {
             self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
@@ -105,25 +103,25 @@ impl RuntimeCore {
             if let Some(b) = drawn_box {
                 return transform_caret_rect([b[0] + lx * z, b[1] + y * z, width_pt, h * z], turn, s);
             }
-            let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
-            return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
+            let win = self.anchor_window_bounds(false);
+            let (t, dy) = nodes.map_or_else(
+                || (self.anchored_target_tree(i, win), self.stack_row_dy_in_tree(i)),
+                |ns| (sticky::anchored_target(ns, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, win), self.stack_row_dy(ns, i)),
+            );
+            return Some([t[0] + lx, t[1] + dy + y, width_pt, h]);
         }
-        let laid = nodes[i].text_layout()?;
-        let redacted = spec.redacted
-            || if std::ptr::eq(nodes, self.tree.nodes.as_slice()) {
-                self.tree.node_is_secure(i)
-            } else {
-                types::TreeState::node_is_secure_in(nodes, i)
-            };
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
+        let laid = n.text_layout()?;
+        let redacted = spec.redacted || nodes.map_or_else(|| self.tree.node_is_secure(i), |ns| types::TreeState::node_is_secure_in(ns, i));
         let bb = self.edit.single_line_caret_box(&self.text, laid, inp, redacted, display_caret, affinity, width_pt * s);
         let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) / s } else { spec.style.line_px() };
         let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
         if let Some(b) = drawn_box && (prefer_drawn || turn.is_some() || (z - 1.0).abs() > 1e-5) {
             let flow = laid.view();
-            let ins = self.tree.tables.node_inset(&nodes[i]);
+            let ins = self.node_inset(n);
             let [mut ox, oy] = links::origin(ins, spec, flow, b, s, z);
             if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
-                let prev = self.edit.single_line_scroll(&nodes[i].path);
+                let prev = self.edit.single_line_scroll(&n.path);
                 if inp.edit.focused {
                     let cw = (b[2] - b[0] - (ins[0] + ins[2]) * z).max(0.0);
                     ox -= single_line_offset(prev, inp, spec.display_str(Some(inp)), laid, redacted, &self.text, &self.edit, s, (cw / z) * s) * z / s;
@@ -133,7 +131,7 @@ impl RuntimeCore {
             }
             return transform_caret_rect([ox + lx * z, oy + (bb.y0 / s) * z, width_pt, h * z], turn, s);
         }
-        let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
+        let [x, y] = self.field_text_origin_opt(nodes, i, inp, spec, laid);
         Some([x + lx, y + bb.y0 / s, width_pt, h])
     }
 
@@ -143,7 +141,7 @@ impl RuntimeCore {
     /// the composition covers read as one line.
     pub fn text_line(&self, key: &str, byte: usize) -> Option<TextLine> {
         let i = self.live_named(None, key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.is_secure() { return None; }
         let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         let e = &inp.edit;
@@ -171,7 +169,7 @@ impl RuntimeCore {
         while let Some(p) = prev.filter(|&p| !heads(&map, p)) {
             prev = step(flow, len, p, false);
         }
-        let [x, y] = self.field_text_origin(&self.tree.nodes, i, inp, spec, laid);
+        let [x, y] = self.field_text_origin_in_tree(i, inp, spec, laid);
         let line_px = spec.style.line_px();
         let (top_y0, _) = flow.line_bounds(start, crate::text::Affinity::Downstream);
         let (bot_y0, bot_y1) = flow.line_bounds(last, crate::text::Affinity::Downstream);
@@ -188,7 +186,7 @@ impl RuntimeCore {
         spec: &crate::el::TextSpec,
         live: Option<&crate::edit::TextEdit>,
     ) -> (usize, crate::text::Affinity) {
-        let e = live.unwrap_or(&inp.edit);
+        let e = live.unwrap_or(&*inp.edit);
         let content = spec.display_str(Some(inp));
         let raw = if let Some(live) = live {
             if live.text == inp.edit.text && live.preedit() == inp.edit.preedit() {
@@ -215,12 +213,12 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || self.subtree_unmounted(i) {
             return None;
         }
-        if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .any(|k| self.tree.nodes[k].is_secure())
+        if std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .any(|k| self.tree.node(k).is_secure())
         {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if live.is_some_and(crate::edit::TextEdit::is_secure) {
             return None;
@@ -232,7 +230,7 @@ impl RuntimeCore {
         } else {
             crate::el::InputVisualSource::Layout(std::rc::Rc::new(n.text_layout().cloned()?))
         };
-        let caret_rect = self.input_caret_rect_with(&self.tree.nodes, i, inp, spec, caret, affinity, true);
+        let caret_rect = self.input_caret_rect_with(None, i, inp, spec, caret, affinity, true);
         Some(crate::el::InputVisualSnapshot {
             path: n.path.to_string(),
             key: n.key.as_deref().map(str::to_owned),
@@ -304,8 +302,16 @@ impl RuntimeCore {
     #[doc(hidden)] pub continues_line: bool,
 }
 
+/// Reuses `vec`'s buffer when it holds exactly `n` elements with no spare capacity; otherwise
+/// copies only the first `n` elements into a tight `Vec` so retained snapshots keep no slack.
 #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
-fn field_line_from_run(run: crate::runtime::semantic::Line, zoom: f32) -> FieldLine {
+#[inline]
+fn take_exact_prefix<T: Copy>(vec: Vec<T>, n: usize) -> Vec<T> {
+    if vec.len() == n && vec.capacity() == n { vec } else { vec[..n].to_vec() }
+}
+
+#[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
+#[doc(hidden)] pub fn field_line_from_run(run: crate::runtime::semantic::Line, zoom: f32) -> FieldLine {
     let rect = [
         run.rect[0] * zoom,
         run.rect[1] * zoom,
@@ -377,16 +383,19 @@ fn field_line_from_run(run: crate::runtime::semantic::Line, zoom: f32) -> FieldL
     }
 
     let n = run.lengths.len().min(run.positions.len()).min(run.widths.len());
-    let mut positions = Vec::with_capacity(n);
-    let mut widths = Vec::with_capacity(n);
-    for k in 0..n {
-        positions.push(to_vis_left(run.positions[k], run.widths[k]));
-        widths.push((run.widths[k] * zoom).max(0.0));
+    let lengths = take_exact_prefix(run.lengths, n);
+    let mut positions = take_exact_prefix(run.positions, n);
+    let mut widths = take_exact_prefix(run.widths, n);
+    for (pos, w) in positions.iter_mut().zip(widths.iter_mut()) {
+        // Mirror RTL using the original unscaled, unclamped width before scaling and clamping `w`.
+        let orig_w = *w;
+        *pos = to_vis_left(*pos, orig_w);
+        *w = (orig_w * zoom).max(0.0);
     }
     FieldLine {
         range: run.range,
         rect,
-        lengths: run.lengths[..n].to_vec(),
+        lengths,
         positions,
         widths,
         rtl: run.rtl,
@@ -404,7 +413,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || self.node_disabled(i) {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.is_secure() {
             return None;
         }
@@ -412,8 +421,8 @@ impl RuntimeCore {
         if !inp.edit.focused || inp.edit.is_secure() {
             return None;
         }
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid {
             self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
         } else {
@@ -428,7 +437,7 @@ impl RuntimeCore {
         let laid = n.text_layout()?;
         let flow = laid.view();
         let s = self.env.scale;
-        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }
@@ -462,9 +471,9 @@ impl RuntimeCore {
     /// Window point `(x, y)` in field-local logical points from node `i`'s top-left, matching
     /// [`crate::el::TextGeometryLine`] coordinates.
     #[doc(hidden)] pub fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
-        let n = self.tree.nodes.get(i)?;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (n.target, x, y) };
+        let _ = self.tree.get_node(i)?;
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
+        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         Some([(ux - rect[0]) / z, (uy - rect[1]) / z])
     }
@@ -479,7 +488,7 @@ impl RuntimeCore {
         y: f32,
         single: bool,
     ) -> Option<super::click::Hit> {
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         let g = n.input.as_deref().and_then(|inp| inp.geometry.as_deref());
         resolve_input_hit(
             edit,
@@ -680,4 +689,236 @@ impl RuntimeCore {
     }
     let (l, [tx, ty]) = layout_pt?;
     Some(super::click::hit(e, l.view(), tx, ty, s, single))
+}
+
+/// Non-owning, ABA-safe scalar identity of the layout and transform inputs that determine
+/// [`RuntimeCore::focused_field_lines`] for a plain, non-secure, non-redacted multiline
+/// `ParagraphLayout` field. Holds only `Copy` scalars (no `Rc`/`Arc` handles); callers pair it
+/// with an exact snapshot of the field's display bytes to verify zero-collision byte equality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct FieldLinesStamp {
+    layout_stamp: (std::num::NonZeroU64, u64, u64, u32, u32, (u64, u64)),
+    max_width_bits: Option<u32>,
+    align: crate::text::Alignment,
+    paragraphs_len: usize,
+    waiting: bool,
+    model_id: u64,
+    content_rev: u64,
+    content_len: usize,
+    scale_bits: u32,
+    drawn_scale_bits: u32,
+    zoom_bits: u32,
+    origin_bits: [u32; 2],
+    line_px_bits: u32,
+    ends_with_newline: bool,
+    focus_gen: u64,
+    composition_gen: u64,
+}
+
+impl FieldLinesStamp {
+    #[doc(hidden)] #[inline] pub fn matches_layout(self, pl: &crate::text::ParagraphLayout) -> bool { pl.unredacted_geometry_stamp() == Some(self.layout_stamp) }
+}
+/// Result of [`RuntimeCore::focused_field_lines_with_reuse`].
+#[derive(Clone, Debug, PartialEq)]
+#[doc(hidden)] pub enum FocusedFieldLines {
+    /// No eligible focused non-secure field or layout is present.
+    None,
+    /// Caller's previously built lines for the matching stamp and display bytes remain exact.
+    Reused(FieldLinesStamp),
+    /// Freshly built lines plus an optional `(stamp, display_bytes)` snapshot for future reuse.
+    Fresh { lines: Vec<FieldLine>, reuse: Option<(FieldLinesStamp, Box<[u8]>)> },
+}
+
+impl RuntimeCore {
+    pub(super) fn focused_field_lines_candidate(&self) -> Option<super::field_lines_lazy::Candidate<'_>> {
+        let i = self.focused_index()?;
+        if self.subtree_exiting(i) || self.node_disabled(i) { return None; }
+        let n = self.tree.get_node(i)?;
+        if n.is_secure() { return None; }
+        let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
+        if !inp.edit.focused || inp.edit.is_secure() || inp.single_line || inp.geometry.is_some()
+            || spec.redacted || !spec.is_input_plain_content() || !inp.edit.is_direct_display()
+            || !spec.cold.pills.is_empty() || !spec.cold.inline_boxes.is_empty()
+            || !spec.cold.line_widgets.is_empty() || !spec.cold.span_boxes.is_empty()
+        {
+            return None;
+        }
+        let laid = n.text_layout()?;
+        let crate::text::TextLayout::Paragraphs(pl) = laid else { return None; };
+        let layout_stamp = pl.unredacted_geometry_stamp()?;
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
+        let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
+        let (s, zoom, line_px) = (self.env.scale, self.host.zoom.k, spec.style.line_px());
+        let [ox, oy] = links::origin(self.node_inset(n), spec, laid.view(), rect, s, z);
+        if !(s.is_finite() && z.is_finite() && zoom.is_finite() && ox.is_finite() && oy.is_finite() && line_px.is_finite()) {
+            return None;
+        }
+        let content = spec.display_str(Some(inp));
+        let stamp = FieldLinesStamp {
+            layout_stamp, max_width_bits: pl.max_width().map(f32::to_bits), align: pl.align(),
+            paragraphs_len: pl.paragraphs.len(), waiting: pl.waiting(),
+            model_id: inp.edit.model_id(), content_rev: inp.edit.content_revision(),
+            content_len: content.len(), scale_bits: s.to_bits(), drawn_scale_bits: z.to_bits(),
+            zoom_bits: zoom.to_bits(), origin_bits: [ox.to_bits(), oy.to_bits()],
+            line_px_bits: line_px.to_bits(), ends_with_newline: content.ends_with('\n'),
+            focus_gen: self.kbd.focus_gen, composition_gen: self.edit.composition_gen,
+        };
+        Some(super::field_lines_lazy::Candidate { stamp, content, layout: pl, origin: [ox, oy], scale: s, drawn_scale: z, zoom, line_px })
+    }
+
+    /// Like [`Self::focused_field_lines`], returning [`FocusedFieldLines::Reused`] without
+    /// walking or rebuilding `Vec<FieldLine>` when `previous` matches both the current verified
+    /// [`FieldLinesStamp`] and the exact live display bytes. Deferred (`waiting()`) layouts remain
+    /// eligible because every clone, fill, eviction, split, splice, or fallback rebuild bumps
+    /// `ParagraphLayout::id()`.
+    #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub fn focused_field_lines_with_reuse(
+        &self,
+        previous: Option<(FieldLinesStamp, &[u8])>,
+    ) -> FocusedFieldLines {
+        let candidate = self.focused_field_lines_candidate();
+        if let (Some((prev_stamp, prev_bytes)), Some(c)) = (previous, candidate.as_ref())
+            && prev_stamp == c.stamp
+            && prev_bytes == c.content.as_bytes()
+        {
+            return FocusedFieldLines::Reused(c.stamp);
+        }
+        match self.focused_field_lines() {
+            Some(lines) => {
+                let reuse = candidate.map(|c| (c.stamp, Box::<[u8]>::from(c.content.as_bytes())));
+                FocusedFieldLines::Fresh { lines, reuse }
+            }
+            None => FocusedFieldLines::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_run(
+        range: std::ops::Range<usize>,
+        rect: [f32; 4],
+        lengths: Vec<u8>,
+        positions: Vec<f32>,
+        widths: Vec<f32>,
+        raw_offsets: Option<Vec<usize>>,
+        rtl: bool,
+    ) -> crate::runtime::semantic::Line {
+        crate::runtime::semantic::Line {
+            range,
+            text: None,
+            raw_offsets,
+            rect,
+            lengths,
+            positions,
+            widths,
+            word_starts: Vec::new(),
+            rtl,
+            continues_line: false,
+            spelling_error: false,
+            lang: None,
+        }
+    }
+
+    fn bits(xs: &[f32]) -> Vec<u32> {
+        xs.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn field_line_from_run_reuses_exact_capacity_and_trims_excess() {
+        let lengths = [1u8, 2, 1, 3].to_vec();
+        let positions = [0.0f32, 6.5, 19.25, 25.0].to_vec();
+        let widths = [6.5f32, 12.75, 5.75, 14.0].to_vec();
+        assert_eq!((lengths.capacity(), positions.capacity(), widths.capacity()), (4, 4, 4));
+        let ptrs = (lengths.as_ptr(), positions.as_ptr(), widths.as_ptr());
+        let out = field_line_from_run(
+            make_run(0..7, [1.0, 2.0, 80.0, 14.0], lengths, positions, widths, None, false),
+            1.333,
+        );
+        assert_eq!((out.lengths.as_ptr(), out.positions.as_ptr(), out.widths.as_ptr()), ptrs);
+        assert_eq!((out.lengths.len(), out.positions.len(), out.widths.len()), (4, 4, 4));
+        assert_eq!((out.lengths.capacity(), out.positions.capacity(), out.widths.capacity()), (4, 4, 4));
+
+        // Mixed: exact `lengths` reuses; spare `positions` (len == n < cap) and longer `widths` copy tightly.
+        let l_exact = [1u8, 1, 1].to_vec();
+        let l_ptr = l_exact.as_ptr();
+        let mut p_spare = Vec::with_capacity(10);
+        p_spare.extend_from_slice(&[0.0, 5.0, 10.0]);
+        let w_long = [5.0f32, 5.0, 5.0, 5.0, 5.0].to_vec();
+        let out = field_line_from_run(
+            make_run(0..3, [0.0, 0.0, 50.0, 12.0], l_exact, p_spare, w_long, None, false),
+            1.0,
+        );
+        assert_eq!(out.lengths.as_ptr(), l_ptr);
+        assert_eq!((out.lengths.len(), out.positions.len(), out.widths.len()), (3, 3, 3));
+        assert_eq!((out.lengths.capacity(), out.positions.capacity(), out.widths.capacity()), (3, 3, 3));
+
+        // Empty and unequal-to-empty runs return empty zero-capacity vectors without retaining slack.
+        for (l, p, w) in [
+            (Vec::new(), Vec::new(), Vec::new()),
+            (Vec::with_capacity(8), Vec::with_capacity(8), Vec::with_capacity(8)),
+            (vec![1u8], Vec::new(), vec![4.0f32]),
+        ] {
+            let empty = field_line_from_run(make_run(0..0, [0.0; 4], l, p, w, None, false), 1.25);
+            assert_eq!((empty.lengths.len(), empty.positions.len(), empty.widths.len()), (0, 0, 0));
+            assert_eq!((empty.lengths.capacity(), empty.positions.capacity(), empty.widths.capacity()), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn field_line_from_run_rtl_uses_original_width_and_matches_float_bits() {
+        let rect = [3.1f32, 7.2, 42.3, 15.4];
+        let src_l = [1u8, 2, 1, 1, 3];
+        let src_p = [0.1f32, 7.3, 19.2, 35.0, 41.5];
+        let src_w = [7.2f32, 11.9, -2.5, 4.0, 3.0]; // includes negative width and past-right-edge cluster
+        for zoom in [1.0f32, 1.25, 1.333, 2.0] {
+            for rtl in [false, true] {
+                let want_rect = [rect[0] * zoom, rect[1] * zoom, rect[2] * zoom, rect[3] * zoom];
+                let want_p: Vec<f32> = src_p.iter().zip(&src_w).map(|(&p, &w)| {
+                    (if rtl { (rect[2] - p - w).max(0.0) } else { p }) * zoom
+                }).collect();
+                let want_w: Vec<f32> = src_w.iter().map(|&w| (w * zoom).max(0.0)).collect();
+                for spare in [0usize, 6] {
+                    let (mut l, mut p, mut w) = (Vec::with_capacity(5 + spare), Vec::with_capacity(5 + spare), Vec::with_capacity(5 + spare));
+                    l.extend_from_slice(&src_l);
+                    p.extend_from_slice(&src_p);
+                    w.extend_from_slice(&src_w);
+                    let got = field_line_from_run(make_run(0..8, rect, l, p, w, None, rtl), zoom);
+                    assert_eq!(got.lengths, src_l);
+                    assert_eq!(bits(&got.rect), bits(&want_rect));
+                    assert_eq!(bits(&got.positions), bits(&want_p), "zoom={zoom} rtl={rtl} spare={spare}");
+                    assert_eq!(bits(&got.widths), bits(&want_w), "zoom={zoom} rtl={rtl} spare={spare}");
+                    assert_eq!((got.lengths.capacity(), got.positions.capacity(), got.widths.capacity()), (5, 5, 5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn field_line_from_run_raw_offsets_path_is_unchanged() {
+        let run = |rtl| make_run(
+            0..5, [10.0, 20.0, 100.0, 16.0], vec![1, 1, 3], vec![0.0, 6.0, 12.0],
+            vec![6.0, 4.0, 8.0], Some(vec![0, 0, 2, 5]), rtl,
+        );
+        let ltr = field_line_from_run(run(false), 1.25);
+        assert_eq!(ltr.lengths, vec![2, 3]);
+        assert_eq!(bits(&ltr.positions), bits(&[0.0, 15.0]));
+        assert_eq!(bits(&ltr.widths), bits(&[12.5, 10.0]));
+
+        let rtl = field_line_from_run(run(true), 1.25);
+        assert_eq!(rtl.lengths, vec![2, 3]);
+        assert_eq!(bits(&rtl.positions), bits(&[112.5, 100.0]));
+        assert_eq!(bits(&rtl.widths), bits(&[12.5, 10.0]));
+
+        let long = field_line_from_run(
+            make_run(0..265, [0.0, 0.0, 40.0, 12.0], vec![1], vec![2.0], vec![8.0], Some(vec![0, 265]), false),
+            1.0,
+        );
+        assert_eq!(long.lengths, vec![255, 10]);
+        assert_eq!(bits(&long.positions), bits(&[2.0, 10.0]));
+        assert_eq!(bits(&long.widths), bits(&[8.0, 0.0]));
+    }
 }

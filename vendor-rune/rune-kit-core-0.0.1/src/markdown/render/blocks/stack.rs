@@ -1,9 +1,8 @@
 //! Explicit stack for rendering nested blocks, block quotes and lists.
 
-use super::window::default_block_key_cow;
 use super::{cap_prose_width, is_prose_block, list_container, list_item_gap, list_real_count};
-use crate::markdown::render::chunks::{BlockCursor, note_memo_lookup};
-use crate::markdown::render::{Flow, Lead, Renderer, collapsed};
+use crate::markdown::render::chunks::{BlockCursor, LEAF_SIZE, note_memo_lookup};
+use crate::markdown::render::{Flow, Lead, Renderer, collapsed, fmt_prefixed_usize};
 use crate::markdown::{Block, BlockMap, MarkdownStyle, QuoteFrame, TaskState, bidi, memo, plain};
 use rune::{El, col, el, row};
 use std::borrow::Cow;
@@ -32,12 +31,45 @@ fn item_key(k: usize) -> Cow<'static, str> {
     }
 }
 
+pub(super) fn item_counts(item: &[Block], ipre: Option<&memo::PreItem>) -> (usize, usize, usize) {
+    let src_n = ipre.map_or_else(|| item.iter().map(memo::source_count).sum::<usize>(), |p| p.src_n() as usize);
+    let diff_n = ipre.map_or_else(|| item.iter().map(memo::diff_count).sum::<usize>(), |p| p.diff_n() as usize);
+    let task_n = ipre.map_or_else(|| item.iter().map(memo::task_count).sum::<usize>(), |p| p.task_n() as usize);
+    (src_n, diff_n, task_n)
+}
+
+/// Appends `child` to `parent` in place, reserving capacity for `remaining` children (including
+/// `child`) through `EL_POOL` when `parent` still holds an unallocated empty `children` buffer.
+#[inline]
+fn push_child_hinted(parent: &mut El, child: El, remaining: usize) {
+    if parent.children.capacity() == 0 && remaining > 1 {
+        parent.reserve_children_pooled(remaining);
+    }
+    parent.push_child(child);
+}
+
+pub(super) enum BlockKey {
+    Default(usize),
+    Custom(String),
+}
+
+impl BlockKey {
+    #[inline]
+    fn as_str<'a>(&'a self, buf: &'a mut [u8; 24]) -> &'a str {
+        match self {
+            Self::Default(i) => fmt_prefixed_usize(buf, b'b', *i),
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+}
+
 fn finish_block_el(
     child_el: El,
     dir: Option<rune::Direction>,
-    prose_width: Option<f32>,
-    prose_center: bool,
-    key: Cow<'static, str>,
+    s: &MarkdownStyle,
+    capped: bool,
+    prose: bool,
+    key: &str,
     top: f32,
 ) -> El {
     let drawn = if child_el.key_ref().is_some() {
@@ -46,7 +78,7 @@ fn finish_block_el(
         child_el
     };
     let drawn = bidi::directed(drawn, dir);
-    cap_prose_width(drawn, prose_width, prose_center).key(key).mt(top)
+    cap_prose_width(drawn, s, capped, prose).key(key).mt(top)
 }
 
 pub(super) enum RenderFrame<'a> {
@@ -67,7 +99,7 @@ pub(super) enum RenderFrame<'a> {
         after_heading: bool,
         last_dir: Option<rune::Direction>,
         col: El,
-        pending: Option<(Cow<'static, str>, f32, bool, bool, Option<rune::Direction>)>,
+        pending: Option<(BlockKey, f32, bool, bool, Option<rune::Direction>)>,
     },
     Quote {
         quote_block: &'a Block,
@@ -169,6 +201,96 @@ impl<'a> RenderFrame<'a> {
 }
 
 impl Renderer<'_> {
+    pub(super) fn list_item_flow(
+        &self,
+        sf: Flow,
+        indent: f32,
+        start: Option<u64>,
+        k: usize,
+        task: Option<(TaskState, usize)>,
+        is_deep_tail: bool,
+    ) -> Flow {
+        if is_deep_tail {
+            return Flow { lists: sf.lists + 1, inset: sf.inset + indent, cols: sf.cols, lead: None, ..sf };
+        }
+        let lead = match (task, start) {
+            (Some((state, _)), _) => Lead::Task(state),
+            (None, Some(num)) => Lead::Number(num.saturating_add(k as u64)),
+            (None, None) => Lead::Bullet,
+        };
+        let item_inset = if task.is_some() { self.s.task_inset(indent) } else { indent };
+        Flow {
+            lists: sf.lists + 1,
+            inset: sf.inset + item_inset,
+            cols: sf.cols + lead.width(),
+            lead: Some((sf.cols, lead, if k == 0 && sf.lists == 0 { 2 } else { 1 })),
+            ..sf
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settled_list_item_digest(
+        &self,
+        item: &[Block],
+        ipre: Option<&memo::PreItem>,
+        imap: &[BlockMap],
+        srcs: (usize, usize),
+        tasks: (usize, usize),
+        k: usize,
+        gap_mt: f32,
+        indent: f32,
+        item_dir: Option<rune::Direction>,
+        start: Option<u64>,
+        task_state: Option<TaskState>,
+        set_size: Option<usize>,
+    ) -> Option<(u64, u64)> {
+        let body_digest = self.settled_item_digest(item, ipre, imap, srcs, tasks)?;
+        Some(rune::memo::digest(&(
+            4u8,
+            body_digest,
+            k,
+            gap_mt.to_bits(),
+            indent.to_bits(),
+            item_dir,
+            start,
+            task_state,
+            set_size,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_list_item(
+        &self,
+        start: Option<u64>,
+        k: usize,
+        indent: f32,
+        space: &mut Option<f32>,
+        gap_mt: f32,
+        item: &[Block],
+        item_body: El,
+        item_dir: Option<rune::Direction>,
+        task: Option<(TaskState, usize)>,
+        is_deep_tail: bool,
+        set_size: Option<usize>,
+    ) -> El {
+        let row_el = if is_deep_tail {
+            row().key(item_key(k)).w_full().mt(gap_mt).pl(indent).child(item_body.shrink())
+        } else if let Some((state, marker_offset)) = task {
+            self.task_item_body((k, set_size), indent, item, item_body, marker_offset, state).mt(gap_mt)
+        } else {
+            let marker = self.with_reveal(self.list_marker(start, k, indent, space));
+            let marker = if start.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
+            let mut r = row().key(item_key(k)).role("listitem").w_full().mt(gap_mt)
+                .child(marker)
+                .child(item_body.shrink());
+            if let Some(sz) = set_size {
+                r = r.position_in_set(k + 1, sz);
+            }
+            r
+        };
+        bidi::directed(row_el, item_dir)
+    }
+
     pub(super) fn unmemoised_block(
         &self,
         b: &Block,
@@ -225,18 +347,20 @@ impl Renderer<'_> {
             match top_frame {
                 RenderFrame::Blocks { blocks, pre, maps, names, base_idx, top_level, trailing_end, trailing_row: _, in_item, open_tail, allow_memo, idx, prev_mb, after_heading, last_dir, col: cur_col, pending } => {
                     if let Some(child_el) = ret.take() {
-                        let (key, top, prose, cap_prose, own) = pending.take().unwrap();
+                        let (key_slot, top, prose, cap_prose, own) = pending.take().unwrap();
                         let dir = prose.then(|| own.or(*last_dir)).flatten();
                         if own.is_some() { *last_dir = own; }
+                        let mut key_buf = [0u8; 24];
                         let drawn = finish_block_el(
                             child_el,
                             dir,
-                            self.s.prose_width.filter(|_| cap_prose),
-                            self.s.prose_center,
-                            key,
+                            self.s,
+                            cap_prose,
+                            true, // only lists and quotes are ever pending
+                            key_slot.as_str(&mut key_buf),
                             top,
                         );
-                        *cur_col = std::mem::replace(cur_col, el()).child(drawn);
+                        push_child_hinted(cur_col, drawn, blocks.len().saturating_sub(idx.saturating_sub(1)));
                         continue;
                     }
                     let mut descended = false;
@@ -257,7 +381,13 @@ impl Renderer<'_> {
                         let abs_i = *base_idx + i;
                         let (mt, mb) = collapsed(b, self.s, abs_i, *in_item);
                         let top = match b {
-                            _ if abs_i == 0 => 0.0,
+                            _ if abs_i == 0 => {
+                                if *top_level && self.s.lead_heading_margin && matches!(b, Block::Heading(..)) {
+                                    mt
+                                } else {
+                                    0.0
+                                }
+                            }
                             Block::Heading(..) | Block::Rule | Block::Image { .. } => mt.max(*prev_mb),
                             _ if *after_heading => *prev_mb,
                             _ => mt.max(*prev_mb),
@@ -267,13 +397,16 @@ impl Renderer<'_> {
                         if *top_level {
                             self.current_top_block.set(abs_i);
                         }
-                        let key = if names.is_empty() {
-                            default_block_key_cow(abs_i)
+                        let key_slot = if names.is_empty() {
+                            BlockKey::Default(abs_i)
                         } else {
-                            Cow::Owned(std::mem::take(&mut names[i]))
+                            BlockKey::Custom(std::mem::take(&mut names[i]))
                         };
-                        if *top_level && self.on_task.is_some() && !self.tasks_read_only {
-                            self.current_block_key.replace(Rc::from(&*key));
+                        let mut key_buf = [0u8; 24];
+                        let key = key_slot.as_str(&mut key_buf);
+                        if *top_level && ((self.on_task.is_some() && !self.tasks_read_only) || self.table_wire.is_some()) {
+                            self.current_block_key.replace(Rc::from(key));
+                            self.block_tables.set(0);
                         }
                         if abs_i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
                         let map = maps_slice.get(i).unwrap_or(EMPTY);
@@ -300,13 +433,14 @@ impl Renderer<'_> {
                             let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n() as usize));
                             let (diff_at, diff_n) = (self.next_diff.get(), pb.map_or_else(|| memo::diff_count(b), |p| p.diff_n() as usize));
                             let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n() as usize));
-                            if let Some(digest) = self.settled_block_digest(b, pb, map, &key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
+                            if let Some(digest) = self.settled_block_digest(b, pb, map, key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
                                 note_memo_lookup();
                                 let cached_el = rune::memo::cached(digest, || {
                                     memo::note_block_build();
                                     self.next_source.set(src_at);
                                     self.next_diff.set(diff_at);
                                     self.next_task.set(task_at);
+                                    self.block_tables.set(0);
                                     let mut sub_qpc = plain::QuotePlainCache::default();
                                     let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc, *top_level);
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
@@ -315,8 +449,9 @@ impl Renderer<'_> {
                                     finish_block_el(
                                         child_el,
                                         dir,
-                                        self.s.prose_width.filter(|_| cap_prose),
-                                        self.s.prose_center,
+                                        self.s,
+                                        cap_prose,
+                                        is_prose_block(b),
                                         key,
                                         top,
                                     )
@@ -325,14 +460,14 @@ impl Renderer<'_> {
                                 self.next_diff.set(diff_at + diff_n);
                                 self.next_task.set(task_at + task_n);
                                 if own.is_some() { *last_dir = own; }
-                                *cur_col = std::mem::replace(cur_col, el()).child(cached_el);
+                                push_child_hinted(cur_col, cached_el, blocks_slice.len() - i);
                                 continue;
                             }
                         }
                         let am = *allow_memo;
                         match b {
                             Block::Quote(inner) => {
-                                *pending = Some((key, top, prose, cap_prose, own));
+                                *pending = Some((key_slot, top, prose, cap_prose, own));
                                 let inner_maps = match map { BlockMap::Quote(m) => m.as_slice(), _ => &[][..] };
                                 let q = self.s.quote;
                                 let saved = self.flow.get();
@@ -344,7 +479,7 @@ impl Renderer<'_> {
                                 break;
                             }
                             Block::List { start, items } => {
-                                *pending = Some((key, top, prose, cap_prose, own));
+                                *pending = Some((key_slot, top, prose, cap_prose, own));
                                 let item_maps = match map { BlockMap::List(m) => m.as_slice(), _ => &[][..] };
                                 let saved = self.flow.get();
                                 stack.push(RenderFrame::list(self.s, own, *start, items, pb.map(memo::PreBlock::items), item_maps, saved, child_open_tail, am));
@@ -352,7 +487,7 @@ impl Renderer<'_> {
                                 break;
                             }
                             _ => {
-                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail, &key);
+                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail, key);
                                 if let (true, Block::Para(_), Some(lines)) = (child_open_tail, b, self.reveal_lines) {
                                     child_el = self.revealing(child_el, lines);
                                 }
@@ -364,13 +499,14 @@ impl Renderer<'_> {
                                 let drawn = finish_block_el(
                                     child_el,
                                     dir,
-                                    self.s.prose_width.filter(|_| cap_prose),
-                                    self.s.prose_center,
+                                    self.s,
+                                    cap_prose,
+                                    is_prose_block(b),
                                     key,
                                     top,
                                 );
                                 if own.is_some() { *last_dir = own; }
-                                *cur_col = std::mem::replace(cur_col, el()).child(drawn);
+                                push_child_hinted(cur_col, drawn, blocks_slice.len() - i);
                             }
                         }
                     }
@@ -408,32 +544,35 @@ impl Renderer<'_> {
                 }
                 RenderFrame::List { start, items, pre_items, item_maps, saved_flow, indent, space, open_tail, allow_memo, idx, col: list_col, pending_item, .. } => {
                     let n = items.len();
+                    if *idx == 0
+                        && pending_item.is_none()
+                        && self.streaming
+                        && *allow_memo
+                        && saved_flow.lists == 0
+                        && !saved_flow.quoted
+                        && n > LEAF_SIZE
+                    {
+                        let Some(RenderFrame::List {
+                            list_dir, start, items, pre_items, item_maps, saved_flow, indent, mut space, open_tail, col: list_col, ..
+                        }) = stack.pop() else { unreachable!() };
+                        let done = self.render_chunked_list(
+                            start, items, pre_items, item_maps, saved_flow, indent, &mut space, open_tail, list_col, dirs, quote_plain_cache,
+                        );
+                        self.flow.set(saved_flow);
+                        ret = Some(bidi::directed(done, list_dir));
+                        continue;
+                    }
                     let real_n = list_real_count(n, item_maps);
+                    let set_size = (!(self.streaming && *open_tail)).then_some(real_n);
                     if let Some(item_body) = ret.take() {
                         let (k, gap_mt, task, is_deep_tail) = pending_item.take().unwrap();
                         let item_dir = (*pre_items)
                             .and_then(|ps| ps.get(k))
                             .map_or_else(|| dirs.of_slice(&items[k]), memo::PreItem::dir);
-                        if is_deep_tail {
-                            *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
-                                row().key(item_key(k)).w_full().mt(gap_mt).pl(*indent).child(item_body.shrink()),
-                                item_dir,
-                            ));
-                        } else if let Some((state, marker_offset)) = task {
-                            *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
-                                self.task_item_body((k, real_n), *indent, &items[k], item_body, marker_offset, state).mt(gap_mt),
-                                item_dir,
-                            ));
-                        } else {
-                            let marker = self.with_reveal(self.list_marker(*start, k, *indent, space));
-                            let marker = if start.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
-                            *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
-                                row().key(item_key(k)).role("listitem").position_in_set(k + 1, real_n).w_full().mt(gap_mt)
-                                    .child(marker)
-                                    .child(item_body.shrink()),
-                                item_dir,
-                            ));
-                        }
+                        let item_el = self.finish_list_item(
+                            *start, k, *indent, space, gap_mt, &items[k], item_body, item_dir, task, is_deep_tail, set_size,
+                        );
+                        push_child_hinted(list_col, item_el, n - k);
                         continue;
                     }
                     if *idx < n {
@@ -454,40 +593,22 @@ impl Renderer<'_> {
                         let sf = *saved_flow;
                         let ind = *indent;
                         let st = *start;
+                        let task = if is_deep_tail { None } else { self.task_at(task_idx).flatten() };
+                        self.flow.set(self.list_item_flow(sf, ind, st, k, task, is_deep_tail));
                         if is_deep_tail {
-                            self.flow.set(Flow { lists: sf.lists + 1, inset: sf.inset + ind, cols: sf.cols, lead: None, ..sf });
                             *pending_item = Some((k, gap_mt, None, true));
                             stack.push(RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, item_open_tail, false, col().w_full()));
                         } else {
-                            let task = self.task_at(task_idx).flatten();
-                            let lead = match (task, st) {
-                                (Some((state, _)), _) => Lead::Task(state),
-                                (None, Some(num)) => Lead::Number(num.saturating_add(k as u64)),
-                                (None, None) => Lead::Bullet,
-                            };
-                            let item_inset = if task.is_some() {
-                                self.s.task_inset(ind)
-                            } else {
-                                ind
-                            };
-                            self.flow.set(Flow { lists: sf.lists + 1, inset: sf.inset + item_inset, cols: sf.cols + lead.width(), lead: Some((sf.cols, lead, if k == 0 && sf.lists == 0 { 2 } else { 1 })), ..sf });
                             let task_memo_ok = task.is_none() || self.on_task.is_none() || self.tasks_read_only;
                             if task_memo_ok && am && !item_open_tail {
-                                let (src_at, src_n) = (self.next_source.get(), ipre.map_or_else(|| item.iter().map(memo::source_count).sum::<usize>(), |p| p.src_n() as usize));
-                                let (diff_at, diff_n) = (self.next_diff.get(), ipre.map_or_else(|| item.iter().map(memo::diff_count).sum::<usize>(), |p| p.diff_n() as usize));
-                                let (task_at, task_n) = (self.next_task.get(), ipre.map_or_else(|| item.iter().map(memo::task_count).sum::<usize>(), |p| p.task_n() as usize));
-                                if let Some(body_digest) = self.settled_item_digest(item, ipre, imap, (src_at, src_n), (task_at, task_n)) {
-                                    let item_dir = ipre.map_or_else(|| dirs.of_slice(item), memo::PreItem::dir);
-                                    let row_digest = rune::memo::digest(&(
-                                        4u8,
-                                        body_digest,
-                                        k,
-                                        gap_mt.to_bits(),
-                                        ind.to_bits(),
-                                        item_dir,
-                                        st,
-                                        task.map(|(state, _)| state),
-                                    ));
+                                let (src_n, diff_n, task_n) = item_counts(item, ipre);
+                                let (src_at, diff_at, task_at) =
+                                    (self.next_source.get(), self.next_diff.get(), self.next_task.get());
+                                let item_dir = ipre.map_or_else(|| dirs.of_slice(item), memo::PreItem::dir);
+                                if let Some(row_digest) = self.settled_list_item_digest(
+                                    item, ipre, imap, (src_at, src_n), (task_at, task_n),
+                                    k, gap_mt, ind, item_dir, st, task.map(|(state, _)| state), set_size,
+                                ) {
                                     let item_el = rune::memo::cached(row_digest, || {
                                         memo::note_block_build();
                                         self.next_source.set(src_at);
@@ -503,27 +624,14 @@ impl Renderer<'_> {
                                         debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                         debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
                                         debug_assert_eq!(self.next_task.get(), task_at + task_n);
-                                        if let Some((state, marker_offset)) = task {
-                                            bidi::directed(
-                                                self.task_item_body((k, 0), ind, item, body, marker_offset, state).mt(gap_mt),
-                                                item_dir,
-                                            )
-                                        } else {
-                                            let marker = self.with_reveal(self.list_marker(st, k, ind, space));
-                                            let marker = if st.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
-                                            bidi::directed(
-                                                row().key(item_key(k)).role("listitem").w_full().mt(gap_mt)
-                                                    .child(marker)
-                                                    .child(body.shrink()),
-                                                item_dir,
-                                            )
-                                        }
-                                    })
-                                    .position_in_set(k + 1, real_n);
+                                        self.finish_list_item(
+                                            st, k, ind, space, gap_mt, item, body, item_dir, task, false, set_size,
+                                        )
+                                    });
                                     self.next_source.set(src_at + src_n);
                                     self.next_diff.set(diff_at + diff_n);
                                     self.next_task.set(task_at + task_n);
-                                    *list_col = std::mem::replace(list_col, el()).child(item_el);
+                                    push_child_hinted(list_col, item_el, n - k);
                                     continue;
                                 }
                             }
@@ -539,5 +647,136 @@ impl Renderer<'_> {
             }
         }
         ret.unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use rune::el::ElFlags;
+    use rune::{col, el};
+
+    use crate::markdown::{Markdown, MarkdownStyle};
+
+    use super::{item_key, push_child_hinted};
+
+    #[test]
+    fn list_item_keys_match_formatted_strings() {
+        for k in 0..=70 {
+            let got = item_key(k);
+            let expected = format!("i{k}");
+            assert_eq!(&*got, expected);
+            assert_eq!(matches!(got, Cow::Borrowed(_)), k < 64);
+        }
+    }
+
+    #[test]
+    fn push_child_hinted_pre_sizes_once_reuses_pool_and_matches_flags() {
+        std::thread::spawn(|| {
+            let mut parent = col().w_full();
+            let mut baseline = col().w_full();
+            let mut first_ptr = 0usize;
+            for i in 0..12 {
+                let key = format!("k{i}");
+                let mut child = el().key(key.clone());
+                let mut base_child = el().key(key);
+                if i == 0 {
+                    child.flags.set(ElFlags::HAS_PORTAL, true);
+                    base_child.flags.set(ElFlags::HAS_PORTAL, true);
+                }
+                push_child_hinted(&mut parent, child, 12 - i);
+                baseline = baseline.child(base_child);
+                if i == 0 {
+                    first_ptr = parent.children.as_ptr().addr();
+                    assert_eq!(parent.children.capacity(), 12);
+                } else {
+                    assert_eq!(parent.children.as_ptr().addr(), first_ptr);
+                }
+            }
+            assert_eq!(parent.children.len(), 12);
+            assert!(parent.flags.has(ElFlags::HAS_PORTAL));
+            assert!(parent.flags == baseline.flags);
+            for (i, c) in parent.children.iter().enumerate() {
+                assert_eq!(c.key_ref(), Some(format!("k{i}").as_str()));
+            }
+            // Drop `parent` while keeping `baseline` (capacity 16, same LIFO bucket) alive so the
+            // next 12-child container pops `parent`'s exact capacity-12 buffer from `EL_POOL`.
+            drop(parent);
+
+            let mut reused = col().w_full();
+            for i in 0..12 {
+                push_child_hinted(&mut reused, el().key(format!("r{i}")), 12 - i);
+                assert_eq!(reused.children.as_ptr().addr(), first_ptr);
+            }
+            assert_eq!(reused.children.len(), 12);
+            assert_eq!(reused.children.capacity(), 12);
+            for (i, c) in reused.children.iter().enumerate() {
+                assert_eq!(c.key_ref(), Some(format!("r{i}").as_str()));
+            }
+            drop(baseline);
+
+            // Zero-capacity reservation is a no-op; single-child containers stay on `push_child`.
+            let mut empty = col().w_full();
+            empty.reserve_children_pooled(0);
+            assert_eq!(empty.children.capacity(), 0);
+
+            let mut single = col().w_full();
+            push_child_hinted(&mut single, el().key("only"), 1);
+            assert_eq!(single.children.len(), 1);
+            assert_eq!(single.children[0].key_ref(), Some("only"));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn blocks_quotes_and_lists_pre_size_columns_and_preserve_order() {
+        std::thread::spawn(|| {
+            let style = MarkdownStyle::neutral(false);
+
+            let empty = Markdown::new("").render(&style);
+            assert!(empty.children.is_empty());
+            assert_eq!(empty.children.capacity(), 0);
+
+            let open_fence = Markdown::new("```\n").streaming(true).streaming_motion(false).render(&style);
+            assert!(open_fence.children.is_empty());
+            assert_eq!(open_fence.children.capacity(), 0);
+
+            let mut src = String::new();
+            for i in 0..8 {
+                src.push_str(&format!("Paragraph {i}\n\n"));
+            }
+            for i in 0..6 {
+                src.push_str(&format!("> Quote {i}\n>\n"));
+            }
+            src.push('\n');
+            for i in 0..10 {
+                src.push_str(&format!("- Item {i}\n"));
+            }
+
+            let root = Markdown::new(&src).render(&style);
+            assert_eq!(root.children.len(), 10);
+            assert!(root.children.capacity() >= 10);
+            for (i, block) in root.children.iter().enumerate() {
+                assert_eq!(block.key_ref(), Some(format!("b{i}").as_str()));
+            }
+
+            let quote_body = &root.children[8].children[1];
+            assert_eq!(quote_body.children.len(), 6);
+            assert!(quote_body.children.capacity() >= 6);
+            for (i, block) in quote_body.children.iter().enumerate() {
+                assert_eq!(block.key_ref(), Some(format!("b{i}").as_str()));
+            }
+
+            let list = &root.children[9];
+            assert_eq!(list.children.len(), 10);
+            assert!(list.children.capacity() >= 10);
+            for (i, item) in list.children.iter().enumerate() {
+                assert_eq!(item.key_ref(), Some(format!("i{i}").as_str()));
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

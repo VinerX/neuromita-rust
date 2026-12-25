@@ -25,7 +25,7 @@ impl RuntimeCore {
     }
 
     /// The share for the host to show, marked shown, with its answer's way back.
-    #[cfg(any(any(test, feature = "test-helpers"), target_os = "ios", target_os = "macos", target_arch = "wasm32"))]
+    #[cfg(any(any(test, feature = "test-helpers"), target_os = "ios", target_os = "macos", target_os = "android", target_arch = "wasm32"))]
     #[doc(hidden)] pub fn take_share(&mut self, wake: Waker) -> Option<rune_el::runtime_pods::share::Shown> {
         let anchor = match self.host.sharing.requested_anchor()? {
             crate::popup_menu::PopupAnchor::Key(key) => self.anchor_rect(key),
@@ -105,6 +105,7 @@ impl RuntimeCore {
             self.latch_requests(app, &mut one);
             merge(&mut self.frame.pending, one);
             self.commit.dirty = true;
+            self.commit.note_state_mutated();
         }
         eprintln!("rune: share callbacks kept sharing while their window went away; dropping them");
         self.drop_shares();

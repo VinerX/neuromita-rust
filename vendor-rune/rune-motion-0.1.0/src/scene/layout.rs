@@ -31,13 +31,26 @@ impl Scene {
         self.set_frame_drawn(id, frame, anim.into(), [Vec2::ZERO; 2]);
     }
 
+    /// Direct-index [`Self::set_frame`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn set_frame_by_slot(&mut self, slot: ExternalSlot, frame: Rect, anim: impl Into<LayoutAnim>) {
+        let Some(slot_ref) = self.slot_ref_by_ext(slot) else { return };
+        let id = self.node_id_of_slot_ref(slot_ref);
+        self.set_frame_slot(slot_ref, id, frame, anim.into(), [Vec2::ZERO; 2]);
+    }
+
     /// [`set_frame`](Self::set_frame) for a node drawn `drawn[0]` away from its scene rect,
     /// moving `drawn[1]` faster: a screen path starts there, at that speed.
     pub(super) fn set_frame_drawn(&mut self, id: NodeId, frame: Rect, anim: LayoutAnim, drawn: [Vec2; 2]) {
+        let Some(slot_ref) = self.slot_ref(id) else { return };
+        self.set_frame_slot(slot_ref, id, frame, anim, drawn);
+    }
+
+    fn set_frame_slot(&mut self, slot_ref: SlotRef, id: NodeId, frame: Rect, anim: LayoutAnim, drawn: [Vec2; 2]) {
         let has_store_frame = self.store.track_len() > 0 && self.store.has(id, prop::FRAME);
-        let i = match self.slot_ref(id) {
-            Some(SlotRef::Active(i)) => i,
-            Some(SlotRef::Resting(r)) => {
+        let i = match slot_ref {
+            SlotRef::Active(i) => i,
+            SlotRef::Resting(r) => {
                 if self.resting.target_frame(r) == frame && !has_store_frame {
                     return;
                 }
@@ -48,11 +61,11 @@ impl Scene {
                         self.resting.nodes[r].frame = frame;
                         self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
                     }
+                    self.bump_frame_land_gen();
                     return;
                 }
                 self.promote_resting(r)
             }
-            None => return,
         };
         let old = self.nodes[i].frame;
         let pending_store_diff =
@@ -83,6 +96,7 @@ impl Scene {
                 self.end_path(i);
             }
             self.nodes[i].frame = frame;
+            self.bump_frame_land_gen();
             if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
                 self.nodes[i].set_edge_frame(false);
                 self.track_set(i, prop::FRAME, frame);
@@ -109,6 +123,7 @@ impl Scene {
         {
             self.intent(id, Intent::POSITION | Intent::SIZE, 0.0);
             self.nodes[i].frame = frame;
+            self.bump_frame_land_gen();
             self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
             self.mark_dirty(i);
             return;
@@ -140,6 +155,7 @@ impl Scene {
                 vel[k] += speed;
             }
             self.nodes[i].frame = frame;
+            self.bump_frame_land_gen();
             self.start_path(i, start, vel, anim);
             return;
         }
@@ -175,6 +191,7 @@ impl Scene {
             }
         }
         self.nodes[i].frame = frame;
+        self.bump_frame_land_gen();
         self.nodes[i].set_edge_frame(false);
         let tid = self.node_track(i, prop::FRAME.id).unwrap();
         self.store.set_scene_owned(tid, true);
@@ -244,7 +261,7 @@ impl Scene {
             let i = slot as usize;
             let n = &self.nodes[i];
             if !n.is_alive() || !n.last.is_presented() { continue; }
-            let shown_rect = snap_rect(Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h), self.presented_scale);
+            let shown_rect = self.presented_snap.snap_rect(Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h));
             let w = self.world_dual(i);
             let o = self.origin_dual(i);
             let ideal = [o[0].x, o[1].x, o[0].x + w[2].x - w[0].x, o[1].x + w[3].x - w[1].x];

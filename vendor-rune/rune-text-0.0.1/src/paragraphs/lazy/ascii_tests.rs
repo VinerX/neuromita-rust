@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use crate::engine::ascii_table::take_pair_delta_lookups;
 
-use super::ascii::PAIR_TABLE_MIN_BYTES;
+use super::ascii::{PAIR_TABLE_MIN_BYTES, take_fallback_shape_calls};
 use super::super::*;
-use super::{AsciiFastBreak, AsciiKern, AsciiPairCache, take_pair_table_builds};
+use super::{AsciiFastBreak, AsciiKern, AsciiPairCache, AsciiShapePlan, take_pair_table_builds};
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
@@ -495,4 +495,503 @@ fn work_counters_and_bypass_controls() {
         let _ = ts_bad.layout_text(&editor_input(&bad_doc, style), true, 1.0, Some(8_000.0), Alignment::Start, None);
         assert_eq!(take_pair_table_builds(), 0, "{label} must bypass");
     }
+}
+fn sample_tail_row(pl: &ParagraphLayout, at: usize, scale: f32) -> (u32, u32, u32, u32, u32) {
+    let q = pl.resolved_paragraphs().find(|q| q.start_byte() == at).expect("tail paragraph");
+    assert!(q.is_shaped(), "tail paragraph at byte {at} must stay eagerly shaped");
+    let bits = glyph_bits(&q.layout);
+    let caret = TextFlow::Paragraphs(pl).caret(at + 3, crate::Affinity::Downstream, scale);
+    (
+        q.y.to_bits(),
+        q.y_frac.to_bits(),
+        bits[0],
+        (f32::from_bits(bits[2]) + q.y).to_bits(),
+        caret.y0.to_bits(),
+    )
+}
+
+#[test]
+fn fractional_fill_keeps_prepared_tail_still_across_full_partial_and_evict() {
+    let scale = 1.667_f32;
+    let style = TextStyle::new(14.0, 400.0).lh(22.0);
+    let max_w = Some(175.75 * scale);
+    let (doc, ranges) = build_doc(149, "\n", |i| {
+        format!("A_{i:06} {}end.", "words here. ".repeat(9))
+    });
+    let spec = editor_input(&doc, style);
+    let at = ranges[125].0;
+
+    // 1. Full drain: tail paragraph, first glyph y, caret y0, and total height stay identical.
+    let mut ts = local_text_system();
+    let mut pl = unwrap_pl(ts.layout_text_owned(&spec, true, scale, max_w, Alignment::Start, None));
+    assert!(pl.waiting());
+    let before = sample_tail_row(&pl, at, scale);
+    let h_before = pl.height.to_bits();
+    let moved = ts
+        .fill_paragraphs_in_place(&mut pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("fill");
+    assert!(!moved);
+    assert!(!pl.waiting());
+    assert_eq!(sample_tail_row(&pl, at, scale), before, "full drain shifted shaped tail");
+    assert_eq!(pl.height.to_bits(), h_before, "full drain shifted total height");
+
+    // 2. Evict offscreen rows above the pinned tail, then refill to completion.
+    let tail_y = f32::from_bits(before.0);
+    let evicted = ts.evict_offscreen_paragraphs_in_place(
+        &mut pl,
+        &doc,
+        ((tail_y - 40.0).max(0.0), tail_y + 400.0),
+        &[ranges[125]],
+        Duration::MAX,
+    );
+    assert!(evicted && pl.waiting(), "offscreen rows above tail should evict back to waiting");
+    assert_eq!(sample_tail_row(&pl, at, scale), before, "evict shifted shaped tail");
+    let moved_refill = ts
+        .fill_paragraphs_in_place(&mut pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("refill");
+    assert!(!moved_refill);
+    assert!(!pl.waiting());
+    assert_eq!(sample_tail_row(&pl, at, scale), before, "refill shifted shaped tail");
+    assert_eq!(pl.height.to_bits(), h_before, "refill shifted total height");
+
+    // 3. Deterministic 8-step partial fill bands followed by full drain.
+    let mut ts_part = local_text_system();
+    let mut pl_part =
+        unwrap_pl(ts_part.layout_text_owned(&spec, true, scale, max_w, Alignment::Start, None));
+    assert!(pl_part.waiting());
+    let band = (pl_part.height / 8.0).max(1.0);
+    for step in 0..8 {
+        let top = step as f32 * band;
+        if let Some(m) =
+            ts_part.fill_paragraphs_in_place(&mut pl_part, Duration::MAX, (top, top + band * 0.5), 0.0)
+        {
+            assert!(!m, "partial step {step} reported movement");
+        }
+        assert_eq!(sample_tail_row(&pl_part, at, scale), before, "partial step {step} shifted tail");
+    }
+    if pl_part.waiting() {
+        let m = ts_part
+            .fill_paragraphs_in_place(&mut pl_part, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+            .expect("final drain");
+        assert!(!m);
+    }
+    assert!(!pl_part.waiting());
+    assert_eq!(sample_tail_row(&pl_part, at, scale), before, "final drain shifted tail");
+    assert_eq!(pl_part.height.to_bits(), h_before, "final drain shifted total height");
+}
+
+#[test]
+fn fractional_fill_mixed_wrap_counts_and_1333_scale_keep_tail_still() {
+    let cases = [
+        ("mixed-1.667", 1.667_f32, 22.0_f32),
+        ("mixed-1.333", 1.333_f32, 20.0_f32),
+    ];
+    let deferred = 180usize;
+    let count = EAGER_START + deferred + EAGER_END;
+    for (label, scale, lh_pt) in cases {
+        let style = TextStyle::new(14.0, 400.0).lh(lh_pt);
+        let max_w = Some(175.75 * scale);
+        // Adjacent 2-line and 6-line paragraphs pack into the same fixed-wrap waiting run,
+        // interleaved with 1-line paragraphs to exercise mixed wrap counts.
+        let (doc, ranges) = build_doc(count, "\n", |i| match i % 4 {
+            0 => format!("M_{i:04} ok."),
+            1 | 3 => format!("M_{i:04} two line wrap sample text here."),
+            _ => format!("M_{i:04} {}end.", "words here. ".repeat(9)),
+        });
+        let spec = editor_input(&doc, style);
+        let at = ranges[EAGER_START + deferred].0;
+
+        let mut ts = local_text_system();
+        let mut pl =
+            unwrap_pl(ts.layout_text_owned(&spec, true, scale, max_w, Alignment::Start, None));
+        assert!(
+            pl.paragraphs.iter().any(|r| !r.is_shaped() && r.is_run() && r.is_fixed_wrap()),
+            "{label}: expected packed fixed-wrap waiting run"
+        );
+        let before = sample_tail_row(&pl, at, scale);
+        let h_before = pl.height.to_bits();
+
+        let band = (pl.height / 6.0).max(1.0);
+        for step in 0..6 {
+            let top = step as f32 * band;
+            if let Some(m) =
+                ts.fill_paragraphs_in_place(&mut pl, Duration::MAX, (top, top + band * 0.5), 0.0)
+            {
+                assert!(!m, "{label}: partial step {step} reported movement");
+            }
+            assert_eq!(sample_tail_row(&pl, at, scale), before, "{label}: step {step} shifted tail");
+        }
+        if pl.waiting() {
+            let m = ts
+                .fill_paragraphs_in_place(&mut pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+                .expect("drain");
+            assert!(!m, "{label}: drain reported movement");
+        }
+        assert_eq!(sample_tail_row(&pl, at, scale), before, "{label}: drain shifted tail");
+        assert_eq!(pl.height.to_bits(), h_before, "{label}: drain shifted total height");
+    }
+}
+
+#[test]
+fn advance_paragraph_y_keeps_f64_height_when_f32_rounds_to_integer() {
+    // 6 * 36.666668_f32 rounds to 220.0_f32 while the exact f64 sum is 220.00000762939453.
+    let lh = 36.666668_f32;
+    let exact = super::advance_waiting_y(0.0, 6, lh);
+    assert_eq!(exact as f32, 220.0_f32);
+    assert_ne!(exact, 220.0_f64);
+
+    let mut bp = BrokenParagraph::empty();
+    bp.height_f64 = exact;
+    bp.height = exact as f32;
+    let para = Paragraph::shaped_record(
+        0, 1, 0.0, 0.0, bp.height, [10.0, 10.0], 1, None, Rc::new(bp), 0, Flow::Ltr, true,
+    );
+    assert_eq!(super::advance_paragraph_y(0.0, &para, Some(lh)).to_bits(), exact.to_bits());
+    assert_eq!(super::advance_paragraph_y(0.0, &para, Some(20.0)).to_bits(), exact.to_bits());
+    assert_eq!(super::advance_paragraph_y(0.0, &para, None).to_bits(), exact.to_bits());
+}
+
+#[test]
+fn deferred_contextual_ascii_wrap_resize_hit_and_distinct_control() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let narrow = Some(108.0 * scale);
+    let wide = Some(136.0 * scale);
+
+    // 1. Contextual asterisk widening (`*` -> `asterisk.case`) must not slip past 216 px.
+    let expr = "1*2 + 3*4 + 5*6";
+    let mut ts = local_text_system();
+    let ascii = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
+    assert!(ascii.one_line(expr, narrow, 0.0, false).is_none(), "expr must reject 216 px");
+    let (_, expr_bound) = ascii.one_line(expr, wide, 0.0, false).expect("expr fits 272 px");
+    let expr_shaped_w = ts.layout_rich(expr, &[], style, scale, None).full_width();
+    assert!(expr_bound >= expr_shaped_w, "bound {expr_bound} < shaped {expr_shaped_w}");
+
+    // Expanding ligature (`--->` -> `rightLongArrow2`) also stays bounded above shaped width.
+    let arrow = "a--->b";
+    let (_, arrow_bound) = ascii.one_line(arrow, None, 0.0, false).expect("arrow unbounded");
+    let arrow_shaped_w = ts.layout_rich(arrow, &[], style, scale, None).full_width();
+    assert!(arrow_bound >= arrow_shaped_w, "arrow bound {arrow_bound} < shaped {arrow_shaped_w}");
+
+    // Floor shortcut must not bypass `can_shape` when a synthetic table has no static bound.
+    {
+        let base_rc = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
+        let base_sp = base_rc.shape_plan.as_ref().expect("shape_plan");
+        let synth = AsciiLine {
+            advance: base_rc.advance,
+            widest: base_rc.widest,
+            height: base_rc.height,
+            line_height: base_rc.line_height,
+            over: base_rc.over,
+            empty_line_height: base_rc.empty_line_height,
+            box_bounds: base_rc.box_bounds,
+            caret_bounds: base_rc.caret_bounds,
+            kern: None,
+            shape_plan: Some(AsciiShapePlan::new(
+                Arc::new(base_sp.table.clone_with_overrides(&[], &[])),
+                base_sp.px_scale,
+                0.0,
+                0.0,
+                None,
+            ).expect("plan")),
+            fast_break: AsciiFastBreak::Ineligible,
+            fixed_pitch: false,
+            all_positive: true,
+            has_letter_spacing: false,
+            empty: Rc::clone(&base_rc.empty),
+        };
+        assert!(synth.one_line("a->b", Some(1_000.0), 500.0, true).is_none(), "unbounded !can_shape must fail closed even under floor shortcut");
+        if let Some(fw_synth) = super::FixedWrapCfg::from_ascii(&synth, style.family, scale, Some(400.0), std::num::NonZeroU8::new(4).unwrap(), false) {
+            assert!(!fw_synth.can_defer_bounded_printable(&synth, b"a->b"));
+            assert!(fw_synth.measure_bounded_line(&synth, "a->b", None).is_none());
+        }
+    }
+
+    // 2. 84-row arithmetic doc at 108 pt (216 px @ 2x): 168 visual lines & 6,720 px up front.
+    let (expr_doc, expr_ranges) = build_doc(84, "\n", |_| expr.to_owned());
+    let expr_spec = editor_input(&expr_doc, style);
+    let mut ts_expr = local_text_system();
+    let mut pl_narrow = unwrap_pl(ts_expr.layout_text_owned(&expr_spec, true, scale, narrow, Alignment::Start, None));
+    assert_eq!(pl_narrow.total_visual_lines(), 168);
+    assert_eq!(pl_narrow.height.to_bits(), 6_720.0_f32.to_bits());
+    if pl_narrow.waiting() {
+        let moved = ts_expr.fill_paragraphs_in_place(&mut pl_narrow, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+        assert_ne!(moved, Some(true), "fill must not move vertical metrics");
+    }
+
+    // 3. Reuse after resize (136 pt -> 108 pt, unbounded -> 108 pt, and post-eviction -> 108 pt).
+    let mut ts_rz = local_text_system();
+    let mut pl_wide = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, wide, Alignment::Start, None));
+    assert!(pl_wide.waiting() && pl_wide.total_visual_lines() == 84);
+    let pl_rz = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, narrow, Alignment::Start, Some(TextLayout::Paragraphs(Rc::clone(&pl_wide)))));
+    assert_eq!(pl_rz.total_visual_lines(), 168);
+    assert_eq!(pl_rz.height.to_bits(), 6_720.0_f32.to_bits());
+
+    drop(pl_rz);
+    ts_rz.last_paragraphs = None;
+    ts_rz.paragraphs.clear();
+    let _ = ts_rz.fill_paragraphs_in_place(&mut pl_wide, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+    let evicted = ts_rz.evict_offscreen_paragraphs_in_place(&mut pl_wide, &expr_doc, (0.0, 40.0), &[], Duration::MAX);
+    assert!(evicted && pl_wide.waiting());
+    let pl_ev_rz = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, narrow, Alignment::Start, Some(TextLayout::Paragraphs(pl_wide))));
+    assert_eq!(pl_ev_rz.total_visual_lines(), 168);
+    assert_eq!(pl_ev_rz.height.to_bits(), 6_720.0_f32.to_bits());
+
+    drop(pl_ev_rz);
+    ts_rz.last_paragraphs = None;
+    ts_rz.paragraphs.clear();
+    let pl_unb = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, None, Alignment::Start, None));
+    assert!(pl_unb.waiting());
+    let pl_unb_rz = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, narrow, Alignment::Start, Some(TextLayout::Paragraphs(pl_unb))));
+    assert_eq!(pl_unb_rz.total_visual_lines(), 168);
+    assert_eq!(pl_unb_rz.height.to_bits(), 6_720.0_f32.to_bits());
+    assert_eq!(TextFlow::Paragraphs(&pl_unb_rz).line_bounds(expr_ranges[42].0, crate::Affinity::Downstream).0, 42.0 * 80.0);
+
+    // 4. Single exceptional row among 1,200 rows: exact line count & bounded prepare_byte/highlights.
+    let n = 1_200usize;
+    let (mix_doc, mix_ranges) = build_doc(n, "\n", |i| if i == n / 2 { expr.to_owned() } else { format!("row {i:05}") });
+    let mix_spec = editor_input(&mix_doc, style);
+    let mid_byte = mix_ranges[n / 2].0;
+    let mut ts_mix = local_text_system();
+    let mut pl_mix = unwrap_pl(ts_mix.layout_text_owned(&mix_spec, true, scale, narrow, Alignment::Start, None));
+    assert_eq!(pl_mix.total_visual_lines(), n + 1);
+    assert!(pl_mix.piece_at(mid_byte).shaped, "exceptional row must shape up front");
+    ts_mix.prepare_byte(&mut pl_mix, mid_byte);
+    assert!(pl_mix.waiting() && !pl_mix.piece_at(mix_ranges[100].0).shaped && !pl_mix.piece_at(mix_ranges[n - 100].0).shaped);
+    let mut ts_hl = local_text_system();
+    let mut pl_hl = unwrap_pl(ts_hl.layout_text_owned(&mix_spec, true, scale, narrow, Alignment::Start, None));
+    ts_hl.prepare_highlights(&mut pl_hl, &[crate::TextHighlight::new(mid_byte..mid_byte + 4, rune_core::color::Color::WHITE)]);
+    assert!(pl_hl.waiting() && !pl_hl.piece_at(mix_ranges[100].0).shaped);
+
+    // 5. Horizontal offscreen hit-test & caret parity on deferred `fn 42 => bar` at 360 pt (720 px).
+    let wide360 = Some(360.0 * scale);
+    let (fn_doc, fn_ranges) = build_doc(84, "\n", |_| "fn 42 => bar".to_owned());
+    let fn_spec = editor_input(&fn_doc, style);
+    let mut ts_fn = local_text_system();
+    let pl_fn = unwrap_pl(ts_fn.layout_text_owned(&fn_spec, true, scale, wide360, Alignment::Start, None));
+    let (ms, me) = fn_ranges[42];
+    assert!(!pl_fn.piece_at(ms).shaped, "wide arrow row must remain deferred");
+    let mut pl_fn_dr = Rc::clone(&pl_fn);
+    let mut ts_fn_dr = local_text_system();
+    let _ = ts_fn_dr.fill_paragraphs_in_place(&mut pl_fn_dr, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+    let (wf, df) = (TextFlow::Paragraphs(&pl_fn), TextFlow::Paragraphs(&pl_fn_dr));
+    let (y0, y1) = wf.line_bounds(ms, crate::Affinity::Downstream);
+    let ym = 0.5 * (y0 + y1);
+    for step in 0..=80 {
+        let x = (36.0 + step as f32 * 0.25) * scale;
+        let (wh, dh) = (wf.hit(x, ym), df.hit(x, ym));
+        assert_eq!((wh.index, wh.side), (dh.index, dh.side), "hit mismatch at x={x}");
+    }
+    for col in 0..=(me - ms) {
+        let (wc, dc) = (wf.caret(ms + col, crate::Affinity::Downstream, 2.0), df.caret(ms + col, crate::Affinity::Downstream, 2.0));
+        assert_eq!(wc.x0.to_bits(), dc.x0.to_bits(), "caret x0 mismatch at col={col}");
+    }
+    assert_eq!(wf.range_boxes(ms + 5, ms + 9, false).len(), df.range_boxes(ms + 5, ms + 9, false).len());
+
+    // 6. Distinct-line perf control: 1,200 distinct `fn 0000 => bar` lines stay deferred on open.
+    let (dist_doc, dist_ranges) = build_doc(1_200, "\n", |i| format!("fn {i:04} => bar"));
+    let mut ts_dist = local_text_system();
+    let _ = ts_dist.ascii_line_with(style, scale, false, &[]);
+    let shaped_before = ts_dist.shaped;
+    let pl_dist = unwrap_pl(ts_dist.layout_text_owned(&editor_input(&dist_doc, style), true, scale, wide360, Alignment::Start, None));
+    assert!(pl_dist.waiting() && !pl_dist.piece_at(dist_ranges[600].0).shaped);
+    assert!(ts_dist.shaped - shaped_before <= (EAGER_START + EAGER_END + 2) as u32, "distinct wide arrow rows must stay deferred, shaped {}", ts_dist.shaped - shaped_before);
+}
+#[test]
+fn deferred_distinct_selection_is_bounded_and_cached_and_missing_table_rejects() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let wide360 = Some(360.0 * scale);
+    let (dist_doc, dist_ranges) = build_doc(1_200, "\n", |i| format!("fn {i:04} => bar"));
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(&editor_input(&dist_doc, style), true, scale, wide360, Alignment::Start, None));
+    assert!(pl.waiting() && !pl.piece_at(dist_ranges[600].0).shaped);
+    let flow = TextFlow::Paragraphs(&pl);
+
+    // Full-document select-all must stay bounded instead of shaping all 1,200 deferred rows.
+    let _ = take_fallback_shape_calls();
+    let boxes = flow.range_boxes(0, dist_doc.len(), false);
+    let shaped_first = take_fallback_shape_calls();
+    assert_eq!(boxes.len(), 1_200);
+    assert!(shaped_first > 0 && shaped_first <= 64, "full-doc range_boxes shaped {shaped_first} deferred rows");
+    assert!(!pl.piece_at(dist_ranges[600].0).shaped);
+
+    // Repeat select-all hits the bounded advance cache with zero extra shapes and identical boxes.
+    let boxes_again = flow.range_boxes(0, dist_doc.len(), false);
+    assert_eq!(take_fallback_shape_calls(), 0, "repeat select-all must reuse cached advances");
+    assert_eq!(boxes_again.len(), boxes.len());
+    for (a, b) in boxes.iter().zip(&boxes_again) {
+        assert_eq!(
+            (a.0.x0.to_bits(), a.0.x1.to_bits(), a.0.y0.to_bits(), a.0.y1.to_bits()),
+            (b.0.x0.to_bits(), b.0.x1.to_bits(), b.0.y0.to_bits(), b.0.y1.to_bits()),
+        );
+    }
+
+    // Full-document inline_range_boxes is likewise bounded and reuses the cache.
+    let inline = flow.inline_range_boxes(0, dist_doc.len());
+    assert_eq!(inline.len(), 1_200);
+    assert_eq!(take_fallback_shape_calls(), 0);
+
+    // Repeated single-line caret queries on a deferred middle line shape once and hit cache.
+    let (ms, _) = dist_ranges[600];
+    let _ = flow.caret(ms + 6, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 1);
+    let _ = flow.caret(ms + 8, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 0);
+
+    // Missing shape table (neither shape_plan/kern/Guarded nor Unconditional) rejects deferral.
+    let base = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
+    let no_table = AsciiLine {
+        advance: base.advance,
+        widest: base.widest,
+        height: base.height,
+        line_height: base.line_height,
+        over: base.over,
+        empty_line_height: base.empty_line_height,
+        box_bounds: base.box_bounds,
+        caret_bounds: base.caret_bounds,
+        kern: None,
+        shape_plan: None,
+        fast_break: AsciiFastBreak::Ineligible,
+        fixed_pitch: false,
+        all_positive: true,
+        has_letter_spacing: false,
+        empty: Rc::clone(&base.empty),
+    };
+    assert!(no_table.one_line("hello", Some(1_000.0), 0.0, false).is_none());
+    assert!(no_table.one_line("hello", Some(1_000.0), 500.0, true).is_none());
+    assert!(no_table.one_line("hello", None, 0.0, false).is_none());
+    let mono = ts.ascii_line_with(TextStyle::new(13.0, 400.0).mono(), scale, false, &[]).expect("mono ascii");
+    assert!(mono.one_line("hello", Some(1_000.0), 0.0, false).is_some());
+}
+
+#[test]
+fn deferred_selection_geometry_is_invariant_across_cache_warming() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let wide360 = Some(360.0 * scale);
+    let (doc, ranges) = build_doc(1_200, "\n", |i| format!("fn {i:04} => bar"));
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(&editor_input(&doc, style), true, scale, wide360, Alignment::Start, None));
+    assert!(pl.waiting() && !pl.piece_at(ranges[600].0).shaped);
+    let flow = TextFlow::Paragraphs(&pl);
+    let bits = |b: crate::BoundingBox| (b.x0.to_bits(), b.x1.to_bits(), b.y0.to_bits(), b.y1.to_bits());
+
+    let (ms, _) = ranges[600];
+    let _ = take_fallback_shape_calls();
+    let boxes_before = flow.range_boxes(0, doc.len(), false);
+    let inline_before = flow.inline_range_boxes(0, doc.len());
+    let _ = take_fallback_shape_calls();
+
+    // Warm an out-of-budget middle row via `caret`; zero-budget lookup must not leak the warm entry.
+    let _ = flow.caret(ms + 6, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 1);
+    let ascii = &pl.lazy.as_deref().expect("lazy").ascii;
+    let mut zero = 0usize;
+    assert!(ascii.shaped_ltr_advances(b"fn 0600 => bar", Some(&mut zero)).is_none());
+    assert!(ascii.shaped_ltr_advances(b"fn 0600 => bar", None).is_some());
+    assert_eq!(take_fallback_shape_calls(), 0);
+
+    let boxes_after_warm = flow.range_boxes(0, doc.len(), false);
+    let inline_after_warm = flow.inline_range_boxes(0, doc.len());
+    assert_eq!(take_fallback_shape_calls(), 0);
+    assert_eq!(boxes_before.len(), boxes_after_warm.len());
+    for (i, (a, b)) in boxes_before.iter().zip(&boxes_after_warm).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "range_boxes[{i}] changed after cache warm");
+    }
+    for (i, (a, b)) in inline_before.iter().zip(&inline_after_warm).enumerate() {
+        assert_eq!(bits(*a), bits(*b), "inline_range_boxes[{i}] changed after cache warm");
+    }
+
+    // Evict all 64 cache entries with distinct middle-row caret queries; select-all and trailing
+    // partial-line selection stay bounded and bit-for-bit identical.
+    let partial_end = ranges[700].0 + 8;
+    let partial_before = flow.range_boxes(0, partial_end, false);
+    for &(rs, _) in &ranges[601..670] {
+        let _ = flow.caret(rs + 6, crate::Affinity::Downstream, 2.0);
+    }
+    let _ = take_fallback_shape_calls();
+    let boxes_after_evict = flow.range_boxes(0, doc.len(), false);
+    let reshapes = take_fallback_shape_calls();
+    assert!(reshapes > 0 && reshapes <= 64, "post-eviction select-all shaped {reshapes} rows");
+    for (i, (a, b)) in boxes_before.iter().zip(&boxes_after_evict).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "range_boxes[{i}] changed after cache eviction");
+    }
+    let partial_after_evict = flow.range_boxes(0, partial_end, false);
+    for (i, (a, b)) in partial_before.iter().zip(&partial_after_evict).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "partial range_boxes[{i}] changed after cache eviction");
+    }
+}
+
+#[test]
+fn deferred_wrapped_contextual_selection_is_bounded_and_cache_invariant() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let mw = Some(435.0_f32);
+    let (doc, ranges) = build_doc(300, "\n", |i| format!("x {i:04} -> y words words more plain words here"));
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(&editor_input(&doc, style), true, scale, mw, Alignment::Start, None));
+    let (ms, _) = ranges[150];
+    assert!(pl.waiting() && !pl.piece_at(ms).shaped, "certified distinct wrapped rows must defer");
+    let flow = TextFlow::Paragraphs(&pl);
+    let bits = |b: crate::BoundingBox| (b.x0.to_bits(), b.x1.to_bits(), b.y0.to_bits(), b.y1.to_bits());
+
+    let _ = take_fallback_shape_calls();
+    let boxes_before = flow.range_boxes(0, doc.len(), false);
+    let shaped = take_fallback_shape_calls();
+    assert_eq!(boxes_before.len(), 600);
+    assert!(shaped > 0 && shaped <= 64, "wrapped range_boxes shaped {shaped} deferred rows");
+    assert_eq!(flow.range_boxes(0, doc.len(), false).len(), 600);
+    assert_eq!(take_fallback_shape_calls(), 0, "repeat wrapped select-all must hit advance cache");
+
+    // Warming an out-of-budget middle row via caret must not alter budgeted select-all geometry.
+    let _ = flow.caret(ms + 8, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 1);
+    let boxes_after = flow.range_boxes(0, doc.len(), false);
+    assert_eq!(boxes_before.len(), boxes_after.len());
+    for (i, (a, b)) in boxes_before.iter().zip(&boxes_after).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "wrapped range_boxes[{i}] changed after cache warm");
+    }
+}
+
+#[test]
+fn sixty_third_wrapped_row_reuses_shaped_cache_on_second_visual_line() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let mw = Some(435.0_f32);
+    let (doc, ranges) = build_doc(300, "\n", |i| {
+        format!("x {i:04} -> y words words more plain words -> z")
+    });
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(
+        &editor_input(&doc, style),
+        true,
+        scale,
+        mw,
+        Alignment::Start,
+        None,
+    ));
+    let (row63_idx, &(s63, e63)) = ranges
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(s, _))| !pl.piece_at(s).shaped)
+        .nth(62)
+        .expect("63rd deferred wrapped row");
+    let flow = TextFlow::Paragraphs(&pl);
+    let bits = |b: crate::BoundingBox| (b.x0.to_bits(), b.x1.to_bits(), b.y0.to_bits(), b.y1.to_bits());
+
+    let _ = take_fallback_shape_calls();
+    let all_boxes = flow.range_boxes(0, doc.len(), false);
+    assert_eq!(all_boxes.len(), 600);
+    // 63 non-partial deferred rows consume slots 64 -> 1; slot 1 stays reserved and row 63's
+    // second visual line must hit ShapedRowCache without spending an extra slot.
+    assert_eq!(take_fallback_shape_calls(), 63);
+
+    // Compare row 63's two visual lines against an unbudgeted single-row selection (including
+    // trailing newline at `e63`), which must also hit the warm cache with 0 new shapes.
+    let single = flow.range_boxes(s63, e63 + 1, false);
+    assert_eq!(single.len(), 2);
+    assert_eq!(take_fallback_shape_calls(), 0);
+    assert_eq!(bits(all_boxes[row63_idx * 2].0), bits(single[0].0));
+    assert_eq!(bits(all_boxes[row63_idx * 2 + 1].0), bits(single[1].0));
 }

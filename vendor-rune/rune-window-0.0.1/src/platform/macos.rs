@@ -632,6 +632,28 @@ pub fn set_continue_user_activity_handler(
     }
 }
 
+/// Registers the APNs remote-notification handlers invoked by `RuneApplicationDelegate`
+/// (`application:didRegisterForRemoteNotificationsWithDeviceToken:`,
+/// `application:didFailToRegisterForRemoteNotificationsWithError:`, and
+/// `application:didReceiveRemoteNotification:`). Returns `false` off the main thread or when a
+/// foreign `NSApplicationDelegate` owns the application.
+#[cfg(target_os = "macos")]
+pub fn set_remote_notification_handlers(
+    did_register: Option<fn(Option<&rune_objc::AnyObject>)>,
+    did_fail: Option<fn(Option<&rune_objc::AnyObject>)>,
+    did_receive: Option<fn(Option<&rune_objc::AnyObject>)>,
+) -> bool {
+    #[cfg(feature = "macos")]
+    {
+        crate::macos::hooks::set_remote_notification_handlers(did_register, did_fail, did_receive)
+    }
+    #[cfg(not(feature = "macos"))]
+    {
+        let _ = (did_register, did_fail, did_receive);
+        false
+    }
+}
+
 /// Clears the installed [`MacosA11yViewHandler`] on `view` when it is a `RuneView` whose
 /// current registration matches `token`.
 #[cfg(target_os = "macos")]
@@ -673,3 +695,30 @@ pub fn invisible_ns_cursor() -> rune_objc::Retained<rune_objc::app_kit::NSCursor
         rune_objc::app_kit::NSCursor::arrow_cursor()
     }
 }
+/// Public-AppKit `Ctrl+Tab`/`Ctrl+Shift+Tab`/`Ctrl+Escape` hook for host-owned `NSWindow` /
+/// `NSPanel` subclasses (such as `RuneOverlayPanel`) that host a `RuneView`.
+///
+/// Must be called on the macOS main thread at the start of `-[NSWindow sendEvent:]`, before
+/// forwarding to `super`. Returns `true` when handled and `super sendEvent:` must be skipped.
+/// Always returns `false` when `apple-private-apis` is enabled or `macos` is off.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn handle_macos_ctrl_key_down(
+    window: &rune_objc::app_kit::NSWindow,
+    event: &rune_objc::app_kit::NSEvent,
+) -> bool {
+    #[cfg(all(feature = "macos", not(feature = "apple-private-apis")))]
+    {
+        crate::macos::send_event::handle_window_ctrl_key_down(window, event)
+    }
+    #[cfg(not(all(feature = "macos", not(feature = "apple-private-apis"))))]
+    {
+        let _ = (window, event);
+        false
+    }
+}
+#[doc(hidden)]
+pub use super::macos_quit_key::{
+    QuitKeyAction, QuitKeyInput, QuitKeyTracker, is_command_only, is_quit_key_chars,
+};
+pub use super::macos_quit_key::{QuitKeyPhase, set_quit_key_interception};

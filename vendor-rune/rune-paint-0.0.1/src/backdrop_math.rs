@@ -7,6 +7,8 @@
 use std::hash::{Hash, Hasher};
 use std::mem::offset_of;
 
+use rune_core::{SmallBuf, SmallVec};
+
 use crate::{Instance, Kind, shader_consts};
 
 /// Initial uniform-slot capacity for backdrop blurs in a frame. Frames with more blurred
@@ -207,6 +209,30 @@ pub fn plan_region(i: &Instance, viewport: (u32, u32)) -> Option<Plan> {
     })
 }
 
+/// Conservative source-pixel reach `[x0, y0, x1, y1]` sampled by a `Kind::BackdropBlur` (`+3σ + 2`
+/// expanded to integer pixel edges plus a `1 px` bilinear-clamp guard), without clamping to the
+/// window viewport so isolated offscreen layers and pose-only disjointness checks stay sound.
+#[inline]
+pub fn blur_source_reach(inst: &Instance) -> Option<[f32; 4]> {
+    let sigma = inst.params[0];
+    let r = inst.rect;
+    if !sigma.is_finite() || !r.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let reach = sigma.max(0.0) * 3.0 + 2.0;
+    let rx0 = r[0].min(r[0] + r[2]);
+    let rx1 = r[0].max(r[0] + r[2]);
+    let ry0 = r[1].min(r[1] + r[3]);
+    let ry1 = r[1].max(r[1] + r[3]);
+    let out = [
+        (rx0 - reach).floor() - 1.0,
+        (ry0 - reach).floor() - 1.0,
+        (rx1 + reach).ceil() + 1.0,
+        (ry1 + reach).ceil() + 1.0,
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
 /// Inclusive-start, exclusive-end texel bounds `(x0, y0, x1, y1)` of pyramid level `m` covering
 /// `region` plus two texels on each side (the reach of its taps into the next level), clamped to
 /// the level's dimensions.
@@ -262,12 +288,7 @@ pub fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
 #[inline]
 fn union_rect(cur: Option<[f32; 4]>, r: [f32; 4]) -> [f32; 4] {
     match cur {
-        Some(c) => [
-            c[0].min(r[0]),
-            c[1].min(r[1]),
-            c[2].max(r[2]),
-            c[3].max(r[3]),
-        ],
+        Some(c) => [c[0].min(r[0]), c[1].min(r[1]), c[2].max(r[2]), c[3].max(r[3])],
         None => r,
     }
 }
@@ -311,123 +332,70 @@ fn instance_write_bounds(inst: &Instance) -> WriteBounds {
 }
 
 /// Summarizes conservative write bounds and barrier presence across `instances[start..end]`.
-pub fn summarize_gap(
-    start: u32,
-    end: u32,
-    instances: &[Instance],
-    surfaces: &[u32],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> GapSummary {
-    let barrier = GapSummary {
-        start,
-        end,
-        barrier: true,
-        bounds: None,
-    };
-    if surfaces
-        .iter()
-        .any(|&before| before > start && before <= end)
-    {
-        return barrier;
-    }
-    let mut bounds: Option<[f32; 4]> = None;
-    let mut idx = start;
-    while idx < end {
-        let Some(inst) = instances.get(idx as usize) else {
-            return barrier;
-        };
-        if inst.kind() == Some(Kind::Layer) {
-            match layer_at(idx) {
-                Some(LayerStep::Skip { end: layer_end }) if layer_end >= idx => {
-                    idx = layer_end.saturating_add(1);
-                }
-                Some(LayerStep::Inline) => idx += 1,
-                Some(LayerStep::Composite {
-                    end: layer_end,
-                    bounds: lb,
-                }) if layer_end >= idx => {
-                    if lb[2] > lb[0] && lb[3] > lb[1] {
-                        bounds = Some(union_rect(bounds, lb));
-                    }
-                    idx = layer_end.saturating_add(1);
-                }
-                _ => return barrier,
-            }
-            continue;
-        }
-        match instance_write_bounds(inst) {
-            WriteBounds::Empty => {}
-            WriteBounds::Rect(r) => bounds = Some(union_rect(bounds, r)),
-            WriteBounds::Barrier => return barrier,
-        }
-        idx += 1;
-    }
-    GapSummary {
-        start,
-        end,
-        barrier: false,
-        bounds,
-    }
+#[inline]
+pub fn summarize_gap(start: u32, end: u32, instances: &[Instance], surfaces: &[u32], layer_at: &impl Fn(u32) -> Option<LayerStep>) -> GapSummary {
+    summarize_gap_dyn(start, end, instances, surfaces, layer_at)
 }
 
-fn scan_gap_range(
-    mut idx: u32,
-    end: u32,
-    region_px: [f32; 4],
-    instances: &[Instance],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> bool {
+/// Walks top-level draws across `instances[idx..end]`, returning `true` on any barrier (including
+/// `Kind::BackdropBlur` when `reject_blur` is set) or when `on_write` requests an early stop.
+#[inline]
+fn walk_gap_writes(mut idx: u32, end: u32, reject_blur: bool, instances: &[Instance], layer_at: &dyn Fn(u32) -> Option<LayerStep>, mut on_write: impl FnMut(u32, [f32; 4]) -> bool) -> bool {
     while idx < end {
-        let Some(inst) = instances.get(idx as usize) else {
-            return true;
-        };
-        if inst.kind() == Some(Kind::Layer) {
-            match layer_at(idx) {
-                Some(LayerStep::Skip { end: layer_end }) if layer_end >= idx => {
-                    idx = layer_end.saturating_add(1);
-                }
+        let Some(inst) = instances.get(idx as usize) else { return true };
+        match inst.kind() {
+            Some(Kind::Layer) => match layer_at(idx) {
+                Some(LayerStep::Skip { end: le }) if le >= idx => idx = le.saturating_add(1),
                 Some(LayerStep::Inline) => idx += 1,
-                Some(LayerStep::Composite {
-                    end: layer_end,
-                    bounds: lb,
-                }) if layer_end >= idx => {
-                    if lb[2] > lb[0] && lb[3] > lb[1] && rects_overlap(lb, region_px) {
+                Some(LayerStep::Composite { end: le, bounds: lb }) if le >= idx => {
+                    if lb[2] > lb[0] && lb[3] > lb[1] && on_write(idx, lb) {
                         return true;
                     }
-                    idx = layer_end.saturating_add(1);
+                    idx = le.saturating_add(1);
                 }
                 _ => return true,
+            },
+            Some(Kind::BackdropBlur) if reject_blur => return true,
+            _ => {
+                match instance_write_bounds(inst) {
+                    WriteBounds::Empty => {}
+                    WriteBounds::Rect(r) if on_write(idx, r) => return true,
+                    WriteBounds::Rect(_) => {}
+                    WriteBounds::Barrier => return true,
+                }
+                idx += 1;
             }
-            continue;
         }
-        match instance_write_bounds(inst) {
-            WriteBounds::Empty => {}
-            WriteBounds::Rect(r) if rects_overlap(r, region_px) => return true,
-            WriteBounds::Rect(_) => {}
-            WriteBounds::Barrier => return true,
-        }
-        idx += 1;
     }
     false
 }
 
+fn summarize_gap_dyn(start: u32, end: u32, instances: &[Instance], surfaces: &[u32], layer_at: &dyn Fn(u32) -> Option<LayerStep>) -> GapSummary {
+    if surfaces.iter().any(|&before| before > start && before <= end) {
+        return GapSummary { start, end, barrier: true, bounds: None };
+    }
+    let mut bounds = None;
+    let barrier = walk_gap_writes(start, end, false, instances, layer_at, |_, r| {
+        bounds = Some(union_rect(bounds, r));
+        false
+    });
+    GapSummary { start, end, barrier, bounds: if barrier { None } else { bounds } }
+}
+
+fn scan_gap_range(idx: u32, end: u32, region_px: [f32; 4], instances: &[Instance], layer_at: &dyn Fn(u32) -> Option<LayerStep>) -> bool {
+    walk_gap_writes(idx, end, false, instances, layer_at, |_, r| rects_overlap(r, region_px))
+}
+
 /// Returns `true` when `gap` is a barrier or contains a draw touching `region_px`.
-pub fn gap_touches_region(
-    gap: GapSummary,
-    region_px: [f32; 4],
-    instances: &[Instance],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> bool {
-    if gap.barrier {
-        return true;
-    }
-    let Some(union) = gap.bounds else {
-        return false;
-    };
-    if !rects_overlap(union, region_px) {
-        return false;
-    }
-    scan_gap_range(gap.start, gap.end, region_px, instances, layer_at)
+#[inline]
+pub fn gap_touches_region(gap: GapSummary, region_px: [f32; 4], instances: &[Instance], layer_at: &impl Fn(u32) -> Option<LayerStep>) -> bool {
+    gap_touches_region_dyn(gap, region_px, instances, layer_at)
+}
+
+fn gap_touches_region_dyn(gap: GapSummary, region_px: [f32; 4], instances: &[Instance], layer_at: &dyn Fn(u32) -> Option<LayerStep>) -> bool {
+    if gap.barrier { return true; }
+    let Some(union) = gap.bounds else { return false };
+    rects_overlap(union, region_px) && scan_gap_range(gap.start, gap.end, region_px, instances, layer_at)
 }
 
 /// Maximum bounded `El::effect_backdrop_coalesce(true)` slots grouped into one shared pass split
@@ -637,58 +605,92 @@ pub struct EffectBackdropInput {
     pub coalesce: bool,
 }
 
-fn gap_has_backdrop_blur(
-    start: u32,
-    end: u32,
-    instances: &[Instance],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> bool {
-    let mut idx = start;
-    while idx < end {
-        let Some(inst) = instances.get(idx as usize) else {
-            return true;
-        };
-        match inst.kind() {
-            Some(Kind::BackdropBlur) => return true,
-            Some(Kind::Layer) => match layer_at(idx) {
-                Some(LayerStep::Skip { end: le } | LayerStep::Composite { end: le, .. })
-                    if le >= idx =>
-                {
-                    idx = le.saturating_add(1);
-                    continue;
-                }
-                Some(LayerStep::Inline) => {}
-                _ => return true,
-            },
-            _ => {}
-        }
-        idx += 1;
-    }
-    false
+const EFFECT_GAP_INLINE_CAP: usize = 8;
+const EFFECT_GAP_BUCKETS: usize = 8;
+
+/// Private single-pass summary for an effect-backdrop gap, storing exact inline write rects up to
+/// [`EFFECT_GAP_INLINE_CAP`] or index-partitioned bucket union boxes with each bucket's first
+/// top-level write index (`u32::MAX` when empty) so [`GapSummary`] keeps its four-field layout.
+#[derive(Clone, Copy)]
+enum IndexedEffectGap {
+    Barrier,
+    Empty,
+    Inline { bounds: [f32; 4], rects: [[f32; 4]; EFFECT_GAP_INLINE_CAP], len: u8 },
+    Buckets { start: u32, end: u32, bounds: [f32; 4], boxes: [[f32; 4]; EFFECT_GAP_BUCKETS], first: [u32; EFFECT_GAP_BUCKETS] },
 }
 
-fn summarize_effect_gap(
-    prev_at: u32,
-    next_at: u32,
-    instances: &[Instance],
-    surfaces: &[u32],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> GapSummary {
+fn summarize_effect_gap(prev_at: u32, next_at: u32, instances: &[Instance], surfaces: &[u32], layer_at: &dyn Fn(u32) -> Option<LayerStep>) -> IndexedEffectGap {
     let start = prev_at.saturating_add(1);
-    if start > next_at
-        || surfaces
-            .iter()
-            .any(|&before| before > prev_at && before <= next_at)
-        || gap_has_backdrop_blur(start, next_at, instances, layer_at)
-    {
-        return GapSummary {
-            start,
-            end: next_at,
-            barrier: true,
-            bounds: None,
-        };
+    if start > next_at || surfaces.iter().any(|&before| before > prev_at && before <= next_at) {
+        return IndexedEffectGap::Barrier;
     }
-    summarize_gap(start, next_at, instances, surfaces, layer_at)
+    if start == next_at { return IndexedEffectGap::Empty; }
+    let gap_len = u64::from(next_at - start);
+    let mut bounds = None;
+    let mut inline_rects = [[0.0f32; 4]; EFFECT_GAP_INLINE_CAP];
+    let mut inline_idx = [0u32; EFFECT_GAP_INLINE_CAP];
+    let mut inline_len = 0usize;
+    let mut boxes = [[0.0f32; 4]; EFFECT_GAP_BUCKETS];
+    let mut first = [u32::MAX; EFFECT_GAP_BUCKETS];
+    let mut insert_bucket = |write_idx: u32, r: [f32; 4]| {
+        let b = ((u64::from(write_idx - start) * EFFECT_GAP_BUCKETS as u64) / gap_len) as usize;
+        if first[b] == u32::MAX {
+            boxes[b] = r;
+            first[b] = write_idx;
+        } else {
+            boxes[b] = union_rect(Some(boxes[b]), r);
+        }
+    };
+    let barrier = walk_gap_writes(start, next_at, true, instances, layer_at, |write_idx, r| {
+        bounds = Some(union_rect(bounds, r));
+        if inline_len < EFFECT_GAP_INLINE_CAP {
+            inline_rects[inline_len] = r;
+            inline_idx[inline_len] = write_idx;
+            inline_len += 1;
+        } else {
+            if inline_len == EFFECT_GAP_INLINE_CAP {
+                for (&wi, &wr) in inline_idx.iter().zip(&inline_rects) {
+                    insert_bucket(wi, wr);
+                }
+                inline_len = EFFECT_GAP_INLINE_CAP + 1;
+            }
+            insert_bucket(write_idx, r);
+        }
+        false
+    });
+    if barrier { return IndexedEffectGap::Barrier; }
+    let Some(bounds) = bounds else { return IndexedEffectGap::Empty };
+    if inline_len <= EFFECT_GAP_INLINE_CAP {
+        IndexedEffectGap::Inline { bounds, rects: inline_rects, len: inline_len as u8 }
+    } else {
+        IndexedEffectGap::Buckets { start, end: next_at, bounds, boxes, first }
+    }
+}
+
+fn indexed_effect_gap_touches_region(gap: &IndexedEffectGap, region_px: [f32; 4], instances: &[Instance], layer_at: &dyn Fn(u32) -> Option<LayerStep>) -> bool {
+    match gap {
+        IndexedEffectGap::Barrier => true,
+        IndexedEffectGap::Empty => false,
+        IndexedEffectGap::Inline { bounds, rects, len } => {
+            rects_overlap(*bounds, region_px)
+                && (*len == 1 || rects[..usize::from(*len)].iter().any(|&r| rects_overlap(r, region_px)))
+        }
+        IndexedEffectGap::Buckets { start, end, bounds, boxes, first } => {
+            if !rects_overlap(*bounds, region_px) { return false; }
+            let gap_len = u64::from(*end - *start);
+            (0..EFFECT_GAP_BUCKETS).any(|b| {
+                first[b] != u32::MAX
+                    && rects_overlap(boxes[b], region_px)
+                    && scan_gap_range(
+                        first[b],
+                        *start + ((b as u64 + 1) * gap_len).div_ceil(EFFECT_GAP_BUCKETS as u64) as u32,
+                        region_px,
+                        instances,
+                        layer_at,
+                    )
+            })
+        }
+    }
 }
 
 /// Groups consecutive bounded `El::effect_backdrop_coalesce(true)` slots within each render pass
@@ -697,68 +699,73 @@ fn summarize_effect_gap(
 /// touching any member's copy rect.
 ///
 /// Returns groups of indices into `inputs`, sorted by each group's first member `at`.
-pub fn plan_effect_backdrop_batches(
-    inputs: &[EffectBackdropInput],
-    instances: &[Instance],
-    surfaces: &[u32],
-    layer_at: impl Fn(u32) -> Option<LayerStep>,
-) -> Vec<Vec<usize>> {
+#[inline]
+pub fn plan_effect_backdrop_batches(inputs: &[EffectBackdropInput], instances: &[Instance], surfaces: &[u32], layer_at: impl Fn(u32) -> Option<LayerStep>) -> Vec<Vec<usize>> {
+    let mut out = Vec::with_capacity(inputs.len());
+    plan_effect_backdrop_batches_into(inputs, instances, surfaces, &layer_at, &mut |g| out.push(g.to_vec()));
+    out
+}
+
+/// Streaming variant of [`plan_effect_backdrop_batches`] that invokes `on_batch` with each
+/// sorted group slice in place without allocating an outer or per-group `Vec`.
+pub fn plan_effect_backdrop_batches_into(inputs: &[EffectBackdropInput], instances: &[Instance], surfaces: &[u32], layer_at: &dyn Fn(u32) -> Option<LayerStep>, on_batch: &mut dyn FnMut(&[usize])) {
     if inputs.is_empty() {
-        return Vec::new();
+        return;
     }
     if inputs.len() == 1 {
-        return vec![vec![0]];
+        on_batch(&[0]);
+        return;
     }
-    let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::with_capacity(inputs.len().min(4));
+    let mut by_target: SmallBuf<(Option<usize>, SmallVec<usize, MAX_EFFECT_BACKDROP_BATCH>), 4> =
+        SmallBuf::new();
     for (idx, inp) in inputs.iter().enumerate() {
         if let Some((_, list)) = by_target.iter_mut().find(|(t, _)| *t == inp.target) {
             list.push(idx);
         } else {
-            by_target.push((inp.target, vec![idx]));
+            by_target.push((inp.target, SmallVec::from(std::slice::from_ref(&idx))));
         }
     }
-    let mut out: Vec<Vec<usize>> = Vec::with_capacity(inputs.len());
-    let mut gaps: Vec<GapSummary> = Vec::new();
-    for (_, list) in by_target {
+    let mut ranges: SmallVec<(usize, usize, usize), MAX_EFFECT_BACKDROP_BATCH> = SmallVec::new();
+    let mut gaps: SmallBuf<IndexedEffectGap, EFFECT_GAP_INLINE_CAP> = SmallBuf::new();
+    for (ti, (_, list)) in by_target.iter().enumerate() {
         if list.len() == 1 {
-            out.push(list);
+            ranges.push((ti, 0, 1));
             continue;
         }
         gaps.clear();
-        gaps.extend(list.windows(2).map(|w| {
-            summarize_effect_gap(
-                inputs[w[0]].at,
-                inputs[w[1]].at,
-                instances,
-                surfaces,
-                &layer_at,
-            )
-        }));
         let mut batch_start = 0usize;
         for pos in 1..list.len() {
             let cand = &inputs[list[pos]];
-            let can_join = inputs[list[batch_start]].coalesce
+            let members = &list[batch_start..pos];
+            if inputs[list[batch_start]].coalesce
                 && cand.coalesce
-                && (pos - batch_start) < MAX_EFFECT_BACKDROP_BATCH
-                && (batch_start..pos)
-                    .all(|m| !rects_overlap(inputs[list[m]].region_px, cand.region_px))
-                && (batch_start..pos)
-                    .all(|g| !gap_touches_region(gaps[g], cand.region_px, instances, &layer_at))
-                && (batch_start..pos).all(|m| {
-                    !gap_touches_region(
-                        gaps[pos - 1],
-                        inputs[list[m]].region_px,
-                        instances,
-                        &layer_at,
-                    )
-                });
-            if !can_join {
-                out.push(list[batch_start..pos].to_vec());
-                batch_start = pos;
+                && members.len() < MAX_EFFECT_BACKDROP_BATCH
+                && members.iter().all(|&m| !rects_overlap(inputs[m].region_px, cand.region_px))
+                && gaps.iter().all(|g| !indexed_effect_gap_touches_region(g, cand.region_px, instances, layer_at))
+            {
+                match summarize_effect_gap(inputs[list[pos - 1]].at, cand.at, instances, surfaces, layer_at) {
+                    IndexedEffectGap::Empty => continue,
+                    IndexedEffectGap::Barrier => {}
+                    gap if !indexed_effect_gap_touches_region(&gap, cand.region_px, instances, layer_at)
+                        && members.iter().all(|&m| !indexed_effect_gap_touches_region(&gap, inputs[m].region_px, instances, layer_at)) =>
+                    {
+                        gaps.push(gap);
+                        continue;
+                    }
+                    _ => {}
+                }
             }
+            ranges.push((ti, batch_start, pos));
+            batch_start = pos;
+            gaps.clear();
         }
-        out.push(list[batch_start..].to_vec());
+        ranges.push((ti, batch_start, list.len()));
     }
-    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| inputs[a[0]].at < inputs[b[0]].at);
-    out
+    let first_at = |r: &(usize, usize, usize)| inputs[by_target[r.0].1[r.1]].at;
+    if !ranges.is_sorted_by_key(first_at) {
+        rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| first_at(a) < first_at(b));
+    }
+    for &(ti, start, end) in &ranges {
+        on_batch(&by_target[ti].1[start..end]);
+    }
 }

@@ -5,6 +5,7 @@
 //! type-erased state, driving one desktop window through `FlatScene`, `SpringTable`,
 //! `FlatLayoutText`, and `FlatGpu`.
 
+mod el;
 mod gpu_pass;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod layout_text;
@@ -14,14 +15,15 @@ mod scene;
 mod spring;
 
 use std::any::Any;
+use std::borrow::Cow;
 
 use rune_core::Waker;
-use rune_el::runtime::CxCore;
-use rune_el::{Cx, El, KeyEvent, Tx};
+
+pub use el::{Cx, El, KeyEvent, Tx, col, el, row, text};
 
 /// Application specification matching the full runtime's `AppSpec<S>` literal shape.
 pub struct AppSpec<S: 'static> {
-    pub title: &'static str,
+    pub title: Cow<'static, str>,
     pub size: (f32, f32),
     /// The smallest window the user can resize to, in points.
     pub min_size: Option<(f32, f32)>,
@@ -45,13 +47,13 @@ pub struct AppSpec<S: 'static> {
 impl<S: 'static> AppSpec<S> {
     /// The required parts; everything else at its default.
     pub fn new(
-        title: &'static str,
+        title: impl Into<Cow<'static, str>>,
         size: (f32, f32),
         init: fn() -> S,
         view: fn(&S, &mut Cx<S>) -> El,
     ) -> Self {
         Self {
-            title,
+            title: title.into(),
             size,
             min_size: None,
             init,
@@ -66,17 +68,17 @@ impl<S: 'static> AppSpec<S> {
     }
 }
 
-type ViewFn = Box<dyn Fn(&dyn Any, CxCore) -> El>;
+type ViewFn = Box<dyn Fn(&dyn Any) -> El>;
 
 /// Runs `spec` in a single-window flat-core event loop, erasing `S` before entering the loop.
 pub fn run<S: 'static>(spec: AppSpec<S>) {
     let state: Box<dyn Any> = Box::new((spec.init)());
     let view_fn = spec.view;
-    let view: ViewFn = Box::new(move |any, core| {
+    let view: ViewFn = Box::new(move |any| {
         let Some(s) = any.downcast_ref::<S>() else {
-            return rune_el::el();
+            return el();
         };
-        let mut typed = Cx::from_core(core);
+        let mut typed = Cx::new();
         (view_fn)(s, &mut typed)
     });
     let _ = (
@@ -92,7 +94,7 @@ pub fn run<S: 'static>(spec: AppSpec<S>) {
 
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 fn run_erased(
-    title: &'static str,
+    title: Cow<'static, str>,
     size: (f32, f32),
     min_size: Option<(f32, f32)>,
     state: Box<dyn Any>,
@@ -107,14 +109,12 @@ use native::run_erased;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod native {
     use std::any::Any;
+    use std::borrow::Cow;
     use std::mem;
     use std::sync::Arc;
 
     use rune_core::machine::Effects;
     use rune_core::time::{Instant, now};
-    use rune_el::Tx;
-    use rune_el::runtime::{CxCore, Env, ViewportMetrics};
-    use rune_el::states::States;
     use rune_window::application::ApplicationHandler;
     use rune_window::dpi::LogicalSize;
     use rune_window::event::{ElementState, MouseButton, WindowEvent};
@@ -123,13 +123,14 @@ mod native {
     use rune_window::window::{Window, WindowId};
 
     use super::ViewFn;
+    use super::el::Tx;
     use super::gpu_pass::FlatGpu;
     use super::layout_text::{ATLAS_INIT_ROWS, DrawList, FlatLayoutText};
     use super::scene::{FlatScene, NO_NODE};
     use super::spring::SpringTable;
 
     pub(super) fn run_erased(
-        title: &'static str,
+        title: Cow<'static, str>,
         size: (f32, f32),
         min_size: Option<(f32, f32)>,
         state: Box<dyn Any>,
@@ -156,7 +157,7 @@ mod native {
     }
 
     struct LaunchSpec {
-        title: &'static str,
+        title: Cow<'static, str>,
         size: (f32, f32),
         min_size: Option<(f32, f32)>,
         payload: AppPayload,
@@ -179,7 +180,7 @@ mod native {
     }
 
     enum Effect {
-        CreateWindow(&'static str, (f32, f32), Option<(f32, f32)>),
+        CreateWindow(Cow<'static, str>, (f32, f32), Option<(f32, f32)>),
         InitGpu(Arc<Window>, u32, u32),
         HandleWindowEvent(WindowEvent, Option<[u32; 2]>),
         ResizeGpu(u32, u32),
@@ -458,6 +459,9 @@ mod native {
                         _ => {}
                     }
                 }
+                WindowEvent::Occluded(occluded) => {
+                    request_redraw = occluded_requests_redraw(occluded, self.phys);
+                }
                 WindowEvent::RedrawRequested => effects.push(Effect::Redraw),
                 _ => {}
             }
@@ -530,7 +534,7 @@ mod native {
                 return false;
             }
             let vp = [pw as f32 / self.scale, ph as f32 / self.scale];
-            let root = (self.view)(self.state.as_ref(), new_cx_core((vp[0], vp[1]), self.scale));
+            let root = (self.view)(self.state.as_ref());
             self.scene.flatten(root);
             if let Some(id) = self.focused
                 && !is_focusable_key(&self.scene, id)
@@ -612,8 +616,8 @@ mod native {
             let Some(handler) = self.scene.on_press[idx].clone() else {
                 return false;
             };
-            let mut tx = Tx::default();
-            handler(States::one(self.state.as_mut()), &mut tx);
+            let mut tx = Tx;
+            handler(self.state.as_mut(), &mut tx);
             self.sync = FrameSync::Rebuild;
             true
         }
@@ -663,7 +667,7 @@ mod native {
 
     fn create_window(
         event_loop: &ActiveEventLoop,
-        title: &'static str,
+        title: Cow<'static, str>,
         size: (f32, f32),
         min_size: Option<(f32, f32)>,
     ) -> Event {
@@ -686,6 +690,15 @@ mod native {
     fn sanitize_scale(raw: f64) -> f32 {
         let s = raw as f32;
         if s.is_finite() && s > 0.0 { s } else { 1.0 }
+    }
+
+    /// Returns whether a `WindowEvent::Occluded` update should schedule a redraw.
+    ///
+    /// Un-occluding requests a redraw unconditionally whenever the physical surface is non-zero
+    /// so a window whose first frame was skipped as occluded (leaving `sync` dirty) or whose
+    /// drawable is uncovered while `Clean` repaints instead of staying empty.
+    const fn occluded_requests_redraw(occluded: bool, phys: [u32; 2]) -> bool {
+        !occluded && phys[0] > 0 && phys[1] > 0
     }
 
     fn find_node(scene: &FlatScene, id: u64) -> Option<usize> {
@@ -722,32 +735,19 @@ mod native {
         None
     }
 
-    macro_rules! cx_core_defaults {
-        ($($k:ident: $v:expr),+ $(,)?; $($d:ident),+ $(,)?) => {
-            CxCore { $($k: $v,)+ $($d: Default::default(),)+ }
-        };
-    }
+    #[cfg(test)]
+    mod tests {
+        use super::occluded_requests_redraw;
 
-    fn new_cx_core(window_size: (f32, f32), scale: f32) -> CxCore {
-        cx_core_defaults!(
-            env: Env::new(true, scale), system_text_scale: 1.0, double_click_interval: 0.5,
-            window_focused: true, time_scale: 1.0, zoom: 1.0, window_size: window_size,
-            viewport_metrics: ViewportMetrics::from_window_size(window_size);
-            window_key, current_url, a11y_active, a11y_read, titlebar_inset, chrome, maximized,
-            full_screen, has_native_menubar, app_menu_title, keep_awake, system_chrome,
-            window_backdrop, window_backdrop_supported, renderer_kind, render_tier,
-            gpu_adapter_info, caption_color, defaults, titlebar, system_accent, system_contrast,
-            system_increased_contrast, large_content_viewer_enabled, system_reduced_transparency,
-            system_bold_text, system_button_shapes, system_differentiate_without_color,
-            system_invert_colors, system_scroll_bars, system_languages, system_hour_cycle,
-            system_reduced_motion, pointer_locked, window_focused_read, pointer_mode,
-            reduced_motion, window_size_read, caret, caret_read, wm_state, wm_state_read,
-            primary_pointer, primary_pointer_read, app_drag_pointer, app_drag_read, safe_area,
-            keyboard_inset, keyboard_inset_target, keyboard_inset_read, popup_fallback_open,
-            keymap, edr_headroom, edr_headroom_read, shader_statuses, shader_status_reads,
-            network_status, network_status_read, clock_generation, clock_generation_read,
-            shortcuts_inhibit_status, shortcuts_inhibit_status_read, wall_now_ns, wall_wake,
-            display_features, layout, layout_reads, provided
-        )
+        #[test]
+        fn occluded_false_requests_redraw_only_for_nonzero_surface() {
+            assert!(occluded_requests_redraw(false, [800, 600]));
+            assert!(occluded_requests_redraw(false, [1, 1]));
+            assert!(!occluded_requests_redraw(true, [800, 600]));
+            assert!(!occluded_requests_redraw(false, [0, 0]));
+            assert!(!occluded_requests_redraw(false, [800, 0]));
+            assert!(!occluded_requests_redraw(false, [0, 600]));
+            assert!(!occluded_requests_redraw(true, [0, 0]));
+        }
     }
 }

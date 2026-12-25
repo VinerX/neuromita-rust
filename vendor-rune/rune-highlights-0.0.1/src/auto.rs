@@ -1,21 +1,24 @@
 //! Universal zero-dependency lexical fallback highlighter (`Lang::AUTO`).
 //!
-//! Tokenizes unrecognized programming, shader, query, and schema languages (`.blood`, `.mojo`,
-//! `.odin`, `.lean`, `.prisma`, `.cue`, `.nu`, `.v`, `.kdl`, `.ron`, `.wit`, `.capnp`, `.sv`, and
-//! unknown Markdown code fences) in linear `O(n)` time using compact 2-byte per-line state so
+//! Tokenizes unrecognized programming, shader, query, and schema languages (`.blood`, `.capnp`,
+//! `.purs`, `.jison`, `.soy`, and unknown Markdown code fences) in linear `O(n)` time using
+//! compact 2-byte per-line state so
 //! both one-shot [`crate::Highlighter`] and incremental [`crate::HighlightSession`] (including
 //! sub-line byte budgets and early state convergence) produce bit-exact Zed capture tokens.
 
+#[cfg(test)]
+mod fast_scan_tests;
 mod quotes;
 #[cfg(test)]
 mod quotes_tests;
 mod scan;
 
+use std::cmp::Ordering;
 use std::num::NonZeroU8;
 use std::ops::Range;
 
 use crate::Token;
-use crate::langs::TOKENS;
+use crate::langs::token_bytes_eq;
 use crate::session::LineEnding;
 
 use quotes::{
@@ -23,9 +26,10 @@ use quotes::{
     scan_single_quote, scan_single_quote_or_lifetime, try_prefixed_literal,
 };
 use scan::{
-    classify_ident, floor_or_ceil_char_boundary, is_ascii_ident_start, is_call_suffix,
-    is_value_end_byte, push_run, scan_ascii_or_unicode_ident, scan_block_comment, scan_ident_from,
-    scan_number, scan_strict_ident, try_hash_attribute, try_hash_directive, try_hex_color,
+    classify_ident, find_either_byte, floor_or_ceil_char_boundary, is_ascii_ident_start,
+    is_call_suffix, is_value_end_byte, push_run, scan_ascii_or_unicode_ident, scan_block_comment,
+    scan_ident_from, scan_number, scan_strict_ident, try_hash_attribute, try_hash_directive,
+    try_hex_color,
 };
 
 pub(super) const TOK_ATTRIBUTE: Token = Token(1);
@@ -47,40 +51,25 @@ pub(super) const TOK_STRING_ESCAPE: Token = Token(45);
 pub(super) const TOK_TYPE: Token = Token(55);
 pub(super) const TOK_VARIABLE: Token = Token(58);
 
-const fn str_eq(a: &str, b: &str) -> bool {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < ab.len() {
-        if ab[i] != bb[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 const _: () = {
-    assert!(str_eq(TOKENS[TOK_ATTRIBUTE.0 as usize], "attribute"));
-    assert!(str_eq(TOKENS[TOK_COMMENT.0 as usize], "comment"));
-    assert!(str_eq(TOKENS[TOK_COMMENT_DOC.0 as usize], "comment.doc"));
-    assert!(str_eq(TOKENS[TOK_CONSTANT.0 as usize], "constant"));
-    assert!(str_eq(TOKENS[TOK_CONSTANT_BUILTIN.0 as usize], "constant.builtin"));
-    assert!(str_eq(TOKENS[TOK_FUNCTION.0 as usize], "function"));
-    assert!(str_eq(TOKENS[TOK_KEYWORD.0 as usize], "keyword"));
-    assert!(str_eq(TOKENS[TOK_KEYWORD_CONTROL.0 as usize], "keyword.control"));
-    assert!(str_eq(TOKENS[TOK_LABEL.0 as usize], "label"));
-    assert!(str_eq(TOKENS[TOK_NUMBER.0 as usize], "number"));
-    assert!(str_eq(TOKENS[TOK_OPERATOR.0 as usize], "operator"));
-    assert!(str_eq(TOKENS[TOK_PREPROC.0 as usize], "preproc"));
-    assert!(str_eq(TOKENS[TOK_PUNCT_BRACKET.0 as usize], "punctuation.bracket"));
-    assert!(str_eq(TOKENS[TOK_PUNCT_DELIMITER.0 as usize], "punctuation.delimiter"));
-    assert!(str_eq(TOKENS[TOK_STRING.0 as usize], "string"));
-    assert!(str_eq(TOKENS[TOK_STRING_ESCAPE.0 as usize], "string.escape"));
-    assert!(str_eq(TOKENS[TOK_TYPE.0 as usize], "type"));
-    assert!(str_eq(TOKENS[TOK_VARIABLE.0 as usize], "variable"));
+    assert!(token_bytes_eq(TOK_ATTRIBUTE.0, b"attribute"));
+    assert!(token_bytes_eq(TOK_COMMENT.0, b"comment"));
+    assert!(token_bytes_eq(TOK_COMMENT_DOC.0, b"comment.doc"));
+    assert!(token_bytes_eq(TOK_CONSTANT.0, b"constant"));
+    assert!(token_bytes_eq(TOK_CONSTANT_BUILTIN.0, b"constant.builtin"));
+    assert!(token_bytes_eq(TOK_FUNCTION.0, b"function"));
+    assert!(token_bytes_eq(TOK_KEYWORD.0, b"keyword"));
+    assert!(token_bytes_eq(TOK_KEYWORD_CONTROL.0, b"keyword.control"));
+    assert!(token_bytes_eq(TOK_LABEL.0, b"label"));
+    assert!(token_bytes_eq(TOK_NUMBER.0, b"number"));
+    assert!(token_bytes_eq(TOK_OPERATOR.0, b"operator"));
+    assert!(token_bytes_eq(TOK_PREPROC.0, b"preproc"));
+    assert!(token_bytes_eq(TOK_PUNCT_BRACKET.0, b"punctuation.bracket"));
+    assert!(token_bytes_eq(TOK_PUNCT_DELIMITER.0, b"punctuation.delimiter"));
+    assert!(token_bytes_eq(TOK_STRING.0, b"string"));
+    assert!(token_bytes_eq(TOK_STRING_ESCAPE.0, b"string.escape"));
+    assert!(token_bytes_eq(TOK_TYPE.0, b"type"));
+    assert!(token_bytes_eq(TOK_VARIABLE.0, b"variable"));
 };
 
 /// Cross-line lexical state carried across line boundaries in [`Lang::AUTO`](crate::Lang::AUTO).
@@ -222,40 +211,41 @@ pub(crate) struct AutoRun {
     pub(crate) token: Token,
 }
 
-/// Returns `true` when `name` explicitly names plain text, logs, or tabular non-code output.
+/// Returns `true` when `name` explicitly names plain text, logs, prose markup, or other
+/// non-code output. A plain tag stays plain even when Highlights has a lexer under that name.
 pub(crate) fn is_plain_tag(name: &str) -> bool {
-    let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
-    PLAIN_TAGS.binary_search_by(|k| k.bytes().cmp(lower())).is_ok()
+    PLAIN_TAGS.contains_ignore_ascii_case(name)
 }
 
 /// Splits the next line from `bytes[from..]`, returning `(line_end_byte, next_line_start_byte, ending)`.
 #[inline]
 pub(crate) fn next_line_span(bytes: &[u8], from: usize) -> (usize, usize, LineEnding) {
-    let mut i = from;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => return (i, i + 1, LineEnding::Lf),
-            b'\r' => {
-                return if bytes.get(i + 1) == Some(&b'\n') {
-                    (i, i + 2, LineEnding::Crlf)
-                } else {
-                    (i, i + 1, LineEnding::Cr)
-                };
-            }
-            _ => i += 1,
-        }
+    let len = bytes.len();
+    if from >= len {
+        return (len, len, LineEnding::None);
     }
-    (bytes.len(), bytes.len(), LineEnding::None)
+    let i = from + find_either_byte(&bytes[from..], b'\n', b'\r');
+    if i >= len {
+        return (len, len, LineEnding::None);
+    }
+    if bytes[i] == b'\n' {
+        (i, i + 1, LineEnding::Lf)
+    } else if bytes.get(i + 1) == Some(&b'\n') {
+        (i, i + 2, LineEnding::Crlf)
+    } else {
+        (i, i + 1, LineEnding::Cr)
+    }
 }
 
-/// Stateless one-shot [`Lang::AUTO`](crate::Lang::AUTO) highlighting over `src` (allocates zero
-/// WebAssembly linear memory and matches [`crate::HighlightSession`] token for token).
-pub(crate) fn highlight(src: &str) -> Vec<(Range<usize>, Token)> {
+/// Stateless one-shot [`Lang::AUTO`](crate::Lang::AUTO) highlighting over `src`, appending token
+/// runs to `out` without clearing it (allocates zero WebAssembly linear memory and matches
+/// [`crate::HighlightSession`] token for token).
+pub(crate) fn highlight_into(src: &str, out: &mut Vec<(Range<usize>, Token)>) {
     if src.is_empty() {
-        return Vec::new();
+        return;
     }
     let bytes = src.as_bytes();
-    let mut out = Vec::with_capacity(src.len() / 6);
+    out.reserve(src.len() / 6);
     let mut line_runs = Vec::new();
     let mut state = LineState::Normal;
     let mut line_start = 0usize;
@@ -282,7 +272,6 @@ pub(crate) fn highlight(src: &str) -> Vec<(Range<usize>, Token)> {
         }
         line_start = next_start;
     }
-    out
 }
 
 /// Scans `line` starting at `start_byte` (`0 <= start_byte <= line.len()`), stopping either at
@@ -685,57 +674,106 @@ pub(crate) fn lex_line_slice(
     (i, state, ctx)
 }
 
-pub(super) const PLAIN_TAGS: [&str; 25] = [
-    "adoc", "ansi", "ascii", "asciidoc", "console", "csv", "log", "logs", "math",
-    "no-highlight", "nohighlight", "none", "off", "org", "output", "plain", "plaintext", "raw",
-    "rst", "stderr", "stdout", "terminal", "text", "tsv", "txt",
+/// Sorted sub-range of packed keyword entries inside `KW_POOL` / `KW_OFFS`.
+#[derive(Clone, Copy)]
+pub(super) struct KwSet {
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
+
+impl KwSet {
+    #[inline]
+    pub(super) fn contains(self, needle: &str) -> bool {
+        self.contains_by(|k| k.cmp(needle))
+    }
+
+    #[inline]
+    fn contains_ignore_ascii_case(self, needle: &str) -> bool {
+        self.contains_by(|k| k.bytes().cmp(needle.bytes().map(|b| b.to_ascii_lowercase())))
+    }
+
+    fn contains_by(self, mut cmp: impl FnMut(&str) -> Ordering) -> bool {
+        let mut lo = self.start;
+        let mut hi = self.end;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match cmp(kw_at(mid)) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(super) fn iter(self) -> impl Iterator<Item = &'static str> {
+        (self.start..self.end).map(kw_at)
+    }
+}
+
+#[inline]
+pub(super) fn kw_at(idx: usize) -> &'static str {
+    let start = usize::from(KW_OFFS[idx]);
+    let end = usize::from(KW_OFFS[idx + 1]);
+    &KW_POOL[start..end]
+}
+
+const KW_COUNT: usize = 306;
+pub(super) const PLAIN_TAGS: KwSet = KwSet { start: 0, end: 23 };
+pub(super) const CONTROL_KEYWORDS: KwSet = KwSet { start: 23, end: 57 };
+pub(super) const BUILTIN_CONSTANTS: KwSet = KwSet { start: 57, end: 70 };
+pub(super) const KEYWORDS: KwSet = KwSet { start: 70, end: 214 };
+pub(super) const BUILTIN_TYPES: KwSet = KwSet { start: 214, end: 272 };
+pub(super) const PREPROC_DIRECTIVES: KwSet = KwSet { start: 272, end: 306 };
+
+const _: () = {
+    assert!(KW_POOL.len() <= u16::MAX as usize);
+};
+
+pub(super) const KW_POOL: &str = concat!(
+    "adocansiasciiasciidocimbalogsmarkomathno-highlightnohighlightnoneoffoutputplainplaintextr",
+    "awrestructuredtextrststderrstdoutterminaltexttxtawaitbreakcasecatchcontinuedefaultdeferdo",
+    "elifelseerrdeferexceptfallthroughfinallyforgotohandleifloopmatchperformraiseresumereturns",
+    "electswitchthenthrowtryunlessuntilwhenwhileyieldErrFalseNoneOkSomeTruefalseiotanilnonenul",
+    "ltrueundefinedSelfabstractaliasalignasalignofandasasyncautobeginbit_setborrowedboxbychanc",
+    "lasscomptimeconceptconstconstexprcontextcratedatadefderivingdistinctdyneffectendensuresen",
+    "umexportextendextendsexternfinalfnforallforeignfriendfromfunfuncfunctionglobalgohashaveim",
+    "plimplementsimportininductiveinfixinitinlineinoutinstanceinterfaceinternalintoinvariantis",
+    "lemmaletlibrarylocalmacromodmodelmodulemovemutmutablenamespacenativenewnoinlinenotofopaqu",
+    "eopenoperatororoutoverrideownedpackageparallelprivprivateprocprotectedprotocolpubpublicpu",
+    "rerawreadonlyrecordrefregionregisterrequiresresourcescopedsealedselfsharedsizeofsorryspaw",
+    "nstaticstructstructuresubsupersyntaxtemplatetesttheoremthisthrowstotraittypetypedeftypena",
+    "metypeofuncheckeduniformunionunsafeuseusingvalvarvariablevirtualvolatilewherewithworldxor",
+    "anyb16b32b64b8boolbooleanbytecharcomplex128complex64cstringdoublef128f16f32f64floatfloat1",
+    "6float32float64i128i16i32i64i8intint16int32int64int8isizemat2mat3mat4natneverrawptrrunest",
+    "rstringu128u16u32u64u8uintuint16uint32uint64uint8uintptrunknownusizevec2vec3vec4voidalign",
+    "assertbounds_checkcaller_locationconfigdefineelifelseendiferrorextensionforce_inlineforce",
+    "_no_inlineififdefifndefimportincludelineloadlocationno_bounds_checkoptional_okpackedparti",
+    "alpragmaraw_unionshared_nilsimdsoatypeundefversionwarning",
+);
+
+pub(super) const KW_OFFS_DATA: [u16; KW_COUNT + 1] = [
+    0, 4, 8, 13, 21, 25, 29, 34, 38, 50, 61, 65, 68, 74, 79, 88, 91, 107, 110, 116, 122, 130, 134,
+    137, 142, 147, 151, 156, 164, 171, 176, 178, 182, 186, 194, 200, 211, 218, 221, 225, 231, 233,
+    237, 242, 249, 254, 260, 266, 272, 278, 282, 287, 290, 296, 301, 305, 310, 315, 318, 323, 327,
+    329, 333, 337, 342, 346, 349, 353, 357, 361, 370, 374, 382, 387, 394, 401, 404, 406, 411, 415,
+    420, 427, 435, 438, 440, 444, 449, 457, 464, 469, 478, 485, 490, 494, 497, 505, 513, 516, 522,
+    525, 532, 536, 542, 548, 555, 561, 566, 568, 574, 581, 587, 591, 594, 598, 606, 612, 614, 617,
+    621, 625, 635, 641, 643, 652, 657, 661, 667, 672, 680, 689, 697, 701, 710, 712, 717, 720, 727,
+    732, 737, 740, 745, 751, 755, 758, 765, 774, 780, 783, 791, 794, 796, 802, 806, 814, 816, 819,
+    827, 832, 839, 847, 851, 858, 862, 871, 879, 882, 888, 892, 895, 903, 909, 912, 918, 926, 934,
+    942, 948, 954, 958, 964, 970, 975, 980, 986, 992, 1001, 1004, 1009, 1015, 1023, 1027, 1034,
+    1038, 1044, 1046, 1051, 1055, 1062, 1070, 1076, 1085, 1092, 1097, 1103, 1106, 1111, 1114,
+    1117, 1125, 1132, 1140, 1145, 1149, 1154, 1157, 1160, 1163, 1166, 1169, 1171, 1175, 1182,
+    1186, 1190, 1200, 1209, 1216, 1222, 1226, 1229, 1232, 1235, 1240, 1247, 1254, 1261, 1265,
+    1268, 1271, 1274, 1276, 1279, 1284, 1289, 1294, 1298, 1303, 1307, 1311, 1315, 1318, 1323,
+    1329, 1333, 1336, 1342, 1346, 1349, 1352, 1355, 1357, 1361, 1367, 1373, 1379, 1384, 1391,
+    1398, 1403, 1407, 1411, 1415, 1419, 1424, 1430, 1442, 1457, 1463, 1469, 1473, 1477, 1482,
+    1487, 1496, 1508, 1523, 1525, 1530, 1536, 1542, 1549, 1553, 1557, 1565, 1580, 1591, 1597,
+    1604, 1610, 1619, 1629, 1633, 1636, 1640, 1645, 1652, 1659,
 ];
 
-pub(super) const CONTROL_KEYWORDS: [&str; 34] = [
-    "await", "break", "case", "catch", "continue", "default", "defer", "do", "elif", "else",
-    "errdefer", "except", "fallthrough", "finally", "for", "goto", "handle", "if", "loop",
-    "match", "perform", "raise", "resume", "return", "select", "switch", "then", "throw", "try",
-    "unless", "until", "when", "while", "yield",
-];
-
-pub(super) const BUILTIN_CONSTANTS: [&str; 13] = [
-    "Err", "False", "None", "Ok", "Some", "True", "false", "iota", "nil", "none", "null",
-    "true", "undefined",
-];
-
-pub(super) const KEYWORDS: [&str; 144] = [
-    "Self", "abstract", "alias", "alignas", "alignof", "and", "as", "async", "auto", "begin",
-    "bit_set", "borrowed", "box", "by", "chan", "class", "comptime", "concept", "const",
-    "constexpr", "context", "crate", "data", "def", "deriving", "distinct", "dyn", "effect",
-    "end", "ensures", "enum", "export", "extend", "extends", "extern", "final", "fn", "forall",
-    "foreign", "friend", "from", "fun", "func", "function", "global", "go", "has", "have",
-    "impl", "implements", "import", "in", "inductive", "infix", "init", "inline", "inout",
-    "instance", "interface", "internal", "into", "invariant", "is", "lemma", "let", "library",
-    "local", "macro", "mod", "model", "module", "move", "mut", "mutable", "namespace", "native",
-    "new", "noinline", "not", "of", "opaque", "open", "operator", "or", "out", "override",
-    "owned", "package", "parallel", "priv", "private", "proc", "protected", "protocol", "pub",
-    "public", "pure", "raw", "readonly", "record", "ref", "region", "register", "requires",
-    "resource", "scoped", "sealed", "self", "shared", "sizeof", "sorry", "spawn", "static",
-    "struct", "structure", "sub", "super", "syntax", "template", "test", "theorem", "this",
-    "throws", "to", "trait", "type", "typedef", "typename", "typeof", "unchecked", "uniform",
-    "union", "unsafe", "use", "using", "val", "var", "variable", "virtual", "volatile", "where",
-    "with", "world", "xor",
-];
-
-pub(super) const BUILTIN_TYPES: [&str; 58] = [
-    "any", "b16", "b32", "b64", "b8", "bool", "boolean", "byte", "char", "complex128",
-    "complex64", "cstring", "double", "f128", "f16", "f32", "f64", "float", "float16",
-    "float32", "float64", "i128", "i16", "i32", "i64", "i8", "int", "int16", "int32", "int64",
-    "int8", "isize", "mat2", "mat3", "mat4", "nat", "never", "rawptr", "rune", "str", "string",
-    "u128", "u16", "u32", "u64", "u8", "uint", "uint16", "uint32", "uint64", "uint8", "uintptr",
-    "unknown", "usize", "vec2", "vec3", "vec4", "void",
-];
-
-pub(super) const PREPROC_DIRECTIVES: [&str; 34] = [
-    "align", "assert", "bounds_check", "caller_location", "config", "define", "elif", "else",
-    "endif", "error", "extension", "force_inline", "force_no_inline", "if", "ifdef", "ifndef",
-    "import", "include", "line", "load", "location", "no_bounds_check", "optional_ok", "packed",
-    "partial", "pragma", "raw_union", "shared_nil", "simd", "soa", "type", "undef", "version",
-    "warning",
-];
-
+// Keep `KW_OFFS_DATA` as `const` for compile-time `KW_HASH` construction and emit a single
+// `static` copy so runtime lookups share one `.rodata` table (matching `langs.rs`).
+static KW_OFFS: [u16; KW_COUNT + 1] = KW_OFFS_DATA;

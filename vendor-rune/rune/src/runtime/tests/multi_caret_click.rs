@@ -15,7 +15,7 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 
 /// Window point `(x, y)` at `frac` (`0.0..1.0`) across the glyph cluster at `byte` in `key`.
 fn point_in_cluster<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f32) -> (f32, f32) {
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+    let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap();
     let piece = n.text_layout().unwrap().view().piece_at(byte);
     let (l, shaped_byte) = (piece.layout, piece.shaped(byte));
     let s = rt.env.scale;
@@ -24,7 +24,7 @@ fn point_in_cluster<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f
     let cur = crate::text::Cursor::from_byte_index(l, shaped_byte, crate::text::Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let r = rect_of(rt, key);
-    let ins = rt.tree.tables.node_inset(n);
+    let ins = rt.node_inset(n);
     (
         r[0] + ins[0] + (x0 + adv * frac) / s,
         r[1] + ins[1] + (piece.y + (bb.y0 + bb.y1) * 0.5) / s,

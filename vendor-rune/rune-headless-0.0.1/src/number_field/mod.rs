@@ -25,7 +25,7 @@ pub use self::codec::{
     CodecCommitOutcome, CodecDraft, NumberFieldCodec, apply_codec_input_change, apply_codec_scrub,
     commit_codec, restore_codec_scrub, set_codec_numeric, step_codec_by,
 };
-pub use self::decimal::FixedDecimalCodec;
+pub use self::decimal::{FixedDecimalCodec, FixedDecimalError};
 pub use rune::DecimalSymbols;
 pub use self::draft::{DraftEffect, DraftEvent, DraftState, step as step_draft};
 pub use self::handles::{
@@ -234,6 +234,22 @@ impl NumberFieldState {
         let approx = codec::project_f64(codec, canonical.as_deref());
         self.set_committed_text(canonical.as_deref(), approx);
     }
+
+    /// Like [`Self::set_with_codec`], but keeps invalid, disallowed-empty, out-of-bounds,
+    /// excess-precision, or non-committable drafts untouched with [`DraftState::Invalid`] without
+    /// altering [`Self::committed_text`] or [`Self::value`]. Returns `true` when accepted.
+    pub fn set_with_codec_preserving_invalid(
+        &mut self,
+        text: Option<&str>,
+        codec: &dyn NumberFieldCodec,
+    ) -> bool {
+        let display = text.unwrap_or("");
+        if self.edit.text != display {
+            self.edit.replace_text(display.to_owned());
+        }
+        draft::step(&mut self.draft, DraftEvent::Edited { invalid: false });
+        codec::commit_codec_with_options(codec, self, true, true).committed_text.is_some()
+    }
 }
 
 macro_rules! nf_setters {
@@ -327,6 +343,8 @@ pub struct NumberField {
     grouping_separator: Option<char>,
     controlled: Option<self::controlled::Controlled>,
     select_all_on_focus: Option<bool>,
+    drag_selection: Option<bool>,
+    accepts_text_drop: Option<bool>,
     input_budget: Option<InputBudget>,
     input_mode: Option<InputMode>,
     autofill: Option<Autofill>,
@@ -375,6 +393,8 @@ impl NumberField {
             grouping_separator: None,
             controlled: None,
             select_all_on_focus: None,
+            drag_selection: None,
+            accepts_text_drop: None,
             input_budget: None,
             input_mode: None,
             autofill: None,
@@ -521,6 +541,12 @@ impl NumberField {
         /// Selects all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus while
         /// leaving pointer clicks to place the caret where clicked. Off by default.
         select_all_on_focus(on: bool);
+        /// Whether dragging inside a non-empty selection starts a built-in text drag
+        /// ([`El::drag_selection`](rune::El::drag_selection)). On by default (`true`).
+        drag_selection(on: bool);
+        /// Whether dropping plain text inserts it into the inner editor
+        /// ([`El::accepts_text_drop`](rune::El::accepts_text_drop)). On by default (`true`).
+        accepts_text_drop(on: bool);
         /// Supplies the custom inner `text_input` [`El`] used by [`Self::build`].
         input(input: El);
         /// Supplies an optional scrub-handle [`El`] wired by [`Self::build`].
@@ -691,6 +717,8 @@ impl NumberField {
             controlled: self.controlled,
             preserve_invalid_draft: self.preserve_invalid_draft,
             select_all_on_focus: self.select_all_on_focus,
+            drag_selection: self.drag_selection,
+            accepts_text_drop: self.accepts_text_drop,
             input_budget: self.input_budget,
             input_mode: self.input_mode,
             autofill: self.autofill,
@@ -776,3 +804,7 @@ mod opt_tests;
 #[cfg(test)]
 #[path = "locale_tests.rs"]
 mod locale_tests;
+
+#[cfg(test)]
+#[path = "decimal_tests.rs"]
+mod decimal_tests;

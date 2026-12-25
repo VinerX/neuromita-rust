@@ -3,6 +3,7 @@ use super::*;
 #[doc(hidden)] pub mod custom_elision;
 #[doc(hidden)] pub mod elision;
 #[doc(hidden)] pub mod leaf_measure;
+#[doc(hidden)] pub mod scratch;
 
 #[doc(hidden)] pub use custom_elision::{
     clamped_custom, clamped_custom_with_limit, custom_first_line_width,
@@ -19,9 +20,11 @@ use super::*;
 use elision::{cut_bounds, has_pill_overlap};
 #[doc(hidden)] pub use leaf_measure::{
     compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
-    compute_layout_with_trailing_live, compute_layout_with_trailing_mut,
-    compute_subtree_layout_with_trailing, layout_secure_placeholder,
+    compute_layout_with_trailing_live, compute_layout_with_trailing_live_scratch,
+    compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
+    layout_secure_placeholder,
 };
+#[doc(hidden)] pub use scratch::MeasureScratch;
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use leaf_measure::{
     compute_layout_with_trailing_masked, layout_masked_secure_snapshot,
@@ -74,7 +77,7 @@ impl CeilTo for f32 {
     let style = inp.caret_style;
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let caret_w = if style.is_some() { (width_pt * s).round().max(1.0) } else { (1.5 * s).round() };
-    let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
+    let half = crate::runtime::paint::state::caret_center_offset_px(style, caret_w);
     let cx = edit.single_line_caret_box(text, laid, inp, redacted, caret_index(&inp.edit, content), Affinity::Downstream, width_pt * s).x0;
     // A right-to-left field runs from its right edge: measure from there and shift rightward.
     let (cx, sign) = match layout.flow() {
@@ -208,89 +211,78 @@ impl Node {
     /// Whether the text shows less than its whole content: cut by `El::truncate` or a line
     /// clamp, or running past its box under `El::truncate_fade`. A fade keeps the whole
     /// content in its layout, so it has no [`Elision`]; it only reads as cut.
-    #[doc(hidden)] pub fn text_cut(&self, tables: &types::NodeTables, scale: f32) -> bool {
+    #[doc(hidden)] pub fn text_cut(&self, geom: types::NodeGeom<'_>, scale: f32) -> bool {
         self.elided.is_some() || {
-            let ins = tables.node_inset(self);
+            let ins = geom.inset(self);
             self.text().is_some_and(|t| t.truncate || t.truncate_fade) && self.run_layout.is_none()
-                && self.text_layout().is_some_and(|l| l.view().full_width() > (self.local.w - ins[0] - ins[2]).max(0.0) * scale + 0.5)
+                && self.text_layout().is_some_and(|l| l.view().full_width() > (geom.w(self) - ins[0] - ins[2]).max(0.0) * scale + 0.5)
         }
     }
 }
 
-/// Drops the text layouts of the last commit's nodes this pass flattened again (`nodes`, laid
-/// out in `taffy`), before measuring, so the layout cache holds the only reference to each and a
-/// width change re-breaks it in place rather than copying it. Nodes that leave keep theirs to
-/// draw their exit. A text that was edited (typed into, streamed onto) tells the cache its old
-/// version's layouts are done; one replaced by unrelated text may be shown again.
+/// Records prior text layout identities, carries eligible paragraph/single-line layouts onto
+/// rebuilt live slots in `delta.inserted ∪ delta.updated`, and marks edited shapes superseded in
+/// `text` before measuring — in `O(|dirty| + |undo|)` time without scanning untouched slots.
+///
+/// Pre-commit nodes are read from the earliest matching entry in `undo.updated_nodes` (then
+/// `undo.removed`), skipping slots that were not alive before the commit. Because `undo` is
+/// borrowed immutably (and retained intact for `rollback_undo` on discard), its saved `Rc` layout
+/// handles are cloned rather than taken until `undo.clear()`. Emits `released_layouts` strictly
+/// sorted by pre-commit slot index.
 #[doc(hidden)] pub fn release_kept_layouts(
-    old: &mut [Node],
-    nodes: &mut [Node],
+    tree: &mut types::TreeState,
+    undo: &mut types::CommitUndo,
+    delta: &types::CommitDelta,
     taffy: &LayoutEngine,
     text: &mut TextSystem,
-    reused: &[memo_reuse::ReusedSpan],
-    released_layouts: &mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
+    released_layouts: &mut Vec<(usize, NodeId, apply_scratch::ReleasedLayoutId)>,
 ) {
-    if released_layouts.len() != old.len() {
-        released_layouts.clear();
-        released_layouts.resize(old.len(), None);
+    released_layouts.clear();
+    if (delta.inserted.is_empty() && delta.updated.is_empty())
+        || (undo.updated_nodes.is_empty() && undo.removed.is_empty())
+    {
+        return;
     }
-    let mut sorted_buf: Vec<(usize, usize, bool)> = Vec::new();
-    let ordered = reused.windows(2).all(|w| w[0].old_start <= w[1].old_start);
-    if !ordered {
-        sorted_buf.extend(reused.iter().map(|s| (s.old_start, s.len, s.moved)));
-        rune_core::sort::small_sort_unstable_by(&mut sorted_buf, |a, b| a.0 < b.0);
+    let mut scratch = scratch::take_release_scratch();
+    let scratch::ReleaseScratch { touched, inserted, seen } = &mut *scratch;
+    for &s in delta.inserted.iter().chain(&delta.updated) {
+        if tree.is_alive(s) {
+            touched.insert(s);
+        }
     }
-    let span_len = if ordered { reused.len() } else { sorted_buf.len() };
-    let span_at = |k: usize| if ordered { (reused[k].old_start, reused[k].len, reused[k].moved) } else { sorted_buf[k] };
-    let mut ri = 0usize;
-    let mut oi = 0usize;
-    while oi < old.len() {
-        while ri < span_len && { let (s, l, _) = span_at(ri); s + l <= oi } {
-            ri += 1;
+    if touched.is_empty() {
+        return;
+    }
+    let saved_len = undo.saved_valid.then_some(undo.saved_slot_len);
+    for &s in &undo.inserted {
+        if saved_len.is_none_or(|len| s < len) {
+            inserted.insert(s);
         }
-        if ri < span_len && { let (s, l, _) = span_at(ri); oi >= s && oi < s + l } {
-            let (start, len, moved) = span_at(ri);
-            let end = (start + len).min(old.len());
-            // Every slot in a `moved` span is already a `Node::moved_stub` with no text layout.
-            if moved {
-                debug_assert!(
-                    old[oi..end].iter().all(|o| o.text_layout().is_none()),
-                    "moved span in release_kept_layouts still held a text_layout"
-                );
-            } else {
-                for o in &mut old[oi..end] {
-                    if o.glide_layout().is_none() { o.set_text_layout(None); }
-                }
-            }
-            oi = end;
-            continue;
+    }
+    let mut visit = |idx: usize, o: &mut Node, from_updated: bool| {
+        if saved_len.is_some_and(|len| idx >= len) || inserted.contains(&idx) || !seen.insert(idx) {
+            return;
         }
-        let idx = oi;
-        let o = &mut old[idx];
-        oi += 1;
-        if !o.has_text() { continue; }
-        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
-        // A wrapped-label transition needs the actual previous break through
-        // apply, even when the cache could otherwise re-break it in place.
-        let laid = if o.glide_layout().is_some() {
-            None
-        } else {
-            o.take_text_layout()
-        };
-        let Some(was) = o.text_spec() else { continue };
+        if !o.has_text() { return; }
+        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { return };
+        if !touched.contains(&now_idx) { return; }
+        // A wrapped-label transition needs the actual previous break through apply.
+        let laid = if o.glide_layout().is_some() { None } else { o.text_layout().cloned() };
+        let Some(was) = o.text_spec() else { return };
         match laid {
             Some(TextLayout::Single(ref l)) => {
                 let id = text.layout_id(l).and_then(std::num::NonZeroU64::new);
                 let addr = std::ptr::from_ref(&**l).addr();
-                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single { id, addr }));
+                released_layouts.push((idx, o.id, apply_scratch::ReleasedLayoutId::Single { id, addr }));
             }
             Some(TextLayout::Paragraphs(ref p)) if !p.waiting() => {
-                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Paragraphs(p.id())));
+                released_layouts.push((idx, o.id, apply_scratch::ReleasedLayoutId::Paragraphs(p.id())));
             }
             _ => {}
         }
-        let Some(next) = nodes.get_mut(now_idx).filter(|n| n.id == o.id) else { continue };
+        let Some(next) = tree.get_node_mut(now_idx).filter(|n| n.id == o.id) else { return };
         let was_paragraphs = matches!(laid, Some(TextLayout::Paragraphs(_)));
+        let mut drop_undo_para = false;
         // A by-paragraph field lays its next text out from this one, keeping the paragraphs
         // they share; measuring reads it there, and laying the text out replaces it.
         if next.text_layout().is_none()
@@ -298,6 +290,9 @@ impl Node {
             && let Some(l @ TextLayout::Paragraphs(_)) = laid
         {
             next.set_text_layout(Some(l));
+            // Drop the duplicate `Rc<ParagraphLayout>` held in `undo.updated_nodes` so
+            // `leaf_measure` can transfer/trim rows in place; `rollback_undo` carries it back.
+            drop_undo_para = from_updated && now_idx == idx && !o.is_secure();
         } else if can_carry_single_line_across_rebuild(o, was, next, text.text_epoch())
             && let Some(l @ (TextLayout::Single(_) | TextLayout::Custom(_))) = laid
         {
@@ -314,6 +309,18 @@ impl Node {
         {
             text.supersede(shape);
         }
+        if drop_undo_para {
+            drop(o.take_text_layout());
+        }
+    };
+    for (idx, o) in &mut undo.updated_nodes {
+        visit(*idx, o, true);
+    }
+    for (idx, o, _, _, _) in &mut undo.removed {
+        visit(*idx, o, false);
+    }
+    if released_layouts.len() > 1 && !released_layouts.windows(2).all(|w| w[0].0 < w[1].0) {
+        rune_core::sort::small_sort_unstable_by(released_layouts, |a, b| a.0 < b.0);
     }
 }
 
@@ -329,11 +336,13 @@ impl Node {
 
 /// Whether a text node has detached inline, trailing, or line-widget children that
 /// [`inline::place_inline_children`] must position after `place()`.
-#[inline]
+#[inline(always)]
 #[doc(hidden)] pub fn needs_inline_placement(spec: &TextSpec) -> bool {
-    !spec.cold.inline_boxes.is_empty()
-        || spec.cold.trailing_last_line.is_some()
-        || !spec.cold.line_widgets.is_empty()
+    spec.cold.get().is_some_and(|c| {
+        !c.inline_boxes.is_empty()
+            || c.trailing_last_line.is_some()
+            || !c.line_widgets.is_empty()
+    })
 }
 
 /// Whether a text node's layout depends on its box's content width.
@@ -344,15 +353,15 @@ impl Node {
 
 /// Content width `(local.w - inset[0] - inset[2]).max(0.0)` of `n`.
 #[inline]
-#[doc(hidden)] pub fn content_width(n: &Node, tables: &types::NodeTables) -> f32 {
-    let ins = tables.node_inset(n);
-    (n.local.w - ins[0] - ins[2]).max(0.0)
+#[doc(hidden)] pub fn content_width(n: &Node, geom: types::NodeGeom<'_>) -> f32 {
+    let ins = geom.inset(n);
+    (geom.w(n) - ins[0] - ins[2]).max(0.0)
 }
 
 /// Whether `spec` uses sequential multi-column layout whose column breaks depend on box height
 /// and that content height changed between `old` and `cur`.
 #[inline]
-#[doc(hidden)] pub fn seq_columns_height_changed(spec: &TextSpec, old: &Node, cur: &Node, tables: &types::NodeTables) -> bool {
+#[doc(hidden)] pub fn seq_columns_height_changed(spec: &TextSpec, old: &Node, cur: &Node, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>) -> bool {
     if !(spec.wrap
         && !spec.truncate
         && !spec.truncate_fade
@@ -361,25 +370,26 @@ impl Node {
     {
         return false;
     }
-    let (oi, ci) = (tables.node_inset(old), tables.node_inset(cur));
-    let old_h = (old.local.h > 0.0).then(|| (old.local.h - oi[1] - oi[3]).max(0.0));
-    let new_h = (cur.local.h > 0.0).then(|| (cur.local.h - ci[1] - ci[3]).max(0.0));
+    let (oi, ci) = (old_geom.inset(old), new_geom.inset(cur));
+    let (oh, ch) = (old_geom.h(old), new_geom.h(cur));
+    let old_h = (oh > 0.0).then(|| (oh - oi[1] - oi[3]).max(0.0));
+    let new_h = (ch > 0.0).then(|| (ch - ci[1] - ci[3]).max(0.0));
     old_h != new_h
 }
 
 #[inline]
-fn laid_content_width(old: &Node, tables: &types::NodeTables, reflow: Option<tracks::ReflowState>) -> f32 {
-    let ins = tables.node_inset(old);
-    (reflow.map_or(old.local.w, |r| r.width) - ins[0] - ins[2]).max(0.0)
+fn laid_content_width(old: &Node, old_geom: types::NodeGeom<'_>, reflow: Option<tracks::ReflowState>) -> f32 {
+    let ins = old_geom.inset(old);
+    (reflow.map_or_else(|| old_geom.w(old), |r| r.width) - ins[0] - ins[2]).max(0.0)
 }
 
 /// Whether a live text node moved from `old` can keep its preserved `text_layout`.
 #[inline]
-#[doc(hidden)] pub fn can_keep_live_text_layout(node: &Node, spec: &TextSpec, old: &Node, tables: &types::NodeTables, w: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>) -> bool {
+#[doc(hidden)] pub fn can_keep_live_text_layout(node: &Node, spec: &TextSpec, old: &Node, old_geom: types::NodeGeom<'_>, w: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>) -> bool {
     node.text_layout().is_some()
         && !epoch_stale
         && !reflow.is_some_and(|r| r.live)
-        && (!text_width_sensitive(spec) || laid_content_width(old, tables, reflow) == w)
+        && (!text_width_sensitive(spec) || laid_content_width(old, old_geom, reflow) == w)
 }
 
 /// Drops a preserved non-paragraph layout so `TextSystem`'s cache holds the sole `Rc` reference
@@ -429,6 +439,7 @@ fn same_single_line_cold_attrs(was: &TextSpec, now: &TextSpec) -> bool {
             .zip(&now.cold.line_layouts)
             .all(|(a, b)| a.hash_bits() == b.hash_bits())
         && was.cold.middle_truncate == now.cold.middle_truncate
+        && was.cold.middle_truncate_options == now.cold.middle_truncate_options
 }
 
 /// Whether an unchanged un-elided `!spec.wrap` layout on `old` can be carried onto rebuilt
@@ -564,7 +575,7 @@ fn can_carry_single_line_across_rebuild(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[doc(hidden)] pub fn can_keep_reused_text_layout(
-    node: &Node, spec: &TextSpec, old: &Node, tables: &types::NodeTables, w: f32, scale: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>,
+    node: &Node, spec: &TextSpec, old: &Node, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>, w: f32, scale: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>,
 ) -> bool {
     let Some(layout) = node.text_layout() else { return false };
     if node.input.is_some() {
@@ -582,7 +593,7 @@ fn can_carry_single_line_across_rebuild(
             && !spec.redacted && !node.is_secure() && !node.in_secure()
             && spec.cold.advance_in.is_none()
             && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-            && laid_content_width(old, tables, None) == w
+            && laid_content_width(old, old_geom, None) == w
             && matches!(layout, TextLayout::Paragraphs(p)
                 if p.max_width() == spec.wrap.then_some(w * scale + FIT_SLACK)
                     && p.align() == line_alignment(spec)
@@ -602,17 +613,12 @@ fn can_carry_single_line_across_rebuild(
         || node.in_secure()
         || spec.cold.advance_in.is_some()
         || spec.shape().is_none_or(|(sb, _)| sb != scale.to_bits())
-        || seq_columns_height_changed(spec, old, node, tables)
+        || seq_columns_height_changed(spec, old, node, old_geom, new_geom)
     {
         return false;
     }
-    if laid_content_width(old, tables, reflow) == w {
-        // When `node` was moved directly from `old` (`old.is_moved_stub()`) with no active
-        // reflow, both `layout` and `elided` were already computed at width `w`, `scale`, and
-        // `text_epoch` (`leaf_measure` never stores un-elided single-line layouts onto reused
-        // nodes), so re-checking `BrokenParagraph` line widths is unnecessary.
-        if (!old.is_moved_stub() || reflow.is_some())
-            && !spec.wrap
+    if laid_content_width(old, old_geom, reflow) == w {
+        if !spec.wrap
             && node.elided.is_none()
             && (spec.truncate || spec.max_lines > 0)
         {
@@ -630,26 +636,12 @@ fn can_carry_single_line_across_rebuild(
         && single_line_fits_without_elision(layout, spec, w, scale)
 }
 
-/// Whether a non-memo-reused text node that already carries an un-elided `!spec.wrap` layout
-/// (transferred across a non-memo `Rebuild` in `release_kept_layouts` or stored during Taffy
-/// leaf measurement) can skip `lay_out_text` at final content width `w`.
+/// Whether a non-memo-reused text node that already carries an un-elided layout (a `!spec.wrap`
+/// layout from `release_kept_layouts` or Taffy leaf measurement, or a wrapped `PerformLayout`
+/// `Single` layout) can skip `lay_out_text` at final content width `w`.
 #[inline]
 #[doc(hidden)] pub fn can_keep_carried_single_line_layout(node: &Node, spec: &TextSpec, w: f32, scale: f32, epoch_stale: bool) -> bool {
-    let Some(layout) = node.text_layout() else { return false };
-    !epoch_stale
-        && !spec.wrap
-        && node.elided.is_none()
-        && node.input.is_none()
-        && !spec.redacted
-        && !node.is_secure()
-        && !node.in_secure()
-        && spec.cold.live.is_none()
-        && spec.cold.advance_in.is_none()
-        && spec.positioned().is_none()
-        && !spec.has_text_path()
-        && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-        && matches!(layout, TextLayout::Single(_) | TextLayout::Custom(_))
-        && (!text_width_sensitive(spec) || single_line_fits_without_elision(layout, spec, w, scale))
+    scratch::can_keep_carried_layout(node, spec, w, scale, epoch_stale)
 }
 
 /// Prior single-layout identity and elision recorded when a live-size measure drops a node's layout.
@@ -657,7 +649,7 @@ fn can_carry_single_line_across_rebuild(
 #[doc(hidden)] pub type ReleasedTextMap = HashMap<usize, ReleasedText>;
 
 /// Pre-measure settled `ParagraphLayout` ids (`None` when initially waiting) recorded for
-/// `ReusedSpan` nodes whose layout changed during Taffy leaf measurement.
+/// reused nodes (not marked in `CommitDelta`) whose layout changed during Taffy leaf measurement.
 #[doc(hidden)] pub type ChangedParagraphs = Vec<(usize, Option<std::num::NonZeroU64>)>;
 
 /// Whether an input field currently shows a multi-line placeholder whose wrapped height

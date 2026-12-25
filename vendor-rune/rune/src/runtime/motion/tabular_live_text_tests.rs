@@ -6,7 +6,7 @@ fn reading(i: usize, k: u64) -> String {
 fn glyph_rects_bits(instances: &[crate::render::Instance]) -> Vec<[u32; 4]> {
     instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
         .map(|inst| inst.rect.map(f32::to_bits))
         .collect()
 }
@@ -14,7 +14,7 @@ fn glyph_rects_bits(instances: &[crate::render::Instance]) -> Vec<[u32; 4]> {
 fn glyph_uvs_bits(instances: &[crate::render::Instance]) -> Vec<[u32; 4]> {
     instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
         .map(|inst| inst.uv.map(f32::to_bits))
         .collect()
 }
@@ -198,13 +198,13 @@ fn tabular_live_text_handles_fallback_transitions_selectable_a11y_and_font_switc
         rt.state.prop.set(pv);
         rt.frame((step + 1) as f64 / 60.0);
 
-        let val_has_tab = rt.core().tree.nodes.iter()
+        let val_has_tab = rt.core().tree.iter_nodes()
             .find(|n| n.key.as_deref() == Some("val"))
             .unwrap()
             .cold
             .get()
             .is_some_and(|c| c.tabular_layout.is_some());
-        let prop_has_tab = rt.core().tree.nodes.iter()
+        let prop_has_tab = rt.core().tree.iter_nodes()
             .find(|n| n.key.as_deref() == Some("prop"))
             .unwrap()
             .cold
@@ -371,7 +371,7 @@ fn live_text_preserves_dynamic_element_font_features_across_ticks() {
     let span_right = |instances: &[crate::render::Instance]| -> f32 {
         instances
             .iter()
-            .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+            .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
             .map(|inst| inst.rect[0] + inst.rect[2])
             .fold(0.0_f32, f32::max)
     };

@@ -3,12 +3,12 @@
 use crate::aaa::Scratch;
 use crate::geom::Transform;
 
-use crate::blit::mask::{clear_mask_rect, ensure_zeroed_mask, rasterize_path_mask_bounded};
-use crate::blit::pixmap::{Pixmap, scale_premul};
+use crate::blit::mask::rasterize_path_mask_tight;
+use crate::blit::pixmap::{Pixmap, mul255, scale_premul};
 use crate::compile::FilterPlan;
 use crate::compile::shapes::{concat_tf, invert_tf, map_pt, transform_rect_aabb};
 use crate::limits::{CompileBudget, SvgError};
-use crate::path_stroke::PathBuilder;
+use crate::path_stroke::{PathBuf, PathBuilder};
 use crate::xml::{PreserveAspectRatio, ViewBox, view_box_transform};
 
 pub(super) fn compute_layer_rect(
@@ -147,35 +147,72 @@ pub(super) fn apply_rect_clip(
     tf: Transform,
     scratch: &mut Scratch,
     mask_buf: &mut Vec<u8>,
+    builder: &mut PathBuilder,
+    dev_path: &mut PathBuf,
 ) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(rect[0], rect[1]);
-    pb.line_to(rect[2], rect[1]);
-    pb.line_to(rect[2], rect[3]);
-    pb.line_to(rect[0], rect[3]);
-    pb.close();
-    let Some(mut p) = pb.finish() else { return };
-    if !p.transform_in_place(tf) {
+    builder.clear();
+    builder.move_to(rect[0], rect[1]);
+    builder.line_to(rect[2], rect[1]);
+    builder.line_to(rect[2], rect[3]);
+    builder.line_to(rect[0], rect[3]);
+    builder.close();
+    if !builder.finish_into(dev_path) {
+        return;
+    }
+    if !dev_path.transform_in_place(tf) {
         return;
     }
     let w = pm.width() as usize;
     let h = pm.height() as usize;
-    let total = w * h;
-    ensure_zeroed_mask(mask_buf, total);
-    let Some(dirty) = rasterize_path_mask_bounded(
-        &p,
+    let Some([x0, y0, x1, y1]) = rasterize_path_mask_tight(
+        dev_path,
         crate::aaa::Rule::NonZero,
         w,
         h,
         false,
         scratch,
-        &mut mask_buf[..total],
+        mask_buf,
     ) else {
         pm.clear();
+        mask_buf.clear();
         return;
     };
-    pm.apply_alpha_mask(&mask_buf[..total]);
-    clear_mask_rect(&mut mask_buf[..total], w, dirty);
+    let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+    let cw = x1 - x0;
+    let row_bytes = w * 4;
+    let data = pm.data_mut();
+    if y0 > 0 {
+        data[..y0 * row_bytes].fill(0);
+    }
+    for y in y0..y1 {
+        let pm_row = y * row_bytes;
+        if x0 > 0 {
+            data[pm_row..pm_row + x0 * 4].fill(0);
+        }
+        let src_row = (y - y0) * cw;
+        for (px, &m) in data[pm_row + x0 * 4..pm_row + x1 * 4]
+            .chunks_exact_mut(4)
+            .zip(&mask_buf[src_row..src_row + cw])
+        {
+            if m == 0 {
+                px.copy_from_slice(&[0, 0, 0, 0]);
+            } else if m < 255 {
+                let k = u16::from(m);
+                px[0] = mul255(px[0], k);
+                px[1] = mul255(px[1], k);
+                px[2] = mul255(px[2], k);
+                px[3] = mul255(px[3], k);
+            }
+        }
+        if x1 < w {
+            data[pm_row + x1 * 4..pm_row + row_bytes].fill(0);
+        }
+    }
+    if y1 < h {
+        data[y1 * row_bytes..h * row_bytes].fill(0);
+    }
+    // Reset length in O(1) while keeping capacity so callers inspecting `mask_buf` observe no residue.
+    mask_buf.clear();
 }
 
 #[allow(clippy::too_many_arguments)]

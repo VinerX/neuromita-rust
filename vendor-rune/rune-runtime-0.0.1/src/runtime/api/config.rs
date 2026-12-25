@@ -66,6 +66,7 @@ impl<S> TurnScope<S> {
     #[doc(hidden)] pub on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     #[doc(hidden)] pub on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     #[doc(hidden)] pub on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
+    #[doc(hidden)] pub on_service_worker_update: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<OnClockChange<S>>,
     #[doc(hidden)] pub on_file_drag: Option<OnFileDrag<S>>,
@@ -122,6 +123,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_mods: self.on_mods,
             on_visibility: self.on_visibility,
             on_url_change: self.on_url_change,
+            on_service_worker_update: self.on_service_worker_update,
             on_network_change: self.on_network_change,
             on_clock_change: self.on_clock_change,
             on_file_drag: self.on_file_drag.clone(),
@@ -151,6 +153,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_mods: None,
             on_visibility: None,
             on_url_change: None,
+            on_service_worker_update: None,
             on_network_change: None,
             on_clock_change: None,
             on_file_drag: None,
@@ -176,6 +179,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub media_keys: bool,
     #[doc(hidden)] pub keymap: Option<crate::Keymap>,
     #[doc(hidden)] pub tab_visits_controls: bool,
+    #[doc(hidden)] pub text_drag_and_drop: bool,
     #[doc(hidden)] pub srgb_blend: bool,
     #[doc(hidden)] pub font_smoothing: crate::FontSmoothing,
     #[doc(hidden)] pub respect_user_font_smoothing: bool,
@@ -184,6 +188,8 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub family_features: crate::text::FamilyFeatureMap,
     #[doc(hidden)] pub lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     #[doc(hidden)] pub max_native_materials: usize,
+    #[doc(hidden)] pub blur_policy: crate::BlurPolicy,
+    #[doc(hidden)] pub virtual_row_cold_budget: (u64, usize),
     #[doc(hidden)] pub wheel_glide: bool,
     #[doc(hidden)] pub wheel_curve: crate::WheelCurve,
     #[doc(hidden)] pub wheel_line: Option<f32>,
@@ -194,63 +200,82 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub recover_panics: bool,
     #[doc(hidden)] pub capture_panic_location: bool,
     #[doc(hidden)] pub strict_keys: Option<bool>,
+    #[doc(hidden)] pub on_window_pointer: Option<rune_present::timing::stage::SharedWindowPointer>,
+}
+
+pub(crate) fn configure_parts<S: 'static>(
+    core: &mut RuntimeCore,
+    hooks: &mut RuntimeHooks<S>,
+    config: RuntimeConfig<S>,
+) {
+    let RuntimeConfig {
+        map_pointer,
+        on_focus,
+        on_focus_exit,
+        on_key_capture,
+        on_key_up_capture,
+        on_mods,
+        on_visibility,
+        on_url_change,
+        on_service_worker_update,
+        on_network_change,
+        on_clock_change,
+        on_file_drag,
+        on_frame_landed,
+        on_ime,
+        on_magic_tap,
+        on_back_gesture,
+        on_field_menu,
+        on_popup_menu,
+        turn_scope,
+        reveal_fps,
+        core: core_config,
+        panic_fallback,
+        on_panic,
+    } = config;
+    let flags = HookPresenceFlags {
+        has_on_key_up_capture: on_key_up_capture.is_some(),
+        has_on_file_drag: on_file_drag.is_some(),
+        has_on_frame_landed: on_frame_landed.is_some(),
+        has_on_network_change: on_network_change.is_some(),
+        has_on_clock_change: on_clock_change.is_some(),
+    };
+    hooks.map_pointer = map_pointer;
+    hooks.on_focus = on_focus;
+    hooks.on_focus_exit = on_focus_exit;
+    hooks.on_key_capture = on_key_capture;
+    hooks.on_key_up_capture = on_key_up_capture;
+    hooks.on_mods = on_mods;
+    hooks.on_visibility = on_visibility;
+    hooks.on_url_change = on_url_change;
+    hooks.on_service_worker_update = on_service_worker_update;
+    hooks.on_network_change = on_network_change;
+    hooks.on_clock_change = on_clock_change;
+    hooks.on_file_drag = on_file_drag;
+    hooks.on_frame_landed = on_frame_landed;
+    hooks.on_ime = on_ime;
+    hooks.on_magic_tap = on_magic_tap;
+    hooks.on_back_gesture = on_back_gesture;
+    hooks.on_field_menu = on_field_menu;
+    hooks.on_popup_menu = on_popup_menu;
+    hooks.turn_scope = turn_scope;
+    hooks.panic_fallback = panic_fallback;
+    hooks.on_panic = on_panic;
+    apply_runtime_core_config(core, reveal_fps, flags, core_config);
 }
 
 impl<S: 'static> Runtime<S> {
     /// Applies every runtime-level setting and callback collected by `App` or `OverlaySpec`.
     #[doc(hidden)] pub fn configure(&mut self, config: RuntimeConfig<S>) {
-        let RuntimeConfig {
-            map_pointer,
-            on_focus,
-            on_focus_exit,
-            on_key_capture,
-            on_key_up_capture,
-            on_mods,
-            on_visibility,
-            on_url_change,
-            on_network_change,
-            on_clock_change,
-            on_file_drag,
-            on_frame_landed,
-            on_ime,
-            on_magic_tap,
-            on_back_gesture,
-            on_field_menu,
-            on_popup_menu,
-            turn_scope,
-            reveal_fps,
-            core,
-            panic_fallback,
-            on_panic,
-        } = config;
-        let flags = HookPresenceFlags {
-            has_on_key_up_capture: on_key_up_capture.is_some(),
-            has_on_file_drag: on_file_drag.is_some(),
-            has_on_frame_landed: on_frame_landed.is_some(),
-            has_on_network_change: on_network_change.is_some(),
-            has_on_clock_change: on_clock_change.is_some(),
-        };
-        self.hooks.map_pointer = map_pointer;
-        self.hooks.on_focus = on_focus;
-        self.hooks.on_focus_exit = on_focus_exit;
-        self.hooks.on_key_capture = on_key_capture;
-        self.hooks.on_key_up_capture = on_key_up_capture;
-        self.hooks.on_mods = on_mods;
-        self.hooks.on_visibility = on_visibility;
-        self.hooks.on_url_change = on_url_change;
-        self.hooks.on_network_change = on_network_change;
-        self.hooks.on_clock_change = on_clock_change;
-        self.hooks.on_file_drag = on_file_drag;
-        self.hooks.on_frame_landed = on_frame_landed;
-        self.hooks.on_ime = on_ime;
-        self.hooks.on_magic_tap = on_magic_tap;
-        self.hooks.on_back_gesture = on_back_gesture;
-        self.hooks.on_field_menu = on_field_menu;
-        self.hooks.on_popup_menu = on_popup_menu;
-        self.hooks.turn_scope = turn_scope;
-        self.hooks.panic_fallback = panic_fallback;
-        self.hooks.on_panic = on_panic;
-        apply_runtime_core_config(self.core_mut(), reveal_fps, flags, core);
+        let (core, app) = self.split_mut();
+        configure_parts(core, app.hooks, config);
+    }
+
+    /// Delivers a Service Worker update-ready notification in headless tests, invoking
+    /// [`App::on_service_worker_update`](crate::App::on_service_worker_update) when registered.
+    /// Returns `true` when a handler was invoked, `false` otherwise.
+    pub fn notify_service_worker_update(&mut self) -> bool {
+        self.with_scoped_driver(|core, app| core.notify_service_worker_update(app))
     }
 }
 
@@ -262,6 +287,7 @@ fn default_core_config() -> CoreConfig {
         media_keys: false,
         keymap: None,
         tab_visits_controls: false,
+        text_drag_and_drop: true,
         srgb_blend: true,
         font_smoothing: crate::FontSmoothing::default(),
         respect_user_font_smoothing: true,
@@ -270,6 +296,11 @@ fn default_core_config() -> CoreConfig {
         family_features: crate::text::FamilyFeatureMap::new(),
         lazy_pua_fonts: Vec::new(),
         max_native_materials: crate::MAX_NATIVE_MATERIALS,
+        blur_policy: crate::BlurPolicy::default(),
+        virtual_row_cold_budget: (
+            crate::memo::VIRTUAL_ROW_COLD_MAX_BYTES,
+            crate::memo::VIRTUAL_ROW_COLD_MAX_ENTRIES,
+        ),
         wheel_glide: true,
         wheel_curve: crate::WheelCurve::Chromium,
         wheel_line: None,
@@ -280,6 +311,7 @@ fn default_core_config() -> CoreConfig {
         recover_panics: false,
         capture_panic_location: false,
         strict_keys: None,
+        on_window_pointer: None,
     }
 }
 

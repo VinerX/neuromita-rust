@@ -378,7 +378,6 @@ impl TextEdit {
         if kind == EditKind::Other {
             self.break_history_group();
         }
-        let before = self.snapshot();
         self.typing = Typing::Inherited;
 
         // Precompute new caret positions/selections and active splice spans in ascending order.
@@ -405,6 +404,7 @@ impl TextEdit {
             }
         }
 
+        let before = self.ranged_multi(ops.iter().map(|op| (op.a, op.b, op.s)));
         let (mut shifts, mut batch_result) = (Vec::with_capacity(ops.len()), None);
         if ops.len() == 1 {
             let op = &ops[0];
@@ -434,7 +434,7 @@ impl TextEdit {
             self.normalize_carets();
         }
         self.mark_edited();
-        self.record_change_with_shifts(before, kind, &shifts);
+        self.record_ranged_multi(before, kind, &shifts);
     }
 
     fn finish_batch_invariants(&mut self, new_lines: Option<usize>, new_line_block: Option<Block>, marks_changed: bool) {
@@ -531,7 +531,10 @@ impl TextEdit {
                 let m = &ops[first_mut.expect("single mutating op")];
                 (m.a, m.b - m.a, m.s.len(), fx_hash_splice_pair(self.text.as_bytes(), m.a, m.b, m.s.as_bytes()))
             });
-            let (mut new_text, mut cursor) = (String::with_capacity(new_len), 0usize);
+            let (mut new_text, mut cursor) = (
+                String::with_capacity(self.text_alloc_capacity(new_len)),
+                0usize,
+            );
             for op in ops.iter() {
                 new_text.push_str(&self.text[cursor..op.a]);
                 new_text.push_str(op.s);
@@ -688,6 +691,7 @@ impl TextEdit {
     }
 
     /// Multi-caret forward delete (char or word) as one undo step.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     pub(crate) fn multi_delete(&mut self, word: bool) {
         self.multi_delete_on(word, KeyPlatform::current());
     }

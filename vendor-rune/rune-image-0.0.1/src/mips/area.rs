@@ -2,6 +2,12 @@
 //! precomputed 24-bit fixed-point separable filter tables and linear-`u16` strip dyadic `2×`
 //! halving.
 
+mod horiz;
+
+#[allow(unused_imports)]
+pub(crate) use horiz::{horiz_opaque_rgb, horiz_opaque_rgba, horiz_rgba};
+use horiz::{horiz_opaque_linear_u16, horiz_opaque_pixel, horiz_rgba_pixel};
+
 use super::srgb::SRGB;
 use crate::ImageError;
 
@@ -138,107 +144,54 @@ impl AxisWeights {
         let start = span.offset as usize;
         &self.weights[start..start + span.len as usize]
     }
-}
 
-/// Horizontal fixed-point linear-light filter for one opaque pixel row (`[u8; 3]` or `[u8; 4]`).
-#[inline]
-fn horiz_opaque_pixel<P: SourcePixel>(row: &[P], x_weights: &AxisWeights, horiz: &mut [[u32; 3]]) {
-    let dec = &SRGB.decode_u16;
-    for (&span, acc) in x_weights.spans().iter().zip(horiz.iter_mut()) {
-        let mut r = 0u64;
-        let mut g = 0u64;
-        let mut b = 0u64;
-        let src_slice = &row[span.start as usize..(span.start + span.len) as usize];
-        for (p, &wx) in src_slice.iter().zip(x_weights.weights(span)) {
-            let [pr, pg, pb] = p.rgb();
-            let w = u64::from(wx);
-            r += u64::from(dec[pr as usize]) * w;
-            g += u64::from(dec[pg as usize]) * w;
-            b += u64::from(dec[pb as usize]) * w;
-        }
-        *acc = [
-            ((r + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-            ((g + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-            ((b + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-        ];
+    /// Pre-linearizes an sRGB palette (`1..=256` entries) through `SRGB.decode_u16` once per image.
+    #[cfg(feature = "png")]
+    #[inline]
+    pub(crate) fn linearize_palette(palette: &[[u8; 3]]) -> [[u16; 3]; 256] {
+        horiz::linearize_palette(palette)
     }
-}
 
-/// Horizontal fixed-point linear-light filter for one already-linear `u16` RGB row (from strip
-/// dyadic `2×` pre-halving), avoiding intermediate sRGB encode/decode round-trips.
-#[inline]
-fn horiz_opaque_linear_u16(row: &[[u16; 3]], x_weights: &AxisWeights, horiz: &mut [[u32; 3]]) {
-    for (&span, acc) in x_weights.spans().iter().zip(horiz.iter_mut()) {
-        let mut r = 0u64;
-        let mut g = 0u64;
-        let mut b = 0u64;
-        let src_slice = &row[span.start as usize..(span.start + span.len) as usize];
-        for (p, &wx) in src_slice.iter().zip(x_weights.weights(span)) {
-            let w = u64::from(wx);
-            r += u64::from(p[0]) * w;
-            g += u64::from(p[1]) * w;
-            b += u64::from(p[2]) * w;
-        }
-        *acc = [
-            ((r + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-            ((g + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-            ((b + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-        ];
+    /// Horizontal fixed-point linear-light filter for one validated opaque packed indexed row
+    /// (`bit_depth` in `{1, 2, 4, 8}`, MSB-first), matching [`horiz_opaque_rgb`] bit-for-bit.
+    #[cfg(feature = "png")]
+    #[inline]
+    pub(crate) fn horiz_opaque_indexed(
+        &self,
+        row: &[u8],
+        bit_depth: u8,
+        lin_pal: &[[u16; 3]; 256],
+        horiz: &mut [[u32; 3]],
+    ) {
+        horiz::horiz_opaque_indexed(row, bit_depth, lin_pal, self, horiz);
     }
-}
 
-/// Horizontal fixed-point linear-light filter for one opaque sRGB RGB8 row.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn horiz_opaque_rgb(row: &[[u8; 3]], x_weights: &AxisWeights, horiz: &mut [[u32; 3]]) {
-    horiz_opaque_pixel(row, x_weights, horiz);
-}
+    /// Horizontal fixed-point linear-premultiplied filter for one opaque sRGB RGB8 row written
+    /// into an RGBA accumulator (`alpha = 255`), matching `horiz_rgba` on expanded `[r, g, b, 255]`.
+    #[cfg(any(
+        test,
+        feature = "png",
+        all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+        )
+    ))]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn horiz_rgb_into_rgba(&self, row: &[[u8; 3]], horiz: &mut [[u32; 4]]) {
+        horiz::horiz_rgb_into_rgba(row, self, horiz);
+    }
 
-/// Horizontal fixed-point linear-light filter for one opaque sRGB RGBA8 row (alpha ignored).
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn horiz_opaque_rgba(row: &[[u8; 4]], x_weights: &AxisWeights, horiz: &mut [[u32; 3]]) {
-    horiz_opaque_pixel(row, x_weights, horiz);
-}
-
-/// Horizontal fixed-point linear-premultiplied filter for one straight-alpha sRGB RGBA8 row.
-///
-/// Stores `sum(decode_u16 * alpha * wx) >> 17` in `horiz[..3]` (`<= 2.14e9`, fitting `u32` with 7
-/// fractional bits above `decode_u16 * alpha`) and `sum(alpha * wx)` in `horiz[3]` (`<= 4.28e9`).
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn horiz_rgba(row: &[[u8; 4]], x_weights: &AxisWeights, horiz: &mut [[u32; 4]]) {
-    horiz_rgba_pixel::<[u8; 4], false>(row, x_weights, horiz);
-}
-
-#[inline]
-fn horiz_rgba_pixel<P: SourcePixel, const PREMUL: bool>(row: &[P], x_weights: &AxisWeights, horiz: &mut [[u32; 4]]) {
-    let dec = &SRGB.decode_u16;
-    for (&span, acc) in x_weights.spans().iter().zip(horiz.iter_mut()) {
-        let mut r = 0u64;
-        let mut g = 0u64;
-        let mut b = 0u64;
-        let mut a = 0u64;
-        let src_slice = &row[span.start as usize..(span.start + span.len) as usize];
-        for (p, &wx) in src_slice.iter().zip(x_weights.weights(span)) {
-            let pa = u64::from(p.alpha_u8());
-            if pa == 0 {
-                continue;
-            }
-            let [pr, pg, pb] = p.rgb();
-            let aw = pa * u64::from(wx);
-            let rw = if PREMUL { 255u64 * u64::from(wx) } else { aw };
-            r += u64::from(dec[pr as usize]) * rw;
-            g += u64::from(dec[pg as usize]) * rw;
-            b += u64::from(dec[pb as usize]) * rw;
-            a += aw;
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn from_rows_for_test(rows: &[(u32, &[u32])]) -> Self {
+        let mut spans = Vec::with_capacity(rows.len());
+        let mut weights = Vec::new();
+        for &(start, ws) in rows {
+            spans.push(AxisSpan { start, offset: weights.len() as u32, len: ws.len() as u32 });
+            weights.extend_from_slice(ws);
         }
-        *acc = [
-            ((r + (1u64 << 16)) >> 17) as u32,
-            ((g + (1u64 << 16)) >> 17) as u32,
-            ((b + (1u64 << 16)) >> 17) as u32,
-            a as u32,
-        ];
+        Self { spans, weights }
     }
 }
 
@@ -288,8 +241,29 @@ pub(crate) fn emit_rgba_row(vert: &[[u64; 4]], out: &mut Vec<u8>) {
     let srgb = &*SRGB;
     const ALPHA_SHIFT: u32 = WEIGHT_BITS * 2;
     const ALPHA_HALF: u64 = 1u64 << (ALPHA_SHIFT - 1);
+    const FULL_VA: u64 = 255u64 << ALPHA_SHIFT;
+    const FULL_RGB_SHIFT: u32 = ALPHA_SHIFT - 17;
+    const FULL_BIAS: u64 = 255u64 << (FULL_RGB_SHIFT - 1);
+    const FULL_MAX_RGB: u64 = (65535u64 * 255) << FULL_RGB_SHIFT;
+    // When every contributing tap has alpha == 255, va = 255 * 2^48 and half = 255 * 2^47;
+    // cancelling 2^17 reduces floor(((c << 17) + half) / va) to ((c + 255 * 2^30) >> 31) / 255.
+    // Clamping at FULL_MAX_RGB (65535 * 255 * 2^31 < 2^55, the exact accumulator bound) avoids u64
+    // overflow on synthetic inputs and keeps the shifted dividend <= 16,711,552 < u32::MAX.
+    let unpremul_opaque = |c: u64| {
+        let q = ((c.min(FULL_MAX_RGB) + FULL_BIAS) >> FULL_RGB_SHIFT) as u32;
+        (q / 255) as u16
+    };
     for v in vert {
         let va = v[3];
+        if va == FULL_VA {
+            out.extend_from_slice(&[
+                srgb.encode_u16_opaque(unpremul_opaque(v[0])),
+                srgb.encode_u16_opaque(unpremul_opaque(v[1])),
+                srgb.encode_u16_opaque(unpremul_opaque(v[2])),
+                255,
+            ]);
+            continue;
+        }
         let a = ((va + ALPHA_HALF) >> ALPHA_SHIFT).min(255) as u8;
         if a == 0 || va == 0 {
             out.extend_from_slice(&[0, 0, 0, 0]);
@@ -389,19 +363,16 @@ fn halve_linear_u16_rows(
     Ok(())
 }
 
-/// Halves `1 << shifts` opaque source rows down to 1 linear-`u16` RGB row of width `w >> shifts`
-/// in `cur`, keeping all intermediate levels in linear `u16` (`<= 48 KiB` scratch).
-fn halve_strip_to_one_linear_row<P: SourcePixel>(
-    w: u32,
-    strip: &[P],
+/// Finishes the remaining `shifts - 1` linear-`u16` `2×2` box-halving steps after the first
+/// source-strip halving pass, leaving one row of width `src_w >> shifts` in `cur`.
+fn halve_strip_remaining(
+    src_w: u32,
     shifts: u32,
     cur: &mut Vec<[u16; 3]>,
     next: &mut Vec<[u16; 3]>,
-    dec: &[u16; 256],
 ) -> Result<(), ImageError> {
-    let mut sw = w >> 1;
+    let mut sw = src_w >> 1;
     let mut sh = 1u32 << (shifts - 1);
-    halve_source_strip_linear_u16(w, strip, sh, cur, dec)?;
     for _ in 1..shifts {
         halve_linear_u16_rows(sw, sh, cur, next)?;
         std::mem::swap(cur, next);
@@ -502,40 +473,155 @@ pub fn downsample_rgba(
         .expect("always alive")
 }
 
+/// Source and destination dimensions for a separable area resampling pass.
+#[derive(Clone, Copy)]
+pub(super) struct ResampleDims {
+    pub(super) w: u32,
+    pub(super) h: u32,
+    pub(super) nw: u32,
+    pub(super) nh: u32,
+}
+
+#[inline]
+fn exceeds_fixed_point_ratio(dims: ResampleDims) -> bool {
+    u64::from(dims.w) > u64::from(dims.nw) * MAX_FIXED_POINT_RATIO
+        || u64::from(dims.h) > u64::from(dims.nh) * MAX_FIXED_POINT_RATIO
+}
+
+#[inline(never)]
+fn scan_opaque_alive(
+    len: usize,
+    w_usize: usize,
+    alive: &dyn Fn() -> bool,
+    chunk_opaque: &dyn Fn(usize, usize) -> bool,
+) -> Option<bool> {
+    let chunk_pixels = w_usize.saturating_mul(ALIVE_SRC_STRIDE).max(1);
+    let mut start = 0;
+    while start < len {
+        if start > 0 && !alive() {
+            return None;
+        }
+        let end = start.saturating_add(chunk_pixels).min(len);
+        if !chunk_opaque(start, end) {
+            return Some(false);
+        }
+        start = end;
+    }
+    Some(true)
+}
+
+#[inline(never)]
+fn compute_dyadic_shifts(dims: ResampleDims) -> (u32, u32, u32) {
+    let mut shifts = 0u32;
+    let mut cw = dims.w;
+    let mut ch = dims.h;
+    while cw >= dims.nw.saturating_mul(2)
+        && ch >= dims.nh.saturating_mul(2)
+        && cw % dims.nw.saturating_mul(2) == 0
+        && ch % dims.nh.saturating_mul(2) == 0
+    {
+        let next_shifts = shifts + 1;
+        // Strip size after step 0: (w / 2) * 2^(next_shifts - 1) * 6 bytes = 3 * w * 2^(next_shifts - 1).
+        if (u64::from(dims.w) * 3)
+            .checked_shl(next_shifts - 1)
+            .is_none_or(|b| b > MAX_DYADIC_STRIP_BYTES)
+        {
+            break;
+        }
+        cw >>= 1;
+        ch >>= 1;
+        shifts = next_shifts;
+    }
+    (cw, ch, shifts)
+}
+
+#[inline(never)]
+fn downsample_opaque_rows_alive(
+    dims: ResampleDims,
+    alive: &dyn Fn() -> bool,
+    fill_row: &mut dyn FnMut(usize, &AxisWeights, &mut [[u32; 3]]) -> Result<(), ImageError>,
+) -> Result<Option<Vec<u8>>, ImageError> {
+    let mut out = alloc_rgba_out(dims.nw, dims.nh)?;
+    let x_weights = AxisWeights::try_new(dims.w, dims.nw)?;
+    let y_weights = AxisWeights::try_new(dims.h, dims.nh)?;
+    let mut horiz = try_vec_zeroed(dims.nw as usize, [0u32; 3])?;
+    let mut vert = try_vec_zeroed(dims.nw as usize, [0u64; 3])?;
+    for y in 0..dims.nh {
+        if y % ALIVE_ROW_STRIDE == 0 && !alive() {
+            return Ok(None);
+        }
+        vert.fill([0; 3]);
+        let ys = y_weights.span(y as usize);
+        for (yi, &wy) in y_weights.weights(ys).iter().enumerate() {
+            if wy == 0 {
+                continue;
+            }
+            if yi > 0 && yi % ALIVE_SRC_STRIDE == 0 && !alive() {
+                return Ok(None);
+            }
+            fill_row((ys.start + yi as u32) as usize, &x_weights, &mut horiz)?;
+            accum_vert_opaque(&horiz, wy, &mut vert);
+        }
+        emit_opaque_row(&vert, &mut out);
+    }
+    Ok(Some(out))
+}
+
+#[inline(never)]
+fn downsample_rgba_rows_alive(
+    dims: ResampleDims,
+    alive: &dyn Fn() -> bool,
+    fill_row: &mut dyn FnMut(usize, &AxisWeights, &mut [[u32; 4]]),
+) -> Result<Option<Vec<u8>>, ImageError> {
+    let mut out = alloc_rgba_out(dims.nw, dims.nh)?;
+    let x_weights = AxisWeights::try_new(dims.w, dims.nw)?;
+    let y_weights = AxisWeights::try_new(dims.h, dims.nh)?;
+    let mut horiz = try_vec_zeroed(dims.nw as usize, [0u32; 4])?;
+    let mut vert = try_vec_zeroed(dims.nw as usize, [0u64; 4])?;
+    for y in 0..dims.nh {
+        if y % ALIVE_ROW_STRIDE == 0 && !alive() {
+            return Ok(None);
+        }
+        vert.fill([0; 4]);
+        let ys = y_weights.span(y as usize);
+        for (yi, &wy) in y_weights.weights(ys).iter().enumerate() {
+            if wy == 0 {
+                continue;
+            }
+            if yi > 0 && yi % ALIVE_SRC_STRIDE == 0 && !alive() {
+                return Ok(None);
+            }
+            fill_row((ys.start + yi as u32) as usize, &x_weights, &mut horiz);
+            accum_vert_rgba(&horiz, wy, &mut vert);
+        }
+        emit_rgba_row(&vert, &mut out);
+    }
+    Ok(Some(out))
+}
+
 /// Strip-based linear-`u16` dyadic `2×` pre-halving for opaque inputs whose dimensions align with
-/// `(nw, nh)` by `2^shifts` along both axes, encoding sRGB RGBA8 once at the final output.
-fn downsample_dyadic_opaque_alive<P: SourcePixel>(
-    w: u32,
-    src: &[P],
-    nw: u32,
-    nh: u32,
-    cw: u32,
-    ch: u32,
+/// `(dims.nw, dims.nh)` by `2^shifts` along both axes, encoding sRGB RGBA8 once at the final output.
+#[inline(never)]
+fn downsample_dyadic_opaque_inner(
+    dims: ResampleDims,
+    src_w: u32,
     shifts: u32,
     alive: &dyn Fn() -> bool,
-) -> Option<Result<Vec<u8>, ImageError>> {
+    halve_first: &mut dyn FnMut(usize, u32, &mut Vec<[u16; 3]>, &[u16; 256]) -> Result<(), ImageError>,
+) -> Result<Option<Vec<u8>>, ImageError> {
     let srgb = &*SRGB;
     let dec = &srgb.decode_u16;
-    let strip_h = 1usize << shifts;
-    let strip_pixels = strip_h * w as usize;
+    let first_rows = 1u32 << (shifts - 1);
     let mut cur: Vec<[u16; 3]> = Vec::new();
     let mut next: Vec<[u16; 3]> = Vec::new();
-    let mut out = match alloc_rgba_out(nw, nh) {
-        Ok(out) => out,
-        Err(err) => return Some(Err(err)),
-    };
-
-    if cw == nw && ch == nh {
-        for y in 0..nh {
+    if dims.w == dims.nw && dims.h == dims.nh {
+        let mut out = alloc_rgba_out(dims.nw, dims.nh)?;
+        for y in 0..dims.nh {
             if y % ALIVE_ROW_STRIDE == 0 && !alive() {
-                return None;
+                return Ok(None);
             }
-            let base = y as usize * strip_pixels;
-            if let Err(err) = halve_strip_to_one_linear_row(
-                w, &src[base..base + strip_pixels], shifts, &mut cur, &mut next, dec,
-            ) {
-                return Some(Err(err));
-            }
+            halve_first(y as usize, first_rows, &mut cur, dec)?;
+            halve_strip_remaining(src_w, shifts, &mut cur, &mut next)?;
             for p in &cur {
                 out.extend_from_slice(&[
                     srgb.encode_u16_opaque(p[0]),
@@ -545,51 +631,14 @@ fn downsample_dyadic_opaque_alive<P: SourcePixel>(
                 ]);
             }
         }
-        return Some(Ok(out));
+        return Ok(Some(out));
     }
-
-    let x_weights = match AxisWeights::try_new(cw, nw) {
-        Ok(v) => v,
-        Err(err) => return Some(Err(err)),
-    };
-    let y_weights = match AxisWeights::try_new(ch, nh) {
-        Ok(v) => v,
-        Err(err) => return Some(Err(err)),
-    };
-    let mut horiz = match try_vec_zeroed(nw as usize, [0u32; 3]) {
-        Ok(v) => v,
-        Err(err) => return Some(Err(err)),
-    };
-    let mut vert = match try_vec_zeroed(nw as usize, [0u64; 3]) {
-        Ok(v) => v,
-        Err(err) => return Some(Err(err)),
-    };
-    for y in 0..nh {
-        if y % ALIVE_ROW_STRIDE == 0 && !alive() {
-            return None;
-        }
-        vert.fill([0; 3]);
-        let ys = y_weights.span(y as usize);
-        for (yi, &wy) in y_weights.weights(ys).iter().enumerate() {
-            if wy == 0 {
-                continue;
-            }
-            if yi > 0 && yi % ALIVE_SRC_STRIDE == 0 && !alive() {
-                return None;
-            }
-            let hy = (ys.start + yi as u32) as usize;
-            let base = hy * strip_pixels;
-            if let Err(err) = halve_strip_to_one_linear_row(
-                w, &src[base..base + strip_pixels], shifts, &mut cur, &mut next, dec,
-            ) {
-                return Some(Err(err));
-            }
-            horiz_opaque_linear_u16(&cur, &x_weights, &mut horiz);
-            accum_vert_opaque(&horiz, wy, &mut vert);
-        }
-        emit_opaque_row(&vert, &mut out);
-    }
-    Some(Ok(out))
+    downsample_opaque_rows_alive(dims, alive, &mut |hy, x_weights, horiz| {
+        halve_first(hy, first_rows, &mut cur, dec)?;
+        halve_strip_remaining(src_w, shifts, &mut cur, &mut next)?;
+        horiz_opaque_linear_u16(&cur, x_weights, horiz);
+        Ok(())
+    })
 }
 
 /// Area-resamples straight-alpha sRGB RGBA8 `(w × h)` down to `(nw × nh)` in linear-premultiplied
@@ -632,148 +681,56 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
     downsample_area_mode_alive::<P, false>(w, h, src, nw, nh, alive)
 }
 
+#[inline]
+fn downsample_opaque_pixel_alive<P: SourcePixel>(
+    dims: ResampleDims, src: &[P], alive: &dyn Fn() -> bool,
+) -> Option<Result<Vec<u8>, ImageError>> {
+    if exceeds_fixed_point_ratio(dims) {
+        return super::precise::downsample_opaque_f64_alive(dims, src, alive);
+    }
+    let w_usize = dims.w as usize;
+    let (cw, ch, shifts) = compute_dyadic_shifts(dims);
+    if shifts > 0 {
+        let strip_pixels = (1usize << shifts) * w_usize;
+        let coarse = ResampleDims { w: cw, h: ch, nw: dims.nw, nh: dims.nh };
+        return downsample_dyadic_opaque_inner(coarse, dims.w, shifts, alive, &mut |si, rows, cur, dec| {
+            halve_source_strip_linear_u16(dims.w, &src[si * strip_pixels..(si + 1) * strip_pixels], rows, cur, dec)
+        })
+        .transpose();
+    }
+    downsample_opaque_rows_alive(dims, alive, &mut |sy, xw, horiz| {
+        horiz_opaque_pixel(&src[sy * w_usize..(sy + 1) * w_usize], xw, horiz);
+        Ok(())
+    })
+    .transpose()
+}
+
 fn downsample_area_mode_alive<P: SourcePixel, const PREMUL: bool>(
-    w: u32,
-    h: u32,
-    src: &[P],
-    nw: u32,
-    nh: u32,
-    alive: &dyn Fn() -> bool,
+    w: u32, h: u32, src: &[P], nw: u32, nh: u32, alive: &dyn Fn() -> bool,
 ) -> Option<Result<Vec<u8>, ImageError>> {
     if !alive() {
         return None;
     }
+    let dims = ResampleDims { w, h, nw, nh };
     let w_usize = w as usize;
     let is_opaque = if P::OPAQUE {
         true
     } else {
-        let chunk_pixels = w_usize.saturating_mul(ALIVE_SRC_STRIDE).max(1);
-        let mut opaque = true;
-        for (idx, chunk) in src.chunks(chunk_pixels).enumerate() {
-            if idx > 0 && !alive() {
-                return None;
-            }
-            if !chunk.iter().all(|p| p.alpha_u8() == 255) {
-                opaque = false;
-                break;
-            }
-        }
-        opaque
+        scan_opaque_alive(src.len(), w_usize, alive, &|s, e| {
+            let (quads, tail) = src[s..e].as_chunks::<4>();
+            quads.iter().all(|c| {
+                (c[0].alpha_u8() & c[1].alpha_u8() & c[2].alpha_u8() & c[3].alpha_u8()) == 255
+            }) && tail.iter().all(|p| p.alpha_u8() == 255)
+        })?
     };
-
-    if u64::from(w) > u64::from(nw) * MAX_FIXED_POINT_RATIO
-        || u64::from(h) > u64::from(nh) * MAX_FIXED_POINT_RATIO
-    {
-        return super::precise::downsample_area_f64_alive::<P, PREMUL>(w, h, src, nw, nh, is_opaque, alive);
-    }
-
     if is_opaque {
-        let mut shifts = 0u32;
-        let mut cw = w;
-        let mut ch = h;
-        while cw >= nw.saturating_mul(2)
-            && ch >= nh.saturating_mul(2)
-            && cw % nw.saturating_mul(2) == 0
-            && ch % nh.saturating_mul(2) == 0
-        {
-            let next_shifts = shifts + 1;
-            // Strip size after step 0: (w / 2) * 2^(next_shifts - 1) * 6 bytes = 3 * w * 2^(next_shifts - 1).
-            if (u64::from(w) * 3)
-                .checked_shl(next_shifts - 1)
-                .is_none_or(|b| b > MAX_DYADIC_STRIP_BYTES)
-            {
-                break;
-            }
-            cw >>= 1;
-            ch >>= 1;
-            shifts = next_shifts;
-        }
-        if shifts > 0 {
-            return downsample_dyadic_opaque_alive(w, src, nw, nh, cw, ch, shifts, alive);
-        }
-
-        let mut out = match alloc_rgba_out(nw, nh) {
-            Ok(out) => out,
-            Err(err) => return Some(Err(err)),
-        };
-        let x_weights = match AxisWeights::try_new(w, nw) {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        };
-        let y_weights = match AxisWeights::try_new(h, nh) {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        };
-        let mut horiz = match try_vec_zeroed(nw as usize, [0u32; 3]) {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        };
-        let mut vert = match try_vec_zeroed(nw as usize, [0u64; 3]) {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        };
-        for y in 0..nh {
-            if y % ALIVE_ROW_STRIDE == 0 && !alive() {
-                return None;
-            }
-            vert.fill([0; 3]);
-            let ys = y_weights.span(y as usize);
-            for (yi, &wy) in y_weights.weights(ys).iter().enumerate() {
-                if wy == 0 {
-                    continue;
-                }
-                if yi > 0 && yi % ALIVE_SRC_STRIDE == 0 && !alive() {
-                    return None;
-                }
-                let sy = (ys.start + yi as u32) as usize;
-                let src_row = &src[sy * w_usize..(sy + 1) * w_usize];
-                horiz_opaque_pixel(src_row, &x_weights, &mut horiz);
-                accum_vert_opaque(&horiz, wy, &mut vert);
-            }
-            emit_opaque_row(&vert, &mut out);
-        }
-        return Some(Ok(out));
+        return downsample_opaque_pixel_alive(dims, src, alive);
     }
-
-    let mut out = match alloc_rgba_out(nw, nh) {
-        Ok(out) => out,
-        Err(err) => return Some(Err(err)),
-    };
-    let x_weights = match AxisWeights::try_new(w, nw) {
-        Ok(v) => v,
-        Err(err) => return Some(Err(err)),
-    };
-    let y_weights = match AxisWeights::try_new(h, nh) {
-        Ok(v) => v,
-        Err(err) => return Some(Err(err)),
-    };
-    let mut horiz = match try_vec_zeroed(nw as usize, [0u32; 4]) {
-        Ok(v) => v,
-        Err(err) => return Some(Err(err)),
-    };
-    let mut vert = match try_vec_zeroed(nw as usize, [0u64; 4]) {
-        Ok(v) => v,
-        Err(err) => return Some(Err(err)),
-    };
-    for y in 0..nh {
-        if y % ALIVE_ROW_STRIDE == 0 && !alive() {
-            return None;
-        }
-        vert.fill([0; 4]);
-        let ys = y_weights.span(y as usize);
-        for (yi, &wy) in y_weights.weights(ys).iter().enumerate() {
-            if wy == 0 {
-                continue;
-            }
-            if yi > 0 && yi % ALIVE_SRC_STRIDE == 0 && !alive() {
-                return None;
-            }
-            let sy = (ys.start + yi as u32) as usize;
-            let src_row = &src[sy * w_usize..(sy + 1) * w_usize];
-            horiz_rgba_pixel::<P, PREMUL>(src_row, &x_weights, &mut horiz);
-            accum_vert_rgba(&horiz, wy, &mut vert);
-        }
-        emit_rgba_row(&vert, &mut out);
+    if exceeds_fixed_point_ratio(dims) {
+        return super::precise::downsample_rgba_f64_alive::<P, PREMUL>(dims, src, alive);
     }
-    Some(Ok(out))
+    downsample_rgba_rows_alive(dims, alive, &mut |sy, xw, horiz| {
+        horiz_rgba_pixel::<P, PREMUL>(&src[sy * w_usize..(sy + 1) * w_usize], xw, horiz);
+    })
+    .transpose()
 }

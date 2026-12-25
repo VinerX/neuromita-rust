@@ -6,9 +6,7 @@
 //! [`crate::root`]. Content is `El::anchored` to the trigger, so it follows layout, flips when
 //! it doesn't fit, and paints above everything mounted before it.
 
-#[cfg(test)]
-use rune::Tx;
-use rune::{Align, Color, El, Shadow, Side, TextStyle, Transition, row, text};
+use rune::{Align, Color, El, Shadow, Side, TextStyle, Transition, Tx, TxHandler, row, text};
 use rune_motion::{Spring, Vec2};
 
 #[cfg(test)]
@@ -20,7 +18,9 @@ use crate::Kit;
 #[cfg(test)]
 pub(crate) use rune_headless::{dismissal, dismissal_tx};
 pub use rune_headless::{Placement, scrim, scrim_tx};
-pub(crate) use rune_headless::{Modal, anchor_trigger, content_key, scrim_key, trigger_key};
+#[cfg(any(test, feature = "menu"))]
+pub(crate) use rune_headless::Modal;
+pub(crate) use rune_headless::{anchor_trigger, content_key, scrim_key, trigger_key};
 
 pub(crate) fn anchor_origin(side: Side, align: Align) -> Vec2 {
     let along = match align {
@@ -52,6 +52,7 @@ pub(crate) fn anchor_with(motion: Spring, content: El, anchor: &str, placement: 
 }
 
 /// Mounts a dismissal's scrim into `layer` and hands back its modal wrapper.
+#[cfg(any(test, feature = "menu"))]
 fn mount_dismiss(dismiss: Option<(El, Modal)>, layer: &mut Vec<El>) -> Option<Modal> {
     dismiss.map(|(scrim, modal)| {
         layer.push(scrim);
@@ -61,6 +62,7 @@ fn mount_dismiss(dismiss: Option<(El, Modal)>, layer: &mut Vec<El>) -> Option<Mo
 
 /// Mounts a modal dismissal's scrim, applies its modal trap to `surface`, and pushes the surface
 /// anchored with [`super::popover::anchored`] (instant open, fade close).
+#[cfg(any(test, feature = "menu"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_anchored_modal(
     k: &Kit,
@@ -362,6 +364,7 @@ pub struct Tooltip {
     placement: Placement,
     gutter: f32,
     boundary: Option<String>,
+    escape: Option<TxHandler>,
 }
 
 enum Content {
@@ -384,6 +387,7 @@ impl Tooltip {
             placement: Placement::Bottom,
             gutter: 4.0,
             boundary: None,
+            escape: None,
         }
     }
     pub fn trigger(mut self, t: El) -> Self {
@@ -448,6 +452,16 @@ impl Tooltip {
         self.boundary = (!key.is_empty()).then_some(key);
         self
     }
+    /// Called when `Escape` is pressed while the tooltip is open, letting callers dismiss it
+    /// without moving the pointer or keyboard focus (WCAG 1.4.13).
+    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_escape_handler(TxHandler::new(f))
+    }
+    /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
+    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self {
+        self.escape = Some(handler);
+        self
+    }
 
     /// The tooltip's type for its appearance (use it for extra spans).
     pub fn font(&self, k: &Kit) -> TextStyle {
@@ -479,6 +493,9 @@ impl Tooltip {
         }
         if !self.open {
             return tip;
+        }
+        if let Some(escape) = self.escape {
+            tip = tip.on_escape_handler(escape);
         }
         // While it shows, the tooltip's text describes its trigger (ARIA `aria-describedby`).
         let mut text_count = 0usize;

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, El, Env, Runtime, TextStyle, col, el, row, text};
 
@@ -18,6 +20,7 @@ fn assert_copy_matches_fresh<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, 
 
 #[test]
 fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{ScrollSpec, TextEdit, memo, region_with, text_input};
 
     #[derive(Clone, Copy)]
@@ -112,10 +115,10 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
         )
     };
     let node_id = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let idx_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
 
     for kind in [GridKind::Memo, GridKind::Region] {
@@ -124,7 +127,7 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
         let mut rt_copy = make(kind);
         let mut rt_fresh = make(kind);
         rt_dbg.set_paint_keep_strict(true);
-        rt_copy.core_mut().paint.keep.force_copy = true;
+        rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
 
         let step = |dbg: &mut Runtime<State>, copy: &mut Runtime<State>, fresh: &mut Runtime<State>, dt: f64, label: &str| {
             dbg.core_mut().clear_idle_stamp_for_test();
@@ -132,7 +135,7 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
             copy.core_mut().clear_idle_stamp_for_test();
             copy.frame(dt);
             fresh.core_mut().clear_idle_stamp_for_test();
-            fresh.core_mut().paint.keep.off_once = true;
+            fresh.core_mut().paint.keep.or_insert().off_once = true;
             fresh.frame(dt);
             assert_eq!(dbg.paint_keep_mismatches(), 0, "{tag} {label}: strict keep_check mismatch");
             assert_copy_matches_fresh(copy, fresh, &format!("{tag} {label}"));
@@ -169,22 +172,22 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
                 });
             }
             step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, &format!("edit-{k}"));
-            assert!(rt_copy.core().paint.keep.on, "{tag} edit-{k}: paint keep must stay on while modal is open");
+            assert!(rt_copy.core().paint.keep.or_init().on, "{tag} edit-{k}: paint keep must stay on while modal is open");
             assert!(
-                rt_copy.core().paint.keep.last_kept >= card_nodes + 3,
+                rt_copy.core().paint.keep.or_init().last_kept >= card_nodes + 3,
                 "{tag} edit-{k}: expected background cards ({card_nodes}) + modal header (3) copied, got {}",
-                rt_copy.core().paint.keep.last_kept,
+                rt_copy.core().paint.keep.or_init().last_kept,
             );
-            assert!(rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "card-0"), SCAN_CLEAN), "{tag} edit-{k}: background card-0 must be clean");
-            assert!(rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "header"), SCAN_CLEAN), "{tag} edit-{k}: unchanged modal header must be clean");
+            assert!(rt_copy.core().paint.keep.or_init().scan_flag(idx_of(&rt_copy, "card-0"), SCAN_CLEAN), "{tag} edit-{k}: background card-0 must be clean");
+            assert!(rt_copy.core().paint.keep.or_init().scan_flag(idx_of(&rt_copy, "header"), SCAN_CLEAN), "{tag} edit-{k}: unchanged modal header must be clean");
             assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == card0_id), "{tag} edit-{k}: copied background must emit no hits");
             assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == close_btn_id), "{tag} edit-{k}: copied modal header keeps its hit");
         }
 
         // Forced unchanged frame while modal is open must also copy unchanged subtrees.
         step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "modal-unchanged");
-        assert!(rt_copy.core().paint.keep.on, "{tag}: paint keep must be on for unchanged frame under modal");
-        assert!(rt_copy.core().paint.keep.last_kept >= card_nodes + 3, "{tag}: unchanged modal frame must copy background + header");
+        assert!(rt_copy.core().paint.keep.or_init().on, "{tag}: paint keep must be on for unchanged frame under modal");
+        assert!(rt_copy.core().paint.keep.or_init().last_kept >= card_nodes + 3, "{tag}: unchanged modal frame must copy background + header");
 
         // Mutating one background card while modal is open invalidates that card and repaints it
         // while keeping unchanged background cards (in memo mode) and modal header copied.
@@ -193,11 +196,11 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
             rt.update(|s, tx| { s.card_ver[2] += 1; tx.instant(); });
         }
         step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "bg-mutate-under-modal");
-        assert!(!rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "card-2"), SCAN_CLEAN), "{tag}: mutated card-2 must repaint");
-        assert!(rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "header"), SCAN_CLEAN), "{tag}: unchanged modal header stays clean");
+        assert!(!rt_copy.core().paint.keep.or_init().scan_flag(idx_of(&rt_copy, "card-2"), SCAN_CLEAN), "{tag}: mutated card-2 must repaint");
+        assert!(rt_copy.core().paint.keep.or_init().scan_flag(idx_of(&rt_copy, "header"), SCAN_CLEAN), "{tag}: unchanged modal header stays clean");
         if matches!(kind, GridKind::Memo) {
-            assert!(rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "card-0"), SCAN_CLEAN), "memo: untouched card-0 stays clean");
-            assert!(rt_copy.core().paint.keep.last_kept >= 19 * 3 + 3, "memo: 19 untouched cards + header copied");
+            assert!(rt_copy.core().paint.keep.or_init().scan_flag(idx_of(&rt_copy, "card-0"), SCAN_CLEAN), "memo: untouched card-0 stays clean");
+            assert!(rt_copy.core().paint.keep.or_init().last_kept >= 19 * 3 + 3, "memo: 19 untouched cards + header copied");
         }
         assert_ne!(
             before_bg_bytes,
@@ -215,7 +218,7 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
         assert!(rt_copy.core().hit.drop_hits.iter().any(|(id, ..)| *id == card0_id), "{tag}: closing modal restores background drop hits");
 
         step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "post-close-steady");
-        assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= card_nodes, "{tag}: post-close steady frame copies background");
+        assert!(rt_copy.core().paint.keep.or_init().on && rt_copy.core().paint.keep.or_init().last_kept >= card_nodes, "{tag}: post-close steady frame copies background");
     }
 }
 
@@ -309,7 +312,7 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
     let mut rt_copy = make();
     let mut rt_fresh = make();
     rt_dbg.set_paint_keep_strict(true);
-    rt_copy.core_mut().paint.keep.force_copy = true;
+    rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     let step = |dbg: &mut Runtime<S>, copy: &mut Runtime<S>, fresh: &mut Runtime<S>, dt: f64, label: &str| {
         dbg.core_mut().clear_idle_stamp_for_test();
@@ -317,19 +320,19 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
         copy.core_mut().clear_idle_stamp_for_test();
         copy.frame(dt);
         fresh.core_mut().clear_idle_stamp_for_test();
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
         assert_eq!(dbg.paint_keep_mismatches(), 0, "{label}: strict keep_check mismatch");
         assert_copy_matches_fresh(copy, fresh, label);
     };
     let node_id = |rt: &Runtime<S>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
 
     // Baseline closed frame.
     step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 0.0, "closed-0");
-    let row0_idx = rt_copy.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-0")).unwrap();
-    let row0_id = rt_copy.core().tree.nodes[row0_idx].id;
+    let row0_idx = rt_copy.core().tree.find_slot(|n| n.key.as_deref() == Some("row-0")).unwrap();
+    let row0_id = rt_copy.core().tree.node(row0_idx).id;
     let row0_own_closed = scan::own_key(rt_copy.core(), row0_idx);
     assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id));
 
@@ -349,7 +352,7 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
             rt.update(|s, tx| { s.dx = dx; tx.instant(); });
         }
         step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, &format!("outer-move-{k}"));
-        assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25, "outer-move-{k}: bg copied while modal moves");
+        assert!(rt_copy.core().paint.keep.or_init().on && rt_copy.core().paint.keep.or_init().last_kept >= 25, "outer-move-{k}: bg copied while modal moves");
     }
 
     // Open nested inner modal: outer modal drops hits and inner modal takes hits.
@@ -367,7 +370,7 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
         rt.update(|s, tx| { s.inner_tick += 1; tx.instant(); });
     }
     step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "nested-edit");
-    assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25 + 2, "nested-edit: bg + outer modal body copied");
+    assert!(rt_copy.core().paint.keep.or_init().on && rt_copy.core().paint.keep.or_init().last_kept >= 25 + 2, "nested-edit: bg + outer modal body copied");
     assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == outer_btn_id), "nested-edit: copied outer modal emits no hits behind inner modal");
 
     // Close inner modal: outer modal regains hits immediately, bg stays blocked.
@@ -380,7 +383,7 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
 
     // Steady frame after closing inner modal copies both bg (with no hits) and outer modal (with restored hits).
     step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "nested-close-steady");
-    assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25 + 2, "nested-close-steady: bg + outer modal copied");
+    assert!(rt_copy.core().paint.keep.or_init().on && rt_copy.core().paint.keep.or_init().last_kept >= 25 + 2, "nested-close-steady: bg + outer modal copied");
     assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == outer_btn_id), "nested-close-steady: copied outer modal keeps restored hits");
 
     // Close outer modal: bg regains hits immediately.
@@ -398,7 +401,7 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
     step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "fade-open");
     for f in 0..8 {
         step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, &format!("fade-in-{f}"));
-        assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25, "fade-in-{f}: bg copied during fade-in");
+        assert!(rt_copy.core().paint.keep.or_init().on && rt_copy.core().paint.keep.or_init().last_kept >= 25, "fade-in-{f}: bg copied during fade-in");
     }
     for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
         rt.update(|s, _| s.outer = false);
@@ -408,10 +411,150 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
     let mut exit_kept_frames = 0usize;
     for f in 0..25 {
         step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, &format!("fade-exit-{f}"));
-        if rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25 {
+        if rt_copy.core().paint.keep.or_init().on && rt_copy.core().paint.keep.or_init().last_kept >= 25 {
             exit_kept_frames += 1;
         }
     }
     assert!(exit_kept_frames >= 20, "expected bg copied across exit fade and prune, got {exit_kept_frames}/25 frames");
 }
+#[test]
+fn modal_open_keeps_non_modal_reading_background_and_invalidates_dot_cycle_and_native_view() {
+    use crate::{DotCycle, DotCycleDot, NativeView, Transition, memo};
 
+    const DOTS: &[DotCycleDot] = &[DotCycleDot {
+        x: 1.0,
+        y: 1.0,
+        size: 2.0,
+        radius: 0.0,
+        still: 1.0,
+        cycle: None,
+    }];
+
+    struct State {
+        open: bool,
+        nv: NativeView,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let plain_bg = memo("plain-bg", 0u32, || {
+            col().key("plain-bg").w(200.0).children((0..6).map(|i| {
+                row()
+                    .key(format!("plain-row-{i}"))
+                    .size(200.0, 16.0)
+                    .fill(Color { r: 0.12, g: 0.14, b: 0.18, a: 1.0 })
+                    .child(text(format!("Static {i}")).key(format!("plain-lbl-{i}")).font(TextStyle::new(11.0, 400.0)))
+                    .child(el().key(format!("plain-dot-{i}")).size(8.0, 8.0).fill(Color::WHITE))
+            }))
+        });
+        let bg_btn = memo("bg-btn", 0u32, || {
+            el().key("bg-btn")
+                .size(60.0, 20.0)
+                .fill(Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 })
+                .on_press(|_: &mut State| {})
+        });
+        let bg_dots = memo("bg-dots", 0u32, || {
+            el().key("bg-dots").size(16.0, 16.0).pixel_snap(false).dot_cycle(DotCycle {
+                view: 16.0,
+                color: Color::WHITE,
+                fps: 1.0,
+                dots: DOTS,
+                essential: false,
+            })
+        });
+        let mut root = col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(plain_bg)
+            .child(bg_btn)
+            .child(bg_dots)
+            .child(el().key("bg-nv").size(40.0, 20.0).native_view(&s.nv));
+        if s.open {
+            root = root.child(
+                col()
+                    .key("dlg")
+                    .absolute(10.0, 10.0)
+                    .size(180.0, 100.0)
+                    .fill(Color { r: 0.2, g: 0.2, b: 0.24, a: 1.0 })
+                    .transition(Transition::none())
+                    .focusable(false)
+                    .modal(true, |s: &mut State| s.open = false)
+                    .child(el().key("dlg-ok").size(40.0, 20.0).on_press(|_: &mut State| {})),
+            );
+        }
+        root
+    }
+
+    let make = || {
+        Runtime::new(
+            State { open: false, nv: NativeView::new() },
+            view,
+            (240.0, 200.0),
+            Env::new(true, 1.0),
+        )
+    };
+    let mut rt_dbg = make();
+    let mut rt_copy = make();
+    let mut rt_fresh = make();
+    rt_dbg.set_paint_keep_strict(true);
+    rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
+    let idx_of = |rt: &Runtime<State>, k: &str| {
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
+    };
+    let step = |dbg: &mut Runtime<State>, copy: &mut Runtime<State>, fresh: &mut Runtime<State>, dt: f64, label: &str| {
+        dbg.core_mut().clear_idle_stamp_for_test();
+        dbg.frame(dt);
+        copy.core_mut().clear_idle_stamp_for_test();
+        copy.frame(dt);
+        fresh.core_mut().clear_idle_stamp_for_test();
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
+        fresh.frame(dt);
+        assert_eq!(dbg.paint_keep_mismatches(), 0, "{label}: strict keep_check mismatch");
+        assert_copy_matches_fresh(copy, fresh, label);
+    };
+
+    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 0.0, "closed");
+    let plain_own = scan::own_key(rt_copy.core(), idx_of(&rt_copy, "plain-bg"));
+    let row0_own = scan::own_key(rt_copy.core(), idx_of(&rt_copy, "plain-row-0"));
+    let btn_own = scan::own_key(rt_copy.core(), idx_of(&rt_copy, "bg-btn"));
+    let dots_own = scan::own_key(rt_copy.core(), idx_of(&rt_copy, "bg-dots"));
+    let nv_own = scan::own_key(rt_copy.core(), idx_of(&rt_copy, "bg-nv"));
+    let btn_id = rt_copy.core().tree.node(idx_of(&rt_copy, "bg-btn")).id;
+    assert_eq!(rt_copy.native_views().len(), 1);
+
+    for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
+        rt.update(|s, tx| {
+            s.open = true;
+            tx.instant();
+        });
+    }
+    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "modal-open");
+    assert_eq!(scan::own_key(rt_copy.core(), idx_of(&rt_copy, "plain-bg")), plain_own);
+    assert_eq!(scan::own_key(rt_copy.core(), idx_of(&rt_copy, "plain-row-0")), row0_own);
+    assert_ne!(scan::own_key(rt_copy.core(), idx_of(&rt_copy, "bg-btn")), btn_own);
+    assert_ne!(scan::own_key(rt_copy.core(), idx_of(&rt_copy, "bg-dots")), dots_own);
+    assert_ne!(scan::own_key(rt_copy.core(), idx_of(&rt_copy, "bg-nv")), nv_own);
+    let k = rt_copy.core().paint.keep.or_init();
+    assert!(k.on, "PaintKeep must stay on when opening modal");
+    assert!(k.scan_flag(idx_of(&rt_copy, "plain-bg"), SCAN_CLEAN), "plain-bg must stay clean on modal open");
+    assert!(!k.scan_flag(idx_of(&rt_copy, "bg-btn"), SCAN_CLEAN), "bg-btn must invalidate on modal open");
+    assert!(!k.scan_flag(idx_of(&rt_copy, "bg-dots"), SCAN_CLEAN), "bg-dots must invalidate on modal open");
+    assert!(!k.scan_flag(idx_of(&rt_copy, "bg-nv"), SCAN_CLEAN), "bg-nv must invalidate on modal open");
+    assert!(k.last_kept >= 19, "expected 19-node plain-bg kept on modal open, got {}", k.last_kept);
+    assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == btn_id), "bg-btn hit dropped behind modal");
+    assert!(rt_copy.native_views().is_empty(), "bg-nv omitted behind modal");
+
+    for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
+        rt.update(|s, tx| {
+            s.open = false;
+            tx.instant();
+        });
+    }
+    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "modal-close");
+    let k = rt_copy.core().paint.keep.or_init();
+    assert!(k.on, "PaintKeep must stay on when closing modal");
+    assert!(k.scan_flag(idx_of(&rt_copy, "plain-bg"), SCAN_CLEAN), "plain-bg must stay clean on modal close");
+    assert!(k.last_kept >= 19, "expected 19-node plain-bg kept on modal close, got {}", k.last_kept);
+    assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == btn_id), "bg-btn hit restored on close");
+    assert_eq!(rt_copy.native_views().len(), 1, "bg-nv restored on close");
+}

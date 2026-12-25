@@ -123,8 +123,172 @@ pub(in crate::markdown) fn may_have_inline_math(src: &str) -> bool {
     src.contains('$') || src.contains("\\(") || src.contains("\\[")
 }
 
+const HINT_FENCE: u8 = 1 << 0;
+const HINT_MATH: u8 = 1 << 1;
+const HINT_MERMAID: u8 = 1 << 2;
+const HINT_PIPE: u8 = 1 << 3;
+const HINT_ALL: u8 = HINT_FENCE | HINT_MATH | HINT_MERMAID | HINT_PIPE;
+
+/// Single-pass source hint bits scanned for whole-document Markdown caching.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::markdown) struct SourceHints(u8);
+
+impl SourceHints {
+    #[inline]
+    pub(in crate::markdown) const fn has_fence(self) -> bool { self.0 & HINT_FENCE != 0 }
+    #[inline]
+    pub(in crate::markdown) const fn may_have_math(self) -> bool { self.0 & HINT_MATH != 0 }
+    #[inline]
+    pub(in crate::markdown) const fn has_mermaid(self) -> bool { self.0 & HINT_MERMAID != 0 }
+    #[inline]
+    pub(in crate::markdown) const fn has_pipe(self) -> bool { self.0 & HINT_PIPE != 0 }
+}
+
+/// Whether a fenced code block's info line (after its opening fence run up to `\n`) names
+/// `latex`/`math` (ASCII case-insensitive) or contains `&`/`\` escapes.
+#[inline]
+fn fence_info_may_be_math(info_line: &str) -> bool {
+    let word = info_line
+        .trim()
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next()
+        .unwrap_or("");
+    word.contains(['&', '\\']) || is_math_fence(Some(word))
+}
+
+#[inline(always)]
+const fn has_byte(word: u64, byte: u8) -> u64 {
+    let x = word ^ u64::from_le_bytes([byte; 8]);
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+/// Scans `src` for code fences (```` ``` ```` / `~~~`), inline or fenced math (matching
+/// [`may_have_inline_math`] and `may_have_math_fence`), optional `mermaid` (`CHECK_MERMAID`), and
+/// `|`, skipping 8-byte words without any still-needed trigger byte via SWAR and exiting early
+/// once every enabled hint bit is set.
+pub(in crate::markdown) fn scan_source_hints_with<const CHECK_MERMAID: bool>(src: &str) -> SourceHints {
+    let done = if CHECK_MERMAID { HINT_ALL } else { HINT_ALL & !HINT_MERMAID };
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut bits = 0u8;
+    // Matches `may_have_math_fence`'s per-marker jump to `\n` so a second fence of the same
+    // delimiter on the same line is not re-inspected as an opening info string.
+    let mut seen_bt_line = false;
+    let mut seen_tilde_line = false;
+    let mut i = 0usize;
+    while i < len {
+        let need_math = bits & HINT_MATH == 0;
+        let need_nl = need_math && (seen_bt_line || seen_tilde_line);
+        let need_pipe = bits & HINT_PIPE == 0;
+        let need_fence = (bits & HINT_FENCE == 0) || need_math;
+        let need_mermaid = CHECK_MERMAID && bits & HINT_MERMAID == 0;
+        let mut chunks = bytes[i..].chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let mut mask = if need_nl { has_byte(word, b'\n') } else { 0 };
+            if need_math {
+                mask |= has_byte(word, b'$') | has_byte(word, b'\\');
+            }
+            if need_pipe {
+                mask |= has_byte(word, b'|');
+            }
+            if need_fence {
+                mask |= has_byte(word, b'`') | has_byte(word, b'~');
+            }
+            if need_mermaid {
+                mask |= has_byte(word, b'm');
+            }
+            if mask != 0 {
+                i += (mask.trailing_zeros() as usize) >> 3;
+                break;
+            }
+            i += 8;
+        }
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        match b {
+            b'\n' => {
+                seen_bt_line = false;
+                seen_tilde_line = false;
+                i += 1;
+            }
+            b'$' => {
+                bits |= HINT_MATH;
+                if bits == done { break; }
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 < len && matches!(bytes[i + 1], b'(' | b'[') {
+                    bits |= HINT_MATH;
+                    if bits == done { break; }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'|' => {
+                bits |= HINT_PIPE;
+                if bits == done { break; }
+                i += 1;
+            }
+            b'm' if CHECK_MERMAID => {
+                if bits & HINT_MERMAID == 0 && bytes[i..].starts_with(b"mermaid") {
+                    bits |= HINT_MERMAID;
+                    if bits == done { break; }
+                    i += b"mermaid".len();
+                } else {
+                    i += 1;
+                }
+            }
+            b'`' | b'~' => {
+                if i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b {
+                    bits |= HINT_FENCE;
+                    let mut j = i + 3;
+                    while j < len && bytes[j] == b { j += 1; }
+                    let seen = if b == b'`' { &mut seen_bt_line } else { &mut seen_tilde_line };
+                    if bits & HINT_MATH == 0 && !*seen {
+                        *seen = true;
+                        let line_end = bytes[j..].iter().position(|&c| c == b'\n').map_or(len, |p| j + p);
+                        if fence_info_may_be_math(&src[j..line_end]) {
+                            bits |= HINT_MATH;
+                        }
+                    }
+                    if bits == done { break; }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    SourceHints(bits)
+}
+
+/// Scans `src` for the hint bits consulted by whole-document Markdown caching.
+///
+/// Omits the `mermaid` substring scan when the `mermaid` feature is disabled (runtime diagram
+/// renderers match fenced blocks via [`SourceHints::has_fence`]), while still scanning `$`/`\` so
+/// cached hints stay valid if a global runtime math renderer is installed later.
+#[inline]
+pub(in crate::markdown) fn scan_cache_source_hints(src: &str) -> SourceHints {
+    scan_source_hints_with::<{ cfg!(feature = "mermaid") }>(src)
+}
+
+/// Scans `src` for all [`SourceHints`] bits (including `mermaid` regardless of feature flags).
+#[cfg(test)]
+#[inline]
+pub(in crate::markdown) fn scan_source_hints(src: &str) -> SourceHints {
+    scan_source_hints_with::<true>(src)
+}
+
 /// Fast check for whether `src` may contain a `latex` or `math` code fence, including
 /// entity-encoded (`m&#97;th`) or backslash-escaped (`\math`) fence info strings.
+#[cfg(test)]
 pub(in crate::markdown) fn may_have_math_fence(src: &str) -> bool {
     for marker in ["```", "~~~"] {
         let fence_byte = marker.as_bytes()[0];
@@ -134,12 +298,7 @@ pub(in crate::markdown) fn may_have_math_fence(src: &str) -> bool {
             let skip = after.bytes().take_while(|&b| b == fence_byte).count();
             let rest = &after[skip..];
             let line_end = rest.find('\n').unwrap_or(rest.len());
-            let word = rest[..line_end]
-                .trim()
-                .split(|c: char| c.is_whitespace() || c == ',')
-                .next()
-                .unwrap_or("");
-            if word.contains(['&', '\\']) || is_math_fence(Some(word)) {
+            if fence_info_may_be_math(&rest[..line_end]) {
                 return true;
             }
             rem = &rest[line_end..];
@@ -149,6 +308,7 @@ pub(in crate::markdown) fn may_have_math_fence(src: &str) -> bool {
 }
 
 /// Fast check for whether `src` may contain any inline or fenced math.
+#[cfg(test)]
 #[inline]
 pub(in crate::markdown) fn may_have_math(src: &str) -> bool {
     may_have_inline_math(src) || may_have_math_fence(src)

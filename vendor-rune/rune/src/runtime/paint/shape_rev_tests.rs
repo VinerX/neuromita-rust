@@ -1,8 +1,11 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::el::{PassiveShapeMode, ShapeBuilder};
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::runtime::RuntimeCore;
 use crate::window::Presented;
 use crate::{Color, Cx, El, Env, Runtime, Shape, col, el, icon, row};
@@ -34,7 +37,7 @@ fn surface_config(width: u32, height: u32) -> rune_gpu::SurfaceConfiguration {
 fn rect_widths<S: 'static>(rt: &Runtime<S>) -> Vec<f32> {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == KIND_RECT)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect))
         .map(|q| q.rect[2])
         .collect()
 }
@@ -165,7 +168,7 @@ fn offscreen_resolve_does_not_clear_window_dirty_flag_or_break_quiet_hold() {
     // Bump rev, then run an off-screen Peek resolve (as HTML export / drag preview / subtree capture do).
     rev.set(1);
     let idx = rt.core().tree.versioned_shape_nodes[0];
-    let exported = rt.core().tree.nodes[idx]
+    let exported = rt.core().tree.node(idx)
         .vis
         .resolve_shape([100.0, 20.0], 1.0, PassiveShapeMode::Peek)
         .unwrap();
@@ -234,9 +237,9 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
         (200.0, 80.0),
         Env::new(true, 1.0),
     );
-    rt.core_mut().paint.keep.strict_check = true;
+    rt.core_mut().paint.keep.or_insert().strict_check = true;
     rt.frame(0.0);
-    let total_nodes = rt.core().tree.nodes.len();
+    let total_nodes = rt.core().tree.live_len();
     assert_eq!(total_nodes, 7);
     assert_eq!(rt.core().tree.versioned_shape_nodes.len(), 1);
     assert_eq!(calls.get(), 1);
@@ -246,15 +249,15 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 1);
-    assert_eq!(rt.core().paint.keep.last_kept, total_nodes);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().last_kept, total_nodes);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
 
     // Also test with force_copy enabled (mirrors release keep_copy behavior).
     rt.core_mut().set_paint_keep_force_copy(true);
     rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 1);
-    assert_eq!(rt.core().paint.keep.last_kept, total_nodes);
+    assert_eq!(rt.core().paint.keep.or_init().last_kept, total_nodes);
 
     // Bumping rev is strictly passive: no view dirty, no commit, no wake, no animating.
     let commits_before = rt.stats.commits;
@@ -269,7 +272,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.commits, commits_before, "passive rev update must not trigger commit/layout");
     assert_eq!(calls.get(), 2);
-    assert_eq!(rt.core().paint.keep.last_kept, 4, "unchanged sibling subtree (4 nodes) must be reused");
+    assert_eq!(rt.core().paint.keep.or_init().last_kept, 4, "unchanged sibling subtree (4 nodes) must be reused");
     assert!(rect_widths(&rt).contains(&25.0));
 
     // Re-enable debug verify pass and bump rev again: 0 strict PaintKeep mismatches.
@@ -278,8 +281,8 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 3);
-    assert_eq!(rt.core().paint.keep.last_kept, 4);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().last_kept, 4);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     assert!(rect_widths(&rt).contains(&40.0));
 }
 
@@ -361,8 +364,8 @@ fn quiet_hold_keeps_idle_frame_unchanged_and_preserves_pending_rev_for_next_draw
     assert_eq!(calls.get(), 2, "Live repaint must build rev 1 exactly once");
     assert!(rect_widths(&rt).contains(&20.0));
     // Single-frame PaintKeep counts must not double-count both builds.
-    let total_nodes = rt.core().tree.nodes.len() as u32;
-    let k = &rt.core().paint.keep;
+    let total_nodes = rt.core().tree.live_len() as u32;
+    let k = rt.core().paint.keep.or_init();
     assert_eq!(k.frame_hits + k.frame_misses, total_nodes);
 }
 
@@ -394,7 +397,7 @@ fn unmemoized_view_rebuild_carries_last_painted_rev_for_same_rc_cell() {
         r.frame(1.0 / 60.0);
     });
     let idx = rt.core().tree.versioned_shape_nodes[0];
-    let sb = rt.core().tree.nodes[idx].vis.cold.get().unwrap().shape_builder.as_ref().unwrap();
+    let sb = rt.core().tree.node(idx).vis.cold.get().unwrap().shape_builder.as_ref().unwrap();
     assert_eq!(sb.effective_rev(PassiveShapeMode::Hold), 0, "carried last_painted_rev must stay 0");
     assert!(rt.core().has_dirty_versioned_shape());
 }
@@ -430,7 +433,7 @@ fn loop_step_declines_when_versioned_shape_rev_changes_and_quiet_repaint_keeps_l
     let glyph_turn = |rt: &Runtime<St>| {
         rt.instances
             .iter()
-            .find(|q| q.params[1] == KIND_GLYPH)
+            .find(|q| q.kind() == Some(crate::render::Kind::Glyph))
             .expect("spinner glyph")
             .params[0]
     };
@@ -516,36 +519,36 @@ fn enclosing_cache_layer_invalidates_for_single_and_shared_rev_sibling_charts() 
         .tree
         .versioned_shape_nodes
         .iter()
-        .map(|&i| rt.core().tree.nodes[i].id.0)
+        .map(|&i| rt.core().tree.node(i).id.0)
         .collect();
     assert_eq!(ids, vec![3, 4]);
 
-    let cache_id = rt.core().tree.nodes[0].id;
-    let sig0 = rt.core().paint.node_caches[&cache_id].signature;
+    let cache_id = rt.core().tree.node(0).id;
+    let sig0 = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig0);
 
     // Unchanged rev: enclosing El::cache elides painting cleanly.
     rt.frame(1.0 / 60.0);
     assert_eq!((calls_a.get(), calls_b.get()), (1, 1));
-    assert_eq!(rt.core().paint.node_caches[&cache_id].signature, sig0);
+    assert_eq!(rt.core().paint.node_caches.or_init()[&cache_id].signature, sig0);
 
     // rev 0 -> 1 must NOT cancel between sibling node IDs 3 and 4!
     rev.set(1);
     rt.frame(1.0 / 60.0);
     assert_eq!((calls_a.get(), calls_b.get()), (2, 2));
-    let sig1 = rt.core().paint.node_caches[&cache_id].signature;
+    let sig1 = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     assert_ne!(sig1, sig0, "sibling shared-rev 0 -> 1 must invalidate enclosing El::cache");
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig1);
 
     // Flipping bit 63 (0 -> 1 << 63) must NOT cancel in additive sibling folding either!
     rev.set(0);
     rt.frame(1.0 / 60.0);
-    let sig_zero = rt.core().paint.node_caches[&cache_id].signature;
+    let sig_zero = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig_zero);
     rev.set(1u64 << 63);
     rt.frame(1.0 / 60.0);
     assert_eq!((calls_a.get(), calls_b.get()), (4, 4));
-    let sig_hi = rt.core().paint.node_caches[&cache_id].signature;
+    let sig_hi = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     assert_ne!(sig_hi, sig_zero, "sibling shared-rev 0 -> (1 << 63) must invalidate enclosing El::cache");
 }
 
@@ -645,4 +648,104 @@ fn with_passive_shape_mode_restores_live_after_panic() {
         PassiveShapeMode::Live,
         "drop guard must restore PassiveShapeMode::Live after unwind"
     );
+}
+
+#[test]
+fn shape_builder_resolve_staged_into_recycles_uniquely_owned_and_protects_shared() {
+    let rev = Rc::new(Cell::new(0u64));
+    let calls = Rc::new(Cell::new(0usize));
+    let seen = Rc::new(RefCell::new(Vec::<(usize, Option<[f32; 2]>, bool)>::new()));
+
+    let rev_c = Rc::clone(&rev);
+    let calls_c = Rc::clone(&calls);
+    let seen_c = Rc::clone(&seen);
+    let sb = ShapeBuilder::new_rev(Rc::clone(&rev), move |[w, h], _scale, mut shape| {
+        calls_c.set(calls_c.get() + 1);
+        seen_c
+            .borrow_mut()
+            .push((shape.ops.capacity(), shape.view_box, shape.fixed_arity));
+        if shape.ops.capacity() < 32 {
+            shape = Shape::with_capacity(32);
+        }
+        let r = rev_c.get() as f32;
+        shape
+            .view_box(w, h)
+            .with_fixed_arity()
+            .rect([0.0, 0.0, 10.0 + r * 2.0, h], BAR_A)
+            .rect([40.0, 0.0, 12.0 + r * 3.0, h], BAR_A)
+    });
+
+    // Seed initial cached shape (buffer A).
+    let s0 = sb.resolve([100.0, 20.0], 1.0, PassiveShapeMode::Live).unwrap();
+    let rc_ptr_a = Rc::as_ptr(&s0);
+    let ops_ptr_a = s0.ops.as_ptr();
+    sb.mark_live_painted();
+    drop(s0);
+
+    // Stage rev 1 without a spare (buffer B): Hold cache stays on buffer A until commit.
+    rev.set(1);
+    let (r1, opt1) = sb.resolve_staged_into([100.0, 20.0], 1.0, PassiveShapeMode::Live, None);
+    let s1 = opt1.unwrap();
+    let rc_ptr_b = Rc::as_ptr(&s1);
+    let ops_ptr_b = s1.ops.as_ptr();
+    assert_eq!(r1, 1);
+    assert!(sb.is_dirty());
+    let held0 = sb.resolve([100.0, 20.0], 1.0, PassiveShapeMode::Hold).unwrap();
+    assert_eq!(Rc::as_ptr(&held0), rc_ptr_a);
+    assert_eq!(calls.get(), 2, "Hold must hit cached rev 0 after resolve_staged_into");
+    drop(held0);
+
+    // Committing buffer B evicts uniquely owned buffer A for reuse.
+    let spare_a = sb
+        .commit_staged_returning([100.0, 20.0], 1.0, r1, Some(s1))
+        .expect("uniquely owned cached shape should be returned on commit");
+    assert_eq!(Rc::as_ptr(&spare_a), rc_ptr_a);
+    assert_eq!(spare_a.ops.as_ptr(), ops_ptr_a);
+    assert!(!sb.is_dirty());
+
+    // Stage rev 2 into spare_a: exact Rc box and ops buffer pointer are reused, fields cleared.
+    rev.set(2);
+    let (r2, opt2) = sb.resolve_staged_into([100.0, 20.0], 1.0, PassiveShapeMode::Live, Some(spare_a));
+    let s2 = opt2.unwrap();
+    assert_eq!(r2, 2);
+    assert_eq!(Rc::as_ptr(&s2), rc_ptr_a, "staged resolve must reuse uniquely owned Rc");
+    assert_eq!(s2.ops.as_ptr(), ops_ptr_a, "staged resolve must reuse uniquely owned ops buffer");
+    let (in_cap, in_vb, in_fixed) = seen.borrow()[2];
+    assert!(in_cap >= 32);
+    assert_eq!(in_vb, None, "recycled Shape must clear view_box");
+    assert!(!in_fixed, "recycled Shape must clear fixed_arity");
+    let spare_b = sb
+        .commit_staged_returning([100.0, 20.0], 1.0, r2, Some(s2))
+        .expect("evicted buffer B should be returned on commit");
+    assert_eq!(Rc::as_ptr(&spare_b), rc_ptr_b);
+
+    // Stage rev 3 into spare_b (completes ping-pong). Hold an external clone of cached rev 2 so
+    // commit_staged_returning does not hand back a shared Rc<Shape>.
+    rev.set(3);
+    let (r3, opt3) = sb.resolve_staged_into([100.0, 20.0], 1.0, PassiveShapeMode::Live, Some(spare_b));
+    let s3 = opt3.unwrap();
+    assert_eq!(Rc::as_ptr(&s3), rc_ptr_b);
+    assert_eq!(s3.ops.as_ptr(), ops_ptr_b);
+    let shared_rev2 = sb.resolve([100.0, 20.0], 1.0, PassiveShapeMode::Hold).unwrap();
+    assert_eq!(Rc::as_ptr(&shared_rev2), rc_ptr_a);
+    assert!(
+        sb.commit_staged_returning([100.0, 20.0], 1.0, r3, Some(s3)).is_none(),
+        "shared cached Rc<Shape> must not be evicted as recyclable"
+    );
+
+    // Passing a shared spare (strong_count > 1) must allocate fresh without mutating it in place.
+    rev.set(4);
+    let ops_before = shared_rev2.ops.clone();
+    let (r4, opt4) = sb.resolve_staged_into(
+        [100.0, 20.0],
+        1.0,
+        PassiveShapeMode::Live,
+        Some(Rc::clone(&shared_rev2)),
+    );
+    let s4 = opt4.unwrap();
+    assert_eq!(r4, 4);
+    assert_ne!(Rc::as_ptr(&s4), Rc::as_ptr(&shared_rev2));
+    assert_eq!(shared_rev2.ops, ops_before, "shared spare ops must remain intact");
+    assert_eq!(shared_rev2.view_box, Some([100.0, 20.0]));
+    assert!(shared_rev2.fixed_arity);
 }

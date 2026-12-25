@@ -24,7 +24,7 @@ fn elements_and_nodes_stay_small() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(el, 160, "El must stay packed at 160 bytes");
-        assert_eq!(node, 136, "Node must stay packed at 136 bytes");
+        assert_eq!(node, 104, "Node must stay packed at 104 bytes");
         assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must stay packed at 32 bytes");
         assert_eq!(std::mem::size_of::<rune_layout::CompactStyle>(), 48, "CompactStyle must stay packed at 48 bytes");
         assert!(std::mem::size_of::<super::types::NodeCold>() <= 160, "NodeCold must stay compact (<= 160 bytes)");
@@ -34,7 +34,7 @@ fn elements_and_nodes_stay_small() {
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
         assert!(std::mem::size_of::<super::paint::keep::PaintRec>() <= 64, "PaintRec must stay packed to <= 64 bytes");
     }
-    assert!(el <= 160 && node <= 136, "El is {el} bytes and Node {node}");
+    assert!(el <= 160 && node <= 104, "El is {el} bytes and Node {node}");
 }
 
 #[test]
@@ -77,7 +77,7 @@ fn packed_node_interned_tables_preserve_inheritance_memo_reuse_and_gauge() {
     rt.frame(0.0);
 
     fn find<'a>(rt: &'a Runtime<S>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
     let expected_hw = Some((Anim::from(Curve::linear(0.22)), Anim::from(Curve::linear(0.30))));
     let expected_sp = Spring::new(0.42, 0.0);
@@ -89,16 +89,16 @@ fn packed_node_interned_tables_preserve_inheritance_memo_reuse_and_gauge() {
         assert_eq!(rt.tree.tables.node_motion(n), expected_sp);
         assert_eq!(rt.tree.tables.node_hover_within(n), expected_hw);
         assert_eq!(rt.tree.tables.node_hover_motion(n), expected_hw);
-        assert_eq!(rt.tree.tables.node_inset(n), [6.0; 4]);
+        assert_eq!(rt.node_inset(n), [6.0; 4]);
     }
     // Keyed plain nodes keep NodeCold empty (zero extra heap box); memo root stays off NodeRare.
     assert!(find(&rt, "row-0").cold.is_empty(), "keyed plain row must not allocate NodeCold");
     assert!(!find(&rt, "memo-root").cold.is_empty());
     assert!(find(&rt, "memo-root").cold.rare.is_empty(), "memo root stays in core NodeCold");
 
-    // Deduplication: 8 rows + memo-root share 1 spring, 1 hover_within, and 1 non-zero inset.
-    let (springs, hws, insets) = rt.tree.tables.table_lens();
-    assert_eq!((springs, hws, insets), (1, 1, 1));
+    // Deduplication: 8 rows + memo-root share 1 spring and 1 hover_within (insets live in LayoutStore).
+    let (springs, hws) = rt.tree.tables.table_lens();
+    assert_eq!((springs, hws), (1, 1));
     assert!(rt.tree.tables.retained_bytes() > 0);
     assert!(rt.tree.retained_bytes(false) >= rt.tree.tables.retained_bytes());
 
@@ -107,7 +107,7 @@ fn packed_node_interned_tables_preserve_inheritance_memo_reuse_and_gauge() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.tree.tables.node_motion(find(&rt, "row-3")), expected_sp);
     assert_eq!(rt.tree.tables.node_hover_within(find(&rt, "row-3")), expected_hw);
-    assert_eq!(rt.tree.tables.node_inset(find(&rt, "row-3")), [6.0; 4]);
+    assert_eq!(rt.node_inset(find(&rt, "row-3")), [6.0; 4]);
 
     // Changing ancestor hover_within and motion invalidates memo reuse and updates descendants.
     rt.update(|s, _| {
@@ -141,18 +141,13 @@ fn packed_node_flags_and_moved_stub_preserve_hidden_inert_selection_off_and_flow
     let mut rt = Runtime::new((), view, (120.0, 80.0), Env::new(true, 1.0));
     rt.frame(0.0);
     fn find<'a>(rt: &'a Runtime<()>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
 
     let hidden = find(&rt, "hidden-child");
     assert!(hidden.hidden() && hidden.inert() && hidden.selection_off() && hidden.flow() == crate::el::Flow::Rtl);
-    let stub = Node::moved_stub(hidden);
-    assert!(stub.is_moved_stub());
-    assert!(stub.cold.is_empty() && stub.key.is_none());
-    assert_eq!(stub.hidden(), hidden.hidden());
-    assert!(!stub.inert());
-    assert_eq!(stub.selection_off(), hidden.selection_off());
-    assert_eq!(stub.flow(), hidden.flow());
+    let stub = Node::tombstone();
+    assert!(stub.id.0 == 0 && stub.cold.is_empty() && stub.key.is_none());
 
     let inert = find(&rt, "inert-child");
     assert!(!inert.hidden() && inert.inert() && inert.selection_off() && inert.flow() == crate::el::Flow::Rtl);
@@ -177,18 +172,6 @@ fn packed_node_tables_overflow_losslessly_past_254_entries() {
     assert!(springs[252].2.is_none());
     assert_eq!(springs[253].1, super::types::NodeTables::OVERFLOW);
     assert_eq!(springs[253].2, Some(springs[253].0));
-
-    let mut insets = Vec::new();
-    for i in 1..=260u32 {
-        let ins = [i as f32, 0.0, 0.0, 0.0];
-        let (idx, ov) = tables.intern_inset(ins);
-        insets.push((ins, idx, ov));
-    }
-    assert_eq!(insets[0].1, 1);
-    assert_eq!(insets[253].1, 254);
-    assert!(insets[253].2.is_none());
-    assert_eq!(insets[254].1, super::types::NodeTables::OVERFLOW);
-    assert_eq!(insets[254].2, Some(insets[254].0));
 
     let mut hws = Vec::new();
     for i in 1..=260u32 {
@@ -238,49 +221,44 @@ fn packed_node_runtime_overflow_survives_memo_reuse_relayout_and_compacts_on_res
     rt.frame(0.0);
 
     fn find<'a>(rt: &'a Runtime<S>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
 
-    // 254 distinct insets fill the table; items 255..=260 overflow losslessly into NodeRare.
-    assert_eq!(rt.tree.tables.table_lens().2, 254);
+    // All 260 distinct insets are read directly from LayoutStore::boxes without table overflow.
     for i in [1usize, 128, 254, 255, 260] {
         let n = find(&rt, &format!("item-{i}"));
-        assert_eq!(rt.tree.tables.node_inset(n), [i as f32, 0.0, 0.0, 0.0], "initial item-{i}");
+        assert_eq!(rt.node_inset(n), [i as f32, 0.0, 0.0, 0.0], "initial item-{i}");
+        assert!(!n.has_table_overflow());
     }
-    let overflow_node = find(&rt, "item-260");
-    assert!(overflow_node.has_table_overflow());
-    let overflow_epoch = overflow_node.epoch();
+    let overflow_epoch = find(&rt, "item-260").epoch();
 
-    // Unrelated tick rebuild reuses the memo while preserving overflow inset and PaintKeep epoch.
+    // Unrelated tick rebuild reuses the memo while preserving inset and PaintKeep epoch.
     rt.update(|s, _| s.tick += 1);
     rt.frame(1.0 / 60.0);
     let reused_ov = find(&rt, "item-260");
-    assert_eq!(rt.tree.tables.node_inset(reused_ov), [260.0, 0.0, 0.0, 0.0]);
-    assert_eq!(reused_ov.epoch(), overflow_epoch, "memo reuse must keep overflow node epoch");
+    assert_eq!(rt.node_inset(reused_ov), [260.0, 0.0, 0.0, 0.0]);
+    assert_eq!(reused_ov.epoch(), overflow_epoch, "memo reuse must keep node epoch");
 
-    // Viewport resize relayout keeps exact inset and PaintKeep epoch on overflow nodes.
+    // Viewport resize relayout keeps exact inset and PaintKeep epoch.
     rt.set_viewport((420.0, 200.0), 1.0);
     rt.frame(2.0 / 60.0);
     let resized_ov = find(&rt, "item-260");
-    assert_eq!(rt.tree.tables.node_inset(resized_ov), [260.0, 0.0, 0.0, 0.0]);
-    assert_eq!(resized_ov.epoch(), overflow_epoch, "relayout must keep overflow node epoch");
+    assert_eq!(rt.node_inset(resized_ov), [260.0, 0.0, 0.0, 0.0]);
+    assert_eq!(resized_ov.epoch(), overflow_epoch, "relayout must keep node epoch");
 
-    // Shrink back to 4 live items with fresh insets: still saturated until rest(), then compacted.
+    // Shrink back to 4 live items with fresh insets and verify after rest().
     rt.update(|s, tx| {
         s.count = 4;
         s.pad_offset = 500.0;
         tx.instant();
     });
     rt.frame(3.0 / 60.0);
-    assert_eq!(rt.tree.tables.table_lens().2, 254, "commit must not compact before rest()");
-    assert!(find(&rt, "item-1").has_table_overflow(), "new inset overflows while table is full");
-    assert_eq!(rt.tree.tables.node_inset(find(&rt, "item-1")), [501.0, 0.0, 0.0, 0.0]);
+    assert_eq!(rt.node_inset(find(&rt, "item-1")), [501.0, 0.0, 0.0, 0.0]);
     rt.rest();
-    assert_eq!(rt.tree.tables.table_lens().2, 4, "rest() must compact stale insets");
     for i in 1..=4 {
         let n = find(&rt, &format!("item-{i}"));
-        assert!(!n.has_table_overflow(), "compacted item-{i} must recover into u8 table slot");
-        assert_eq!(rt.tree.tables.node_inset(n), [i as f32 + 500.0, 0.0, 0.0, 0.0]);
+        assert!(!n.has_table_overflow());
+        assert_eq!(rt.node_inset(n), [i as f32 + 500.0, 0.0, 0.0, 0.0]);
     }
 }
 
@@ -352,7 +330,7 @@ fn packed_visual_el_and_node_cold_slots_preserve_parity_and_allocation_disciplin
     let mut rt = Runtime::new(0u32, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     fn find<'a>(rt: &'a Runtime<u32>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
 
     for step in 0..2 {
@@ -494,8 +472,8 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
     let cap_peak = rt.commit.layout.storage_stats().slot_capacity;
 
     // Drop 450 interior rows ahead of 1100 live tail rows: 450/1551 > 25% interior dead holes
-    // (>= 256) while capacity <= 2 * 1101. End-of-commit compaction compacts slots and remaps
-    // every live Node::taffy while node_idx is in sync with tree.nodes.
+    // (>= 256) while capacity <= 3 * 1101. Active commits retain freed slots in `free` so
+    // back-to-back tab switches do not thrash compaction/regrowth; `rt.rest()` compacts them.
     rt.update(|s, tx| {
         s.show_middle = false;
         tx.instant();
@@ -506,8 +484,8 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
     if rt.commit.layout.supports_subtree_layout() {
         let cap_after = rt.commit.layout.storage_stats().slot_capacity;
         assert!(
-            cap_after <= 1101 + 1101 / 4 && cap_after < cap_peak,
-            "commit must compact >25% interior layout holes: peak={cap_peak} after={cap_after}"
+            cap_after >= cap_peak && cap_after <= 1101 * 3,
+            "active commit must retain capacity <= 3x live for reuse: peak={cap_peak} after={cap_after}"
         );
     }
 
@@ -515,7 +493,7 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
     let before: Vec<_> = probes
         .iter()
         .map(|k| {
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(*k)).unwrap();
+            let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(*k)).unwrap();
             assert!(rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(), "{k} taffy handle must remain valid");
             (*k, n.id, rt.commit.layout.box_layout(n.taffy))
         })
@@ -530,7 +508,14 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
         rt.state.show_middle = false;
     }
     rt.rest();
-    for n in &rt.tree.nodes[..rt.commit.memo.present_len] {
+    if rt.commit.layout.supports_subtree_layout() {
+        let cap_rest = rt.commit.layout.storage_stats().slot_capacity;
+        assert!(
+            cap_rest <= 1101 && cap_rest < cap_peak,
+            "rest() must compact >25% interior layout holes to live count: peak={cap_peak} rest={cap_rest}"
+        );
+    }
+    for n in rt.tree.iter_present_nodes() {
         assert!(
             rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(),
             "present node {:?} taffy handle must stay valid after measure_content() + rest()",
@@ -541,7 +526,7 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
     rt.set_viewport((320.0, 400.0), 1.0);
     rt.frame(2.0 / 60.0);
     for (k, id, expected_box) in before {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap();
         assert_eq!(n.id, id);
         assert!(rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(), "{k} taffy handle stays valid");
         let got = rt.commit.layout.box_layout(n.taffy);
@@ -641,4 +626,174 @@ fn debug_app_into_parts_and_runtime_for_configured_fit_on_1_mb_stack() {
         handle.join().expect("64 KiB App::into_parts + runtime_for_configured must not overflow 1 MB stack"),
         64 * 1024
     );
+}
+
+#[test]
+fn rtl_geom_does_not_double_mirror_across_rebuilds_and_relayouts() {
+    struct S {
+        tick: u32,
+    }
+    fn view(s: &S, _: &mut crate::Cx<S>) -> El {
+        let leaf = memo("rtl-leaf", 0u32, || {
+            el().absolute(40.0, 10.0).size(40.0, 20.0).pl(6.0).pr(14.0)
+        });
+        col()
+            .key("root")
+            .dir(Direction::Rtl)
+            .w_full()
+            .h_full()
+            .child(leaf)
+            .child(text(format!("t{}", s.tick)).key("tick"))
+    }
+    fn find<'a>(rt: &'a Runtime<S>, k: &str) -> &'a Node {
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
+    }
+
+    let mut rt = Runtime::new(S { tick: 0 }, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let leaf0 = find(&rt, "rtl-leaf");
+    let local0 = rt.node_local_of(leaf0);
+    let inset0 = rt.node_inset(leaf0);
+    let raw0 = rt.commit.layout.box_layout(leaf0.taffy);
+    assert_eq!(local0.x, 120.0, "RTL parent must mirror x=40, w=40 inside 200 to 120");
+    assert_eq!(raw0.x, 40.0, "LayoutStore::boxes must stay raw un-mirrored solver output");
+    assert_eq!(inset0, [raw0.inset[2], raw0.inset[1], raw0.inset[0], raw0.inset[3]]);
+
+    // Unrelated memo-reused rebuild and viewport resize round-trip must never double-mirror.
+    rt.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.set_viewport((260.0, 100.0), 1.0);
+    rt.frame(2.0 / 60.0);
+    rt.set_viewport((200.0, 100.0), 1.0);
+    rt.frame(3.0 / 60.0);
+
+    let leaf1 = find(&rt, "rtl-leaf");
+    assert_eq!(rt.node_local_of(leaf1), local0);
+    assert_eq!(rt.node_inset(leaf1), inset0);
+    assert_eq!(rt.commit.layout.box_layout(leaf1.taffy).x, raw0.x);
+}
+
+#[test]
+fn shared_slot_diff_and_release_hidden_preserve_geometry() {
+    struct S {
+        w: f32,
+    }
+    fn view(s: &S, _: &mut crate::Cx<S>) -> El {
+        col().size(300.0, 100.0).child(el().key("box").size(s.w, 30.0).padding(4.0))
+    }
+    let mut rt = Runtime::new(S { w: 80.0 }, view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let oi = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
+    let old_taffy = rt.tree.node(oi).taffy;
+
+    rt.update(|s, tx| {
+        s.w = 140.0;
+        tx.instant();
+    });
+    let tx = rt.transaction();
+    let measured = rt.measure(&tx);
+    let ni = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
+    assert_eq!(old_taffy, rt.tree.node(ni).taffy, "resized node keeps its SlotId");
+    let lay = if measured.owns_layout { &measured.layout } else { &rt.commit.layout };
+    assert_eq!(rt.tree.prev_geom(lay).w(rt.tree.node(ni)), 80.0);
+    assert_eq!(measured.geom(&rt.tree).w(rt.tree.node(ni)), 140.0);
+    rt.core_mut().discard_measured(measured);
+
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let bi = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
+    let before_local = rt.node_local(bi);
+    assert_eq!(before_local.w, 140.0);
+    assert_eq!(rt.node_inset(rt.tree.node(bi)), [4.0; 4]);
+
+    rt.core_mut().release_hidden();
+    assert_eq!(rt.commit.layout.storage_stats().slot_capacity, 0);
+    assert!(!rt.tree.hidden_boxes.is_empty());
+    assert_eq!(rt.node_local(bi), before_local);
+    assert_eq!(rt.node_inset(rt.tree.node(bi)), [4.0; 4]);
+
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    assert!(rt.tree.hidden_boxes.is_empty());
+    let bi2 = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
+    assert_eq!(rt.node_local(bi2), before_local);
+}
+
+#[test]
+fn retained_splice_preserves_container_local_override() {
+    struct S {
+        phase: u8,
+        region: crate::RetainedRegion,
+    }
+    fn view(s: &S, _: &mut crate::Cx<S>) -> El {
+        let host = s.region.view("host", |s: &S, _| match s.phase {
+            0 => col().key("body").w_full().h_full().child(el().key("c0").size(10.0, 10.0)),
+            _ => col().key("body").w_full().h_full().child(el().key("c0").size(10.0, 10.0)).child(el().key("c1").size(10.0, 10.0)),
+        }).size(200.0, 40.0);
+        col().size(400.0, 200.0).child(host)
+    }
+    let mut rt = Runtime::new(S { phase: 0, region: crate::RetainedRegion::new() }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let hi = rt.tree.find_slot(|n| n.key.as_deref() == Some("host")).unwrap();
+    let base = rt.node_local(hi);
+    let pinned = crate::runtime::MRect::new(base.x + 12.0, base.y + 8.0, base.w, base.h);
+    {
+        let c = rt.core_mut();
+        let mut ov = std::mem::take(&mut c.tree.local_overrides);
+        super::types::set_local_override(&mut ov, c.tree.node_mut(hi), pinned);
+        c.tree.local_overrides = ov;
+    }
+    rt.update_retained(|s, tx| {
+        s.phase = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1, "expected retained splice");
+    let hi2 = rt.tree.find_slot(|n| n.key.as_deref() == Some("host")).unwrap();
+    assert!(rt.tree.node(hi2).geom_flags.has_local_override());
+    assert_eq!(rt.node_local(hi2), pinned);
+}
+
+#[test]
+fn root_origins_track_cleared_anchor_prune_and_rest_trim() {
+    fn view(count: &usize, _: &mut crate::Cx<usize>) -> El {
+        let mut root = col().key("root").size(400.0, 300.0);
+        for i in 0..*count {
+            root = root.child(
+                el().key(format!("r-{i}"))
+                    .size(40.0, 10.0)
+                    .exit_delay(0.1),
+            );
+        }
+        root.child(
+            el().key("missing-pop")
+                .size(24.0, 12.0)
+                .anchored("does-not-exist", crate::Side::Bottom, crate::Align::Start, 4.0),
+        )
+    }
+    let mut rt = Runtime::new(200usize, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
+    let pop_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("missing-pop")).unwrap();
+    let pop_l = rt.node_local(pop_i);
+    assert_eq!((pop_l.w, pop_l.h), (24.0, 12.0));
+    assert_eq!(rt.node_target(pop_i), [0.0; 4]);
+    let big_cap = rt.tree.root_origins.capacity();
+    rt.update(|n, _| *n = 2);
+    rt.frame(0.016);
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
+    for _ in 0..180 {
+        rt.frame(1.0 / 60.0);
+        if rt.tree.live_len() == 4 { break; }
+    }
+    rt.prune_exited();
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
+    let r1_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("r-1")).unwrap();
+    assert_eq!(rt.node_target(r1_i), [0.0, 10.0, 40.0, 20.0]);
+    rt.rest();
+    assert!(big_cap >= 200 && rt.tree.root_origins.capacity() <= 64);
 }

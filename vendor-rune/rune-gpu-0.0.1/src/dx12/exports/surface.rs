@@ -5,6 +5,7 @@ use core::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
 use rune_win32::Win32::Foundation::{HANDLE, RECT};
 use crate::win_com::{DXGI_FRAME_STATISTICS, ID3D12Fence, IDXGISwapChain3};
 
@@ -14,10 +15,10 @@ use crate::types::{
     TexelCopyTextureInfo,
 };
 
-use super::super::Dx12Error;
+use super::super::{Dx12CommandBuffer, Dx12Error, UploadSlice};
 use super::super::device::Dx12Device;
-use super::super::swapchain::{Dx12Surface, Dx12SurfaceTexture, SurfaceError};
-use super::super::sync::Dx12Queue;
+use super::super::swapchain::{Dx12Surface, Dx12SurfaceTexture, SurfaceError, TryPresentError};
+use super::super::sync::{Dx12Queue, Dx12SyncState};
 use super::command::CommandBuffer;
 use super::resources::{self, Buffer, QueueWriteBufferView, Texture};
 use super::{Adapter, Device};
@@ -40,10 +41,20 @@ impl Queue {
         self.0.signal_d3d12_fence(fence, value)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn report_error(&self, context: &str, err: &Dx12Error) {
+        if err.is_device_lost() {
+            mark_sync_device_lost(&self.0.sync, format!("In {context}: {err}"));
+        } else {
+            resources::report_dx12_error(self.0.error_hub(), err);
+        }
+    }
+
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
-        let Some(raw) = &buffer.raw else { return };
+        let Some(raw) = buffer.raw_dx12() else { return };
         if let Err(err) = self.0.write_buffer(raw, offset, data) {
-            resources::report_dx12_error(&buffer.hub, &err);
+            self.report_error("Queue::write_buffer", &err);
         }
     }
 
@@ -54,11 +65,41 @@ impl Queue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<QueueWriteBufferView<'a>> {
-        let len = usize::try_from(size.get()).ok()?;
-        if offset.checked_add(size.get())? > buffer.size() {
+        let bytes = size.get();
+        if usize::try_from(bytes).ok().is_none_or(|n| n > isize::MAX as usize)
+            || offset.checked_add(bytes).is_none_or(|end| end > buffer.size())
+        {
             return None;
         }
-        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+        let raw = buffer.raw_dx12()?;
+        if self.0.sync.removed.load(Ordering::Acquire)
+            || self.0.sync.error_hub.is_destroyed_or_lost()
+        {
+            return None;
+        }
+        match self.0.alloc_buffer_write(raw, offset, bytes) {
+            Ok(slice) => Some(QueueWriteBufferView::new(self, buffer, offset, slice)),
+            Err(err) => {
+                self.report_error("Queue::write_buffer_with", &err);
+                None
+            }
+        }
+    }
+
+    pub(super) fn commit_buffer_write(&self, buffer: &Buffer, offset: BufferAddress, slice: UploadSlice) {
+        let Some(raw) = buffer.raw_dx12() else {
+            self.0.sync.upload_ring.reclaim_unused_slice(slice);
+            return;
+        };
+        if self.0.sync.removed.load(Ordering::Acquire)
+            || self.0.sync.error_hub.is_destroyed_or_lost()
+        {
+            self.0.sync.upload_ring.reclaim_unused_slice(slice);
+            return;
+        }
+        if let Err(err) = self.0.commit_buffer_write(raw, offset, slice) {
+            self.report_error("Queue::write_buffer_with", &err);
+        }
     }
 
     pub fn write_texture(
@@ -68,17 +109,28 @@ impl Queue {
         layout: TexelCopyBufferLayout,
         size: Extent3d,
     ) {
-        let Some(tex) = &texture.texture.raw else { return };
+        let Some(tex) = texture.texture.raw_dx12() else { return };
         if let Err(err) = self.0.write_texture_aspect(
             tex, texture.mip_level, texture.origin, texture.aspect, data, layout, size,
         ) {
-            resources::report_dx12_error(&texture.texture.hub, &err);
+            self.report_error("Queue::write_texture", &err);
         }
     }
 
+    #[inline]
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        let cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
-        self.0.submit(cbs).unwrap_or_else(|_| SubmissionIndex::new(0))
+        self.submit_batch(command_buffers.into_iter().filter_map(|cb| cb.raw).collect())
+    }
+
+    #[inline(never)]
+    fn submit_batch(&self, cbs: SmallBuf<Dx12CommandBuffer, 4>) -> SubmissionIndex {
+        match self.0.submit(cbs) {
+            Ok(index) => index,
+            Err(err) => {
+                self.report_error("Queue::submit", &err);
+                SubmissionIndex::new(0)
+            }
+        }
     }
 
     pub fn present(&self, texture: SurfaceTexture) {
@@ -123,46 +175,62 @@ impl fmt::Debug for SurfaceTexture {
     }
 }
 
-fn mark_device_lost(device: &Dx12Device, message: String) {
-    device.sync.removed.store(true, Ordering::Release);
-    device.sync.fail_and_run_pending_maps_on_loss();
-    device.error_hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, message);
+#[cold]
+#[inline(never)]
+fn mark_sync_device_lost(sync: &Dx12SyncState, message: String) {
+    sync.removed.store(true, Ordering::Release);
+    sync.fail_and_run_pending_maps_on_loss();
+    sync.error_hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, message);
 }
 
 impl SurfaceTexture {
     fn report_transition_error(&self, err: &Dx12Error) {
         if err.is_device_lost() {
-            mark_device_lost(&self.device, format!("In SurfaceTexture::present: {err}"));
+            mark_sync_device_lost(&self.device.sync, format!("In SurfaceTexture::present: {err}"));
         } else {
             resources::report_dx12_error(&self.device.error_hub, err);
         }
     }
 
-    /// Transitions the acquired backbuffer into `D3D12_RESOURCE_STATE_PRESENT` (flushing any
-    /// staged `queue.write_texture` updates) and presents via `IDXGISwapChain1::Present1`.
+    /// Presents via `IDXGISwapChain1::Present1` directly when the backbuffer is already in
+    /// `D3D12_RESOURCE_STATE_PRESENT` with no pending staged uploads; otherwise submits a fallback
+    /// `"dx12_present"` transition encoder (flushing any staged uploads) before presenting.
     /// Drops the acquired swapchain texture without presenting if transition submission fails
     /// so the waitable frame-latency permit is retained for the next acquire.
     pub fn present(mut self) {
         let Some(st) = self.raw.take() else { return };
-        let transition_res = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor { label: Some("dx12_present") })
-            .and_then(|mut enc| {
-                enc.transition_for_present(&st.texture);
-                enc.finish()
-            })
-            .and_then(|cb| {
-                let queue = Dx12Queue { sync: Arc::clone(&self.device.sync) };
-                queue.submit([cb])
-            });
-        if let Err(err) = transition_res {
-            drop(st);
-            self.report_transition_error(&err);
-            return;
-        }
-        if let Err(err) = st.present() {
+        let present_res = match st.try_present_if_ready() {
+            Ok(()) => return,
+            Err(TryPresentError::Surface(err)) => Err(err),
+            Err(TryPresentError::NeedsTransition(st)) => {
+                let transition_res = self
+                    .device
+                    .create_command_encoder(&CommandEncoderDescriptor {
+                        label: Some("dx12_present"),
+                    })
+                    .and_then(|mut enc| {
+                        enc.transition_for_present(&st.texture);
+                        enc.finish()
+                    })
+                    .and_then(|cb| {
+                        let queue = Dx12Queue { sync: Arc::clone(&self.device.sync) };
+                        queue.submit([cb])
+                    });
+                if let Err(err) = transition_res {
+                    st.mark_present_count_untracked();
+                    drop(st);
+                    self.report_transition_error(&err);
+                    return;
+                }
+                st.present()
+            }
+        };
+        if let Err(err) = present_res {
             if matches!(err, SurfaceError::Lost) {
-                mark_device_lost(&self.device, format!("In SurfaceTexture::present: {err}"));
+                mark_sync_device_lost(
+                    &self.device.sync,
+                    format!("In SurfaceTexture::present: {err}"),
+                );
             } else {
                 self.device
                     .error_hub
@@ -250,6 +318,20 @@ impl<'window> Surface<'window> {
         self.raw.set_present_rects(rects);
     }
 
+    pub fn set_prefer_flip_discard(&self, prefer: bool) {
+        self.raw.set_prefer_flip_discard(prefer);
+    }
+
+    #[must_use]
+    pub fn take_present_count_untracked(&self) -> bool {
+        self.raw.take_present_count_untracked()
+    }
+
+    #[must_use]
+    pub fn uses_composition_swapchain(&self) -> bool {
+        self.raw.uses_composition_swapchain()
+    }
+
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
         if device.0.error_hub.is_destroyed_or_lost() {
             return;
@@ -260,7 +342,7 @@ impl<'window> Surface<'window> {
                 *self.bound.lock().unwrap_or_else(|e| e.into_inner()) = Some(device.0.clone());
             }
             Err(SurfaceError::Lost) => {
-                mark_device_lost(&device.0, format!("In Surface::configure: {}", SurfaceError::Lost));
+                mark_sync_device_lost(&device.0.sync, format!("In Surface::configure: {}", SurfaceError::Lost));
             }
             Err(err) => device.0.error_hub.report_validation(format!("In Surface::configure: {err}")),
         }
@@ -283,12 +365,19 @@ impl<'window> Surface<'window> {
         };
         match self.raw.get_current_texture() {
             Ok(st) => {
-                let tex = Texture::valid(
+                let Some(tex) = Texture::try_valid(
                     st.texture.clone(),
-                    Arc::clone(&device.error_hub),
-                    Arc::clone(&device.counters),
+                    &device.heaps,
+                    &device.error_hub,
+                    &device.counters,
                     false,
-                );
+                ) else {
+                    // A concurrent `configure` switched devices between reading `self.bound` and
+                    // acquiring `st`; release `st` (returning its acquire permit) without caching
+                    // `device`'s metadata on another device's backbuffer.
+                    drop(st);
+                    return CurrentSurfaceTexture::Outdated;
+                };
                 CurrentSurfaceTexture::Success(SurfaceTexture {
                     texture: tex,
                     suboptimal: false,

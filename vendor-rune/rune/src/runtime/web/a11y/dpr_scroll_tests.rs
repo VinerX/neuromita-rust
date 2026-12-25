@@ -3,19 +3,20 @@
 //! rows, anchored overlays, `live_offset`, `offset` springs, scaling, and `PoseOnly` retained
 //! scroll layers.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rune_motion::{Spring, Vec2};
+use rune_motion::Spring;
 use rune_json::Value;
 
 use super::patch::PatchState;
-use super::{A11yItem, A11yMirror, round1};
+use super::{A11yItem, A11yMirror};
 use crate::el::GrowthSpec;
 use crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
-use crate::present::{PopulatedRange, PropertyUpdate, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 use crate::{
-    Color, Cx, El, Env, GesturePhase, Live, Runtime, ScrollSpec, TextStyle, WheelEvent, col, el,
+    Cx, El, Env, Live, Runtime, ScrollSpec, TextStyle, WheelEvent, col, el,
     memo, row, text,
 };
 
@@ -78,6 +79,42 @@ impl MirrorModel {
         }
         self.children.retain(|_, list| !list.is_empty());
     }
+
+    fn assert_canonical_eq(&self, other: &Self, label: &str) {
+        assert_eq!(self.dir, other.dir, "{label}: dir mismatch");
+        assert_eq!(self.children, other.children, "{label}: children mismatch");
+        assert_eq!(self.nodes.len(), other.nodes.len(), "{label}: node count mismatch");
+        let mut parent_of: BTreeMap<&str, &str> = BTreeMap::new();
+        for (pk, kids) in &self.children {
+            for k in kids { parent_of.insert(k.as_str(), pk.as_str()); }
+        }
+        for (key, a_val) in &self.nodes {
+            let b_val = other.nodes.get(key).unwrap_or_else(|| panic!("{label}: missing {key}"));
+            let p_key = parent_of.get(key.as_str()).copied();
+            let sc_of = |nodes: &BTreeMap<String, Value>| {
+                p_key.and_then(|pk| nodes.get(pk)).and_then(|v| v.get("sc")).and_then(Value::as_array)
+                    .map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap()])
+            };
+            let (a_sc, b_sc) = (sc_of(&self.nodes), sc_of(&other.nodes));
+            let strip = |item: &Value, psc: Option<[f64; 2]>| {
+                let mut c = item.clone();
+                let has_sc = c.get("sc").is_some();
+                if let Some(sv) = c.get_mut("sc") { *sv = rune_json::json!([0.0, 0.0]); }
+                let mut xy = [0.0, 0.0];
+                if let Some(arr) = c.get_mut("r").and_then(Value::as_array_mut) {
+                    xy = [arr[0].as_f64().unwrap() - psc.map_or(0.0, |s| s[0]), arr[1].as_f64().unwrap() - psc.map_or(0.0, |s| s[1])];
+                    arr[0] = rune_json::json!(0.0);
+                    arr[1] = rune_json::json!(0.0);
+                }
+                (c, xy, has_sc)
+            };
+            let ((an, axy, asc), (bn, bxy, bsc)) = (strip(a_val, a_sc), strip(b_val, b_sc));
+            assert_eq!(asc, bsc, "{label}: sc presence mismatch on {key}");
+            assert_eq!(an, bn, "{label}: node mismatch on {key}");
+            let tol = if a_sc.is_some() { 1e-3 } else { 0.0 };
+            assert!((axy[0] - bxy[0]).abs() <= tol && (axy[1] - bxy[1]).abs() <= tol, "{label}: pos mismatch on {key}: {axy:?} vs {bxy:?}");
+        }
+    }
 }
 
 fn patch_item_key(item: &Value) -> String {
@@ -125,11 +162,7 @@ fn sync_and_check<S: 'static>(
     }
     let full = rt.web_a11y_items();
     assert_eq!(materialized(mirror), full, "{label}: cached items diverge from full walk");
-    assert_eq!(
-        *model,
-        MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()),
-        "{label}: patched model diverges from full oracle",
-    );
+    model.assert_canonical_eq(&MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()), label);
     patch
 }
 
@@ -152,14 +185,13 @@ fn find_item<'a>(items: &'a [A11yItem], suffix: &str) -> &'a A11yItem {
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
 #[test]
 fn dpr_1_5_2_and_3_chat_flings_emit_only_scroller_sc_and_reuse_all_rows() {
+    let _labels = crate::labels::test_lock();
     struct State {
         zoom: f32,
     }
@@ -233,6 +265,7 @@ fn dpr_1_5_2_and_3_chat_flings_emit_only_scroller_sc_and_reuse_all_rows() {
 
 #[test]
 fn dpr_3_virtual_rows_and_sticky_header_scroll_preserve_cache_and_screen_bounds() {
+    let _labels = crate::labels::test_lock();
     // 1. Sticky header at @3x: unstuck scroll emits only the scroller (1); stuck scroll emits
     //    only the scroller + sticky header (2) and keeps the header pinned at viewport top.
     fn view_sticky(_: &(), _: &mut Cx<()>) -> El {
@@ -372,6 +405,7 @@ fn dpr_3_virtual_rows_and_sticky_header_scroll_preserve_cache_and_screen_bounds(
 
 #[test]
 fn dpr_3_anchored_overlay_live_offset_offset_spring_and_scale_stay_exact() {
+    let _labels = crate::labels::test_lock();
     struct State {
         live_off: Live<[f32; 2]>,
         live_sc: Live<f32>,
@@ -514,237 +548,4 @@ fn dpr_3_anchored_overlay_live_offset_offset_spring_and_scale_stay_exact() {
     }
     let _ = sync_and_check(&rt, &mut mirror, &mut model, "scene-spring-rest");
     assert_eq!(find_item(&rt.web_a11y_items(), "/spring-lbl").rect, [160.0, 190.0, 80.0, 24.0]);
-
-    // PoseOnly retained-scroll step at @3x updates only the scroller's `sc` with 0 row upserts.
-    fn retained_view(_: &(), _: &mut Cx<()>) -> El {
-        let spec = RetainedLayerSpec::new(RetainedLayerId(42)).with_scroll(
-            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
-        );
-        let style = TextStyle::new(14.0, 400.0).lh(20.0);
-        let rows = (0..10usize).map(|i| {
-            text(format!("Ret row {i}"))
-                .key(format!("ret-r{i}"))
-                .font(style)
-                .color(Color::WHITE)
-                .size(200.0, 48.25)
-        });
-        el().w_full().h_full().fill(Color::BLACK).child(
-            col()
-                .key("ret-scroll")
-                .absolute(10.0, 10.0)
-                .size(220.0, 140.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .retained_layer(spec)
-                .children(rows),
-        )
-    }
-
-    let mut pose_rt = Runtime::new((), retained_view, (240.0, 190.0), Env::new(true, 3.0));
-    settle(&mut pose_rt, 16);
-    let mut pose_mirror = A11yMirror::default();
-    let mut pose_model = MirrorModel::default();
-    assert!(sync_and_check(&pose_rt, &mut pose_mirror, &mut pose_model, "pose-init").is_some());
-
-    let _ = pose_rt.present_arm_pose_headless([720, 570]).expect("arm retained pose layer");
-    let pose_commits = pose_rt.core().commit.commits;
-    let pose_builds = pose_rt.core().tree.build_gen;
-    pose_rt.wheel_event(
-        WheelEvent::new(0.0, -32.33)
-            .at(100.0, 80.0)
-            .phase(GesturePhase::Began)
-            .precise(true)
-            .notch(false),
-    );
-    let _ = pose_rt.present_step_pose_headless([720, 570]).expect("step retained PoseOnly scroll");
-    assert_eq!(pose_rt.core().commit.commits, pose_commits, "PoseOnly must not commit");
-    assert_eq!(pose_rt.core().tree.build_gen, pose_builds, "PoseOnly must not rebuild paint");
-
-    let snapped_y = pose_rt
-        .present_latest_frame()
-        .and_then(|f| f.layer(RetainedLayerId(42)).map(|l| l.snapped_scroll_offset.y))
-        .expect("retained layer sample");
-    assert!(snapped_y > 20.0, "expected retained scroll to advance, got {snapped_y}");
-
-    let pose_patch = sync_and_check(&pose_rt, &mut pose_mirror, &mut pose_model, "pose-step")
-        .expect("PoseOnly scroll must emit mirror patch");
-    let u = pose_patch["u"].as_array().expect("upserts array");
-    assert_eq!(u.len(), 1, "PoseOnly scroll must upsert only ret-scroll, got {u:?}");
-    assert!(u[0]["p"].as_str().is_some_and(|p| p.ends_with("/ret-scroll")));
-    let got_sc = u[0]["sc"][1].as_f64().expect("numeric sc.y") as f32;
-    assert_eq!(got_sc, round1(snapped_y));
-    assert_eq!(pose_mirror.tree_cache.last_stats().items_rebuilt, 1);
-    let ps = pose_mirror.patch.last_stats();
-    assert_eq!((ps.tier, ps.sent_compared, ps.orders_rebuilt), (2, 1, 0));
-}
-
-#[test]
-fn presenter_only_scroll_and_translation_mark_mirror_dirty_without_commit_or_scroll_state() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        let spec = RetainedLayerSpec::new(RetainedLayerId(71)).with_scroll(
-            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
-        );
-        let style = TextStyle::new(14.0, 400.0).lh(20.0);
-        let rows = (0..8usize).map(|i| {
-            text(format!("Item {i}"))
-                .key(format!("item-{i}"))
-                .font(style)
-                .color(Color::WHITE)
-                .size(180.0, 40.0)
-        });
-        el().w_full().h_full().fill(Color::BLACK).child(
-            col()
-                .key("scroller")
-                .absolute(20.0, 40.0)
-                .size(200.0, 160.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .retained_layer(spec)
-                .children(rows),
-        )
-    }
-
-    let mut rt = Runtime::new((), view, (320.0, 240.0), Env::new(true, 3.0));
-    settle(&mut rt, 8);
-    let mut mirror = A11yMirror::default();
-    let mut model = MirrorModel::default();
-    assert!(sync_and_check(&rt, &mut mirror, &mut model, "pres-init").is_some());
-    assert!(!rt.core().web_a11y_needs_sync_for_test(&mirror));
-    assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
-
-    let commits0 = rt.core().commit.commits;
-    let builds0 = rt.core().tree.build_gen;
-    let scroll_id = rt.core().tree.nodes[node_idx(&rt, "scroller")].id;
-    let scroll_state = |r: &Runtime<()>| {
-        let st = &r.core().scroll.scrolls[&scroll_id];
-        (st.offset.to_bits(), st.drawn.y().to_bits())
-    };
-    let st0 = scroll_state(&rt);
-    let init_items = rt.web_a11y_items();
-    let scroller_r0 = find_item(&init_items, "/scroller").rect;
-    let item0_r0 = find_item(&init_items, "/item-0").rect;
-
-    // 1. Presenter-only scroll delta without a commit or ScrollState update.
-    assert!(
-        rt.present_send_property(PropertyUpdate::ScrollDelta {
-            id: RetainedLayerId(71),
-            delta: Vec2::new(0.0, 24.33),
-        })
-        .is_some()
-    );
-    assert_eq!(rt.core().commit.commits, commits0, "presenter scroll must not commit");
-    assert_eq!(rt.core().tree.build_gen, builds0, "presenter scroll must not rebuild paint");
-    assert_eq!(scroll_state(&rt), st0, "presenter scroll must not mutate ScrollState");
-    let sd1 = rt.core().scroll_digest_for_test();
-    assert!(rt.core().web_a11y_needs_sync_with(&mirror, sd1, 0, false));
-    assert!(rt.core().web_a11y_needs_sync_for_test(&mirror));
-
-    let p1 = sync_and_check(&rt, &mut mirror, &mut model, "pres-scroll")
-        .expect("presenter-only scroll must emit mirror patch");
-    let snapped_y = rt
-        .present_latest_frame()
-        .and_then(|f| f.layer(RetainedLayerId(71)).map(|l| l.snapped_scroll_offset.y))
-        .expect("retained scroll sample");
-    let u1 = p1["u"].as_array().expect("upserts array");
-    assert_eq!(u1.len(), 1, "expected only scroller upsert, got {u1:?}");
-    assert!(u1[0]["p"].as_str().is_some_and(|p| p.ends_with("/scroller")));
-    assert_eq!(u1[0]["sc"][1].as_f64().expect("numeric sc.y") as f32, round1(snapped_y));
-    assert!(!rt.core().web_a11y_needs_sync_for_test(&mirror));
-    assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
-
-    // 2. Presenter-only translation without a commit or ScrollState update.
-    assert!(
-        rt.present_send_property(PropertyUpdate::SetTranslation {
-            id: RetainedLayerId(71),
-            target: Vec2::new(15.0, 12.0),
-            spring: None,
-        })
-        .is_some()
-    );
-    assert_eq!(rt.core().commit.commits, commits0, "presenter translation must not commit");
-    assert_eq!(scroll_state(&rt), st0, "presenter translation must not mutate ScrollState");
-    assert!(rt.core().web_a11y_needs_sync_for_test(&mirror));
-
-    assert!(sync_and_check(&rt, &mut mirror, &mut model, "pres-translate").is_some());
-    let moved_items = rt.web_a11y_items();
-    assert_eq!(
-        find_item(&moved_items, "/scroller").rect,
-        [scroller_r0[0] + 15.0, scroller_r0[1] + 12.0, scroller_r0[2], scroller_r0[3]],
-    );
-    assert_eq!(
-        find_item(&moved_items, "/item-0").rect,
-        [item0_r0[0] + 15.0, item0_r0[1] + 12.0, item0_r0[2], item0_r0[3]],
-    );
-    assert!(!rt.core().web_a11y_needs_sync_for_test(&mirror));
-    assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
-}
-
-#[test]
-fn retained_scroll_layer_without_el_scroll_applies_presenter_scroll_delta() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        let spec = RetainedLayerSpec::new(RetainedLayerId(72)).with_scroll(
-            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
-        );
-        let style = TextStyle::new(14.0, 400.0).lh(20.0);
-        let rows = (0..8usize).map(|i| {
-            text(format!("Row {i}"))
-                .key(format!("r-{i}"))
-                .font(style)
-                .color(Color::WHITE)
-                .size(180.0, 40.0)
-        });
-        el().w_full().h_full().fill(Color::BLACK).child(
-            col()
-                .key("retained-list")
-                .absolute(20.0, 30.0)
-                .size(200.0, 160.0)
-                .gap(4.0)
-                .children(rows)
-                .retained_layer(spec),
-        )
-    }
-
-    let mut rt = Runtime::new((), view, (320.0, 240.0), Env::new(true, 3.0));
-    settle(&mut rt, 8);
-    assert!(rt.core().scroll.scrolls.is_empty(), "retained layer must have no El::scroll state");
-
-    let mut mirror = A11yMirror::default();
-    let mut model = MirrorModel::default();
-    assert!(sync_and_check(&rt, &mut mirror, &mut model, "no-el-scroll-init").is_some());
-    assert!(!rt.core().web_a11y_needs_sync_for_test(&mirror));
-
-    let init = rt.web_a11y_items();
-    let r0 = find_item(&init, "/r-0").rect;
-    let r1 = find_item(&init, "/r-1").rect;
-
-    for (step, delta_y) in [(1usize, 32.0_f32), (2, 10.33_f32)] {
-        assert!(
-            rt.present_send_property(PropertyUpdate::ScrollDelta {
-                id: RetainedLayerId(72),
-                delta: Vec2::new(0.0, delta_y),
-            })
-            .is_some()
-        );
-        assert!(rt.core().scroll.scrolls.is_empty());
-        assert!(rt.core().web_a11y_needs_sync_for_test(&mirror));
-
-        let label = format!("no-el-scroll-step-{step}");
-        assert!(sync_and_check(&rt, &mut mirror, &mut model, &label).is_some());
-        let snapped_y = rt
-            .present_latest_frame()
-            .and_then(|f| f.layer(RetainedLayerId(72)).map(|l| l.snapped_scroll_offset.y))
-            .expect("retained scroll sample");
-        assert!(snapped_y > 0.0, "{label}: expected positive snapped_scroll_offset, got {snapped_y}");
-
-        let after = rt.web_a11y_items();
-        let got0 = find_item(&after, "/r-0").rect;
-        let got1 = find_item(&after, "/r-1").rect;
-        let drawn0 = rt.core().drawn_box(node_idx(&rt, "r-0"));
-        let drawn1 = rt.core().drawn_box(node_idx(&rt, "r-1"));
-        assert!((got0[1] - round1(r0[1] - snapped_y)).abs() <= 0.1, "{label}: r-0 {got0:?} vs {}", r0[1] - snapped_y);
-        assert!((got1[1] - round1(r1[1] - snapped_y)).abs() <= 0.1, "{label}: r-1 {got1:?} vs {}", r1[1] - snapped_y);
-        assert!((got0[1] - drawn0[1]).abs() <= 0.2, "{label}: r-0 mirror {got0:?} vs drawn {drawn0:?}");
-        assert!((got1[1] - drawn1[1]).abs() <= 0.2, "{label}: r-1 mirror {got1:?} vs drawn {drawn1:?}");
-        assert_eq!(model, MirrorModel::from_full(&after, rt.core().web_a11y_root_dir()));
-        assert!(!rt.core().web_a11y_needs_sync_for_test(&mirror));
-        assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
-    }
 }

@@ -14,7 +14,7 @@ use super::system::TextSystem;
 #[cfg(feature = "text-system-core")]
 fn with_engine<R>(f: impl FnOnce(&mut crate::system_text::SystemTextEngine) -> R) -> Option<R> {
     use std::cell::RefCell;
-    thread_local! {
+    rune_core::tls::thread_local! {
         static ENGINE: RefCell<Option<Option<crate::system_text::SystemTextEngine>>> =
             const { RefCell::new(None) };
     }
@@ -70,9 +70,13 @@ impl TextInk {
 
 pub fn ink(_text: &str, _style: TextStyle) -> Option<TextInk> { None }
 
-pub use rune_text_types::spec::{MiddleFit, MiddleTruncate};
+pub use rune_text_types::spec::{MiddleFit, MiddleTruncate, MiddleTruncateOptions};
 
 pub fn fit_middle(text: &str, style: TextStyle, _max_width: f32, _options: &MiddleTruncate) -> MiddleFit {
+    MiddleFit { head: text.len(), tail: text.len(), truncated: false, width: advance(text, style) }
+}
+
+pub fn fit_middle_with(text: &str, style: TextStyle, _max_width: f32, _options: &MiddleTruncateOptions) -> MiddleFit {
     MiddleFit { head: text.len(), tail: text.len(), truncated: false, width: advance(text, style) }
 }
 
@@ -176,6 +180,43 @@ pub fn content_widths_styled(
     options: RichLayoutOptions,
 ) -> (f32, f32) {
     content_widths_with(text, spans, style, options)
+}
+
+#[doc(hidden)]
+pub struct ContentWidthsBatch<'a>(std::marker::PhantomData<&'a ()>);
+
+impl ContentWidthsBatch<'_> {
+    pub fn content_widths(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        style: TextStyle,
+        options: RichLayoutOptions,
+    ) -> (f32, f32) {
+        content_widths_styled(text, spans, span_styles, style, options)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn content_widths_padded_ascii_code(
+        &mut self,
+        _text: &str,
+        _style: TextStyle,
+        _pad_size: Option<f32>,
+        _pad_letter_spacing: Option<f32>,
+        _code_weight: Option<f32>,
+        _code_size: Option<f32>,
+        _code_features: &[([u8; 4], u16)],
+        _options: RichLayoutOptions,
+    ) -> Option<(f32, f32)> {
+        None
+    }
+}
+
+#[doc(hidden)]
+pub fn with_content_widths<R>(f: impl FnOnce(&mut ContentWidthsBatch<'_>) -> R) -> R {
+    let mut batch = ContentWidthsBatch(std::marker::PhantomData);
+    f(&mut batch)
 }
 
 pub fn measure_line_metrics(text: &str, style: TextStyle, max_width: Option<f32>) -> Vec<MeasuredLineMetrics> {
@@ -285,6 +326,11 @@ pub fn active_measurer() -> Option<Rc<dyn TextMeasurer>> { None }
 pub fn lend<R>(_text: &mut TextSystem, f: impl FnOnce() -> R) -> R { f() }
 #[doc(hidden)]
 pub fn font_epoch() -> u64 { 0 }
+#[doc(hidden)]
+pub fn metrics_invalidation_epoch() -> Option<u64> { Some(0) }
+#[doc(hidden)]
+pub fn metrics_scope_stamp() -> Option<(u64, u64)> { Some((0, 0)) }
+pub fn metrics_stamp() -> Option<(u64, u64)> { Some((0, 0)) }
 
 pub struct FamiliesGuard;
 impl Drop for FamiliesGuard { fn drop(&mut self) {} }

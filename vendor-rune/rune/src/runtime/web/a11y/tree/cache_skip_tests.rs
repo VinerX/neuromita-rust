@@ -1,6 +1,8 @@
 //! Deterministic `O(dirty)` skip-walk and Stage 1 scroll-only unit tests for the web DOM
 //! accessibility mirror walk cache (`#8315`).
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -65,6 +67,42 @@ impl MirrorModel {
         }
         self.children.retain(|_, list| !list.is_empty());
     }
+
+    fn assert_canonical_eq(&self, other: &Self, label: &str) {
+        assert_eq!(self.dir, other.dir, "{label}: dir mismatch");
+        assert_eq!(self.children, other.children, "{label}: children mismatch");
+        assert_eq!(self.nodes.len(), other.nodes.len(), "{label}: node count mismatch");
+        let mut parent_of: BTreeMap<&str, &str> = BTreeMap::new();
+        for (pk, kids) in &self.children {
+            for k in kids { parent_of.insert(k.as_str(), pk.as_str()); }
+        }
+        for (key, a_val) in &self.nodes {
+            let b_val = other.nodes.get(key).unwrap_or_else(|| panic!("{label}: missing {key}"));
+            let p_key = parent_of.get(key.as_str()).copied();
+            let sc_of = |nodes: &BTreeMap<String, Value>| {
+                p_key.and_then(|pk| nodes.get(pk)).and_then(|v| v.get("sc")).and_then(Value::as_array)
+                    .map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap()])
+            };
+            let (a_sc, b_sc) = (sc_of(&self.nodes), sc_of(&other.nodes));
+            let strip = |item: &Value, psc: Option<[f64; 2]>| {
+                let mut c = item.clone();
+                let has_sc = c.get("sc").is_some();
+                if let Some(sv) = c.get_mut("sc") { *sv = rune_json::json!([0.0, 0.0]); }
+                let mut xy = [0.0, 0.0];
+                if let Some(arr) = c.get_mut("r").and_then(Value::as_array_mut) {
+                    xy = [arr[0].as_f64().unwrap() - psc.map_or(0.0, |s| s[0]), arr[1].as_f64().unwrap() - psc.map_or(0.0, |s| s[1])];
+                    arr[0] = rune_json::json!(0.0);
+                    arr[1] = rune_json::json!(0.0);
+                }
+                (c, xy, has_sc)
+            };
+            let ((an, axy, asc), (bn, bxy, bsc)) = (strip(a_val, a_sc), strip(b_val, b_sc));
+            assert_eq!(asc, bsc, "{label}: sc presence mismatch on {key}");
+            assert_eq!(an, bn, "{label}: node mismatch on {key}");
+            let tol = if a_sc.is_some() { 1e-3 } else { 0.0 };
+            assert!((axy[0] - bxy[0]).abs() <= tol && (axy[1] - bxy[1]).abs() <= tol, "{label}: pos mismatch on {key}: {axy:?} vs {bxy:?}");
+        }
+    }
 }
 
 fn patch_item_key(item: &Value) -> String {
@@ -107,16 +145,13 @@ fn sync_and_check<S: 'static>(
     if let Some(p) = &patch { model.apply_patch(p); }
     let full = rt.web_a11y_items();
     assert_eq!(materialized(mirror), full, "{label}: cached items diverge from full walk");
-    assert_eq!(
-        *model,
-        MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()),
-        "{label}: patched model diverges from full oracle",
-    );
+    model.assert_canonical_eq(&MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()), label);
     patch
 }
 
 #[test]
 fn streaming_1000_block_chunked_and_flat_append_is_o_dirty() {
+    let _labels = crate::labels::test_lock();
     // 1. Chunked 32x32 = 1,024 blocks: updating/appending inside the tail chunk skips all 31 prior chunks.
     struct ChunkState { tail_count: usize, tail_rev: u64, tail_text: String }
     fn view_chunked(s: &ChunkState, _: &mut Cx<ChunkState>) -> El {
@@ -205,6 +240,7 @@ fn streaming_1000_block_chunked_and_flat_append_is_o_dirty() {
 
 #[test]
 fn windowed_virtual_streaming_with_500_sibling_nodes_skips_siblings_and_clean_window_blocks() {
+    let _labels = crate::labels::test_lock();
     struct State { count: usize, head_rev: u64 }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let sidebar = memo("sib-500", 0u64, || {
@@ -248,6 +284,7 @@ fn windowed_virtual_streaming_with_500_sibling_nodes_skips_siblings_and_clean_wi
 
 #[test]
 fn scroll_only_1000_rows_plain_sticky_and_anchored_is_o_1_at_dpr_3() {
+    let _labels = crate::labels::test_lock();
     let env = Env::new(true, 3.0);
 
     // 1. Plain 1,000-row scroll pane at @3x.
@@ -328,6 +365,7 @@ fn scroll_only_1000_rows_plain_sticky_and_anchored_is_o_1_at_dpr_3() {
 
 #[test]
 fn removing_preceding_siblings_remaps_reused_parent_up_without_underflow() {
+    let _labels = crate::labels::test_lock();
     // 1. Mount 5 memo siblings, remove first, sync, then modify last and sync again.
     struct SmallState { drop_first: bool, tail_rev: u64 }
     fn view_small(s: &SmallState, _: &mut Cx<SmallState>) -> El {
@@ -385,6 +423,7 @@ fn removing_preceding_siblings_remaps_reused_parent_up_without_underflow() {
 
 #[test]
 fn sticky_header_scroll_updates_static_child_parent_relative_coords() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let hdr = row()
             .key("hdr")
@@ -445,6 +484,7 @@ fn sticky_header_scroll_updates_static_child_parent_relative_coords() {
 
 #[test]
 fn sibling_run_skip_does_not_bypass_inline_join_across_unmirrored_spacer_after_lang_change() {
+    let _labels = crate::labels::test_lock();
     struct State { lead_lang: &'static str, rev: u64 }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let lang = s.lead_lang;
@@ -477,6 +517,7 @@ fn sibling_run_skip_does_not_bypass_inline_join_across_unmirrored_spacer_after_l
 
 #[test]
 fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplicates_and_scroll() {
+    let _labels = crate::labels::test_lock();
     struct State {
         extra_panels: usize,
         extra_badge: bool,
@@ -525,7 +566,7 @@ fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplica
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-init").is_some());
 
     let node_id = |rt: &Runtime<State>, suffix: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.path.ends_with(suffix)).unwrap().id.0
+        rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.ends_with(suffix)).unwrap().id.0
     };
     let clean_panel_nid = node_id(&rt, "target-wrap/panel");
     let clean_badge_nid = node_id(&rt, "target-wrap/badge");
@@ -598,6 +639,7 @@ fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplica
 
 #[test]
 fn web_a11y_snapshot_preserves_non_virtual_commit_signal_tier_deltas_and_zero_commit_stamps() {
+    let _labels = crate::labels::test_lock();
     use super::super::super::schedule::ScheduleEvent;
 
     struct State { label: &'static str, rev: u64, tick: u64 }
@@ -688,3 +730,209 @@ fn web_a11y_snapshot_preserves_non_virtual_commit_signal_tier_deltas_and_zero_co
     assert_stamp(&mut rt, &mut mirror, "has_portal", |r, _| r.core_mut().tree.has_portal = true);
     assert_stamp(&mut rt, &mut mirror, "focused_idx", |_, m| m.focused_idx = Some(usize::MAX));
 }
+
+#[test]
+fn settled_active_siblings_skip_on_tail_append_and_invalidate_on_new_motion() {
+    let _labels = crate::labels::test_lock();
+    struct State { count: usize, rev: u64, dx: f32, bumped: bool }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut list = col().key("list").w_full();
+        for i in 0..s.count {
+            let bump = s.bumped && i == 50;
+            let rev = if bump { s.rev + 1 } else { s.rev };
+            let dx = if bump { 24.0 } else { s.dx };
+            list = list.child(memo(format!("m-{i}"), rev, move || {
+                text(format!("Block {i}"))
+                    .w_full()
+                    .h(20.0)
+                    .offset(dx, 0.0)
+                    .offset_motion(rune_motion::Spring::new(0.2, 0.0))
+            }));
+        }
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let x_of_50 = |mirror: &A11yMirror| -> f32 {
+        mirror
+            .tree_cache
+            .items()
+            .iter()
+            .find(|ci| ci.item.text == "Block 50")
+            .expect("Block 50")
+            .item
+            .rect[0]
+    };
+
+    let mut rt = Runtime::new(
+        State { count: 300, rev: 0, dx: 12.0, bumped: false },
+        view,
+        (440.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    // Animate all 300 siblings from x=12 to x=0 so every sibling (and ancestor chain) is
+    // promoted into Scene's active tier, then run until every track settles.
+    rt.update(|s, _| { s.dx = 0.0; s.rev = 1; });
+    rt.frame(1.0 / 60.0);
+    for _ in 0..200 {
+        if !rt.frame(0.05) { break; }
+    }
+    rt.frame(1.0 / 60.0);
+
+    let (mut mirror, mut model) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "settled-base").is_some());
+    let path_50 = mirror
+        .tree_cache
+        .items()
+        .iter()
+        .find(|ci| ci.item.text == "Block 50")
+        .expect("Block 50")
+        .item
+        .path
+        .clone();
+    let id_50 = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.as_str() == path_50).expect("node 50").id;
+    assert!(!rt.core().scene.is_all_resting(), "promoted nodes stay in the active tier");
+    assert!(!rt.core().scene.is_resting(id_50), "tier check stays false for settled active node");
+    assert!(rt.core().scene.is_pose_settled(id_50), "settled active node must be pose-settled");
+
+    // Appending 1 tail block skips all 300 settled active siblings in O(dirty).
+    rt.update(|s, _| s.count += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "append-1").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    assert_eq!(ws.items_cloned, 0, "append-1: {ws:?}");
+    assert_eq!(ws.items_rebuilt, 1, "append-1: {ws:?}");
+    assert!(ws.probe_steps <= 48 && ws.nodes_visited < 16 && ws.pose_steps < 16 && ws.geom_hashes < 16, "append-1: {ws:?}");
+    assert!(ws.items_reused >= 300, "append-1: {ws:?}");
+
+    // Starting a new offset animation on a previously settled active sibling invalidates it
+    // (including on a subsequent zero-commit mid-flight frame).
+    rt.update(|s, _| s.bumped = true);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().scene.is_pose_settled(id_50), "mid-flight sibling must not be pose-settled");
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "bump-mid-1");
+    rt.frame(1.0 / 60.0);
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "bump-mid-2");
+    let mid_x = x_of_50(&mirror);
+    assert!(mid_x > 0.0 && mid_x < 24.0, "mid-flight sibling offset must advance: {mid_x}");
+    let ws_mid = mirror.tree_cache.last_stats();
+    assert!(ws_mid.items_reused >= 299, "unrelated settled siblings should stay reused: {ws_mid:?}");
+
+    // Once settled at the new static non-zero offset, tail appends skip cleanly again.
+    for _ in 0..200 {
+        if !rt.frame(0.05) { break; }
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().scene.is_pose_settled(id_50), "re-settled sibling must be pose-settled");
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "bump-settled");
+    assert!((x_of_50(&mirror) - 24.0).abs() <= 0.01, "settled offset mismatch: {}", x_of_50(&mirror));
+
+    rt.update(|s, _| s.count += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "append-2").is_some());
+    let ws2 = mirror.tree_cache.last_stats();
+    assert_eq!(ws2.items_rebuilt, 1, "append-2: {ws2:?}");
+    assert!(ws2.probe_steps <= 48 && ws2.pose_steps < 16 && ws2.items_reused >= 301, "append-2: {ws2:?}");
+}
+
+#[test]
+fn deferred_offset_settlement_between_flushes_and_before_scroll_updates_mirror() {
+    let _labels = crate::labels::test_lock();
+    struct State { count: usize, rev: u64, dx: f32, target_40: Option<(u64, f32)> }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut list = col().key("list").w_full();
+        for i in 0..s.count {
+            let (rev, dx) = if i == 40 && let Some(t) = s.target_40 { t } else { (s.rev, s.dx) };
+            list = list.child(memo(format!("m-{i}"), rev, move || {
+                text(format!("Item {i}"))
+                    .w_full()
+                    .h(20.0)
+                    .offset(dx, 0.0)
+                    .offset_motion(rune_motion::Spring::new(0.2, 0.0))
+            }));
+        }
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..200 {
+            if !rt.frame(0.05) { break; }
+        }
+        // Extra idle frame clears `AnimationStore::touched` before the deferred mirror flush.
+        rt.frame(1.0 / 60.0);
+    };
+    let x_of_40 = |mirror: &A11yMirror| -> f32 {
+        mirror.tree_cache.items().iter().find(|ci| ci.item.text == "Item 40").expect("Item 40").item.rect[0]
+    };
+
+    let mut rt = Runtime::new(
+        State { count: 200, rev: 0, dx: 8.0, target_40: None },
+        view,
+        (440.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, _| { s.dx = 0.0; s.rev = 1; });
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+
+    let (mut mirror, mut model) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-base").is_some());
+    let path_40 = mirror.tree_cache.items().iter().find(|ci| ci.item.text == "Item 40").unwrap().item.path.clone();
+    let id_40 = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.as_str() == path_40).expect("node 40").id;
+
+    // 1. Offset animation starts, settles, and clears `touched` entirely between mirror flushes.
+    rt.update(|s, _| s.target_40 = Some((2, 24.0)));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert!(rt.core().scene.is_pose_settled(id_40));
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-settled-24").is_some());
+    assert!((x_of_40(&mirror) - 24.0).abs() <= 0.01, "expected x=24, got {}", x_of_40(&mirror));
+
+    // 2. Return animation observed mid-flight, settled + idle tick, then followed by a scroll-only frame.
+    rt.update(|s, _| s.target_40 = Some((3, 0.0)));
+    rt.frame(1.0 / 60.0);
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "def-mid-back");
+    rt.frame(1.0 / 60.0);
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "def-mid-back-2");
+    let mid_x = x_of_40(&mirror);
+    assert!(mid_x > 0.0 && mid_x < 24.0, "expected mid-flight x in (0,24), got {mid_x}");
+    settle(&mut rt);
+    rt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 120.0); false });
+    rt.frame(0.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-settle-then-scroll").is_some());
+    assert!(x_of_40(&mirror).abs() <= 0.01, "scroll-only path kept stale mid-flight x={}", x_of_40(&mirror));
+
+    // Once consumed, a subsequent scroll-only frame resumes the O(1) Stage 1 fast path.
+    rt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 180.0); false });
+    rt.frame(0.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-scroll-fast").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    assert!(ws.nodes_visited == 0 && ws.geom_hashes == 0 && ws.items_reused >= 200, "scroll-fast: {ws:?}");
+
+    // 3. Zero-commit direct scene animation starting and settling between flushes still triggers sync,
+    //    and 300+ non-spatial (opacity / paint-only dash phase) settlements cannot overflow the ring
+    //    or force an O(n) `all_spatial_dirty` walk.
+    rt.core_mut().scene.animate(id_40, rune_motion::prop::OFFSET, rune_motion::Vec2::new(16.0, 0.0), rune_motion::Spring::new(0.2, 0.0));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let seq_before_visual = rt.core().scene.store().touch_seq();
+    {
+        let store = rt.core_mut().scene.store_mut();
+        for k in 0..300u64 {
+            store.set(rune_motion::NodeId(900_000 + k), rune_motion::prop::OPACITY, 0.5);
+            store.set(rune_motion::NodeId(950_000 + k), rune_runtime::runtime::motion::props::P_DASH_PHASE, k as f32);
+        }
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.store().touch_seq(), seq_before_visual, "non-spatial touches must not advance ring");
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-direct-zero-commit").is_some());
+    assert!((x_of_40(&mirror) - 16.0).abs() <= 0.01, "expected x=16, got {}", x_of_40(&mirror));
+    let ws_def = mirror.tree_cache.last_stats();
+    assert!(ws_def.items_reused >= 199 && ws_def.nodes_visited < 16, "non-spatial touches forced O(n) walk: {ws_def:?}");
+}
+
+#[path = "cache_skip_growth_tests.rs"]
+mod growth_tests;

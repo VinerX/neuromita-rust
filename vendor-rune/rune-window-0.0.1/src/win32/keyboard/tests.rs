@@ -2,11 +2,11 @@
 //! synthetic focus modifier ordering, AltGr effective-Control handling, and `ToUnicodeEx` dead-key
 //! decoding with `wFlags = 0x4`.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 
+use rune_core::{FxBuildHasher, FxHashMap};
 use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayoutList, HKL, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC_EX,
@@ -16,16 +16,18 @@ use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
-    WM_KILLFOCUS, WM_SYSCHAR,
+    WM_KEYUP, WM_KILLFOCUS, WM_SYSCHAR,
 };
 
 use crate::event::ElementState;
 use crate::keyboard::scancode::from_win32_scancode;
-use crate::keyboard::{Key, KeyCode, NamedKey, NativeKey, NativeKeyCode, PhysicalKey, SmolStr};
+use crate::keyboard::{
+    Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey, SmolStr,
+};
 
 use super::layout::{
-    Layout, LayoutCache, ToUnicodeResult, WindowsModifiers, decode_dead_key, hkl_from_u64,
-    preserves_dead_key_state, preserves_dead_key_state_for, vkey_to_non_char_key,
+    Layout, LayoutCache, ToUnicodeResult, WindowsModifiers, cached_alt_graph, decode_dead_key,
+    hkl_from_u64, preserves_dead_key_state, preserves_dead_key_state_for, vkey_to_non_char_key,
 };
 use super::super::encode_wide;
 use super::super::hooks::{create_standalone_hwnd, destroy_standalone_hwnd};
@@ -33,18 +35,31 @@ use super::super::ignore;
 use super::super::wndproc::ProcResult;
 use super::{KeyEventBuilder, effective_ctrl};
 
+fn layout_key_down(locale_id: u64, vkey: u16, fallback_sc: u8) -> (isize, PhysicalKey) {
+    // SAFETY: queries extended scancode for `vkey` on the given layout.
+    let mapped =
+        unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl_from_u64(locale_id)) };
+    let sc = if mapped != 0 { mapped } else { u32::from(fallback_sc) };
+    let extended = (sc & 0xE000) == 0xE000;
+    (make_key_lparam((sc & 0xFF) as u8, extended, false), from_win32_scancode(sc))
+}
+
 fn synthetic_layout(hkl: u64, has_alt_graph: bool) -> Arc<Layout> {
-    let mut plain = HashMap::new();
-    plain.insert(KeyCode::KeyA, Key::Character(SmolStr::new("a")));
-    let mut ctrl_alt = HashMap::new();
-    ctrl_alt.insert(KeyCode::KeyA, Key::Character(SmolStr::new("x")));
-    let mut keys = HashMap::new();
-    keys.insert(WindowsModifiers::empty(), plain);
-    keys.insert(WindowsModifiers::CONTROL | WindowsModifiers::ALT, ctrl_alt);
+    let key_a = match layout_key_down(hkl, VK_A, 0x1E).1 {
+        PhysicalKey::Code(code) => code,
+        PhysicalKey::Unidentified(_) => KeyCode::KeyA,
+    };
+    let mut plain = FxHashMap::default();
+    plain.insert(key_a, Key::Character(SmolStr::new("a")));
+    let mut ctrl_alt = FxHashMap::default();
+    ctrl_alt.insert(key_a, Key::Character(SmolStr::new("x")));
+    let mut keys = [const { FxHashMap::with_hasher(FxBuildHasher) }; 16];
+    keys[usize::from(WindowsModifiers::empty().bits())] = plain;
+    keys[usize::from((WindowsModifiers::CONTROL | WindowsModifiers::ALT).bits())] = ctrl_alt;
     Arc::new(Layout {
         hkl,
-        numlock_on_keys: HashMap::new(),
-        numlock_off_keys: HashMap::new(),
+        numlock_on_keys: FxHashMap::default(),
+        numlock_off_keys: FxHashMap::default(),
         keys,
         has_alt_graph,
     })
@@ -82,8 +97,9 @@ fn killfocus_and_subsequent_keydown_clear_stale_event_info() {
     let win = StandaloneHwnd::new();
     let hwnd = win.raw();
     let builder = KeyEventBuilder::default();
-    let down_a: isize = 0x001E_0001;
-    let down_b: isize = 0x0030_0001;
+    let hkl = LayoutCache::current_layout().hkl;
+    let (down_a, _) = layout_key_down(hkl, VK_A, 0x1E);
+    let (down_b, phys_b) = layout_key_down(hkl, VK_B, 0x30);
     let mut result = ProcResult::DefWindowProc(0);
 
     let stash_pending_a = || {
@@ -127,12 +143,11 @@ fn killfocus_and_subsequent_keydown_clear_stale_event_info() {
     let next_events =
         builder.process_message(hwnd, WM_KEYDOWN, usize::from(VK_B), down_b, false, &mut result);
     assert_eq!(next_events.len(), 1);
-    assert_eq!(next_events[0].event.physical_key, PhysicalKey::Code(KeyCode::KeyB));
+    assert_eq!(next_events[0].event.physical_key, phys_b);
     assert!(builder.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_none());
 
     // Stale `event_info` is also cleared before `is_fake` can return early on `Ctrl` + `AltGr`.
     // Use synthetic `Layout`s so both `has_alt_graph = true` and `false` run unconditionally.
-    let hkl = LayoutCache::current_layout().hkl;
     let empty_kbd = [0u8; 256];
     let down_ralt: isize = 0x0138_0001;
     let down_lctrl: isize = 0x001D_0001;
@@ -287,7 +302,7 @@ fn effective_ctrl_ignores_alt_graph_ctrl_alt_pair() {
     let win = StandaloneHwnd::new();
     let hwnd = win.raw();
     let hkl = LayoutCache::current_layout().hkl;
-    let down_a: isize = 0x001E_0001;
+    let (down_a, _) = layout_key_down(hkl, VK_A, 0x1E);
     let mut ctrl_alt_kbd = [0u8; 256];
     ctrl_alt_kbd[usize::from(VK_LCONTROL)] = 0x80;
     ctrl_alt_kbd[usize::from(VK_RMENU)] = 0x80;
@@ -468,12 +483,12 @@ fn prepare_layout_matches_full_vk_scan_and_avoids_overallocating() {
     let layout = LayoutCache::prepare_layout(locale_id);
 
     let mut key_state = [0u8; 256];
-    let mut expected_keys: HashMap<WindowsModifiers, HashMap<KeyCode, Key>> =
-        HashMap::with_capacity(usize::from(mods_end));
+    let mut expected_keys: [FxHashMap<KeyCode, Key>; 16] =
+        [const { FxHashMap::with_hasher(FxBuildHasher) }; 16];
     let mut expected_has_alt_graph = false;
 
     for mod_bits in 0..mods_end {
-        let mut keys_for_mod = HashMap::new();
+        let mut keys_for_mod = FxHashMap::default();
         let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
         mod_state.apply_to_kbd_state(&mut key_state);
 
@@ -507,47 +522,40 @@ fn prepare_layout_matches_full_vk_scan_and_avoids_overallocating() {
             if !expected_has_alt_graph
                 && mod_state == (WindowsModifiers::CONTROL | WindowsModifiers::ALT)
             {
-                if let Some(simple) = expected_keys.get(&WindowsModifiers::empty()) {
-                    if let (Some(Key::Character(plain)), Key::Character(altgr)) =
-                        (simple.get(&key_code), &key)
-                    {
-                        expected_has_alt_graph = altgr != plain;
-                    }
+                let simple = &expected_keys[usize::from(WindowsModifiers::empty().bits())];
+                if let (Some(Key::Character(plain)), Key::Character(altgr)) =
+                    (simple.get(&key_code), &key)
+                {
+                    expected_has_alt_graph = altgr != plain;
                 }
             }
             keys_for_mod.insert(key_code, key);
         }
-        expected_keys.insert(mod_state, keys_for_mod);
+        expected_keys[usize::from(mod_bits)] = keys_for_mod;
     }
 
     if expected_has_alt_graph {
-        for mod_bits in 0..mods_end {
-            let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
-            if let Some(keys) = expected_keys.get_mut(&mod_state) {
-                if let Some(key) = keys.get_mut(&KeyCode::AltRight) {
-                    *key = Key::Named(NamedKey::AltGraph);
-                }
+        for keys in &mut expected_keys {
+            if let Some(key) = keys.get_mut(&KeyCode::AltRight) {
+                *key = Key::Named(NamedKey::AltGraph);
             }
         }
     }
 
     assert_eq!(layout.has_alt_graph, expected_has_alt_graph);
     assert_eq!(layout.keys.len(), usize::from(mods_end));
-    assert!(layout.keys.len() <= layout.keys.capacity());
 
     let mut total_capacity = 0usize;
     for mod_bits in 0..mods_end {
-        let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
-        let actual = layout.keys.get(&mod_state).unwrap_or_else(|| {
-            panic!("missing modifier map for bits 0x{mod_bits:02x}");
-        });
-        let expected = &expected_keys[&mod_state];
+        let idx = usize::from(mod_bits);
+        let actual = &layout.keys[idx];
+        let expected = &expected_keys[idx];
         assert!(actual.len() <= actual.capacity());
         assert_eq!(actual, expected, "modifier map mismatch for bits 0x{mod_bits:02x}");
         total_capacity += actual.capacity();
     }
 
-    let distinct = expected_keys[&WindowsModifiers::empty()].len();
+    let distinct = expected_keys[usize::from(WindowsModifiers::empty().bits())].len();
     if distinct <= 224 {
         assert!(
             total_capacity < usize::from(mods_end) * 448,
@@ -555,4 +563,148 @@ fn prepare_layout_matches_full_vk_scan_and_avoids_overallocating() {
             usize::from(mods_end) * 448,
         );
     }
+}
+
+fn make_key_lparam(scancode: u8, extended: bool, up: bool) -> isize {
+    let mut bits: u32 = 1 | (u32::from(scancode) << 16);
+    if extended {
+        bits |= 1 << 24;
+    }
+    if up {
+        bits |= (1 << 30) | (1 << 31);
+    }
+    bits as i32 as isize
+}
+
+fn with_probe_layout(klid: &str, f: impl FnOnce(u64, HKL)) {
+    // SAFETY: queries count of currently loaded keyboard layouts.
+    let count = unsafe { GetKeyboardLayoutList(0, ptr::null_mut()) };
+    let existing: Vec<HKL> = if count > 0 {
+        let mut list = vec![ptr::null_mut(); count as usize];
+        // SAFETY: `list` has `count` writable `HKL` slots.
+        let filled = unsafe { GetKeyboardLayoutList(count, list.as_mut_ptr()) };
+        list.truncate(filled.max(0) as usize);
+        list
+    } else {
+        Vec::new()
+    };
+    let wide = encode_wide(klid);
+    // SAFETY: loads `klid` without activating it or notifying the shell.
+    let hkl = unsafe { LoadKeyboardLayoutW(wide.as_ptr(), KLF_NOTELLSHELL) };
+    if hkl.is_null() {
+        return;
+    }
+    struct Guard(HKL, bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.1 {
+                // SAFETY: unloads the layout this test loaded and never activated.
+                ignore(unsafe { UnloadKeyboardLayout(self.0) });
+            }
+        }
+    }
+    let _guard = Guard(hkl, !existing.contains(&hkl));
+    f(hkl as usize as u64, hkl);
+}
+
+#[test]
+fn mismatched_alnum_scancode_falls_back_to_vk_and_preserves_valid_and_modifiers() {
+    const VK_C: u16 = 0x43;
+    const VK_V: u16 = 0x56;
+
+    let win = StandaloneHwnd::new();
+    let hwnd = win.raw();
+    let mut ctrl_kbd = [0u8; 256];
+    ctrl_kbd[usize::from(VK_CONTROL)] = 0x80;
+    ctrl_kbd[usize::from(VK_LCONTROL)] = 0x80;
+
+    let send = |layout: &Arc<Layout>, vkey: u16, sc: u8, ext: bool, up: bool, kbd: [u8; 256]| {
+        win.drain_key_messages();
+        let builder = KeyEventBuilder::default();
+        let mut result = ProcResult::DefWindowProc(0);
+        let msg = if up { WM_KEYUP } else { WM_KEYDOWN };
+        let events = builder.process_message_with(
+            hwnd,
+            msg,
+            usize::from(vkey),
+            make_key_lparam(sc, ext, up),
+            false,
+            &mut result,
+            || Arc::clone(layout),
+            || kbd,
+        );
+        assert_eq!(events.len(), 1);
+        events.into_iter().next().unwrap().event
+    };
+
+    // `VK_CONTROL` with extended Right Ctrl scancode `0xE01D` must stay `ControlRight` / `Right`.
+    let current = LayoutCache::current_layout();
+    for (up, state) in [(false, ElementState::Pressed), (true, ElementState::Released)] {
+        let ev = send(&current, VK_CONTROL, 0x1D, true, up, [0u8; 256]);
+        assert_eq!(ev.state, state);
+        assert_eq!(ev.physical_key, PhysicalKey::Code(KeyCode::ControlRight));
+        assert_eq!(ev.location, KeyLocation::Right);
+        assert_eq!(ev.logical_key, Key::Named(NamedKey::Control));
+    }
+
+    let check_layout = |klid: &str, lang_id: u64, ch_c: &str, ch_v: &str| {
+        with_probe_layout(klid, |locale_id, hkl| {
+            // SAFETY: queries `VK_C` scancode on `hkl` to confirm the expected layout loaded.
+            let sc_c = unsafe { MapVirtualKeyExW(u32::from(VK_C), MAPVK_VK_TO_VSC_EX, hkl) };
+            if (locale_id & 0xFFFF) != lang_id || sc_c != 0x2E {
+                return;
+            }
+            let layout = Arc::new(LayoutCache::prepare_layout(locale_id));
+            // Mismatched Ctrl scancode (`0x1D` and extended `0xE01D`) on both keydown and keyup.
+            for (vk, code, ch) in [(VK_C, KeyCode::KeyC, ch_c), (VK_V, KeyCode::KeyV, ch_v)] {
+                for (sc, ext) in [(0x1D, false), (0x1D, true)] {
+                    for (up, state) in
+                        [(false, ElementState::Pressed), (true, ElementState::Released)]
+                    {
+                        let ev = send(&layout, vk, sc, ext, up, ctrl_kbd);
+                        assert_eq!(ev.state, state);
+                        assert_eq!(ev.physical_key, PhysicalKey::Code(code));
+                        assert_eq!(ev.location, KeyLocation::Standard);
+                        assert_eq!(ev.logical_key, Key::Character(SmolStr::new(ch)));
+                    }
+                }
+            }
+            // Valid `VK_C` scancode (`0x2E`) and zero scancode (`0x00`) continue to match `KeyC`.
+            for sc in [0x2Eu8, 0x00u8] {
+                let ev = send(&layout, VK_C, sc, false, false, ctrl_kbd);
+                assert_eq!(ev.physical_key, PhysicalKey::Code(KeyCode::KeyC));
+                assert_eq!(ev.location, KeyLocation::Standard);
+                assert_eq!(ev.logical_key, Key::Character(SmolStr::new(ch_c)));
+            }
+        });
+    };
+
+    check_layout("00000409", 0x0409, "c", "v");
+    check_layout("00000419", 0x0419, "\u{0441}", "\u{043C}");
+}
+
+#[test]
+fn current_mods_uses_and_invalidates_thread_local_alt_graph_cache() {
+    let layout = LayoutCache::current_layout();
+    assert_eq!(cached_alt_graph(), Some((layout.hkl, layout.has_alt_graph)));
+
+    ignore(LayoutCache::prepare_layout(layout.hkl));
+    assert_eq!(cached_alt_graph(), None);
+
+    ignore(LayoutCache::current_mods());
+    assert_eq!(cached_alt_graph(), Some((layout.hkl, layout.has_alt_graph)));
+
+    let key_a = match layout_key_down(layout.hkl, VK_A, 0x1E).1 {
+        PhysicalKey::Code(code) => code,
+        PhysicalKey::Unidentified(_) => KeyCode::KeyA,
+    };
+    let synth = synthetic_layout(layout.hkl, false);
+    assert_eq!(
+        synth.get_key(WindowsModifiers::empty(), false, VK_A, &PhysicalKey::Code(key_a)),
+        Key::Character(SmolStr::new("a")),
+    );
+    assert_eq!(
+        synth.get_key(WindowsModifiers::FLAGS_END, false, VK_A, &PhysicalKey::Code(key_a)),
+        Key::Unidentified(NativeKey::Windows(VK_A)),
+    );
 }

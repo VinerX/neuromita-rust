@@ -106,10 +106,10 @@ mod dir {
 
 pub mod segmenter {
     pub use rune_text_types::segmenter::{
-        GraphemeIndices, Graphemes, WordBoundIndices, ceil_grapheme_boundary,
-        floor_grapheme_boundary, grapheme_indices, graphemes, next_grapheme_boundary,
-        non_complex_word_starts, prev_grapheme_boundary, split_word_bound_indices, word_ends,
-        word_starts_for_lengths, words,
+        GraphemeIndices, Graphemes, WORD_WINDOW_HALF, WordBoundIndices, ceil_grapheme_boundary,
+        floor_grapheme_boundary, grapheme_indices, graphemes, is_word_segment,
+        next_grapheme_boundary, non_complex_word_starts, prev_grapheme_boundary,
+        split_word_bound_indices, word_ends, word_starts_for_lengths, word_window, words,
     };
 
     #[doc(hidden)]
@@ -165,7 +165,7 @@ pub use engine::{
     Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, BrokenParagraph,
     InlineBoxKind, LineHeight, ShapedParagraph, VerticalAlign,
 };
-pub use flow::{Piece, Pieces, TextFlow};
+pub use flow::{Piece, Pieces, RangeBoundsCache, RangeEdgeBounds, TextFlow};
 pub use fontdb::blob::FontBlob;
 pub use fontdb::collection::FontCollection;
 pub use fontdb::woff2::{
@@ -212,14 +212,17 @@ pub use locales::{GenericFamily, Language, Script, Synthesis};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use measure::line_starts;
 pub use measure::{
-    FamiliesGuard, FontsGuard, MeasuredLineMetrics, MiddleFit, MiddleTruncate, TextInk,
-    active_measurer, advance, ascii_metrics, content_widths, content_widths_styled,
-    content_widths_with, fit_middle, font_epoch, ink, lend, measure, measure_byte_x_with,
+    FamiliesGuard, FontsGuard, MeasuredLineMetrics, MiddleFit, MiddleTruncate,
+    MiddleTruncateOptions, TextInk, active_measurer, advance, ascii_metrics, content_widths,
+    content_widths_styled, content_widths_with, fit_middle, fit_middle_with, font_epoch, ink, lend, measure, measure_byte_x_with,
     measure_byte_x_with_measurer, measure_inline, measure_inline_with, measure_line_heights_with,
     measure_line_metrics, measure_line_metrics_styled, measure_line_metrics_with, measure_lines,
-    measure_lines_styled, measure_lines_with, measure_styled, measure_with, primary_extents,
+    measure_lines_styled, measure_lines_with, measure_styled, measure_with, metrics_stamp,
+    primary_extents,
     stream_line_metrics_with, with_families, with_fonts,
 };
+#[doc(hidden)]
+pub use measure::{ContentWidthsBatch, metrics_invalidation_epoch, metrics_scope_stamp, with_content_widths};
 pub use measurer::{
     CaretSide, CaretStop, CustomTextLayout, LineEnd, MeasuredLine, MeasuredText, PlainAlign,
     PlainWrap, TextMeasureRequest, TextMeasurer, TextWidth, VisualCluster,

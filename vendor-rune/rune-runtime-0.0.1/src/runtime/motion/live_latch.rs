@@ -93,15 +93,88 @@ impl LiveWake {
     }
 }
 
+/// Maximum distinct `Property::RangeValue` nodes tracked inline for the `O(dirty)` accessibility
+/// fast path before falling back to a full or incremental walk.
+#[doc(hidden)] pub const MAX_DIRTY_RANGE_NODES: usize = 16;
+
+/// Order-independent modular tag for one node's `Range::value`, shared between `latch_live` and
+/// accessibility stamp hashing so `RangeValue`-only updates stay `O(1)`.
+#[inline]
+#[doc(hidden)] pub const fn range_value_tag(id: u64, value: f64) -> u64 {
+    let h = ((id ^ 0xA076_1D64_78BD_642F).rotate_left(5) ^ value.to_bits())
+        .wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^ (h >> 32)
+}
+
 /// A window's live wake: the state above and the shared [`crate::live::Wake`] publishers notify.
 #[doc(hidden)] pub struct LiveLane {
     #[doc(hidden)] pub wake: Arc<crate::live::Wake>,
     #[doc(hidden)] pub state: LiveWake,
+    dirty_ranges: [NodeId; MAX_DIRTY_RANGE_NODES],
+    dirty_range_len: u8,
+    dirty_range_overflow: bool,
+    range_hash_delta: u64,
 }
 
 impl LiveLane {
     #[doc(hidden)] pub fn new(waker: Waker) -> Self {
-        Self { wake: crate::live::Wake::new(waker), state: LiveWake::Idle }
+        Self {
+            wake: crate::live::Wake::new(waker),
+            state: LiveWake::Idle,
+            dirty_ranges: [NodeId(0); MAX_DIRTY_RANGE_NODES],
+            dirty_range_len: 0,
+            dirty_range_overflow: false,
+            range_hash_delta: 0,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn record_range_change(
+        &mut self,
+        id: NodeId,
+        old_value: f64,
+        new_value: f64,
+        in_scene: bool,
+        a11y_active: bool,
+    ) {
+        self.range_hash_delta = self
+            .range_hash_delta
+            .wrapping_sub(range_value_tag(id.0, old_value))
+            .wrapping_add(range_value_tag(id.0, new_value));
+        if !in_scene || !a11y_active || self.dirty_range_overflow {
+            return;
+        }
+        let len = self.dirty_range_len as usize;
+        if self.dirty_ranges[..len].contains(&id) {
+            return;
+        }
+        if len < MAX_DIRTY_RANGE_NODES {
+            self.dirty_ranges[len] = id;
+            self.dirty_range_len = (len + 1) as u8;
+        } else {
+            self.dirty_range_overflow = true;
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn dirty_ranges(&self) -> &[NodeId] {
+        &self.dirty_ranges[..self.dirty_range_len as usize]
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn dirty_range_overflow(&self) -> bool {
+        self.dirty_range_overflow
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn range_hash_delta(&self) -> u64 {
+        self.range_hash_delta
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn clear_dirty_ranges(&mut self) {
+        self.dirty_range_len = 0;
+        self.dirty_range_overflow = false;
     }
 
     /// The shared wake, for a source to subscribe to and a video to notify.
@@ -180,7 +253,7 @@ impl LiveLane {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SOURCE_KEY_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -218,17 +291,34 @@ impl PartialEq for SourceKey {
 impl timer_wake::FrameState {
     #[doc(hidden)] pub fn subscribe_live(
         &mut self,
-        nodes: &mut [Node],
+        tree: &mut types::TreeState,
         live: &[usize],
         live_sources: &[usize],
         scene: &Scene,
         clock: f64,
     ) {
         for &i in live {
-            if let Some(node) = nodes.get_mut(i)
-                && let Some(rare) = node.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-            {
-                for bound in &mut rare.live { bound.attach(&self.live_clock, clock); }
+            if let Some(node) = tree.get_node_mut(i) {
+                let node_id = node.id;
+                let mut collapse = false;
+                if let Some(rare) = node
+                    .cold
+                    .get_mut_if_some()
+                    .and_then(|c| c.rare.get_mut_if_some())
+                {
+                    for bound in &mut rare.live {
+                        bound.attach(&self.live_clock, clock);
+                        if bound.mode() == crate::live::Bound::MODE_AUTO_CLOSED
+                            || (bound.is_auto_open()
+                                && scene.store().is_animating(node_id, P_LIVE_H))
+                        {
+                            collapse = true;
+                        }
+                    }
+                }
+                if collapse {
+                    node.set_collapsing(true);
+                }
             }
         }
         if live_sources.is_empty() && self.live_subscriptions.is_empty() {
@@ -256,7 +346,7 @@ impl timer_wake::FrameState {
             // An element removed outright leaves the scene now but `nodes` only at the next
             // prune. Exiting elements and their children are still drawn, so their text and
             // pixels keep waking until the exit ends (commit already dropped their bindings).
-            if !scene.contains(node.id) { return; }
+            if !node.is_implicit_static() && !scene.contains(node.id) { return; }
             sampled |= text.is_some() || has_live;
             let pill_pixels = tc
                 .into_iter()
@@ -274,7 +364,7 @@ impl timer_wake::FrameState {
             }
         };
         for &i in live_sources {
-            if let Some(node) = nodes.get(i) { visit(node); }
+            if let Some(node) = tree.get_node(i) { visit(node); }
         }
         self.live_subscriptions.retain(|_, s| s.active.load(Ordering::Acquire));
         self.live.subscribed(sampled);
@@ -345,7 +435,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn subscribe_live(&mut self) {
         let lists = self.tree.node_lists(self.commit.commit_gen());
-        self.frame.subscribe_live(&mut self.tree.nodes, &lists.live, &lists.live_sources, &self.scene, self.clock);
+        self.frame.subscribe_live(&mut self.tree, &lists.live, &lists.live_sources, &self.scene, self.clock);
     }
 
     /// Clear before this frame reads anything a source publishes (a picture's size for layout,
@@ -362,7 +452,11 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn latch_live_with_lead(&mut self, pending: bool, delay_lead: f64) -> bool {
         let lists = self.node_lists();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending, delay_lead.max(0.0))
+        let a11y_active = self.host.a11y_slot().is_some();
+        self.frame.latch_live(
+            &mut self.tree, &lists.live, &self.edit.selectable.frozen_texts,
+            &mut self.scene, &mut self.text, &mut self.commit.layout,
+            self.env.scale, self.clock, pending, delay_lead.max(0.0), a11y_active,
+        )
     }
 }

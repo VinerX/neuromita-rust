@@ -21,6 +21,10 @@ pub(in crate::paragraphs) struct WaitingLine {
     pub start_col: u32,
     pub line_adv: f32,
     pub hanging: f32,
+    /// Hanging indent before this visual line (device px; `0.0` on a source line's first).
+    pub indent: f32,
+    pub src_start: usize,
+    pub src_end: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +37,7 @@ struct RtlCluster {
 
 #[inline]
 pub(super) fn advance_range(ascii: &AsciiLine, line_bytes: &[u8], start: usize, end: usize) -> f32 {
+    if !line_bytes.is_ascii() { return lazy::latin1_advance_sum(ascii, &line_bytes[start..end], line_bytes.get(end..)); }
     let mut sum = 0.0f32;
     for i in start..end {
         sum += ascii.char_advance(line_bytes[i], line_bytes.get(i + 1).copied());
@@ -40,23 +45,33 @@ pub(super) fn advance_range(ascii: &AsciiLine, line_bytes: &[u8], start: usize, 
     sum
 }
 
+/// Maximum deferred `!can_shape` lines synchronously shaped per `range_boxes` / `inline_range_boxes` call.
+pub(super) const MAX_RANGE_SHAPED_LINES: usize = 64;
+
 /// Resolves single-line LTR selection endpoints in `f64` starting from `x0`, matching
 /// `layout::cursor::selection::range_boxes_unclamped` (full-line `f32` advance vs `f64` cluster sum).
 #[inline]
-fn range_x_f64(ascii: &AsciiLine, line_bytes: &[u8], x0: f32, line_adv: f32, ra: usize, rb: usize) -> (f32, f32) {
+fn ltr_span_x(pl: &ParagraphLayout, p: &Piece<'_>, ascii: &AsciiLine, bytes: &[u8], ra: usize, rb: usize, budget: &mut usize) -> (f32, f32) {
+    if !bytes.is_ascii() { return lazy::latin1_span_x(ascii, bytes, ra, rb, pl.newline, |la| line_x_offset(pl, p, bytes, ascii, la)); }
+    // Keep 1 slot reserved so a huge multi-line selection still shapes its trailing partial-line endpoint.
+    // Skip the fallback cache when this line's slot is exhausted so intervening caret/hit queries
+    // cannot alter selection geometry by warming or evicting `adv_cache`.
+    let partial = (ra > 0 || rb < bytes.len()) && ra < rb;
+    let shaped = if partial || *budget > 1 {
+        ascii.shaped_ltr_advances(bytes, Some(budget))
+    } else {
+        None
+    };
+    let line_adv = shaped.as_ref().map_or_else(|| advance_range(ascii, bytes, 0, bytes.len()), |s| s.1);
+    let x0 = line_x_offset(pl, p, bytes, ascii, line_adv);
+    if ra >= rb { return trailing_newline_x(x0, line_adv, pl.newline); }
     let mut cx = f64::from(x0);
-    if ra == 0 && rb == line_bytes.len() {
-        return (x0, (cx + f64::from(line_adv)) as f32);
-    }
+    if ra == 0 && rb == bytes.len() { return (x0, (cx + f64::from(line_adv)) as f32); }
     let mut xa = cx;
-    for (i, &b) in line_bytes[..rb].iter().enumerate() {
-        if i == ra {
-            xa = cx;
-        }
-        cx += f64::from(ascii.char_advance(b, line_bytes.get(i + 1).copied()));
-    }
-    if ra == rb {
-        xa = cx;
+    for i in 0..rb {
+        if i == ra { xa = cx; }
+        let adv = shaped.as_ref().map_or_else(|| ascii.char_advance(bytes[i], bytes.get(i + 1).copied()), |s| s.0[i]);
+        cx += f64::from(adv);
     }
     (xa as f32, cx as f32)
 }
@@ -97,7 +112,7 @@ pub(super) fn make_waiting_line(
     } else {
         (y, y + height, y, y + height)
     };
-    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom, soft_wrap_end: false, start_col: 0, line_adv: 0.0, hanging: 0.0 }
+    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom, soft_wrap_end: false, start_col: 0, line_adv: 0.0, hanging: 0.0, indent: 0.0, src_start: start, src_end: end }
 }
 
 /// Resolves the waiting line holding document byte `at` (with `side` affinity) inside unshaped piece `p`.
@@ -456,10 +471,12 @@ fn line_x_at(
         let (x0, clusters) = rtl_visual_clusters(pl, p, bytes, &lazy.ascii);
         return Some(rtl_caret_x(&clusters, x0, col));
     }
-    let line_adv = advance_range(&lazy.ascii, bytes, 0, bytes.len());
+    if !bytes.is_ascii() { return Some(lazy::latin1_line_x_at(&lazy.ascii, bytes, None, col, |la| line_x_offset(pl, p, bytes, &lazy.ascii, la))); }
+    let shaped = lazy.ascii.shaped_ltr_advances(bytes, None);
+    let line_adv = shaped.as_ref().map_or_else(|| advance_range(&lazy.ascii, bytes, 0, bytes.len()), |s| s.1);
     let mut cx = line_x_offset(pl, p, bytes, &lazy.ascii, line_adv);
-    for (i, &b) in bytes[..col.min(bytes.len())].iter().enumerate() {
-        cx += lazy.ascii.char_advance(b, bytes.get(i + 1).copied());
+    for i in 0..col.min(bytes.len()) {
+        cx += shaped.as_ref().map_or_else(|| lazy.ascii.char_advance(bytes[i], bytes.get(i + 1).copied()), |s| s.0[i]);
     }
     Some(cx)
 }
@@ -503,14 +520,16 @@ fn hit_on_line(
         let (x0, clusters) = rtl_visual_clusters(pl, p, bytes, &lazy.ascii);
         return Some(rtl_hit(&clusters, wl, x0, x));
     }
-    let line_adv = advance_range(&lazy.ascii, bytes, 0, bytes.len());
+    if !bytes.is_ascii() { return Some(lazy::latin1_hit_on_line(&lazy.ascii, bytes, None, wl.start, wl.end, x, |la| line_x_offset(pl, p, bytes, &lazy.ascii, la))); }
+    let shaped = lazy.ascii.shaped_ltr_advances(bytes, None);
+    let line_adv = shaped.as_ref().map_or_else(|| advance_range(&lazy.ascii, bytes, 0, bytes.len()), |s| s.1);
     let x0 = line_x_offset(pl, p, bytes, &lazy.ascii, line_adv);
     if bytes.is_empty() || x <= x0 {
         return Some((wl.start, crate::Affinity::Downstream, None));
     }
     let mut cx = x0;
     for (i, &b) in bytes.iter().enumerate() {
-        let adv = lazy.ascii.char_advance(b, bytes.get(i + 1).copied());
+        let adv = shaped.as_ref().map_or_else(|| lazy.ascii.char_advance(b, bytes.get(i + 1).copied()), |s| s.0[i]);
         if x <= cx + adv {
             return Some(if x - cx <= adv * 0.5 {
                 (wl.start + i, crate::Affinity::Downstream, None)
@@ -667,6 +686,7 @@ pub(super) fn push_range_boxes(
     b: usize,
     out: &mut Vec<(BoundingBox, f32, usize)>,
     line_tops: &mut Vec<f64>,
+    shape_budget: &mut usize,
 ) {
     if a >= b {
         return;
@@ -675,7 +695,7 @@ pub(super) fn push_range_boxes(
     let ascii = &lazy.ascii;
     let base_line = pl.paragraph_line_offset(p.index);
     let n = (pl.paragraphs[p.index].lines as usize).max(1);
-    let rtl = p.flow == Flow::Rtl;
+    let (rtl, mut shaped_row) = (p.flow == Flow::Rtl, None);
     let has_following_para = p.index + 1 < pl.paragraphs.len();
     for_each_waiting_line(pl, p, |wl, line_bytes| {
         if wl.start >= b {
@@ -715,16 +735,10 @@ pub(super) fn push_range_boxes(
             return;
         }
         let (bx0, mut bx1) = if pl.paragraphs[p.index].is_fixed_wrap() {
-            let Some((x0, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa.min(sb), sb, line_bytes) else { return };
-            if sa < sb { (xa, xb) } else { trailing_newline_x(x0, wl.line_adv, pl.newline) }
+            let Some((x0, la, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa.min(sb), sb, line_bytes, shape_budget, &mut shaped_row) else { return };
+            if sa < sb { (xa, xb) } else { trailing_newline_x(x0, la, pl.newline) }
         } else {
-            let line_adv = advance_range(ascii, line_bytes, 0, line_bytes.len());
-            let x0 = line_x_offset(pl, p, line_bytes, ascii, line_adv);
-            if sa < sb {
-                range_x_f64(ascii, line_bytes, x0, line_adv, sa - wl.start, sb - wl.start)
-            } else {
-                trailing_newline_x(x0, line_adv, pl.newline)
-            }
+            ltr_span_x(pl, p, ascii, line_bytes, sa - wl.start, sb.saturating_sub(wl.start), shape_budget)
         };
         if sa < sb && nl_selected {
             bx1 += pl.newline;
@@ -746,13 +760,14 @@ pub(super) fn push_inline_boxes(
     a: usize,
     b: usize,
     out: &mut Vec<BoundingBox>,
+    shape_budget: &mut usize,
 ) {
     if a >= b {
         return;
     }
     let Some(lazy) = pl.lazy.as_deref() else { return };
     let ascii = &lazy.ascii;
-    let rtl = p.flow == Flow::Rtl;
+    let (rtl, mut shaped_row) = (p.flow == Flow::Rtl, None);
     for_each_waiting_line(pl, p, |wl, line_bytes| {
         if wl.start >= b {
             return;
@@ -775,12 +790,10 @@ pub(super) fn push_inline_boxes(
             return;
         }
         let (bx0, bx1) = if pl.paragraphs[p.index].is_fixed_wrap() {
-            let Some((_, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa, sb, line_bytes) else { return };
+            let Some((_, _, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa, sb, line_bytes, shape_budget, &mut shaped_row) else { return };
             (xa, xb)
         } else {
-            let line_adv = advance_range(ascii, line_bytes, 0, line_bytes.len());
-            let x0 = line_x_offset(pl, p, line_bytes, ascii, line_adv);
-            range_x_f64(ascii, line_bytes, x0, line_adv, sa - wl.start, sb - wl.start)
+            ltr_span_x(pl, p, ascii, line_bytes, sa - wl.start, sb - wl.start, shape_budget)
         };
         if bx1 > bx0 {
             out.push(BoundingBox::new(bx0, y0, bx1, y1));

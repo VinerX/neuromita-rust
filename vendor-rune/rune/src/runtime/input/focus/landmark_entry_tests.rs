@@ -480,7 +480,7 @@ fn landmark_entry_preserves_hot_sizes_updates_keep_epoch_and_respects_modal() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<super::Node>(), 136);
+        assert!(std::mem::size_of::<super::Node>() <= 104);
     }
     assert!(el().cold.focus.is_empty());
 
@@ -518,8 +518,7 @@ fn landmark_entry_preserves_hot_sizes_updates_keep_epoch_and_respects_modal() {
     let epoch_of = |rt: &Runtime<State>, key: &str| -> u32 {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .map(|n| n.epoch)
             .unwrap_or_else(|| panic!("missing node '{key}'"))

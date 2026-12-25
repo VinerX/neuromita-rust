@@ -3,6 +3,7 @@
 //! read where each frame drew the element, after scroll viewports, ancestor clips, effective
 //! opacity, and a web page's own scroll (`App::web_document`).
 use super::*;
+use crate::runtime::layout_read::reports::coalesce::{ObserverBatch, ObserverScope};
 
 /// Last reported visibility state for an element across frames.
 #[derive(Clone, Copy, Default)]
@@ -91,8 +92,12 @@ impl VisibleInput {
     #[doc(hidden)] pub commit_gen: u64,
     #[doc(hidden)] pub nodes_gen: u64,
     #[doc(hidden)] pub meta_nodes_gen: u64,
+    #[doc(hidden)] pub meta_commit_gen: u64,
     #[doc(hidden)] pub retained_splices: u64,
+    #[doc(hidden)] pub same_topo_rebuilds: u64,
     #[doc(hidden)] pub no_exiting: bool,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub meta_rebuilds: usize,
     #[doc(hidden)] pub observer_sig: u64,
     #[doc(hidden)] pub page_top_bits: u32,
     #[doc(hidden)] pub page_view_bits: u32,
@@ -249,7 +254,7 @@ impl VisibleInput {
 impl RuntimeCore {
     fn find_ancestor_named(&self, mut cursor: Option<usize>, selector: &str) -> Option<usize> {
         while let Some(a) = cursor {
-            let node = &self.tree.nodes[a];
+            let node = self.tree.node(a);
             if node.named(selector) {
                 return Some(a);
             }
@@ -282,8 +287,9 @@ impl RuntimeCore {
             if a == root_idx {
                 break;
             }
-            let an = &self.tree.nodes[a];
+            let an = self.tree.node(a);
             if let Some(&ad) = self.paint.drawn.get(a) {
+                let ad = self.spatial_offset_xywh(a, ad);
                 let clips_both = an.scroll.is_some()
                     || an.collapsing()
                     || an.vis.cold.get().is_some_and(|vc| vc.clip_radius.is_some() || vc.clip_corners.is_some());
@@ -313,7 +319,7 @@ impl RuntimeCore {
     }
 
     fn compute_visible_meta(&self, i: usize) -> VisibleMeta {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let static_layer_opaque = self.tree.effective_layer_opacity(i) > 0.0;
         let mut resolved_root_idx = u32::MAX;
         let mut has_intermediate_clips = false;
@@ -330,7 +336,7 @@ impl RuntimeCore {
                 if a == root_idx {
                     break;
                 }
-                let an = &self.tree.nodes[a];
+                let an = self.tree.node(a);
                 let static_clip = an.scroll.is_some()
                     || an.collapsing()
                     || an.vis.cold.get().is_some_and(|vc| {
@@ -359,9 +365,9 @@ impl RuntimeCore {
         top: f32,
         meta: VisibleMeta,
     ) -> VisibleInput {
-        let n = &self.tree.nodes[i];
-        let drawn = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
-        let presented = self.scene.presented(n.id).is_some();
+        let n = self.tree.node(i);
+        let drawn = self.paint.drawn.get(i).map(|&r| self.spatial_offset_xywh(i, r).map(f32::to_bits));
+        let presented = self.scene_presented_at(i, n.id).is_some();
         // `meta.static_layer_opaque` caches only commit-invariant `vis.layer_opacity`; animated
         // ancestor `OPACITY` / `PRESENCE_OPACITY` / `live_opacity` still flows through
         // `paint.inh_scratch[i].opacity` every frame.
@@ -372,7 +378,7 @@ impl RuntimeCore {
                 .inh_scratch
                 .get(i)
                 .is_some_and(|h| !h.anchor_hidden() && h.opacity > 0.0);
-        let clip = self.screen_clip_of_parent(n.parent()).map(f32::to_bits);
+        let clip = crate::runtime::elements::spatial_clip_px_from(&self.paint, i, self.screen_clip_of_parent(n.parent())).map(f32::to_bits);
         let (root_drawn, inter_clip) = if meta.resolved_root_idx != u32::MAX {
             let root_idx = meta.resolved_root_idx as usize;
             let inter = if meta.has_intermediate_clips || !self.paint.row_mask.is_empty() {
@@ -382,7 +388,7 @@ impl RuntimeCore {
                 None
             };
             (
-                self.paint.drawn.get(root_idx).map(|r| r.map(f32::to_bits)),
+                self.paint.drawn.get(root_idx).map(|&r| self.spatial_offset_xywh(root_idx, r).map(f32::to_bits)),
                 inter,
             )
         } else {
@@ -407,7 +413,7 @@ impl RuntimeCore {
             return None;
         }
         let drawn = inp.drawn()?.map(f32::from_bits);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let h = n.handlers.get()?;
         let has_vis = h.on_visible.is_some();
         let has_int = h.on_intersection.is_some();
@@ -461,21 +467,13 @@ impl RuntimeCore {
             }
         }
         if let Some(on) = queue_vis {
-            let path = n.path.clone();
-            self.frame
-                .queue
-                .retain(|a| !matches!(a, Action::Visible(p, _) if *p == path));
-            self.frame.queue.push(Action::Visible(path.to_string(), on));
+            self.frame.queue.push(Action::Visible(n.path.clone(), on));
             *queued = true;
         }
         if let Some(entry) = queue_int {
-            let path = self.tree.nodes[i].path.clone();
             self.frame
                 .queue
-                .retain(|a| !matches!(a, Action::Intersection(p, _) if *p == path));
-            self.frame
-                .queue
-                .push(Action::Intersection(path.to_string(), entry));
+                .push(Action::Intersection(self.tree.node(i).path.clone(), entry));
             *queued = true;
         }
         Some(next)
@@ -499,24 +497,20 @@ impl RuntimeCore {
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
         let retained_splices = self.commit.retained.stats.splices;
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        let no_exiting = self.scene.exiting().is_empty() && self.tree.nodes.len() == present_len;
+        let no_exiting = self.scene.exiting().is_empty() && self.tree.exiting_slots().is_empty();
         let (top_bits, view_bits, vp_w_bits, scale_bits) =
             (top.to_bits(), view.to_bits(), self.viewport.0.to_bits(), s.to_bits());
+        let same_topo_rebuilds = self.tree.report_gates.same_topo_rebuilds();
+        let meta_nodes_gen = self.tree.report_gates.visible.meta_nodes_gen;
+        let meta_commit_gen = self.tree.report_gates.visible.meta_commit_gen;
         let mut entries = std::mem::take(&mut self.tree.report_gates.visible.entries);
         let mut meta = std::mem::take(&mut self.tree.report_gates.visible.meta);
         let mut changed = std::mem::take(&mut self.tree.report_gates.visible.changed);
         changed.clear();
-        if self.tree.report_gates.visible.meta_nodes_gen != nodes_gen
-            || meta.len() != observers.on_visible.len()
-        {
-            meta.clear();
-            meta.extend(observers.on_visible.iter().map(|&i| self.compute_visible_meta(i)));
-            self.tree.report_gates.visible.meta_nodes_gen = nodes_gen;
-        }
         let mut cached_sig: Option<u64> = None;
-        let (header_same, exact_tree, retained_hit) = {
-            let gate = &self.tree.report_gates.visible;
+        let (header_same, exact_tree, retained_hit, same_topo_hit) = {
+            let gates = &self.tree.report_gates;
+            let gate = &gates.visible;
             let base_ok = gate.active
                 && gate.page_top_bits == top_bits
                 && gate.page_view_bits == view_bits
@@ -524,37 +518,78 @@ impl RuntimeCore {
                 && gate.scale_bits == scale_bits
                 && entries.len() == observers.on_visible.len();
             let exact = gate.commit_gen == commit_gen && gate.nodes_gen == nodes_gen;
-            let retained = base_ok
+            let delta = commit_gen.wrapping_sub(gate.commit_gen);
+            let ret_delta = retained_splices.wrapping_sub(gate.retained_splices);
+            let retained_only = delta != 0 && delta == ret_delta;
+            let same_topo_only = !retained_only
+                && gates.same_topo_only(delta, ret_delta, gate.same_topo_rebuilds, nodes_gen);
+            let sig_ok = base_ok
                 && !exact
                 && no_exiting
                 && gate.no_exiting
-                && commit_gen != gate.commit_gen
-                && commit_gen.wrapping_sub(gate.commit_gen)
-                    == retained_splices.wrapping_sub(gate.retained_splices)
+                && (retained_only || same_topo_only)
                 && *cached_sig.get_or_insert_with(|| {
                     layout_read::reports::observer_nodes_sig(
                         &observers.on_visible,
-                        &self.tree.nodes,
+                        &self.tree,
+                        self.geom(),
                         false,
                     )
                 }) == gate.observer_sig;
-            (base_ok && (exact || retained), exact, retained)
+            let retained = sig_ok && retained_only;
+            let same_topo = sig_ok && same_topo_only;
+            (base_ok && (exact || retained || same_topo), exact, retained, same_topo)
         };
         if header_same {
-            for (k, (&i, &m)) in observers.on_visible.iter().zip(&meta).enumerate() {
+            let reusable_prefix = if meta_nodes_gen == nodes_gen
+                && meta.len() == observers.on_visible.len()
+            {
+                usize::MAX
+            } else if (retained_hit || same_topo_hit)
+                && meta.len() == observers.on_visible.len()
+            {
+                self.tree
+                    .report_gates
+                    .clean_prefix_for(meta_commit_gen, commit_gen, nodes_gen)
+            } else {
+                0
+            };
+            if meta.len() != observers.on_visible.len() {
+                meta.clear();
+                meta.resize(observers.on_visible.len(), VisibleMeta::default());
+            }
+            #[cfg(any(test, feature = "test-helpers"))]
+            let mut meta_rebuilt = false;
+            for (k, &i) in observers.on_visible.iter().enumerate() {
+                let m = if i < reusable_prefix {
+                    meta[k]
+                } else {
+                    let m = self.compute_visible_meta(i);
+                    meta[k] = m;
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    { meta_rebuilt = true; }
+                    m
+                };
                 let input = self.visible_input_for_meta(i, top, m);
                 if entries[k] != input {
                     entries[k] = input;
                     changed.push(k as u32);
                 }
             }
+            #[cfg(any(test, feature = "test-helpers"))]
+            if meta_rebuilt {
+                self.tree.report_gates.visible.meta_rebuilds += 1;
+            }
             if changed.is_empty() {
                 let gate = &mut self.tree.report_gates.visible;
-                if retained_hit {
+                if retained_hit || same_topo_hit {
                     gate.commit_gen = commit_gen;
                     gate.nodes_gen = nodes_gen;
                     gate.retained_splices = retained_splices;
+                    gate.same_topo_rebuilds = same_topo_rebuilds;
                 }
+                gate.meta_nodes_gen = nodes_gen;
+                gate.meta_commit_gen = commit_gen;
                 gate.entries = entries;
                 gate.meta = meta;
                 gate.changed = changed;
@@ -563,11 +598,16 @@ impl RuntimeCore {
             if exact_tree {
                 #[cfg(any(test, feature = "test-helpers"))]
                 { self.tree.report_gates.visible_passes += 1; }
+                let batch = ObserverBatch::begin(
+                    &self.frame.queue,
+                    self.tree.node_index.is_synced_len(self.tree.live_len()),
+                    ObserverScope::Visible,
+                );
                 let mut queued = false;
                 for &k in &changed {
                     let k = k as usize;
                     let i = observers.on_visible[k];
-                    let id = self.tree.nodes[i].id;
+                    let id = self.tree.node(i).id;
                     let prev = self.commit.visible_fired_get(id).unwrap_or_default();
                     match self.eval_visible_observer(
                         i,
@@ -582,14 +622,25 @@ impl RuntimeCore {
                         None => self.commit.visible_fired_remove(id),
                     }
                 }
+                batch.finish(&mut self.frame.queue);
                 changed.clear();
                 let gate = &mut self.tree.report_gates.visible;
+                gate.meta_nodes_gen = nodes_gen;
+                gate.meta_commit_gen = commit_gen;
                 gate.entries = entries;
                 gate.meta = meta;
                 gate.changed = changed;
                 return queued;
             }
         } else {
+            if meta_nodes_gen != nodes_gen || meta.len() != observers.on_visible.len() {
+                meta.clear();
+                meta.extend(observers.on_visible.iter().map(|&i| self.compute_visible_meta(i)));
+                #[cfg(any(test, feature = "test-helpers"))]
+                if !observers.on_visible.is_empty() {
+                    self.tree.report_gates.visible.meta_rebuilds += 1;
+                }
+            }
             entries.clear();
             entries.extend(
                 observers
@@ -602,9 +653,14 @@ impl RuntimeCore {
         #[cfg(any(test, feature = "test-helpers"))]
         { self.tree.report_gates.visible_passes += 1; }
         let (last, mut seen) = self.commit.take_visible_fired();
+        let batch = ObserverBatch::begin(
+            &self.frame.queue,
+            self.tree.node_index.is_synced_len(self.tree.live_len()),
+            ObserverScope::Visible,
+        );
         let mut queued = false;
         for (&i, &inp) in observers.on_visible.iter().zip(&entries) {
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             let prev = last.get(&id).copied().unwrap_or_default();
             if let Some(next) =
                 self.eval_visible_observer(i, inp, top, view, s, prev, &mut queued)
@@ -612,16 +668,20 @@ impl RuntimeCore {
                 seen.insert(id, next);
             }
         }
+        batch.finish(&mut self.frame.queue);
         self.commit.set_visible_fired(seen, last);
         let observer_sig = cached_sig.unwrap_or_else(|| {
-            layout_read::reports::observer_nodes_sig(&observers.on_visible, &self.tree.nodes, false)
+            layout_read::reports::observer_nodes_sig(&observers.on_visible, &self.tree, self.geom(), false)
         });
         changed.clear();
         let gate = &mut self.tree.report_gates.visible;
         gate.active = true;
         gate.commit_gen = commit_gen;
         gate.nodes_gen = nodes_gen;
+        gate.meta_nodes_gen = nodes_gen;
+        gate.meta_commit_gen = commit_gen;
         gate.retained_splices = retained_splices;
+        gate.same_topo_rebuilds = same_topo_rebuilds;
         gate.no_exiting = no_exiting;
         gate.observer_sig = observer_sig;
         gate.page_top_bits = top_bits;

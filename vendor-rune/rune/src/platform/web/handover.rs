@@ -1,13 +1,13 @@
 //! CPU-first GPU acquisition, hand-over from the CPU canvas to WebGPU/WebGL2, and device/context
 //! loss and restore recovery.
 
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{future::Future, pin::Pin, sync::atomic::Ordering, time::Duration};
 use rune_window::platform::web::WindowExtWebSys;
 
 mod loss;
 use crate::time::Instant;
 use super::{
-    Browser, Start, Wake, after,
+    Browser, Start, Wake, after, cpu_canvas,
     gpu::{self, Draw, Loss},
     health, pipelines, recovery::CpuCanvasFallback, web_math, yield_turn,
 };
@@ -69,6 +69,13 @@ impl Browser {
                         cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
                         upgrade_redraw = web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled));
                     }
+                    let tier = r.draw.cpu_render_tier();
+                    upgrade_redraw |= r.app.rt_mut().set_render_tier(tier) | r.in_canvas.set_cpu_render_tier(tier);
+                    if r.cpu_blocked_on_gpu && !r.presented {
+                        r.frame_touch.mark_full();
+                        r.note_covered_dirty();
+                        upgrade_redraw = true;
+                    }
                     fallback = Some((stage, why, r.window_key.clone()));
                     false
                 }
@@ -90,8 +97,7 @@ impl Browser {
                             r.sync_gpu_panic_state();
                             self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                             let rt = r.app.rt_mut();
-                            rt.set_renderer_kind(crate::RendererKind::Gpu);
-                            rt.set_gpu_adapter_info(Some(adapter_info));
+                            super::draw::sync_rt_gpu(rt, Some(adapter_info));
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
                             if let Some(window) = &self.window {
@@ -105,7 +111,12 @@ impl Browser {
                             // The browser compiles the renderer's pipelines in its GPU process, in order: a submit
                             // made after them is answered once they're built.
                             side.gpu.queue.submit([]);
-                            let barrier = gpu::when_done(&side, &self.proxy, Wake::HandoverBuilt);
+                            let barrier = gpu::when_done_or_timeout(
+                                &side,
+                                &self.proxy,
+                                Wake::HandoverBuilt,
+                                Wake::HandoverBuiltTimeout(side.gpu.device_key().as_u64()),
+                            );
                             {
                                 let rt = r.app.rt_mut();
                                 rt.text.atlas.resident_caches.clear();
@@ -218,43 +229,62 @@ impl Browser {
         self.apply_handover_effects(effects);
     }
 
+    /// The initial empty-queue WebGPU or WebGL2 barrier exhausted `FINISH_LIMIT` without resolving.
+    /// Ignores stale wakes from a superseded device, already-completed barriers, or a lost device
+    /// (handled by `lost_device`).
+    pub(super) fn on_handover_built_timeout(&mut self, device_key: u64) {
+        let should_timeout = {
+            let running = self.running.borrow();
+            matches!(
+                running.as_ref().map(|r| &r.draw),
+                Some(Draw::HandingOver(h))
+                    if h.side.gpu.device_key().as_u64() == device_key
+                        && !h.side.gpu.is_lost()
+                        && h.barrier.as_ref().is_some_and(|b| !b.is_done())
+            )
+        };
+        if should_timeout {
+            self.step_handover(web_math::handover_machine::HandoverEvent::BuildTimeout);
+        }
+    }
+
     /// `onSubmittedWorkDone` resolved for the submitted hand-over GPU frame `attempt`.
     pub(super) fn on_handover_done(&mut self, attempt: crate::machine::Attempt) {
         self.step_handover(web_math::handover_machine::HandoverEvent::GpuDone { attempt });
     }
 
-    /// The `FINISH_LIMIT` timeout timer fired for `attempt`. On WebGL2, gives the device one
-    /// final non-blocking poll first so a tab that was hidden (pausing rAF) still completes
-    /// cleanly if the GPU already finished.
-    pub(super) fn on_handover_timeout(&mut self, attempt: crate::machine::Attempt) {
+    /// The `FINISH_LIMIT` timeout timer fired for `attempt`. Delegates to
+    /// [`Self::poll_handover_timeout`] so WebGL2 still gets one final non-blocking poll before an
+    /// elapsed deadline fails hand-over.
+    pub(super) fn on_handover_timeout(&mut self, _attempt: crate::machine::Attempt) {
+        self.poll_handover_timeout();
+    }
+
+    /// Checks whether an in-flight hand-over or flip frame has passed `FINISH_LIMIT`. On WebGL2,
+    /// gives the device one final non-blocking poll first once the deadline elapses so a tab whose
+    /// `requestAnimationFrame` was paused still completes cleanly if the GPU already finished.
+    pub(super) fn poll_handover_timeout(&mut self) {
+        let now = Instant::now();
         let polled_done = {
             let running = self.running.borrow();
             match running.as_ref().map(|r| &r.draw) {
-                Some(Draw::HandingOver(h))
-                    if h.state.waiting_for_gpu() && web_math::needs_device_poll(h.side.backend) =>
-                {
-                    if let Some(barrier) = h.barrier.as_ref() {
+                Some(Draw::HandingOver(h)) if web_math::needs_device_poll(h.side.backend) => {
+                    h.state.expired_gpu_attempt(now).and_then(|attempt| {
+                        let barrier = h.barrier.as_ref()?;
                         // A lost device fails the poll; the barrier then stays unfinished and the
                         // timeout below falls back to the CPU as it would without the poll.
                         h.side.gpu.device.poll(rune_gpu::PollType::Poll).ok();
-                        barrier.is_done()
-                    } else {
-                        false
-                    }
+                        barrier.is_done().then_some(attempt)
+                    })
                 }
-                _ => false,
+                _ => None,
             }
         };
-        if polled_done {
+        if let Some(attempt) = polled_done {
             self.on_handover_done(attempt);
         } else {
-            self.poll_handover_timeout();
+            self.step_handover(web_math::handover_machine::HandoverEvent::Tick { now });
         }
-    }
-
-    /// Checks whether a hand-over frame in `WaitingDone` has passed `FINISH_LIMIT`.
-    pub(super) fn poll_handover_timeout(&mut self) {
-        self.step_handover(web_math::handover_machine::HandoverEvent::Tick { now: Instant::now() });
     }
 
     fn step_handover(&mut self, event: web_math::handover_machine::HandoverEvent) {
@@ -314,8 +344,7 @@ impl Browser {
             r.last_presented = None;
             let adapter_info = r.draw.gpu().map(|s| std::sync::Arc::new(s.gpu.adapter.get_info()));
             self.shared.set_gpu_adapter_info(adapter_info.clone());
-            r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-            r.app.rt_mut().set_gpu_adapter_info(adapter_info.clone());
+            super::draw::sync_rt_gpu(r.app.rt_mut(), adapter_info.clone());
             r.in_canvas.sync_handover_gpu(adapter_info);
             if let Some(window) = &self.window {
                 let _ = r.sync_surface_scale(window);
@@ -380,6 +409,10 @@ impl Browser {
         let window_key = self.running.borrow_mut().as_mut().map(|r| {
             if let Some(cpu) = r.draw.cpu_mut() {
                 cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
+            }
+            if !r.presented {
+                r.frame_touch.mark_full();
+                r.note_covered_dirty();
             }
             r.window_key.clone()
         });
@@ -450,14 +483,18 @@ impl Browser {
         let probe_target = self.webgpu_probe_target(&window, known_size, srgb_blend);
         let prewarm_effects = self.prewarm_effects;
         let (pending, proxy, shared) = (self.pending.clone(), self.proxy.clone(), self.shared.clone());
-        rune_core::web_promise::spawn_local(async move {
+        rune_core::web_promise::spawn_boxed(Box::pin(async move {
             let result = gpu::gpu(canvas, features, &shared.quitting, reject_software, probe_target).await;
-            deliver_gpu(result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, true).await;
-        });
+            deliver_gpu(DeliverGpu {
+                result, canvas_now, srgb_blend, prewarm_effects,
+                pending, proxy, shared, mark_answered: true,
+            }).await;
+        }));
     }
 
-    /// Canvas is ready on a `CpuFirst` page: when WebGPU compiles pipelines asynchronously, kick
-    /// off the async WebGPU probe now in parallel with pre-Frame-0 font fetch/decode.
+    /// Canvas is ready on a `CpuFirst` page: on desktop when WebGPU compiles pipelines
+    /// asynchronously, kick off the async WebGPU probe now in parallel with pre-Frame-0 font
+    /// fetch/decode; mobile defers until `on_first_cpu_frame` (or `on_cpu_needs_gpu`).
     pub(super) fn on_cpu_first_canvas_ready(&mut self) {
         let effects = {
             let (seq, startup) = &mut self.gpu_startup;
@@ -465,6 +502,7 @@ impl Browser {
                 has_navigator_gpu: health::has_navigator_gpu(),
                 compiles_async: pipelines::browser_compiles_async(),
                 webgl_enabled: cfg!(feature = "webgl"),
+                is_mobile: cpu_canvas::is_mobile(),
             })
         };
         self.run_gpu_startup_effects(effects);
@@ -569,16 +607,19 @@ impl Browser {
             self.proxy.clone(),
             self.shared.clone(),
         );
-        rune_core::web_promise::spawn_local(async move {
+        rune_core::web_promise::spawn_boxed(Box::pin(async move {
             match gpu::try_webgpu(&canvas, features, reject_software, probe_target).await {
-                Ok(pair) => deliver_gpu(Ok(pair), canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, true).await,
+                Ok(pair) => deliver_gpu(DeliverGpu {
+                    result: Ok(pair), canvas_now, srgb_blend, prewarm_effects,
+                    pending, proxy, shared, mark_answered: true,
+                }).await,
                 Err(err) => {
                     if shared.quitting.load(Ordering::Acquire) { return; }
                     *webgpu_err.borrow_mut() = Some(err);
                     proxy.send_event(Wake::WebGpuFailed).ok();
                 }
             }
-        });
+        }));
     }
 
     /// Starts WebGL2 setup on a CPU-first page after the quiet window, yielding between setup
@@ -601,7 +642,7 @@ impl Browser {
             self.proxy.clone(),
             self.shared.clone(),
         );
-        rune_core::web_promise::spawn_local(async move {
+        rune_core::web_promise::spawn_boxed(Box::pin(async move {
             let result = match gpu::try_webgl2(&canvas, features, &shared.quitting, reject_software).await {
                 Ok(pair) => Ok(pair),
                 Err(gl_err) => {
@@ -610,8 +651,11 @@ impl Browser {
                     Err(format!("WebGPU ({webgpu}) and WebGL2 ({gl_err}) unavailable"))
                 }
             };
-            deliver_gpu(result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, true).await;
-        });
+            deliver_gpu(DeliverGpu {
+                result, canvas_now, srgb_blend, prewarm_effects,
+                pending, proxy, shared, mark_answered: true,
+            }).await;
+        }));
     }
 
     /// Reports that no GPU backend is available on a CPU-first page so it stays on the CPU.
@@ -629,13 +673,8 @@ impl Browser {
     }
 }
 
-/// Finishes an async GPU acquisition:
-/// - WebGPU: warms pipelines via `createRenderPipelineAsync` when available and hands the live
-///   Pass-2 `Renderer` directly into `ReadyGpu` so `gpu_side` skips a 3rd `Renderer::try_new`.
-/// - WebGL2: when `KHR_parallel_shader_compile` is supported, builds and links the real `Renderer`
-///   once across browser turns via `pipelines::warm_webgl2` and hands it straight into `gpu_side`;
-///   otherwise yields a browser macrotask so synchronous `Renderer::try_new` runs in its own task.
-async fn deliver_gpu(
+/// Inputs packed for [`deliver_gpu`] (owned `'static` `wasm32` task payload).
+struct DeliverGpu {
     result: Result<(crate::render::Gpu, rune_gpu::Surface<'static>), String>,
     canvas_now: Option<((u32, u32), bool)>,
     srgb_blend: bool,
@@ -644,7 +683,25 @@ async fn deliver_gpu(
     proxy: rune_window::event_loop::EventLoopProxy<Wake>,
     shared: std::sync::Arc<crate::app::SharedCore>,
     mark_answered: bool,
-) {
+}
+
+/// Finishes an async GPU acquisition behind a `wasm32`-only `!Send` `Pin<Box<dyn Future>>` so all
+/// outer callers share one state machine:
+/// - WebGPU: warms pipelines via `createRenderPipelineAsync` when available and hands the live
+///   Pass-2 `Renderer` directly into `ReadyGpu` so `gpu_side` skips a 3rd `Renderer::try_new`.
+/// - WebGL2: when `KHR_parallel_shader_compile` is supported, builds and links the real `Renderer`
+///   once across browser turns via `pipelines::warm_webgl2` and hands it straight into `gpu_side`;
+///   otherwise yields a browser macrotask so synchronous `Renderer::try_new` runs in its own task.
+#[inline(never)]
+fn deliver_gpu(req: DeliverGpu) -> Pin<Box<dyn Future<Output = ()>>> {
+    Box::pin(deliver_gpu_inner(req))
+}
+
+#[inline(never)]
+async fn deliver_gpu_inner(req: DeliverGpu) {
+    let DeliverGpu {
+        result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, mark_answered,
+    } = req;
     if shared.quitting.load(Ordering::Acquire) {
         if let Ok((gpu, _)) = result { gpu.device.destroy(); }
         return;
@@ -661,38 +718,33 @@ async fn deliver_gpu(
                     if let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb_blend, false) {
                         match pipelines::warm_webgl2(&gpu.device, format, &shared.quitting).await {
                             pipelines::WebGlWarm::Ready(renderer) => {
-                                Ok(gpu::ReadyGpu { gpu, surface, renderer: Some(renderer) })
+                                finish_deliver(
+                                    Ok(gpu::ReadyGpu { gpu, surface, renderer: Some(renderer) }),
+                                    pending, proxy, shared,
+                                );
+                                return;
                             }
-                            pipelines::WebGlWarm::Unsupported => {
-                                if web_math::needs_ready_yield(backend) {
-                                    yield_turn().await;
-                                }
-                                Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
-                            }
+                            pipelines::WebGlWarm::Unsupported => {}
                             pipelines::WebGlWarm::Failed(why) => {
                                 gpu.device.destroy();
-                                Err(why)
+                                finish_deliver(Err(why), pending, proxy, shared);
+                                return;
                             }
                             pipelines::WebGlWarm::Aborted => {
                                 gpu.device.destroy();
                                 return;
                             }
                         }
-                    } else {
-                        if web_math::needs_ready_yield(backend) {
-                            yield_turn().await;
-                        }
-                        Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
                     }
                 }
                 #[cfg(not(feature = "webgl"))]
                 {
                     let _ = srgb_blend;
-                    if web_math::needs_ready_yield(backend) {
-                        yield_turn().await;
-                    }
-                    Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
                 }
+                if web_math::needs_ready_yield(backend) {
+                    yield_turn().await;
+                }
+                Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
             } else {
                 let srgb = canvas_now.map_or(srgb_blend, |(_, s)| s);
                 let renderer = if let Some(format) = pipelines::surface_render_format(&gpu, &surface, srgb) {
@@ -708,6 +760,15 @@ async fn deliver_gpu(
             }
         }
     };
+    finish_deliver(ready, pending, proxy, shared);
+}
+
+fn finish_deliver(
+    ready: Result<gpu::ReadyGpu, String>,
+    pending: std::rc::Rc<std::cell::RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
+    proxy: rune_window::event_loop::EventLoopProxy<Wake>,
+    shared: std::sync::Arc<crate::app::SharedCore>,
+) {
     // A loop that has closed was quit while the GPU started.
     if shared.quitting.load(Ordering::Acquire) || proxy.send_event(Wake::Ready).is_err() {
         if let Ok(ready_gpu) = ready {

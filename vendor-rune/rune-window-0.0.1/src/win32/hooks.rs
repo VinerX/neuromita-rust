@@ -2,7 +2,7 @@
 //! native `MouseActivateTracker`, pointer-sample scoping, and standalone test HWND creation.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use rune_alloc::bitflags;
+use rune_core::{FxBuildHasher, FxHashMap};
 use rune_win32::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     DM_POINTERHITTEST, HTCLIENT, MA_ACTIVATE, PostMessageW, WM_ACTIVATE, WM_ACTIVATEAPP,
@@ -91,7 +92,8 @@ static SYSTEM_SETTINGS_HOOK: Mutex<Option<SystemSettingsHook>> = Mutex::new(None
 thread_local! {
     /// Live `RuneWndProc` windows on the calling UI thread, registered in `WM_NCCREATE` and
     /// removed in `WM_NCDESTROY`.
-    static LIVE_WINDOWS: RefCell<HashMap<isize, NonNull<WindowData>>> = RefCell::new(HashMap::new());
+    static LIVE_WINDOWS: RefCell<FxHashMap<isize, NonNull<WindowData>>> =
+        const { RefCell::new(FxHashMap::with_hasher(FxBuildHasher)) };
     /// Active `(hwnd, x, y)` physical client point while a mouse button message is dispatching.
     static ACTIVE_PRESS_POINT: Cell<Option<(isize, i32, i32)>> = const { Cell::new(None) };
     /// Active `(hwnd, activated)` flag while a mouse button-down message is dispatching.
@@ -254,6 +256,12 @@ pub(crate) unsafe fn handle_system_settings_change(
         hook(window as isize, msg, wparam, area, &mut run_theme_check);
     } else {
         run_theme_check();
+    }
+    if msg == WM_SETTINGCHANGE {
+        let _held = super::cursor::clear_stock_cursor_cache();
+        if !userdata.destroyed.load(std::sync::atomic::Ordering::Acquire) {
+            super::cursor::reapply_window_cursor(window, &userdata.window_state);
+        }
     }
 }
 
@@ -741,6 +749,27 @@ pub(crate) fn remove_hwnd_popup_parent_hook(hwnd: isize, token: u64) -> bool {
 
 pub(crate) fn set_hwnd_skip_taskbar_reapply(hwnd: isize, skip: bool) -> bool {
     with_live_window(hwnd, |wd| { wd.window_state_lock().skip_taskbar = skip; }).is_some()
+}
+
+pub(crate) fn sync_hwnd_fullscreen_taskbar(hwnd: isize) -> bool {
+    let Some((fullscreen, visible, always_on_bottom)) = with_live_window(hwnd, |wd| {
+        let state = wd.window_state_lock();
+        let flags = state.window_flags();
+        (
+            state.fullscreen.is_some(),
+            flags.contains(WindowFlags::VISIBLE),
+            flags.contains(WindowFlags::ALWAYS_ON_BOTTOM),
+        )
+    }) else {
+        return false;
+    };
+    let raw = std::ptr::with_exposed_provenance_mut::<c_void>(hwnd as usize);
+    // SAFETY: `with_live_window` confirmed `hwnd` is a live window on this UI thread and released
+    // the state lock before invoking COM / `SetWindowPos`.
+    unsafe {
+        super::fullscreen::resync_taskbar_fullscreen(raw, fullscreen, visible, always_on_bottom);
+    }
+    true
 }
 
 pub(crate) fn set_hwnd_content_aspect_ratio(hwnd: isize, ratio: Option<(f32, f32)>) -> bool {

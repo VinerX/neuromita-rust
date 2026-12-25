@@ -127,6 +127,7 @@ fn flags_metadata_invariants() {
             FlagValue::Required(hint) | FlagValue::Optional(hint) => {
                 assert!(!hint.is_empty() && hint.trim() == hint, "bad value hint on {}", spec.name);
             }
+            other => panic!("unexpected FlagValue {other:?} on {}", spec.name),
         }
         assert_eq!(spec.repeatable, spec.name == "--crop", "unexpected repeatable on {}", spec.name);
         if spec.name != "--help" && spec.feature.is_none() {
@@ -243,6 +244,8 @@ fn flags_and_parser_stay_synchronized() {
             assert_eq!(spec.value, FlagValue::None);
             assert_eq!(lookup_flag("--help"), Some(FlagId::Help));
             assert_eq!(lookup_flag("-h"), Some(FlagId::Help));
+            let err = Args::try_parse_from(vec_s(&["--help=foo"])).unwrap_err().message();
+            assert!(err.contains("does not take a value"), "--help=foo: {err}");
             continue;
         }
         #[cfg(feature = "hot")]
@@ -251,6 +254,8 @@ fn flags_and_parser_stay_synchronized() {
             assert_eq!(spec.value, FlagValue::None);
             assert_eq!(spec.feature, Some("hot"));
             assert_eq!(lookup_flag("--hot"), Some(FlagId::Hot));
+            let err = Args::try_parse_from(vec_s(&["--hot=1"])).unwrap_err().message();
+            assert!(err.contains("does not take a value"), "--hot=1: {err}");
             continue;
         }
 
@@ -262,6 +267,11 @@ fn flags_and_parser_stay_synchronized() {
                 argv.push(spec.name.to_owned());
                 let (_, extra) = Args::parse_process_argv(argv, true);
                 assert!(extra.is_empty(), "{} left unexpected extra args: {extra:?}", spec.name);
+
+                let mut eq_argv = vec_s(&companions);
+                eq_argv.push(format!("{}=1", spec.name));
+                let err = Args::try_parse_from(eq_argv).unwrap_err().message();
+                assert!(err.contains("does not take a value"), "{}=1: {err}", spec.name);
             }
             FlagValue::Required(_) => {
                 let value = sample.unwrap_or_else(|| panic!("add a sample value in args_tests.rs for {}", spec.name));
@@ -270,9 +280,14 @@ fn flags_and_parser_stay_synchronized() {
                 argv.push(value.to_owned());
                 let (_, extra) = Args::parse_process_argv(argv, true);
                 assert!(extra.is_empty(), "{} {value} left unexpected extra args: {extra:?}", spec.name);
+
+                let mut eq_argv = vec_s(&companions);
+                eq_argv.push(format!("{}={value}", spec.name));
+                let (_, eq_extra) = Args::parse_process_argv(eq_argv, true);
+                assert!(eq_extra.is_empty(), "{}={value} left unexpected extra args: {eq_extra:?}", spec.name);
                 if spec.repeatable {
                     let mut repeated = vec_s(&companions);
-                    repeated.extend([spec.name.to_owned(), value.to_owned(), spec.name.to_owned(), value.to_owned()]);
+                    repeated.extend([spec.name.to_owned(), value.to_owned(), format!("{}={value}", spec.name)]);
                     let (args, extra) = Args::parse_process_argv(repeated, true);
                     assert!(extra.is_empty(), "repeated {} left unexpected extra args: {extra:?}", spec.name);
                     assert_eq!(args.crops.len(), 2, "repeated {} should accumulate", spec.name);
@@ -294,7 +309,13 @@ fn flags_and_parser_stay_synchronized() {
                 with_val.extend([spec.name.to_owned(), value.to_owned()]);
                 let (_, extra_val) = Args::parse_process_argv(with_val, true);
                 assert!(extra_val.is_empty(), "{} {value} left unexpected extra args: {extra_val:?}", spec.name);
+
+                let mut eq_then_pos = vec_s(&companions);
+                eq_then_pos.extend([format!("{}={value}", spec.name), "keep-me".to_owned()]);
+                let (_, extra_eq) = Args::parse_process_argv(eq_then_pos, true);
+                assert_eq!(extra_eq, vec_s(&["keep-me"]), "{}={value} left unexpected extra args: {extra_eq:?}", spec.name);
             }
+            other => panic!("unexpected FlagValue {other:?} on {}", spec.name),
         }
     }
 
@@ -696,10 +717,10 @@ fn video_encoding_flags_parse_validate_and_gate() {
 
 #[test]
 fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
-    let erased = include_str!("../window/spec/erased.rs").replace("\r\n", "\n");
+    let erased = include_str!("../../../rune-host/src/window/spec/erased.rs").replace("\r\n", "\n");
     assert!(
         erased.contains(
-            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
+            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\")))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
         ),
         "Erased<S>::take_overlays must stub out without tooling so ErasedOverlay is never instantiated"
     );
@@ -711,11 +732,11 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let erased_overlay = &erased[erased_overlay_pos..];
     assert!(
         erased_overlay.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test))]\n    fn into_headless_spec(self: Box<Self>) -> crate::window::tooling_hooks::ErasedHeadlessSpec {\n        crate::window::tooling_hooks::ErasedHeadlessSpec::Overlay(self.0)\n    }"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test, feature = \"test-hooks\"))]\n    fn into_headless_spec(self: Box<Self>) -> crate::window::tooling_hooks::ErasedHeadlessSpec {\n        crate::window::tooling_hooks::ErasedHeadlessSpec::Overlay(self.0)\n    }"
         ),
         "ErasedOverlay::into_headless_spec must remain gated under tooling/devtools-debug builds"
     );
-    let headless_spec = include_str!("headless/windows/spec.rs").replace("\r\n", "\n");
+    let headless_spec = include_str!("../../../rune-devtools/src/tooling/headless/windows/spec.rs").replace("\r\n", "\n");
     assert!(
         headless_spec.contains(
             "fn without_tooling_error() -> crate::app::StartError {\n    crate::app::StartError::Window(crate::app::WITHOUT_TOOLING.into())\n}"
@@ -723,35 +744,35 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
         "headless/windows/spec.rs must return StartError::Window(WITHOUT_TOOLING) when tooling is gated out"
     );
 
-    let host = include_str!("../window/host.rs").replace("\r\n", "\n");
+    let host = include_str!("../../../rune-host/src/window/host.rs").replace("\r\n", "\n");
     for gated in [
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod inspect;",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod window_script;",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) trace: Option<tooling_hooks::TraceHandle>,",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) inspect: inspect_state::HostInspectState,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n#[doc(hidden)] pub mod inspect;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n#[doc(hidden)] pub mod window_script;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n    #[doc(hidden)] pub trace: Option<tooling_hooks::TraceHandle>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n    #[doc(hidden)] pub window_script: Option<window_script::WindowScript>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n    #[doc(hidden)] pub inspect: inspect_state::HostInspectState,",
     ] {
         assert!(host.contains(gated), "missing release gate in window/host.rs: {gated}");
     }
 
-    let startup = include_str!("../window/startup.rs").replace("\r\n", "\n");
+    let startup = include_str!("../../../rune-host/src/window/startup.rs").replace("\r\n", "\n");
     assert!(
         startup.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(super) inspect: Option<host::inspect::InspectBridge>,"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n    #[doc(hidden)] pub inspect: Option<host::inspect::InspectBridge>,"
         ),
         "Windows::inspect must be gated out of non-tooling release builds"
     );
 
-    let event_loop = include_str!("../window/event_loop.rs").replace("\r\n", "\n");
+    let event_loop = include_str!("../../../rune-host/src/window/event_loop.rs").replace("\r\n", "\n");
     assert!(
         event_loop.contains("if args.window_script.is_some() || args.trace.is_some()"),
         "run_configured must reject --window-script and --trace when compiled without tooling"
     );
 
-    let args = include_str!("args.rs").replace("\r\n", "\n");
+    let args = include_str!("../../../rune-devtools/src/tooling/args.rs").replace("\r\n", "\n");
     assert!(
         args.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test))]\n        if a.window_script.is_some()"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test, feature = \"test-hooks\"))]\n        if a.window_script.is_some()"
         ),
         "Args::try_parse_split must gate try_read_window_script out of non-tooling release builds"
     );
@@ -774,17 +795,18 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
             "crates/rune/Cargo.toml default must keep `{opt_in}` opt-in: {rune_default}"
         );
     }
-    assert!(rune.contains("media = [\"full-runtime\", \"dep:rune-media\", \"rune-render/media\", \"rune-el/media\", \"rune-runtime/media\"]"));
-    assert!(rune.contains("audio-decode = [\"media\", \"rune-media?/audio-decode\"]"));
-    assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media?/ogg-audio\"]"));
+    assert!(rune.contains("native-surface = [\"full-runtime\", \"dep:rune-media-surface\", \"rune-render-core/media\", \"rune-render-fx?/media\", \"rune-el/media\", \"rune-runtime/media\", \"rune-runtime-paint/media\", \"rune-host/native-surface\", \"rune-devtools/native-surface\"]"));
+    assert!(rune.contains("media = [\"native-surface\", \"dep:rune-media-av\", \"rune-host/media\", \"rune-devtools/media\"]"));
+    assert!(rune.contains("audio-decode = [\"media\", \"rune-media-av?/audio-decode\"]"));
+    assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media-av?/ogg-audio\"]"));
     assert!(rune.contains("woff2 = [\"text-full\", \"rune-text/woff2\"]"));
 
-    let media = include_str!("../../../rune-media/Cargo.toml").replace("\r\n", "\n");
-    let media_default = default_line(&media, "crates/rune-media/Cargo.toml");
+    let media = include_str!("../../../rune-media-av/Cargo.toml").replace("\r\n", "\n");
+    let media_default = default_line(&media, "crates/rune-media-av/Cargo.toml");
     for opt_in in ["audio-decode", "ogg-audio"] {
         assert!(
             !media_default.contains(&format!("\"{opt_in}\"")),
-            "crates/rune-media/Cargo.toml default must keep `{opt_in}` opt-in: {media_default}"
+            "crates/rune-media-av/Cargo.toml default must keep `{opt_in}` opt-in: {media_default}"
         );
     }
 
@@ -875,29 +897,80 @@ fn native_cli_parsing_remains_invariant_with_tooling() {
 }
 
 #[test]
+fn equals_form_flags_parse_values_and_reject_switches() {
+    use crate::input::keycaps::Corner;
+
+    let (parsed, extra) = Args::try_parse_from(vec_s(&[
+        "--snap=dir/a=b.png",
+        "--at=0.5",
+        "--size=640x480",
+        "--scale=2",
+        "--theme=light",
+        "--playground=Sheet/Pane",
+        "--keys=top-right",
+        "--crop=0,0,100,100",
+        "--app-flag=123",
+        "--=keep",
+        "-h=keep",
+    ]))
+    .expect("equals-form flags must parse");
+    assert!(parsed.headless());
+    assert_eq!(parsed.snap, Some(PathBuf::from("dir/a=b.png")));
+    assert_eq!(parsed.at, Some(0.5));
+    assert_eq!(parsed.size, Some((640.0, 480.0)));
+    assert_eq!(parsed.scale, Some(2.0));
+    assert_eq!(parsed.theme.as_deref(), Some("light"));
+    assert_eq!(parsed.playground, Some(Some("Sheet/Pane".into())));
+    assert_eq!(parsed.keys, Some(Corner::TopRight));
+    assert_eq!(parsed.crops, vec![[0.0, 0.0, 100.0, 100.0]]);
+    assert_eq!(extra, vec_s(&["--app-flag=123", "--=keep", "-h=keep"]));
+
+    let (stories, extra_stories) = Args::try_parse_from(vec_s(&["--list-stories=stories.json", "after"])).unwrap();
+    assert_eq!(stories.list_stories, Some(Some(PathBuf::from("stories.json"))));
+    assert_eq!(extra_stories, vec_s(&["after"]));
+
+    assert!(Args::try_parse_from(vec_s(&["--keys=bogus"])).is_err());
+    assert!(Args::try_parse_from(vec_s(&["--keys="])).is_err());
+    assert!(Args::try_parse_from(vec_s(&["--at=bad"])).is_err());
+    assert!(Args::try_parse_from(vec_s(&["--snap=out.png", "--settle=true"])).unwrap_err().message().contains("does not take a value"));
+    assert!(Args::try_parse_from(vec_s(&["--help=foo"])).unwrap_err().message().contains("does not take a value"));
+
+    #[cfg(not(feature = "hot"))]
+    for bad_hot in ["--hot=1", "--snap-on-patch=out.png", "--hot-control=ctrl.json"] {
+        let err = Args::try_parse_from(vec_s(&[bad_hot])).unwrap_err().message();
+        assert!(err.contains("rune/hot"), "{bad_hot}: {err}");
+    }
+
+    let raw = vec_s(&["--snap=out.png", "--at=0.5"]);
+    let (off, off_extra) = Args::parse_process_argv(raw.clone(), false);
+    assert!(!off.headless() && off.snap.is_none() && off.at.is_none());
+    assert_eq!(off_extra, raw);
+}
+
+#[test]
 fn wasm32_without_tooling_strips_cli_flag_table_help_and_parser() {
-    let flags_src = include_str!("../app/flags.rs").replace("\r\n", "\n");
+    let flags_src = include_str!("../../../rune-host/src/app/flags.rs").replace("\r\n", "\n");
     for gated in [
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\nmacro_rules! define_flags",
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\ndefine_flags! {",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(crate) fn help_text() -> String",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n#[doc(hidden)] pub fn help_text() -> String",
         "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n    {\n        &[]\n    }",
     ] {
         assert!(flags_src.contains(gated), "missing wasm32 CLI gate in tooling/flags.rs: {gated}");
     }
 
-    let args_src = include_str!("args.rs").replace("\r\n", "\n");
+    let args_src = include_str!("../../../rune-devtools/src/tooling/args.rs").replace("\r\n", "\n");
     for gated in [
         "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            set_extra_args(argv);\n            Args::defaults()\n        }",
         "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            Ok((Args::defaults(), argv))\n        }",
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n    fn try_parse_split(",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) static HELP:",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) fn unwrap_parsed",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n#[doc(hidden)] pub static HELP:",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n#[doc(hidden)] pub fn unwrap_parsed",
     ] {
         assert!(args_src.contains(gated), "missing wasm32 CLI gate in tooling/args.rs: {gated}");
     }
 
-    let tooling_src = include_str!("../tooling.rs").replace("\r\n", "\n");
+    let tooling_src = include_str!("../../../rune-devtools/src/tooling.rs").replace("\r\n", "\n");
     for gated in [
         "extra_args,",
         "set_extra_args,",
@@ -906,7 +979,7 @@ fn wasm32_without_tooling_strips_cli_flag_table_help_and_parser() {
         assert!(tooling_src.contains(gated), "missing wasm32 CLI gate in tooling.rs: {gated}");
     }
 
-    let start_src = include_str!("../app/start.rs").replace("\r\n", "\n");
+    let start_src = include_str!("../../../rune-host/src/app/start.rs").replace("\r\n", "\n");
     for gated in [
         "#[cfg(feature = \"tooling\")]\n        Err(StartError::Help) => eprintln!(\"{}\", tooling_hooks::help_text()),",
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n            eprintln!(\"{}\", tooling_hooks::help_text());",

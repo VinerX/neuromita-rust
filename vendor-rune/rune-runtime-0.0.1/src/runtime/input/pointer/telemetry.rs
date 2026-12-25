@@ -295,7 +295,7 @@ impl RuntimeCore {
         let Some(i) = owner else {
             return PointerTarget { cursor, ..PointerTarget::default() };
         };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let target_id = match link_idx {
             Some(k) => n.id.0 ^ ((k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             None => n.id.0,
@@ -331,9 +331,7 @@ impl RuntimeCore {
         let corner_radius = if link_idx.is_some() {
             4.0 * zoom
         } else {
-            let radii = self
-                .scene
-                .presented(n.id)
+            let radii = self.scene_presented_at(i, n.id)
                 .map_or_else(|| n.vis.radii(), |p| p.radius.0);
             let max_r = radii.into_iter().fold(0.0f32, f32::max);
             if max_r.is_finite() && max_r > 0.0 { max_r * drawn_scale * zoom } else { 0.0 }

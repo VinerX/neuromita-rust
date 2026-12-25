@@ -9,7 +9,7 @@ use crate::color::Color;
 use crate::edit::TextEdit;
 use crate::growth::{GROWTH, StreamEdge, edge};
 use crate::shape::Shape;
-use crate::states::{downcast, edit_fn};
+use crate::states::downcast;
 use crate::text::{IconSource, Link, Span};
 use crate::tok::TextStyle;
 
@@ -60,7 +60,7 @@ mod text;
 pub fn text(content: impl IntoTextStr) -> El {
     text_inner(content.into_text_str())
 }
-#[doc(hidden)] pub fn text_inner(content: TextStr) -> El {
+#[inline] #[doc(hidden)] pub fn text_inner(content: TextStr) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
     e.text = Some(pool::alloc_text_spec(content));
@@ -74,8 +74,9 @@ pub mod virtual_list;
 mod visual;
 #[doc(hidden)] pub mod visuals;
 
+pub use crate::a11y::A11yTextAction;
 pub use a11y::{AutoComplete, Current, HasPopup, LargeContentSpec, LiveRegion, Orientation};
-#[doc(hidden)] pub use a11y::{A11y, A11yMore, Checked};
+#[doc(hidden)] pub use a11y::{A11y, A11yIndex, A11yMore, A11yMoreBox, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
 #[doc(hidden)] pub use crate::clipboard::tx::{
     CopyImageCallback, CopyImageFn, FormatReadFn, FormatsFn, PendingClipboardRead, PrimaryReadFn,
@@ -100,7 +101,7 @@ pub use handlers::{
     DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, GestureArenaHandler,
     HoverOffsetHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler,
     KeyHandler, LayoutHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler,
-    LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
+    LinkSecondaryHandler, MagicTapHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
     PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase,
     PhysicalInputHandler, PillPressHandler, PointerEvent, PointerHandler, PointerKind,
     PointerLockHandler, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler,
@@ -109,14 +110,14 @@ pub use handlers::{
     SwipeEdge, SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TouchHandler,
     TxHandler, ValueHandler, VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
 };
-#[doc(hidden)] pub use handlers::{A11yActionFn, ActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SelectionMenuBuildFn, SelectionMenuPickFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
+#[doc(hidden)] pub use handlers::{A11yActionFn, A11yTextActionFn, ActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SelectionMenuBuildFn, SelectionMenuPickFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
 #[cfg(any(any(test, feature = "test-helpers"), target_os = "ios"))]
 #[doc(hidden)] pub use handlers::altitude_azimuth_to_tilt;
 #[cfg(any(any(test, feature = "test-helpers"), target_os = "android"))]
 #[doc(hidden)] pub use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 #[doc(hidden)] pub use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
-pub use input::{Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, auto_grow, edit_access, text_input};
+pub use input::{AdaptiveGlyph, Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, WritingTools, auto_grow, edit_access, text_input};
 pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_fmt, text_static};
 #[doc(hidden)] pub use input::InputModelFlags;
 pub use items::VirtualItems;
@@ -126,8 +127,8 @@ pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 #[doc(hidden)] pub use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
-#[doc(hidden)]
-pub use rare::{AsHostedNativeView, HostedNativeView, HostedNativeViewSlot};
+pub use rare::AsHostedNativeView;
+#[doc(hidden)] pub use rare::{HostedNativeView, HostedNativeViewSlot};
 #[doc(hidden)] pub use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
 pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
@@ -136,22 +137,22 @@ pub use selection_scope::{apply_selection_off, freeze_selected, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms};
 #[doc(hidden)] pub use sticky::{Sticky, StickyEdge};
-pub use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
+pub use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, TextCold, TextDir, TextDirEvent, TextExtra, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
 pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextAnchor, TextPath, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use tx::PreparedRequest;
 #[doc(hidden)]
 pub use tx::{SharedWindowOpen, SharedWindowRequest};
 #[doc(hidden)] pub use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
-pub use tx::{InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
+pub use tx::{AppHideRequest, DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, SubtreeCaptureOptions, Tx, WakeKey, WheelForward};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::{ScrollAnchor, VirtualFill};
 pub use virtual_rows::{GridSection, GridSectionItem};
 #[doc(hidden)] pub use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
-pub use visual::{Visual, VisualCold, VisualRare};
+pub use visual::{Visual, VisualCold, VisualRare, VisualRareExtra};
 #[doc(hidden)] pub use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
-pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
+pub use visuals::{DotCycle, DotCycleDot, LayerFilter, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes
 /// ([`PositionedText`](crate::PositionedText)), for selectable, copyable, and accessible text over
@@ -376,6 +377,7 @@ impl PillStyle {
 #[doc(hidden)] pub type InputPressFn = Rc<dyn Fn(crate::states::States<'_>, &InputPress, &mut Tx) -> bool>;
 pub type InputPasteFn = Rc<dyn Fn(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx) -> bool>;
 #[doc(hidden)] pub type InputCopyFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx) -> Option<crate::ClipboardContent>>;
+#[doc(hidden)] pub type InputAdaptiveGlyphFn = Rc<dyn Fn(crate::states::States<'_>, AdaptiveGlyph, &mut Tx)>;
 pub type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu>;
 #[doc(hidden)] pub type FieldMenuPickFn = Rc<dyn Fn(crate::states::States<'_>, &str, &crate::FieldMenuContext, &mut Tx)>;
 /// What an `El::selection_copy` element copies for a selection inside it.
@@ -394,6 +396,7 @@ pub type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMe
 
 #[doc(hidden)] pub type LayoutTxFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 4], &mut Tx)>;
 pub type ScrollOffsetFn = Rc<dyn Fn(crate::ScrollPos)>;
+#[doc(hidden)] pub type ScrollOffsetTxFn = Rc<dyn Fn(crate::states::States<'_>, crate::ScrollPos, &mut Tx)>;
 #[doc(hidden)] pub type WindowFocusFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
 pub type LanguagesFn = Rc<dyn Fn(crate::states::States<'_>, Vec<String>, &mut Tx)>;
 

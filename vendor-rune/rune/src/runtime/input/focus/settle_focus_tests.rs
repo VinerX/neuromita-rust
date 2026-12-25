@@ -9,7 +9,7 @@ use crate::{Cx, El, Env, Spring, col, el};
 fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     rt.core()
         .focused_index()
-        .and_then(|i| rt.core().tree.nodes[i].key.as_deref().map(str::to_owned))
+        .and_then(|i| rt.core().tree.node(i).key.as_deref().map(str::to_owned))
 }
 
 fn btn(key: &'static str) -> El {
@@ -354,7 +354,7 @@ fn focus_next_in_ignores_exiting_tail_node_for_lost_from() {
     assert_eq!(focused_key(&rt).as_deref(), Some("first"));
 
     // Unmount "first" with an active exit transition while stepping forward inside "scope".
-    // The exiting tail node sits after live stops in `tree.nodes`, so `lost_from` must ignore it
+    // The exiting node stays marked exiting in `TreeState`, so `lost_from` must ignore it
     // instead of placing `tab_sort_key` past "second" and "third".
     rt.update(|s, tx| {
         s.remove_first = true;
@@ -365,9 +365,7 @@ fn focus_next_in_ignores_exiting_tail_node_for_lost_from() {
     assert!(
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .any(|n| n.key.as_deref() == Some("first")),
+            .find_slot(|n| n.key.as_deref() == Some("first")).is_some(),
         "unmounted button must remain in the exiting tail during its exit transition"
     );
     assert_eq!(
@@ -375,4 +373,157 @@ fn focus_next_in_ignores_exiting_tail_node_for_lost_from() {
         Some("second"),
         "focus_next_in must land on the first live stop instead of failing past exiting tail nodes"
     );
+}
+
+#[test]
+fn sync_requested_focus_reuses_topo_and_drains_swap_scratch_on_rest() {
+    use crate::native_view::focus::{KeyboardOwner, ResponderCommand};
+    use crate::{Link, NativeView, TextEdit, TextStyle, text, text_input};
+
+    struct State {
+        rows: usize,
+        show_controls: bool,
+        show_nv: bool,
+        inp_a: TextEdit,
+        inp_b: TextEdit,
+        nv: NativeView,
+        links: Vec<Option<String>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut root = col().key("root").w_full().h_full();
+        for i in 0..s.rows {
+            root = root.child(el().key(format!("r-{i}")).size(10.0, 1.0));
+        }
+        if s.show_controls {
+            root = root
+                .child(text_input(&s.inp_a, style).key("inp-a").size(140.0, 24.0).on_edit(|s: &mut State| &mut s.inp_a))
+                .child(text_input(&s.inp_b, style).key("inp-b").size(140.0, 24.0).on_edit(|s: &mut State| &mut s.inp_b))
+                .child(
+                    text("Choose one or two.")
+                        .key("para")
+                        .selectable(true)
+                        .font(style)
+                        .w(240.0)
+                        .link(Link::new(7..10, "l1"))
+                        .link(Link::new(14..17, "l2"))
+                        .on_link_focus(|s: &mut State, id, _, _| s.links.push(id.map(str::to_owned))),
+                );
+        }
+        if s.show_nv {
+            root = root.child(el().key("nv").size(80.0, 24.0).native_view(&s.nv));
+        }
+        root
+    }
+
+    let nv = NativeView::new();
+    nv.set_test_occupied(true);
+    let mut rt = Runtime::new(
+        State {
+            rows: 100,
+            show_controls: false,
+            show_nv: false,
+            inp_a: TextEdit::new("a"),
+            inp_b: TextEdit::new("b"),
+            nv: nv.clone(),
+            links: Vec::new(),
+        },
+        view,
+        (300.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().kbd.swap_topo.is_empty());
+    assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
+
+    // Tier (a): unfocused width resize with no inputs skips the swap and topo rebuild.
+    let commits_before = rt.core().commit.commits;
+    let (_, resize_rebuilds) = count_focus_swap_topo_rebuilds(|| {
+        rt.set_viewport((420.0, 400.0), 1.0);
+        rt.frame(1.0 / 60.0);
+    });
+    assert!(rt.core().commit.commits > commits_before);
+    assert_eq!(resize_rebuilds, 0, "unfocused width resize must skip swap topo rebuild");
+    assert!(rt.core().kbd.swap_topo.is_empty());
+    assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
+    assert!(rt.core().tree.topo_is_synced());
+
+    // Tier (c): changing topology while mounting/focusing controls no longer swaps or rebuilds topo.
+    let (_, mount_rebuilds) = count_focus_swap_topo_rebuilds(|| {
+        rt.update(|s, tx| {
+            s.rows = 120;
+            s.show_controls = true;
+            s.show_nv = true;
+            tx.focus("inp-a", true);
+        });
+        rt.frame(2.0 / 60.0);
+    });
+    assert_eq!(mount_rebuilds, 0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inp-a"));
+    assert!(rt.state.inp_a.focused && !rt.state.inp_b.focused);
+    assert!(rt.core().kbd.swap_topo.is_empty());
+    assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
+    assert!(rt.core().tree.topo_is_synced());
+
+    // Tier (b): focused width resize keeps identity topology without rebuilding SlotTopo.
+    let commits_focused = rt.core().commit.commits;
+    let (_, focused_resize_rebuilds) = count_focus_swap_topo_rebuilds(|| {
+        rt.set_viewport((360.0, 400.0), 1.0);
+        rt.frame(3.0 / 60.0);
+    });
+    assert!(rt.core().commit.commits > commits_focused);
+    assert_eq!(focused_resize_rebuilds, 0, "focused identity-topology resize must skip topo rebuild");
+    assert_eq!(focused_key(&rt).as_deref(), Some("inp-a"));
+    assert!(rt.core().kbd.swap_topo.is_empty());
+    assert!(rt.core().tree.topo_is_synced());
+
+    // Tier (c) follow-up: smaller topology change + input-to-input focus keeps swap scratch empty.
+    rt.update(|s, tx| {
+        s.rows = 90;
+        tx.focus("inp-b", true);
+    });
+    rt.frame(4.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inp-b"));
+    assert!(!rt.state.inp_a.focused && rt.state.inp_b.focused);
+    assert!(rt.core().kbd.swap_topo.is_empty());
+    assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
+
+    // Link focus and blur continue to report enter/leave callbacks accurately.
+    rt.state.links.clear();
+    rt.update(|_, tx| tx.focus("l2", true));
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.state.links, vec![Some("l2".to_owned())]);
+    rt.update(|_, tx| tx.blur());
+    rt.frame(6.0 / 60.0);
+    assert_eq!(rt.state.links, vec![Some("l2".to_owned()), None]);
+
+    // Native view focus enters on Tx::focus and reclaims on blur/unmount.
+    rt.update(|_, tx| tx.focus("nv", true));
+    rt.frame(7.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("nv"));
+    assert!(matches!(
+        rt.core_mut().take_native_view_focus_command(),
+        Some(ResponderCommand::Enter { view, .. }) if view == nv.id()
+    ));
+    rt.update(|s, tx| {
+        s.show_controls = false;
+        s.show_nv = false;
+        tx.blur();
+    });
+    rt.frame(8.0 / 60.0);
+    assert_eq!(focused_key(&rt), None);
+    assert_eq!(rt.core().kbd.native_view_focus.owner(), KeyboardOwner::Rune);
+    assert!(matches!(
+        rt.core_mut().take_native_view_focus_command(),
+        Some(ResponderCommand::Reclaim { view: Some(view) }) if view == nv.id()
+    ));
+
+    // Soft trim and full rest keep unused swap scratch empty and zero-capacity.
+    rt.core_mut().trim_unused();
+    assert!(rt.core().kbd.swap_topo.is_empty());
+    assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
+    rt.rest();
+    assert!(rt.core().kbd.swap_topo.is_empty());
+    assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
 }

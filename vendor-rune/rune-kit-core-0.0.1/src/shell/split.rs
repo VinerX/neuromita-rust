@@ -7,7 +7,7 @@ use std::time::Duration;
 use rune::{Color, Curve, Direction, Easing, El, LayoutHandler, StateAccess, Transition, Tx, col, el, memo, row};
 use rune_headless::split_drag::DragDirection;
 
-use super::pane::{PaneMotion, PaneState, Peek, SidebarPeek};
+use super::pane::{PaneMotion, PaneState, SidebarPeek};
 use super::toolbar::{Toolbar, toolbar_height};
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
@@ -169,6 +169,7 @@ pub struct SplitView {
     inspector: Option<Pane>,
     toolbar: Option<Toolbar>,
     titlebar: bool,
+    window_drag: bool,
     inset: f32,
     show_toggle: bool,
     toggle_configured: bool,
@@ -207,6 +208,7 @@ impl SplitView {
             inspector: None,
             toolbar: None,
             titlebar: true,
+            window_drag: true,
             inset: 0.0,
             show_toggle: true,
             toggle_configured: false,
@@ -270,6 +272,13 @@ impl SplitView {
     /// floating `sidebar-toggle` unless configured explicitly with [`Self::sidebar_toggle`].
     pub fn titlebar(mut self, on: bool) -> Self {
         self.titlebar = on;
+        self
+    }
+    /// Controls whether the shell's built-in titlebar bands (`sidebar-titlebar`,
+    /// `titlebar-strip`, and a default or unset [`Toolbar`]) drag the window (default `true`).
+    /// A supplied [`Self::toolbar`] that calls [`Toolbar::window_drag`] keeps its own setting.
+    pub fn window_drag(mut self, enabled: bool) -> Self {
+        self.window_drag = enabled;
         self
     }
     /// Overrides the shell's outer background fill (default `Some(kit.c.bg_deep)`). Pass `None`
@@ -535,7 +544,6 @@ impl SplitView {
             let s = p.state;
             let open = sidebar_open;
             let shown = peek.is_some() && !open && s.is_peeking();
-            let floating = peek.is_some() && s.peek_phase_for(open) != Peek::None;
             if toggle {
                 let label = if open {
                     t.hide_label.unwrap_or(DEFAULT_HIDE_SIDEBAR)
@@ -585,9 +593,6 @@ impl SplitView {
                         bind_peek_hover(b, Rc::clone(&p.access), pk.toggle_delay, Duration::ZERO, PeekHover::Open(PaneState::PEEK_TOGGLE))
                     };
                 }
-                if floating {
-                    b = b.raise();
-                }
                 overlay = Some(b);
             }
             let mut pane_hold: Option<Box<dyn FnOnce(El) -> El>> = None;
@@ -634,12 +639,11 @@ impl SplitView {
                     .h(top + toolbar_height(k))
                     .pt(top)
                     .center_y()
-                    .window_drag()
                     .child(el().key("sidebar-titlebar-clear").w((clear - self.padding[0]).max(0.0)).motion(spring).a11y_hidden());
                 if toggle && t.in_header {
                     band = band.child(el().key("sidebar-spacer").grow(1.0).a11y_hidden()).child(el().key("sidebar-toggle-slot").w(side).ml(8.0).a11y_hidden());
                 }
-                band
+                if self.window_drag { band.window_drag() } else { band }
             });
             let content = Contents {
                 pad: self.padding,
@@ -665,6 +669,7 @@ impl SplitView {
             let tb = self
                 .toolbar
                 .unwrap_or_default()
+                .default_window_drag(self.window_drag)
                 .padding(if sidebar_open { 12.0 } else if self.in_panel { (past_toggle - frame).max(12.0) } else { past_toggle })
                 .build(k)
                 .motion(spring);
@@ -719,14 +724,16 @@ impl SplitView {
             };
             below = below.child(dock(&d, inspector_pane_key, p, false, content));
         }
-        let strip = (self.in_panel && (self.titlebar || has_toolbar))
-            .then(|| el().key("titlebar-strip").w_full().h(frame).window_drag());
+        let strip = (self.in_panel && (self.titlebar || has_toolbar)).then(|| {
+            let s = el().key("titlebar-strip").w_full().h(frame);
+            if self.window_drag { s.window_drag() } else { s }
+        });
         let main = col().key("main-column").grow(1.0).min_w(0.0).h_full().motion(spring).children(above).children(strip).child(below);
         let mut split = row().key("split").w_full().h_full().motion(spring);
         if let Some(s) = sidebar {
             split = split.child(s);
         }
-        let mut root = el().key(shell_key).w_full().h_full().child(split.child(main)).children(zones);
+        let mut root = el().key(shell_key).w_full().h_full().child(split.child(main).children(zones));
         if let Some(bg) = bg {
             root = root.fill(bg);
         }
@@ -772,18 +779,5 @@ const GRIP_STEP: f32 = 8.0;
 const GRIP_COARSE_STEP: f32 = GRIP_STEP * 4.0;
 
 #[cfg(test)]
-mod tests {
-    use super::{Direction, DragDirection, grip_direction};
-
-    #[test]
-    fn grip_direction_flips_horizontal_direction_only_in_rtl() {
-        // Leading sidebar grip: widens rightward in LTR, leftward in RTL.
-        assert_eq!(grip_direction(true, Direction::Ltr), DragDirection::Forward);
-        assert_eq!(grip_direction(true, Direction::Auto), DragDirection::Forward);
-        assert_eq!(grip_direction(true, Direction::Rtl), DragDirection::Reversed);
-        // Trailing inspector grip: widens leftward in LTR, rightward in RTL.
-        assert_eq!(grip_direction(false, Direction::Ltr), DragDirection::Reversed);
-        assert_eq!(grip_direction(false, Direction::Auto), DragDirection::Reversed);
-        assert_eq!(grip_direction(false, Direction::Rtl), DragDirection::Forward);
-    }
-}
+#[path = "split_tests.rs"]
+mod tests;

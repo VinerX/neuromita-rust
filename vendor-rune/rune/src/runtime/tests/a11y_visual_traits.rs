@@ -11,7 +11,6 @@ use crate::color::srgb_decode;
 use crate::runtime::Node;
 use crate::render::cpu_boot::{self, Scene, Target};
 use crate::render::shader_consts;
-use crate::render::{KIND_IMAGE, KIND_RECT};
 use crate::{
     Color, Cx, El, Env, InlineImage, NativeView, PillStyle, Pixels, Runtime, TextStyle, col, el,
     memo, rich, text,
@@ -19,7 +18,7 @@ use crate::{
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -211,7 +210,7 @@ fn smart_invert_media_exemption_flags_cpu_pixels_and_native_view_parity() {
     let img_flags = |rt: &Runtime<SceneState>| -> Vec<u32> {
         rt.instances
             .iter()
-            .filter(|i| i.params[1] == KIND_IMAGE)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Image))
             .map(|i| (i.params[2].max(0.0) + 0.5) as u32)
             .collect()
     };
@@ -239,7 +238,7 @@ fn smart_invert_media_exemption_flags_cpu_pixels_and_native_view_parity() {
     assert_eq!(rgba_at(&px_on, 40, 20, 30), [204, 51, 102, 255], "opted-out photo stays un-inverted");
 
     // Explicit opt-in fills: exempt-fill and nested exempt-nested both pre-invert ONCE; exempt-cancel stays un-inverted.
-    let rect_fills: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).map(|i| i.fill).collect();
+    let rect_fills: Vec<[f32; 4]> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).map(|i| i.fill).collect();
     assert_eq!(rect_fills.len(), 3);
     let fill_px = rgba_at(&px_on, 40, 20, 70);
     let nested_px = rgba_at(&px_on, 40, 20, 90);
@@ -319,7 +318,7 @@ fn smart_invert_inline_images_and_pill_images_propagate_invert_flag_and_opt_out(
     let img_quads = |rt: &Runtime<InlineState>| -> Vec<(u32, [f32; 4])> {
         rt.instances
             .iter()
-            .filter(|i| i.params[1] == KIND_IMAGE)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Image))
             .map(|i| ((i.params[2].max(0.0) + 0.5) as u32, i.rect))
             .collect()
     };
@@ -430,6 +429,6 @@ fn hot_el_and_node_sizes_unchanged_with_smart_invert_support() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     }
 }

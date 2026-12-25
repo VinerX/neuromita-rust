@@ -10,12 +10,12 @@ use core::ops::Range;
 use crate::event::{
     BlockQuoteKind, CodeBlockKind, Event, ReferenceDefinitions, Tag, TagEnd,
 };
-use crate::inlines::{self, InlineCtx};
+use crate::inlines::{self, InlineCtx, InlineScratch};
 use crate::options::Options;
 use crate::util::{is_ascii_ws, is_space_or_tab, replace_nul, trim_span, unescape_and_decode};
 
 use super::table::MAX_AUTOCOMPLETED_CELLS;
-use super::tree::{CodeLine, Node, NodeId, NodeKind, SpanLine};
+use super::tree::{CodeLine, Node, NodeId, NodeKind, SpanLines, TableNode};
 
 enum Frame {
     Enter {
@@ -35,16 +35,17 @@ pub(super) fn emit<'a>(
     refdefs: &ReferenceDefinitions<'a>,
     footnotes: &BTreeSet<String>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
-    let mut out = Vec::new();
-    if arena.is_empty() {
-        return out;
+    if arena.len() <= 1 {
+        return Vec::new();
     }
+    let mut out = Vec::with_capacity(arena.len().saturating_mul(3));
     let mut ctx = InlineCtx {
         options,
         refdefs,
         footnotes,
-        ref_budget: src.len().saturating_mul(16).max(65_536),
+        ref_budget: inlines::default_ref_budget(src.len()),
     };
+    let mut scratch = InlineScratch::default();
     let mut autocompleted_cells = 0usize;
     let mut stack = Vec::new();
     let mut children = Vec::new();
@@ -164,7 +165,7 @@ pub(super) fn emit<'a>(
                             }),
                             range.clone(),
                         ));
-                        inlines::parse_lines(src, &lines, &mut ctx, &mut out);
+                        inlines::parse_lines(src, &lines, &mut ctx, &mut scratch, &mut out);
                         out.push((Event::End(TagEnd::Heading(level)), range));
                     }
                     NodeKind::Paragraph { mut lines } => {
@@ -184,7 +185,7 @@ pub(super) fn emit<'a>(
                             out.push((Event::TaskListMarker(checked), box_range));
                         }
                         if lines.iter().any(|l| l.start < l.end) {
-                            inlines::parse_lines(src, &lines, &mut ctx, &mut out);
+                            inlines::parse_lines(src, &lines, &mut ctx, &mut scratch, &mut out);
                         }
                         if !in_tight_item {
                             out.push((Event::End(TagEnd::Paragraph), range));
@@ -209,7 +210,7 @@ pub(super) fn emit<'a>(
                     }
                     NodeKind::HtmlBlock { lines, .. } => {
                         out.push((Event::Start(Tag::HtmlBlock), range.clone()));
-                        for line in lines {
+                        for &line in lines.as_slice() {
                             emit_normalized_line(
                                 src,
                                 line.start,
@@ -224,38 +225,46 @@ pub(super) fn emit<'a>(
                     NodeKind::ThematicBreak => {
                         out.push((Event::Rule, range));
                     }
-                    NodeKind::Table {
-                        alignments,
-                        header,
-                        header_range,
-                        rows,
-                    } => {
+                    NodeKind::Table(table) => {
+                        let TableNode {
+                            alignments,
+                            header_range,
+                            header_end,
+                            cells,
+                            rows,
+                        } = *table;
                         let ncols = alignments.len();
                         out.push((Event::Start(Tag::Table(alignments)), range.clone()));
                         out.push((Event::Start(Tag::TableHead), header_range.clone()));
-                        for cell in header.into_iter().take(ncols) {
+                        for cell in cells[..header_end].iter().copied().take(ncols) {
                             let cr = cell.raw_start..cell.raw_end;
                             out.push((Event::Start(Tag::TableCell), cr.clone()));
-                            inlines::parse_table_cell(src, cell, &mut ctx, &mut out);
+                            inlines::parse_table_cell(src, cell, &mut ctx, &mut scratch, &mut out);
                             out.push((Event::End(TagEnd::TableCell), cr));
                         }
                         out.push((Event::End(TagEnd::TableHead), header_range));
-                        for (row_range, cells) in rows {
+                        let mut cell_start = header_end;
+                        for row in rows {
+                            let row_range = row.range;
+                            let cell_end = row.cell_end;
                             out.push((Event::Start(Tag::TableRow), row_range.clone()));
                             let mut col = 0usize;
-                            for cell in cells.into_iter().take(ncols) {
+                            for cell in cells[cell_start..cell_end].iter().copied().take(ncols) {
                                 col += 1;
                                 let cr = cell.raw_start..cell.raw_end;
                                 out.push((Event::Start(Tag::TableCell), cr.clone()));
-                                inlines::parse_table_cell(src, cell, &mut ctx, &mut out);
+                                inlines::parse_table_cell(src, cell, &mut ctx, &mut scratch, &mut out);
                                 out.push((Event::End(TagEnd::TableCell), cr));
                             }
-                            while col < ncols && autocompleted_cells < MAX_AUTOCOMPLETED_CELLS {
-                                autocompleted_cells += 1;
-                                col += 1;
-                                let pad = row_range.end..row_range.end;
-                                out.push((Event::Start(Tag::TableCell), pad.clone()));
-                                out.push((Event::End(TagEnd::TableCell), pad));
+                            cell_start = cell_end;
+                            if !options.contains(Options::NO_TABLE_CELL_PADDING) {
+                                while col < ncols && autocompleted_cells < MAX_AUTOCOMPLETED_CELLS {
+                                    autocompleted_cells += 1;
+                                    col += 1;
+                                    let pad = row_range.end..row_range.end;
+                                    out.push((Event::Start(Tag::TableCell), pad.clone()));
+                                    out.push((Event::End(TagEnd::TableCell), pad));
+                                }
                             }
                             out.push((Event::End(TagEnd::TableRow), row_range));
                         }
@@ -323,7 +332,7 @@ fn emit_code_line<'a>(src: &'a str, cl: CodeLine, out: &mut Vec<(Event<'a>, Rang
     out.push((Event::Text(Cow::Owned(owned)), cl.start..range_end));
 }
 
-fn strip_task_marker(src: &str, lines: &mut Vec<SpanLine>) -> Option<(bool, Range<usize>)> {
+fn strip_task_marker(src: &str, lines: &mut SpanLines) -> Option<(bool, Range<usize>)> {
     let first = lines.first_mut()?;
     let bytes = src.as_bytes();
     let s = first.start;
@@ -344,7 +353,7 @@ fn strip_task_marker(src: &str, lines: &mut Vec<SpanLine>) -> Option<(bool, Rang
     }
     first.start = after;
     if first.start >= first.end && lines.len() > 1 {
-        lines.remove(0);
+        lines.drain_prefix(1);
     }
     Some((checked, s..s + 3))
 }
@@ -369,7 +378,7 @@ fn strip_blockquote_alert(src: &str, node: &mut Node<'_>) -> Option<BlockQuoteKi
     } else {
         return None;
     };
-    lines.remove(0);
+    lines.drain_prefix(1);
     if lines.is_empty() {
         node.kind = NodeKind::Removed;
     } else {
@@ -384,7 +393,7 @@ type HeadingAttrs<'a> = (
     Vec<(Cow<'a, str>, Option<Cow<'a, str>>)>,
 );
 
-fn strip_heading_attrs<'a>(src: &'a str, lines: &mut Vec<SpanLine>) -> HeadingAttrs<'a> {
+fn strip_heading_attrs<'a>(src: &'a str, lines: &mut SpanLines) -> HeadingAttrs<'a> {
     let Some(&last) = lines.last() else {
         return (None, Vec::new(), Vec::new());
     };

@@ -79,6 +79,8 @@ pub(crate) struct Shared {
     pub(super) state: Mutex<State>,
     /// Bounded steady-frame submission recycling pool (strict leaf lock).
     pub(super) pool: super::pool::SubmitPool,
+    /// Deferred idle-trim coordination and process-global `rest_hooks` registration slot.
+    pub(super) trim: super::trim::TrimState,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
     /// Bind groups, textures, and render pipelines alive, likewise.
@@ -107,6 +109,8 @@ pub(crate) struct Shared {
     default_depth_stencil: OnceLock<Obj<MTLDepthStencilState>>,
     /// Rune's precompiled pipelines, loaded lazily and released on shader-module trim.
     pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibSet<Obj<MTLLibrary>>>,
+    /// Bounded per-device LRU cache of runtime-compiled WGSL-to-MSL stages.
+    pub(super) stage_cache: Mutex<super::shader::StageCache>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
     /// Tracks the active single-threaded callback dispatch turn so concurrent `PollType::Wait`
@@ -436,6 +440,11 @@ impl Shared {
     pub(super) fn take_fault(&self, bit: u32) -> bool {
         self.faults.fetch_and(!bit, Ordering::Relaxed) & bit != 0
     }
+
+    #[cfg(test)]
+    pub(in crate::metal) fn stage_cache_stats(&self) -> (u64, u64, usize) {
+        self.stage_cache.lock().stats()
+    }
 }
 
 pub(crate) struct MetalDevice {
@@ -553,9 +562,117 @@ pub(super) fn probe_raytracing(raw: &MTLDevice) -> bool {
 }
 
 
-/// Probes the hardware and MSL capabilities of `device`.
+/// Maximum number of `MTLDevice` probe entries retained in `DEVICE_PROBES` (~512 B total) so
+/// repeated eGPU hotplugs cannot grow the process-lifetime cache without bound.
+pub(super) const MAX_DEVICE_PROBES: usize = 16;
+
+/// Cached per-`MTLDevice::registryID` capability snapshot plus positive-only `MTLSharedEvent`
+/// confirmation (`false` = unknown or unconfirmed, `true` = confirmed supported).
+///
+/// `MTLSharedEvent` availability is intentionally never negative-cached because
+/// `-[MTLDevice newSharedEvent]` allocates an object and can fail transiently, matching the
+/// positive-only Metal device cache policy in `rune-host`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DeviceProbe {
+    pub(super) capabilities: crate::features::MetalCapabilities,
+    pub(super) has_shared_event: bool,
+}
+
+static DEVICE_PROBES: Mutex<Vec<(u64, DeviceProbe)>> = Mutex::new(Vec::new());
+
+fn upsert_probe(
+    guard: &mut Vec<(u64, DeviceProbe)>,
+    registry_id: u64,
+    capabilities: crate::features::MetalCapabilities,
+    has_shared_event: bool,
+) -> DeviceProbe {
+    if let Some((_, existing)) = guard.iter_mut().find(|(id, _)| *id == registry_id) {
+        // Monotonic promotion so a concurrent `true` never loses to an earlier `false`.
+        existing.has_shared_event |= has_shared_event;
+        return *existing;
+    }
+    if guard.len() >= MAX_DEVICE_PROBES {
+        guard.remove(0);
+    }
+    let entry = DeviceProbe { capabilities, has_shared_event };
+    guard.push((registry_id, entry));
+    entry
+}
+
+fn device_probe_cached_with<FShared: FnOnce() -> bool>(
+    cache: &Mutex<Vec<(u64, DeviceProbe)>>,
+    registry_id: u64,
+    probe_caps: impl FnOnce() -> crate::features::MetalCapabilities,
+    probe_shared: Option<FShared>,
+) -> DeviceProbe {
+    let cached = cache
+        .lock()
+        .iter()
+        .find_map(|&(id, entry)| (id == registry_id).then_some(entry));
+    if let Some(entry) = cached
+        && (entry.has_shared_event || probe_shared.is_none())
+    {
+        return entry;
+    }
+    let capabilities = match cached {
+        Some(entry) => entry.capabilities,
+        None => probe_caps(),
+    };
+    let shared_now = probe_shared.is_some_and(|check| check());
+    if let Some(entry) = cached
+        && !shared_now
+    {
+        return entry;
+    }
+    let mut guard = cache.lock();
+    upsert_probe(&mut guard, registry_id, capabilities, shared_now)
+}
+
+/// Resolves cached `capabilities` for `registry_id` in `cache`, running `probe_caps` strictly
+/// outside the mutex on a miss without probing `MTLSharedEvent`.
+pub(super) fn device_capabilities_cached(
+    cache: &Mutex<Vec<(u64, DeviceProbe)>>,
+    registry_id: u64,
+    probe_caps: impl FnOnce() -> crate::features::MetalCapabilities,
+) -> crate::features::MetalCapabilities {
+    device_probe_cached_with(cache, registry_id, probe_caps, None::<fn() -> bool>).capabilities
+}
+
+/// Resolves cached `capabilities` and positive-only `has_shared_event` for `registry_id` in
+/// `cache`, running any uncached probe closure strictly outside the mutex.
+pub(super) fn device_probe_cached(
+    cache: &Mutex<Vec<(u64, DeviceProbe)>>,
+    registry_id: u64,
+    probe_caps: impl FnOnce() -> crate::features::MetalCapabilities,
+    probe_shared: impl FnOnce() -> bool,
+) -> DeviceProbe {
+    device_probe_cached_with(cache, registry_id, probe_caps, Some(probe_shared))
+}
+
+/// Returns cached `capabilities` and positive-only `MTLSharedEvent` availability for `raw`, keyed
+/// by `MTLDevice::registryID`.
+///
+/// Uncached probes run outside `DEVICE_PROBES` inside an `autoreleasepool` so temporary
+/// `counterSets`, `NSString`, and `MTLSharedEvent` probe objects drain immediately. Only confirmed
+/// `true` results are cached; `false` is re-probed on later calls while `capabilities` stays cached.
+pub(super) fn probe(raw: &MTLDevice) -> DeviceProbe {
+    device_probe_cached(
+        &DEVICE_PROBES,
+        raw.registry_id(),
+        || autoreleasepool(|| capabilities_uncached(raw)),
+        || autoreleasepool(|| raw.new_shared_event().is_some()),
+    )
+}
+
+/// Returns the cached hardware and MSL capabilities of `device` without allocating a probe
+/// `MTLSharedEvent`.
 pub(super) fn capabilities(device: &Obj<MTLDevice>) -> crate::features::MetalCapabilities {
-    let raw = &**device;
+    device_capabilities_cached(&DEVICE_PROBES, device.registry_id(), || {
+        autoreleasepool(|| capabilities_uncached(device))
+    })
+}
+
+fn capabilities_uncached(raw: &MTLDevice) -> crate::features::MetalCapabilities {
     let float32_filtering = probe_float32_filtering(raw);
     let bc_texture_compression = probe_bc_texture_compression(raw);
     let binary_archive = probe_binary_archive(raw);

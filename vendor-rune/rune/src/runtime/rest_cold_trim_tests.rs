@@ -102,11 +102,15 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
     };
 
     // Close the heavy view via a normal handler calling `Tx::request_cold_trim()` and commit the
-    // compact mounted view.
-    rt.click("close_btn");
+    // compact mounted view in a single commit (`rt.click` runs an extra `settle_and_frame` commit
+    // first, which would promote `hr0..hr239` and age out `gen 1` `seeded` layouts early).
+    let (cx, cy) = rt.find("close_btn").expect("close_btn mounted");
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.heavy_open);
-    assert!(rt.core().tree.nodes.len() < 16, "heavy view unmounted cleanly");
+    assert!(rt.core().tree.live_len() < 16, "heavy view unmounted cleanly");
 
     // `hr0..hr239` (shaped 2 commits earlier at gen 0) age out on the close commit under
     // `PROB_MAX_AGE_COMMITS = 1`, while the 1-commit-old seeded layouts (`gen 1`) stay cached
@@ -186,6 +190,7 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
 
 #[test]
 fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scroll() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::ScrollSpec;
 
     struct ListState {
@@ -213,28 +218,26 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
     let t6_idx = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.named("t-6"))
+        .find_slot(|n| n.named("t-6"))
         .expect("row 6 text node");
     assert!(
-        !rt.core().tree.nodes[t6_idx].deferred_offscreen()
-            && rt.core().tree.nodes[t6_idx].text_layout().is_some(),
+        !rt.core().tree.node(t6_idx).deferred_offscreen()
+            && rt.core().tree.node(t6_idx).text_layout().is_some(),
         "row 6 starts materialized inside initial 1x overscan (y = 240..280)",
     );
 
     let cached_before = rt.core().text.cached_layout_count();
-    let held_before = rt.core().tree.nodes.iter().filter(|n| n.text_layout().is_some()).count();
+    let held_before = rt.core().tree.iter_nodes().filter(|n| n.text_layout().is_some()).count();
     assert!(held_before >= 8, "initial frame materializes visible + overscan rows: {held_before}");
 
     rt.rest();
     assert!(!rt.stale(), "idle rest must not mark the runtime stale");
     assert!(
-        rt.core().tree.nodes[t6_idx].deferred_offscreen()
-            && rt.core().tree.nodes[t6_idx].text_layout().is_none(),
+        rt.core().tree.node(t6_idx).deferred_offscreen()
+            && rt.core().tree.node(t6_idx).text_layout().is_none(),
         "idle rest must defer offscreen overscan row 6 and drop its TextLayout",
     );
-    let held_after = rt.core().tree.nodes.iter().filter(|n| n.text_layout().is_some()).count();
+    let held_after = rt.core().tree.iter_nodes().filter(|n| n.text_layout().is_some()).count();
     assert!(
         held_after < held_before,
         "idle rest must drop unseen overscan TextLayouts (before={held_before}, after={held_after})",
@@ -265,14 +268,14 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
         "expected scroll_y inside 100..240 so row 6 is visible, got {scroll_y}",
     );
 
-    let t6_now = rt.core().tree.nodes.iter().position(|n| n.named("t-6")).expect("row 6 text node");
+    let t6_now = rt.core().tree.find_slot(|n| n.named("t-6")).expect("row 6 text node");
     assert!(
         rt.core().paint.seen().get(t6_now).copied().unwrap_or(false),
         "scrolled row 6 must be visible in paint.seen()",
     );
     assert!(
-        !rt.core().tree.nodes[t6_now].deferred_offscreen()
-            && rt.core().tree.nodes[t6_now].text_layout().is_some(),
+        !rt.core().tree.node(t6_now).deferred_offscreen()
+            && rt.core().tree.node(t6_now).text_layout().is_some(),
         "scrolled row 6 must re-materialize and shape before paint",
     );
     let (row6_top, row6_bot) = (240.0 - scroll_y, 280.0 - scroll_y);

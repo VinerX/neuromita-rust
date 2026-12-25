@@ -8,13 +8,13 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
     Anim, Cursor, Cx, Drag, DragHandler, El, Haptic, ImpactStrength, Live, Phase, ScrollSpec,
     Spring, StateAccess, TextStyle, Transition, Tx, TxHandler, col, el, row, text,
 };
+use rune_core::FxHashMap;
 
 pub use rune_headless::sheet::{
     SheetConfig, SheetDesktopPresentation, SheetDetent, SheetEffect, SheetEvent, SheetLayout,
@@ -60,18 +60,16 @@ impl LiveSheet {
         self.offset.snap([0.0, 0.0]);
         self.scrim_opacity.snap(1.0);
     }
-    fn set_rest(&self, reduced: bool) {
-        if reduced {
-            self.snap_rest();
-        } else {
-            self.offset.set([0.0, 0.0]);
-            self.scrim_opacity.set(1.0);
-        }
+    fn set_rest_with_velocity(&self, reduced: bool, vy: f32) {
+        if reduced { self.snap_rest(); return; }
+        if vy.is_finite() && vy.abs() > 1e-2 { self.offset.set_with_velocity([0.0, 0.0], [0.0, vy]); } else { self.offset.set([0.0, 0.0]); }
+        self.scrim_opacity.set(1.0);
     }
+    fn set_rest(&self, reduced: bool) { self.set_rest_with_velocity(reduced, 0.0); }
 }
 
 #[derive(Default)]
-struct SheetMap(HashMap<String, Rc<LiveSheet>>);
+struct SheetMap(FxHashMap<String, Rc<LiveSheet>>);
 
 fn rest_sheet_map(map: &mut SheetMap, commit_gen: u64) {
     map.0.retain(|_, v| (commit_gen > 0 && v.last_commit.get() == commit_gen) || v.drag_active.get());
@@ -268,10 +266,6 @@ impl<'a> Sheet<'a> {
     /// Mounts the overlay into `layer` while open and returns the anchored trigger element.
     /// Required when presenting as a desktop [`SheetDesktopPresentation::Popover`].
     pub fn build_with_trigger<S: 'static>(self, k: &Kit, cx: &Cx<S>, layer: &mut Vec<El>) -> El {
-        let metrics = SheetMetrics::new(cx.window_size(), cx.safe_area(), cx.keyboard_inset());
-        let reduced = self.reduced_motion || self.state.reduced_motion() || cx.is_reduced_motion();
-        let cfg = self.effective_config();
-        let presentation = self.resolved_presentation(metrics.viewport_width);
         let slot = live_slot(&self.key);
         let trig_key = trigger_key(&self.key);
 
@@ -284,8 +278,14 @@ impl<'a> Sheet<'a> {
             };
         }
 
+        let viewport = cx.window_size();
+        let reduced = self.reduced_motion || self.state.reduced_motion() || cx.is_reduced_motion();
+        let cfg = self.effective_config();
+        let presentation = self.resolved_presentation(viewport.0);
+
         match presentation {
             SheetPresentation::Sheet => {
+                let metrics = SheetMetrics::new(viewport, cx.safe_area(), cx.keyboard_inset());
                 let mut this = self;
                 let has_trigger = this.trigger.is_some();
                 let returned = match this.trigger.take() {
@@ -393,7 +393,7 @@ impl<'a> Sheet<'a> {
                 }
                 Phase::Up => {
                     let (mut dismissed, mut detent_changed) = (false, None);
-                    {
+                    let release_vy = {
                         let Some(sheet) = lens(state.reborrow()) else { return };
                         for eff in sheet.step(SheetEvent::DragEnd { dy: d.dy, metrics, now }) {
                             match eff {
@@ -402,7 +402,8 @@ impl<'a> Sheet<'a> {
                                 SheetEffect::Snapped(_) | SheetEffect::Opened(_) => {}
                             }
                         }
-                    }
+                        sheet.last_release_velocity()
+                    };
                     slot.drag_active.set(false);
                     if dismissed {
                         slot.snap_rest();
@@ -412,7 +413,7 @@ impl<'a> Sheet<'a> {
                         tx.haptic(Haptic::Impact(ImpactStrength::Light));
                         if let Some(cb) = &on_detent { cb(state, det, tx); }
                     } else {
-                        slot.set_rest(reduced);
+                        slot.set_rest_with_velocity(reduced, release_vy);
                     }
                 }
             }
@@ -442,8 +443,9 @@ impl<'a> Sheet<'a> {
         let anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.disclosure).into() };
         let radius = k.radius.xl.max(MIN_SHEET_CORNER_RADIUS);
 
-        if !self.state.is_dragging() {
-            slot.drag_active.set(false);
+        if !self.state.is_dragging()
+            && (slot.drag_active.replace(false) || reduced || slot.offset.get() != [0.0, 0.0] || slot.scrim_opacity.get() != 1.0)
+        {
             slot.set_rest(reduced);
         }
 

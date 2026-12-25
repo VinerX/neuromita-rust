@@ -8,13 +8,15 @@ use rune_motion::Vec2;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::FrameSkip;
+mod deliver;
+
 use super::input::InputLatency;
 use super::{
-    CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
-    FramePacingCode, OnFrameEncoded,
+    FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome, FramePacingCode, OnFrameEncoded,
+    SampledSurfaceFrame,
 };
-use crate::timing::fast_paths::FrameFastPaths;
-use crate::timing::gpu::{CompletedGpuTime, FrameGpuStats, GpuMeta};
+use crate::timing::build::ObserverSession;
+use crate::timing::gpu::FrameGpuStats;
 use crate::timing::stage::ObservationSlot;
 use crate::types::FrameId;
 
@@ -52,6 +54,7 @@ pub struct SavedAttempt {
     pending_present_frame_id: Option<FrameId>,
     pending_drawable_seq: Option<u64>,
     pending_presented_translation: Option<Vec2>,
+    saved_sampled: bool,
 }
 
 /// A window's hook(s) and the count it numbers reports with.
@@ -78,6 +81,8 @@ struct Reporter {
     pending_present_frame_id: Option<FrameId>,
     pending_drawable_seq: Option<u64>,
     pending_presented_translation: Option<Vec2>,
+    pending_sampled_surfaces: Vec<SampledSurfaceFrame>,
+    saved_sampled_surfaces: Vec<Vec<SampledSurfaceFrame>>,
 }
 
 impl Reporter {
@@ -145,6 +150,8 @@ impl FrameReports {
                 pending_present_frame_id: None,
                 pending_drawable_seq: None,
                 pending_presented_translation: None,
+                pending_sampled_surfaces: Vec::new(),
+                saved_sampled_surfaces: Vec::new(),
             })
         }))
     }
@@ -152,6 +159,13 @@ impl FrameReports {
     pub fn begin_attempt(&mut self, obs_state: Option<(bool, u64)>) -> SavedAttempt {
         let Some(r) = self.0.as_mut() else {
             return SavedAttempt::default();
+        };
+        let saved_sampled = if r.pending_sampled_surfaces.is_empty() {
+            false
+        } else {
+            r.saved_sampled_surfaces
+                .push(std::mem::take(&mut r.pending_sampled_surfaces));
+            true
         };
         let saved = SavedAttempt {
             obs_attempt: r.obs_attempt,
@@ -163,6 +177,7 @@ impl FrameReports {
             pending_present_frame_id: r.pending_present_frame_id.take(),
             pending_drawable_seq: r.pending_drawable_seq.take(),
             pending_presented_translation: r.pending_presented_translation.take(),
+            saved_sampled,
         };
         let (enabled, epoch) = obs_state.unwrap_or((false, 0));
         r.obs_attempt = AttemptDemand::Latched { enabled, epoch };
@@ -187,6 +202,11 @@ impl FrameReports {
             r.pending_present_frame_id = saved.pending_present_frame_id;
             r.pending_drawable_seq = saved.pending_drawable_seq;
             r.pending_presented_translation = saved.pending_presented_translation;
+            if saved.saved_sampled {
+                r.pending_sampled_surfaces = r.saved_sampled_surfaces.pop().unwrap_or_default();
+            } else {
+                r.pending_sampled_surfaces.clear();
+            }
         }
     }
 
@@ -268,6 +288,40 @@ impl FrameReports {
         }
     }
 
+    /// Invokes `collect` only when an encoded-frame hook or active gated observation consumer is
+    /// subscribed, latching deduplicated sampled native-surface frames for the immediately
+    /// following `Drawn` report.
+    #[inline]
+    pub fn collect_sampled_surfaces(
+        &mut self,
+        collect: impl FnOnce(&mut Vec<SampledSurfaceFrame>),
+    ) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            r.pending_sampled_surfaces.clear();
+            collect(&mut r.pending_sampled_surfaces);
+        }
+    }
+
+    /// Appends deduplicated sampled native-surface frames in first-seen order onto any already
+    /// latched for the current `Drawn` frame when an encoded-frame hook or active gated
+    /// observation consumer is subscribed.
+    #[inline]
+    pub fn merge_sampled_surfaces(&mut self, collect: impl FnOnce(&mut Vec<SampledSurfaceFrame>)) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            let mut batch = Vec::new();
+            collect(&mut batch);
+            for sample in batch {
+                if !r.pending_sampled_surfaces.contains(&sample) {
+                    r.pending_sampled_surfaces.push(sample);
+                }
+            }
+        }
+    }
+
     /// Returns `Some((gate_epoch, next_seq))` strictly when a gated `FrameObservation` consumer is
     /// registered and active for the current frame attempt. Returns `None` when disabled or when
     /// only `on_frame_encoded` is registered, avoiding per-frame counter snapshots.
@@ -278,63 +332,20 @@ impl FrameReports {
         Some((epoch, r.seq))
     }
 
-    /// Delivers `FrameObservation::FastPaths(snapshot)` to the active gated observation consumer
-    /// immediately before the corresponding `FrameObservation::Encoded` report.
+    /// Returns `Some((session, next_seq))` strictly when a gated `FrameObservation` consumer is
+    /// registered and active for the current frame attempt.
     #[inline]
-    pub fn deliver_fast_paths(&self, snapshot: &FrameFastPaths) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_fast_paths(snapshot);
-        }
-    }
-
-    /// Delivers an asynchronously resolved GPU timestamp sample to the active gated observation
-    /// consumer so it can backfill `gpu_us` on the matching `seq`.
-    #[inline]
-    pub fn deliver_gpu_time(&self, completed: CompletedGpuTime) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_gpu_time(completed);
-        }
-    }
-
-    /// Delivers hardware GPU adapter, driver, and swapchain metadata to the active gated
-    /// observation consumer.
-    #[inline]
-    pub fn deliver_gpu_meta(&self, meta: &GpuMeta) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_gpu_meta(meta);
-        }
-    }
-
-    /// Delivers an asynchronously resolved scanout/present timing sample to the active gated
-    /// observation consumer so it can backfill `present_dt_us` and `target_lag_us` on `seq`.
-    #[inline]
-    pub fn deliver_presented_time(&self, completed: CompletedPresentTime) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_presented_time(completed);
-        }
-    }
-
-    /// Delivers a pacing gate-skip classification to the active gated observation consumer.
-    #[inline]
-    pub fn deliver_gate_skip(&self, code: FramePacingCode) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_gate_skip(code);
-        }
+    pub fn obs_session(&self) -> Option<(ObserverSession, u64)> {
+        let r = self.0.as_ref()?;
+        let obs = r.obs.as_ref()?;
+        let epoch = r.obs_active_epoch()?;
+        Some((
+            ObserverSession {
+                observer_id: obs.observer_id(),
+                epoch,
+            },
+            r.seq,
+        ))
     }
 
     #[inline]
@@ -395,7 +406,7 @@ impl FrameReports {
             .map(|_| rune_core::time::now())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub fn wanted(&self) -> bool {
         self.0.as_deref().is_some_and(Reporter::wanted)
     }
@@ -454,6 +465,7 @@ impl FrameReports {
             r.pending_drawable_seq.take(),
             r.pending_presented_translation.take(),
         );
+        let mut sampled_surfaces = std::mem::take(&mut r.pending_sampled_surfaces);
         r.obs_attempt = AttemptDemand::Unlatched;
         if (deliver_legacy || deliver_obs)
             && let Some(at) = at
@@ -470,6 +482,7 @@ impl FrameReports {
                 presents_at,
                 Some((started, update_ms, encode_ms)),
                 input_to_frame,
+                false,
                 cache_counts,
                 gpu_stats,
                 urgent_admitted,
@@ -477,9 +490,100 @@ impl FrameReports {
                 pacing_code,
                 paint_passes,
                 present_meta,
+                sampled_surfaces,
             );
         } else {
+            sampled_surfaces.clear();
+            if sampled_surfaces.capacity() > 0 {
+                r.pending_sampled_surfaces = sampled_surfaces;
+            }
             r.input.clear();
+            r.seq += 1;
+        }
+        Some(seq)
+    }
+
+    /// Reports a buffered `Drawn` frame encoded off the UI thread (for example a drained Metal
+    /// pose-lease record), advancing `seq` without reading or mutating the live UI attempt's
+    /// input-latency state, pending per-frame metadata, or observation latch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn drawn_buffered(
+        &mut self,
+        started: Instant,
+        at: Instant,
+        present_returned: Instant,
+        exec_path: FrameExecPath,
+        paint_passes: u8,
+        present_meta: (Option<FrameId>, Option<u64>, Option<Vec2>),
+    ) -> Option<u64> {
+        let encode_ms = at.saturating_duration_since(started).as_secs_f64() * 1000.0;
+        self.report_buffered(
+            ReportOutcome::Drawn,
+            at,
+            Some(present_returned),
+            Some((started, 0.0, encode_ms)),
+            exec_path,
+            paint_passes,
+            present_meta,
+        )
+    }
+
+    /// Reports a buffered `Skipped` frame recorded off the UI thread (for example a drained Metal
+    /// pose-lease timeout), advancing `seq` without reading or mutating the live UI attempt's
+    /// input-latency state, pending per-frame metadata, or observation latch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn skipped_buffered(&mut self, reason: FrameSkip, at: Instant, exec_path: FrameExecPath) {
+        self.report_buffered(
+            ReportOutcome::Skipped(reason),
+            at,
+            None,
+            None,
+            exec_path,
+            1,
+            (None, None, None),
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn report_buffered(
+        &mut self,
+        outcome: ReportOutcome,
+        at: Instant,
+        present_returned: Option<Instant>,
+        work: Option<(Instant, f64, f64)>,
+        exec_path: FrameExecPath,
+        paint_passes: u8,
+        present_meta: (Option<FrameId>, Option<u64>, Option<Vec2>),
+    ) -> Option<u64> {
+        let r = self.0.as_mut()?;
+        let seq = r.seq;
+        let deliver_legacy = r.hook.is_some();
+        let deliver_obs = r.obs.as_ref().is_some_and(|o| o.gate().enabled());
+        if deliver_legacy || deliver_obs {
+            self.report(
+                deliver_legacy,
+                deliver_obs,
+                outcome,
+                at,
+                present_returned,
+                None,
+                work,
+                None,
+                false,
+                None,
+                None,
+                false,
+                exec_path,
+                FramePacingCode::Unknown,
+                paint_passes,
+                present_meta,
+                Vec::new(),
+            );
+        } else {
             r.seq += 1;
         }
         Some(seq)
@@ -487,24 +591,17 @@ impl FrameReports {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn unchanged(&mut self, presents_at: Option<Instant>) {
-        self.undrawn(ReportOutcome::Unchanged, presents_at, None);
+        self.undrawn(ReportOutcome::Unchanged, presents_at);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn skipped(&mut self, reason: FrameSkip) {
-        self.undrawn(ReportOutcome::Skipped(reason), None, None);
-    }
-
-    /// Like [`Self::skipped`], stamping an explicit monotonic timestamp (used when draining
-    /// buffered skips emitted on an off-UI-thread Metal pose lease).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn skipped_at(&mut self, reason: FrameSkip, at: Instant) {
-        self.undrawn(ReportOutcome::Skipped(reason), None, Some(at));
+        self.undrawn(ReportOutcome::Skipped(reason), None);
     }
 
     /// Reports an `Unchanged` or `Skipped` frame, which carries no work, input or cache counts.
     #[cfg(not(target_arch = "wasm32"))]
-    fn undrawn(&mut self, outcome: ReportOutcome, presents_at: Option<Instant>, at: Option<Instant>) {
+    fn undrawn(&mut self, outcome: ReportOutcome, presents_at: Option<Instant>) {
         let Some(r) = self.0.as_mut() else { return };
         let deliver_legacy = r.hook.is_some();
         let deliver_obs = r.obs_wanted();
@@ -514,23 +611,25 @@ impl FrameReports {
         r.pending_present_frame_id = None;
         r.pending_drawable_seq = None;
         r.pending_presented_translation = None;
+        r.pending_sampled_surfaces.clear();
         let exec_path = std::mem::take(&mut r.pending_exec_path);
         let pacing_code = std::mem::take(&mut r.pending_pacing_code);
         let paint_passes = r.pending_paint_passes.take().unwrap_or(1);
-        match outcome {
+        let retired_input = match outcome {
             ReportOutcome::Skipped(_) => r.input.on_skipped(),
-            _ => r.input.on_unchanged(),
-        }
+            _ => { r.input.on_unchanged(); false }
+        };
         if deliver_legacy || deliver_obs {
             self.report(
                 deliver_legacy,
                 deliver_obs,
                 outcome,
-                at.unwrap_or_else(rune_core::time::now),
+                rune_core::time::now(),
                 None,
                 presents_at,
                 None,
                 None,
+                retired_input,
                 None,
                 None,
                 false,
@@ -538,6 +637,7 @@ impl FrameReports {
                 pacing_code,
                 paint_passes,
                 (None, None, None),
+                Vec::new(),
             );
         } else {
             r.seq += 1;
@@ -555,6 +655,7 @@ impl FrameReports {
         presents_at: Option<Instant>,
         work: Option<(Instant, f64, f64)>,
         input_to_frame: Option<Duration>,
+        retired_input: bool,
         cache_counts: Option<FrameCacheCounts>,
         gpu_stats: Option<FrameGpuStats>,
         urgent_admitted: bool,
@@ -562,6 +663,7 @@ impl FrameReports {
         pacing_code: FramePacingCode,
         paint_passes: u8,
         present_meta: (Option<FrameId>, Option<u64>, Option<Vec2>),
+        sampled_surfaces: Vec<SampledSurfaceFrame>,
     ) {
         let Some(r) = &mut self.0 else { return };
         let (outcome, skipped) = match outcome {
@@ -586,6 +688,7 @@ impl FrameReports {
             update_ms,
             encode_ms,
             input_to_frame,
+            retired_input,
             cache_counts,
             gpu_stats,
             urgent_admitted,
@@ -595,6 +698,7 @@ impl FrameReports {
             present_frame_id: present_meta.0,
             drawable_seq: present_meta.1,
             presented_translation: present_meta.2,
+            sampled_surfaces,
         };
         r.seq += 1;
         if deliver_legacy && let Some(hook) = r.hook.as_mut() {
@@ -602,6 +706,11 @@ impl FrameReports {
         }
         if deliver_obs && let Some(obs) = r.obs.as_ref() {
             obs.deliver_encoded(&frame);
+        }
+        let mut buf = frame.sampled_surfaces;
+        buf.clear();
+        if buf.capacity() > 0 && r.pending_sampled_surfaces.is_empty() {
+            r.pending_sampled_surfaces = buf;
         }
     }
 }

@@ -152,6 +152,7 @@ mod png_encode {
         Err(ImageError("PNG encoding needs rune's `png` feature".into()))
     }
 }
+mod persistent;
 #[cfg(feature = "runtime")]
 mod probe;
 #[cfg(feature = "runtime")]
@@ -313,6 +314,7 @@ mod svg {
 }
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp"))]
 mod tests;
+mod transform;
 #[cfg(feature = "webp")]
 mod webp;
 #[cfg(not(feature = "webp"))]
@@ -385,6 +387,7 @@ pub use ktx2::{ktx2_body_decodes, take_fs_ops_on_current_thread};
 #[doc(hidden)]
 pub use mips::take_sub_mip_builds_on_current_thread;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
+pub use persistent::*;
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
 pub use png_encode::encode_png_rgba8;
@@ -430,6 +433,7 @@ pub use svg::svg_icon_compile_options;
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
+pub use transform::{CropRect, EncodeFormat, crop_and_encode, decode_rgba_scaled, to_png};
 pub use webp::encode_webp_lossless;
 
 // Sibling modules and the crate's tests still reach these through the crate root.
@@ -522,6 +526,7 @@ impl From<ImageError> for DecodeFailure {
 #[cfg(feature = "runtime")]
 pub(crate) enum DecodedSlot {
     Retained(Arc<Decoded>),
+    Swappable(Arc<image::SwappableSlot>),
     GpuOnly(Arc<GpuOnlyImage>),
 }
 
@@ -543,11 +548,22 @@ const WAIT_DEFERRED: u8 = 1;
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const WAIT_READY: u8 = 2;
 
+/// Monotonic `WAIT_PENDING -> WAIT_DEFERRED -> WAIT_READY` state; writes hold `lock` (`Release`)
+/// so `WAIT_READY` returns lock-free (`Acquire`) and `cv` waits never miss a transition.
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
-type ReadyWait = (std::sync::Mutex<u8>, std::sync::Condvar);
+struct ReadyWait { state: std::sync::atomic::AtomicU8, lock: std::sync::Mutex<()>, cv: std::sync::Condvar }
 
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
-std::thread_local! {
+fn advance_ready_wait(ready_wait: &ReadyWait, target: u8) {
+    let _guard = ready_wait.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if target > ready_wait.state.load(std::sync::atomic::Ordering::Relaxed) {
+        ready_wait.state.store(target, std::sync::atomic::Ordering::Release);
+        ready_wait.cv.notify_all();
+    }
+}
+
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+rune_core::tls::thread_local! {
     /// Stack of `ReadyWait` allocation addresses whose post-ready notifications
     /// (`pixels.notify_all`, follower drains, cache `waker`) are currently running on this thread
     /// so a re-entrant `Image::wait()` on the same image returns immediately instead of
@@ -582,14 +598,7 @@ impl Drop for ReadyNotifyGuard {
                     }
                 })
                 .ok();
-            let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-            if self.target_wait == WAIT_READY {
-                *state = WAIT_READY;
-                self.ready_wait.1.notify_all();
-            } else if *state == WAIT_PENDING {
-                *state = WAIT_DEFERRED;
-                self.ready_wait.1.notify_all();
-            }
+            advance_ready_wait(&self.ready_wait, self.target_wait);
         }
     }
 }
@@ -649,7 +658,7 @@ impl State {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             last_requested_seq: std::sync::atomic::AtomicU64::new(next_request_seq()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            ready_wait: Arc::new((std::sync::Mutex::new(WAIT_PENDING), std::sync::Condvar::new())),
+            ready_wait: Arc::new(ReadyWait { state: std::sync::atomic::AtomicU8::new(WAIT_PENDING), lock: std::sync::Mutex::new(()), cv: std::sync::Condvar::new() }),
             reload: std::sync::Mutex::new(reload),
             gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
             waker,
@@ -762,50 +771,25 @@ impl State {
     /// Records that CPU decode completed while GPU tail publication is deferred, so pure-CPU
     /// `Image::wait` callers can return without deadlocking when no live uploader is registered.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn notify_wait_deferred(&self) {
-        let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *state == WAIT_PENDING {
-            *state = WAIT_DEFERRED;
-            self.ready_wait.1.notify_all();
-        }
-    }
+    pub(crate) fn notify_wait_deferred(&self) { advance_ready_wait(&self.ready_wait, WAIT_DEFERRED); }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn wait_ready(&self) {
+        use std::sync::PoisonError;
+        use std::sync::atomic::Ordering;
+        if self.ready_wait.state.load(Ordering::Acquire) == WAIT_READY { return; }
         let ptr = Arc::as_ptr(&self.ready_wait).addr();
-        if ACTIVE_READY_NOTIFY
-            .try_with(|stack| stack.borrow().contains(&ptr))
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let mut guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *guard == WAIT_PENDING || (*guard == WAIT_DEFERRED && self.has_any_live_uploader()) {
-            let (next, _) = self
-                .ready_wait
-                .1
-                .wait_timeout(guard, std::time::Duration::from_millis(5))
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next;
-        }
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn set_following(&self, canonical: Option<Arc<State>>) {
-        let old = std::mem::replace(
-            &mut *self.following.lock().unwrap_or_else(|e| e.into_inner()),
-            canonical,
-        );
-        drop(old);
-    }
-}
-
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-impl Drop for State {
-    fn drop(&mut self) {
-        let cancel_id = self.fetch_cancel.swap(0, std::sync::atomic::Ordering::AcqRel);
-        if cancel_id != 0 {
-            from_url::cancel_fetch(cancel_id);
+        if ACTIVE_READY_NOTIFY.try_with(|s| s.borrow().contains(&ptr)).unwrap_or(false) { return; }
+        let mut guard = self.ready_wait.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            guard = match self.ready_wait.state.load(Ordering::Relaxed) {
+                WAIT_PENDING => self.ready_wait.cv.wait(guard).unwrap_or_else(PoisonError::into_inner),
+                // `GpuImageUploader` is weak and `is_live()` can flip false outside `rune-image`.
+                WAIT_DEFERRED if self.has_any_live_uploader() => self.ready_wait.cv
+                    .wait_timeout(guard, std::time::Duration::from_millis(5))
+                    .unwrap_or_else(PoisonError::into_inner).0,
+                _ => return,
+            };
         }
     }
 }

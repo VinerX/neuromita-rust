@@ -9,6 +9,92 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use super::Path;
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SPACE_WORD: u64 = (b' ' as u64) * SWAR_LO;
+
+const WS_LUT_INIT: [bool; 256] = {
+    let mut lut = [false; 256];
+    lut[b' ' as usize] = true;
+    lut[b'\t' as usize] = true;
+    lut[b'\n' as usize] = true;
+    lut[b'\r' as usize] = true;
+    lut[b'\x0c' as usize] = true;
+    lut
+};
+
+/// SVG 2 whitespace lookup table pinned in `.rodata` (`0x09`, `0x0A`, `0x0C`, `0x0D`, `0x20`; all
+/// bytes `>= 0x80` are `false`).
+static WS_LUT: [bool; 256] = WS_LUT_INIT;
+
+/// Sets bit 7 of each byte lane iff that lane equals `needle` (strictly carry-free across lanes).
+#[inline]
+const fn eq_byte_mask(word: u64, needle: u8) -> u64 {
+    let x = word ^ ((needle as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane is not SVG 2 whitespace (strictly carry-free).
+#[inline]
+const fn non_ws_mask(word: u64) -> u64 {
+    let ws = eq_byte_mask(word, b' ')
+        | eq_byte_mask(word, b'\t')
+        | eq_byte_mask(word, b'\n')
+        | eq_byte_mask(word, b'\r')
+        | eq_byte_mask(word, b'\x0c');
+    !ws & SWAR_HI
+}
+
+const _: () = {
+    assert!(SPACE_WORD == 0x2020_2020_2020_2020);
+    let mut b = 0usize;
+    let mut count = 0usize;
+    while b < 256 {
+        let byte = b as u8;
+        let expected = byte.is_ascii_whitespace();
+        assert!(WS_LUT_INIT[b] == expected);
+        let splat = (byte as u64) * SWAR_LO;
+        assert!(non_ws_mask(splat) == if expected { 0 } else { SWAR_HI });
+        if expected {
+            count += 1;
+        }
+        b += 1;
+    }
+    assert!(count == 5);
+};
+
+/// Returns the count of leading SVG 2 whitespace bytes (`0x09`, `0x0A`, `0x0C`, `0x0D`, `0x20`)
+/// in `bytes`.
+#[inline]
+fn skip_ws_len(bytes: &[u8]) -> usize {
+    if bytes.first().is_none_or(|&b| !WS_LUT[b as usize]) {
+        return 0;
+    }
+    if bytes.get(1).is_none_or(|&b| !WS_LUT[b as usize]) {
+        return 1;
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        if word == SPACE_WORD {
+            continue;
+        }
+        let non_ws = non_ws_mask(word);
+        if non_ws != 0 {
+            return idx * 8 + (non_ws.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let mut i = chunks.len() * 8;
+    for &b in tail {
+        if !WS_LUT[b as usize] {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
 struct Lexer<'a> {
     s: &'a [u8],
     i: usize,
@@ -20,9 +106,7 @@ impl Lexer<'_> {
     }
 
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')) {
-            self.i += 1;
-        }
+        self.i += skip_ws_len(&self.s[self.i..]);
     }
 
     fn skip_comma_ws(&mut self) {
@@ -37,42 +121,132 @@ impl Lexer<'_> {
         matches!(self.peek(), Some(b'0'..=b'9' | b'.' | b'-' | b'+'))
     }
 
-    fn digits(&mut self) -> usize {
-        let start = self.i;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.i += 1;
-        }
-        self.i - start
-    }
-
     /// `sign? (digits ('.' digits?)? | '.' digits) exponent?`, then an optional separator.
     fn number(&mut self) -> Option<f32> {
-        let start = self.i;
-        if matches!(self.peek(), Some(b'-' | b'+')) {
-            self.i += 1;
-        }
-        let mut mantissa = self.digits();
-        if self.peek() == Some(b'.') {
-            self.i += 1;
-            mantissa += self.digits();
-        }
-        if mantissa == 0 {
-            self.i = start;
-            return None;
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            let mark = self.i;
-            self.i += 1;
-            if matches!(self.peek(), Some(b'-' | b'+')) {
-                self.i += 1;
-            }
-            if self.digits() == 0 {
-                self.i = mark;
-            }
-        }
-        let v = blink_number(&self.s[start..self.i]);
+        let v = self.scan_number()?;
         self.skip_comma_ws();
         v.is_finite().then_some(v)
+    }
+
+    /// Scans one SVG number in a single byte pass as Blink's `GenericParseNumber` works it out in
+    /// `float`: integer digits summed from the right, each decimal digit times a running power of
+    /// `0.1`, so `11.7778` can land an ulp or two from the nearest `f32`. Chromium strokes those
+    /// points, and an ulp is enough to tip an edge onto the next quarter pixel.
+    fn scan_number(&mut self) -> Option<f32> {
+        let bytes = self.s;
+        let len = bytes.len();
+        let start = self.i;
+        let mut i = start;
+        let sign = match bytes.get(i).copied() {
+            Some(b'-') => {
+                i += 1;
+                -1.0_f32
+            }
+            Some(b'+') => {
+                i += 1;
+                1.0_f32
+            }
+            _ => 1.0_f32,
+        };
+        let int_start = i;
+        while i < len && bytes[i] == b'0' {
+            i += 1;
+        }
+        let nz_start = i;
+        // Every integer in 0..=9_999_999 (< 2^24) is exact in `f32`, so accumulating up to 7
+        // non-zero-leading digits in `u32` matches Blink's right-to-left `f32` sum bit-for-bit.
+        let mut acc = 0_u32;
+        let fast_end = nz_start.saturating_add(7).min(len);
+        while i < fast_end {
+            let b = bytes[i];
+            if !b.is_ascii_digit() {
+                break;
+            }
+            acc = acc * 10 + u32::from(b - b'0');
+            i += 1;
+        }
+        let integer = if i == fast_end && i < len && bytes[i].is_ascii_digit() {
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            parse_long_integer(&bytes[nz_start..i])
+        } else {
+            acc as f32
+        };
+        let int_end = i;
+        let mut had_nonzero = nz_start < int_end;
+        let mut saw_digit = int_start < int_end;
+        let mut dec_sum = 0.0_f32;
+        if i < len && bytes[i] == b'.' {
+            i += 1;
+            let frac_start = i;
+            let mut frac = 1.0_f32;
+            while i < len {
+                let b = bytes[i];
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                let d = b - b'0';
+                frac *= 0.1_f32;
+                dec_sum += f32::from(d) * frac;
+                had_nonzero |= d != 0;
+                i += 1;
+            }
+            saw_digit |= i > frac_start;
+        }
+        if !saw_digit {
+            return None;
+        }
+        let number = (integer + dec_sum) * sign;
+        if i < len && matches!(bytes[i], b'e' | b'E') {
+            let mark = i;
+            i += 1;
+            let exp_neg = match bytes.get(i).copied() {
+                Some(b'-') => {
+                    i += 1;
+                    true
+                }
+                Some(b'+') => {
+                    i += 1;
+                    false
+                }
+                _ => false,
+            };
+            let exp_start = i;
+            let mut exp: Option<i32> = Some(0);
+            while i < len {
+                let b = bytes[i];
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                let d = i32::from(b - b'0');
+                exp = exp.and_then(|v| {
+                    let scaled = v.checked_mul(10)?;
+                    if exp_neg { scaled.checked_sub(d) } else { scaled.checked_add(d) }
+                });
+                i += 1;
+            }
+            if i > exp_start {
+                self.i = i;
+                if !had_nonzero {
+                    return Some(0.0_f32 * sign);
+                }
+                let Some(exp) = exp else {
+                    return Some(if exp_neg { 0.0_f32 * sign } else { f32::INFINITY * sign });
+                };
+                if !integer.is_finite() || !number.is_normal() || !(-37..=38).contains(&exp) {
+                    return Some(parse_exact_f32(&bytes[start..i], sign));
+                }
+                return Some(if exp == 0 { number } else { number * (10_f64.powi(exp) as f32) });
+            }
+            i = mark;
+        }
+        self.i = i;
+        if !integer.is_finite() || (!number.is_normal() && had_nonzero) {
+            Some(parse_exact_f32(&bytes[start..i], sign))
+        } else {
+            Some(number)
+        }
     }
 
     /// Arc flags are one character each, so `a1 1 0 011 1` packs both flags and an x.
@@ -235,68 +409,28 @@ pub fn parse_svg_path(d: &str, out: &mut impl SvgPathSink) -> Option<()> {
     Some(())
 }
 
-/// A number's value as Blink's `GenericParseNumber` works it out in `float`: the integer digits
-/// summed from the right, each decimal digit times a running power of 0.1, so `11.7778` can land
-/// an ulp or two from the nearest float. Chromium strokes those points, and an ulp is enough to
-/// tip an edge onto the next quarter pixel.
-fn blink_number(raw: &[u8]) -> f32 {
-    let (sign, s) = match raw.first() {
-        Some(b'-') => (-1.0, &raw[1..]),
-        Some(b'+') => (1.0, &raw[1..]),
-        _ => (1.0, raw),
-    };
-    let e = s.iter().position(|c| matches!(c, b'e' | b'E')).unwrap_or(s.len());
-    let (mantissa, exponent) = s.split_at(e);
-    let dot = mantissa.iter().position(|&c| c == b'.').unwrap_or(mantissa.len());
-    let int_digits = &mantissa[..dot];
-    let frac_digits = mantissa.get(dot + 1..).unwrap_or(&[]);
-    let first_nonzero = int_digits.iter().position(|&c| c != b'0').unwrap_or(int_digits.len());
-    let mantissa_had_nonzero_digit =
-        first_nonzero < int_digits.len() || frac_digits.iter().any(|&c| c != b'0');
-    let integer = int_digits[first_nonzero..]
+/// Sums 8 or more non-zero-leading integer digits from right to left in `f32` to preserve Blink's
+/// `GenericParseNumber` rounding and overflow semantics.
+#[cold]
+#[inline(never)]
+fn parse_long_integer(digits: &[u8]) -> f32 {
+    digits
         .iter()
         .rev()
-        .fold((0.0f32, 1.0f32), |(sum, mul), &c| {
+        .fold((0.0_f32, 1.0_f32), |(sum, mul), &c| {
             let sum = if c == b'0' { sum } else { sum + mul * f32::from(c - b'0') };
-            (sum, mul * 10.0)
+            (sum, mul * 10.0_f32)
         })
-        .0;
-    let decimal = frac_digits.iter().fold((0.0f32, 1.0f32), |(sum, frac), c| {
-        let frac = frac * 0.1;
-        (sum + f32::from(c - b'0') * frac, frac)
-    });
-    let number = (integer + decimal.0) * sign;
-    let parse_exact = || {
-        std::str::from_utf8(raw)
-            .ok()
-            .and_then(|text| text.parse::<f32>().ok())
-            .unwrap_or(f32::INFINITY * sign)
-    };
-    let Some(exp_bytes) = exponent.get(1..) else {
-        return if !integer.is_finite() || (!number.is_normal() && mantissa_had_nonzero_digit) {
-            parse_exact()
-        } else {
-            number
-        };
-    };
-    let Some(exp) = std::str::from_utf8(exp_bytes).ok().and_then(|e| e.parse::<i32>().ok()) else {
-        return if !mantissa_had_nonzero_digit || exp_bytes.first() == Some(&b'-') {
-            0.0 * sign
-        } else {
-            f32::INFINITY * sign
-        };
-    };
-    if !mantissa_had_nonzero_digit {
-        return 0.0 * sign;
-    }
-    if !integer.is_finite() || !number.is_normal() || !(-37..=38).contains(&exp) {
-        return parse_exact();
-    }
-    if exp == 0 {
-        number
-    } else {
-        number * (10f64.powi(exp) as f32)
-    }
+        .0
+}
+
+#[cold]
+#[inline(never)]
+fn parse_exact_f32(raw: &[u8], sign: f32) -> f32 {
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|text| text.parse::<f32>().ok())
+        .unwrap_or(f32::INFINITY * sign)
 }
 
 /// Parses SVG 2 path data into a flattened [`Path`].
@@ -321,7 +455,7 @@ impl PathSink {
     /// closed subpath's initial point (not its final vertex).
     fn ensure_open(&mut self) {
         if self.after_close {
-            self.path = std::mem::take(&mut self.path).move_to(self.subpath_start);
+            self.path.push_move_to(self.subpath_start);
             self.after_close = false;
         }
     }
@@ -333,24 +467,24 @@ impl SvgPathSink for PathSink {
     }
 
     fn move_to(&mut self, p: [f32; 2]) {
-        self.path = std::mem::take(&mut self.path).move_to(p);
+        self.path.push_move_to(p);
         self.subpath_start = p;
         self.after_close = false;
     }
 
     fn line_to(&mut self, p: [f32; 2]) {
         self.ensure_open();
-        self.path = std::mem::take(&mut self.path).line_to(p);
+        self.path.push_line_to(p);
     }
 
     fn quad_to(&mut self, c: [f32; 2], p: [f32; 2]) {
         self.ensure_open();
-        self.path = std::mem::take(&mut self.path).quad_to(c, p);
+        self.path.push_quad_to(c, p);
     }
 
     fn curve_to(&mut self, c1: [f32; 2], c2: [f32; 2], p: [f32; 2]) {
         self.ensure_open();
-        self.path = std::mem::take(&mut self.path).cubic_to(c1, c2, p);
+        self.path.push_cubic_to(c1, c2, p);
     }
 
     fn arc_to(
@@ -368,7 +502,7 @@ impl SvgPathSink for PathSink {
     }
 
     fn close(&mut self) {
-        self.path = std::mem::take(&mut self.path).close();
+        self.path.push_close();
         self.after_close = true;
     }
 }
@@ -390,7 +524,7 @@ fn arc_to_cubics(
     let mut rx = f64::from(rx).abs();
     let mut ry = f64::from(ry).abs();
     if !rx.is_finite() || !ry.is_finite() || rx == 0.0 || ry == 0.0 {
-        *path = std::mem::take(path).line_to(to);
+        path.push_line_to(to);
         return;
     }
 
@@ -407,14 +541,14 @@ fn arc_to_cubics(
     let mut rx2 = rx * rx;
     let mut ry2 = ry * ry;
     if rx2 == 0.0 || ry2 == 0.0 {
-        *path = std::mem::take(path).line_to(to);
+        path.push_line_to(to);
         return;
     }
     let x1p2 = x1p * x1p;
     let y1p2 = y1p * y1p;
     let lambda = x1p2 / rx2 + y1p2 / ry2;
     if !lambda.is_finite() {
-        *path = std::mem::take(path).line_to(to);
+        path.push_line_to(to);
         return;
     }
     if lambda > 1.0 {
@@ -429,7 +563,7 @@ fn arc_to_cubics(
     let denom = rx2 * y1p2 + ry2 * x1p2;
     let prod = rx2 * ry2;
     if !prod.is_finite() || denom <= 0.0 || !denom.is_finite() {
-        *path = std::mem::take(path).line_to(to);
+        path.push_line_to(to);
         return;
     }
     let num = (prod - denom).max(0.0);
@@ -444,7 +578,7 @@ fn arc_to_cubics(
     let cy = sin_phi * cxp + cos_phi * cyp + mid_y;
     let max = f64::from(f32::MAX) * 0.25;
     if !cx.is_finite() || !cy.is_finite() || rx > max || ry > max || cx.abs() > max || cy.abs() > max {
-        *path = std::mem::take(path).line_to(to);
+        path.push_line_to(to);
         return;
     }
 
@@ -461,7 +595,7 @@ fn arc_to_cubics(
         dtheta += TAU;
     }
     if dtheta.abs() < 1e-9 || !dtheta.is_finite() {
-        *path = std::mem::take(path).line_to(to);
+        path.push_line_to(to);
         return;
     }
 
@@ -491,9 +625,9 @@ fn arc_to_cubics(
             && end[0].is_finite()
             && end[1].is_finite()
         {
-            *path = std::mem::take(path).cubic_to(cp1, cp2, end);
+            path.push_cubic_to(cp1, cp2, end);
         } else {
-            *path = std::mem::take(path).line_to(to);
+            path.push_line_to(to);
             return;
         }
     }
@@ -502,3 +636,7 @@ fn arc_to_cubics(
 #[cfg(test)]
 #[path = "svg_path_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "svg_path_fast_tests.rs"]
+mod fast_tests;

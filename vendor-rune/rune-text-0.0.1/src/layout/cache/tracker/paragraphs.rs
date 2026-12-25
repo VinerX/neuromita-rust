@@ -126,6 +126,53 @@ impl Cache<Rc<ParagraphLayout>> {
         Some(prev)
     }
 
+    /// Scans cached [`ParagraphLayout`] entries whose inline `shape` key matches `whole` and
+    /// returns the best entry accepted by `accept`, returning `None` immediately when empty or
+    /// when the table exceeds `max_entries` (or `4 * max_entries` bucket capacity) so miss paths
+    /// stay strictly bounded.
+    ///
+    /// Filtering on `entry.shape() == whole` skips dereferencing unrelated `Rc<ParagraphLayout>`
+    /// payloads. Ties break deterministically without touching SLRU recency: non-zero widths beat
+    /// `Some(0.0)` probes, then promoted entries, smallest commit-generation age from `g`, width
+    /// bits, paragraph count, and finally the unique `u64` cache key.
+    pub(crate) fn find_paragraph_by_whole(
+        &self,
+        whole: u64,
+        g: u32,
+        max_entries: usize,
+        mut accept: impl FnMut(u64, &ParagraphLayout) -> bool,
+    ) -> Option<Rc<ParagraphLayout>> {
+        if self.map.is_empty()
+            || self.map.len() > max_entries
+            || self.map.capacity() > max_entries.saturating_mul(4)
+        {
+            return None;
+        }
+        let mut best: Option<((bool, bool, u32, Option<u32>, usize, u64), &Rc<ParagraphLayout>)> =
+            None;
+        for (&cache_key, entry) in self.map.iter() {
+            if entry.shape() != whole {
+                continue;
+            }
+            let pl = &entry.value;
+            if !accept(cache_key, pl) {
+                continue;
+            }
+            let rank = (
+                pl.max_width != Some(0.0),
+                entry.is_promoted(),
+                u32::MAX - g.wrapping_sub(entry.used),
+                pl.max_width.map(f32::to_bits),
+                pl.paragraphs.len(),
+                cache_key,
+            );
+            if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                best = Some((rank, pl));
+            }
+        }
+        best.map(|(_, pl)| Rc::clone(pl))
+    }
+
     pub(crate) fn replace_value_shared_paragraphs(
         &mut self,
         k: &u64,
@@ -211,6 +258,25 @@ impl Cache<Rc<ParagraphLayout>> {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    /// Clears `FixedWrapCache` payload across both unpinned (`strong_count == 1`) and externally
+    /// held (`strong_count > 1`) cached [`ParagraphLayout`] entries via `RefCell` interior
+    /// mutability without replacing `Rc<ParagraphLayout>`, `Rc<Vec<Paragraph>>`,
+    /// [`ParagraphLayout::id`], `BrokenParagraph` lines, or `PaintKeep`. Drops the empty
+    /// `Rc<RefCell<FixedWrapCache>>` header when this entry exclusively owns the layout and `Lazy`.
+    pub(crate) fn trim_idle_wrap_caches(&mut self) {
+        for entry in self.map.values_mut() {
+            if !entry.value.has_wrap_cache() {
+                continue;
+            }
+            entry.value.trim_idle_wrap_cache_unchecked(true);
+            if entry.value.wrap_cache_is_empty()
+                && let Some(pl) = Rc::get_mut(&mut entry.value)
+            {
+                pl.drop_empty_wrap_cache();
             }
         }
     }
@@ -481,3 +547,7 @@ fn release_paragraph_layouts(pl: &ParagraphLayout, tracker: &mut LayoutTracker, 
         });
     }
 }
+
+#[cfg(test)]
+#[path = "idle_wrap_tests.rs"]
+mod idle_wrap_tests;

@@ -55,22 +55,24 @@ impl RuntimeCore {
     /// outside a `selection_group(true)`.
     #[doc(hidden)] pub fn set_virtual_selection(
         &mut self,
+        app: &dyn crate::runtime::ViewDriver,
         anchor: VirtualSelectionEndpoint,
         focus: VirtualSelectionEndpoint,
     ) -> bool {
-        if anchor.list_path() != focus.list_path() {
-            return false;
-        }
         let list_path = anchor.list_path();
-        if self.selection_live(list_path).is_none() {
+        if list_path != focus.list_path() || self.selection_live(list_path).is_none() {
             return false;
         }
-        let Some(v) = self.commit.virtuals.get(list_path) else {
-            return false;
-        };
+        let Some(v) = self.commit.virtuals.get(list_path) else { return false };
         if v.selection.scope.inert || v.selection.scope.selection_off {
             return false;
         }
+        if v.has_unhydrated_prefix()
+            && (v.index_of(anchor.row_key()).is_none() || v.index_of(focus.row_key()).is_none())
+        {
+            self.hydrate_virtual_prefix_to(app, list_path, usize::MAX);
+        }
+        let Some(v) = self.commit.virtuals.get(list_path) else { return false };
         let (Some(ra), Some(rb)) = (v.index_of(anchor.row_key()), v.index_of(focus.row_key())) else {
             return false;
         };
@@ -86,7 +88,7 @@ impl RuntimeCore {
                 return false;
             };
             if !same_el
-                && self.group_of(i).map(|g| self.tree.nodes[g].path.as_str()) != group_path.as_deref()
+                && self.group_of(i).map(|g| self.tree.node(g).path.as_str()) != group_path.as_deref()
             {
                 return false;
             }
@@ -109,7 +111,7 @@ impl RuntimeCore {
             let Some(i) = self.selection_live(&full).filter(|&i| self.is_selectable(i)) else {
                 return false;
             };
-            if self.group_of(i).map(|g| self.tree.nodes[g].path.as_str()) != group_path.as_deref() {
+            if self.group_of(i).map(|g| self.tree.node(g).path.as_str()) != group_path.as_deref() {
                 return false;
             }
             let content = self.content_of(i);
@@ -264,7 +266,7 @@ impl RuntimeCore {
                 return;
             };
             if !same_el
-                && self.group_of(i).map(|g| self.tree.nodes[g].path.as_str()) != group_path.as_deref()
+                && self.group_of(i).map(|g| self.tree.node(g).path.as_str()) != group_path.as_deref()
             {
                 self.clear_text_selection();
                 return;
@@ -289,7 +291,7 @@ impl RuntimeCore {
                 self.clear_text_selection();
                 return;
             };
-            if self.group_of(i).map(|g| self.tree.nodes[g].path.as_str()) != group_path.as_deref() {
+            if self.group_of(i).map(|g| self.tree.node(g).path.as_str()) != group_path.as_deref() {
                 self.clear_text_selection();
                 return;
             }
@@ -343,7 +345,7 @@ impl RuntimeCore {
             VirtualSelectionQuery::Ready(Ordering::Less | Ordering::Equal) => (anchor, focus),
             VirtualSelectionQuery::Unmounted | VirtualSelectionQuery::Missing => return,
         };
-        self.host_mounted_ranges_between_into(&start, &end, out);
+        self.host_mounted_ranges_between_into(&start, &end, None, out);
     }
 
     /// Mounted `(node_idx, start_byte, end_byte)` ranges for ordered endpoints `start <= end` in
@@ -352,9 +354,10 @@ impl RuntimeCore {
         &self,
         start: &VirtualSelectionEndpoint,
         end: &VirtualSelectionEndpoint,
+        state: Option<crate::states::StatesRef<'_>>,
     ) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::new();
-        self.host_mounted_ranges_between_into(start, end, &mut out);
+        self.host_mounted_ranges_between_into(start, end, state, &mut out);
         out
     }
 
@@ -362,6 +365,7 @@ impl RuntimeCore {
         &self,
         start: &VirtualSelectionEndpoint,
         end: &VirtualSelectionEndpoint,
+        state: Option<crate::states::StatesRef<'_>>,
         out: &mut Vec<(usize, usize, usize)>,
     ) {
         out.clear();
@@ -378,13 +382,13 @@ impl RuntimeCore {
         if v.selection.scope.inert || v.selection.scope.selection_off {
             return;
         }
-        let (Some(r0), Some(r1)) = (v.index_of(start.row_key()), v.index_of(end.row_key())) else {
+        let idx = |k: &str| state.map_or_else(|| v.index_of(k), |s| v.index_of_with_source(k, s));
+        let (Some(r0), Some(r1)) = (idx(start.row_key()), idx(end.row_key())) else {
             return;
         };
         if r0 > r1 {
             return;
         }
-        let list_end = self.tree.subtree_end(list_node);
         let group = v.selection.scope.group_path.as_deref().and_then(|gp| self.selection_live(gp));
 
         if start.same_element(end) {
@@ -417,24 +421,19 @@ impl RuntimeCore {
             return;
         }
 
+        let mut mounted_rows = virtual_selection::collect::pinned::MountedRowIndex::for_span(
+            r1.saturating_sub(r0).saturating_add(1), v, r0, r1.saturating_add(1),
+        );
         for r in v.mounted_indices() {
             if r < r0 || r > r1 {
                 continue;
             }
-            let row_path = crate::runtime::flatten::node_path(list_path, Some(&v.keys[r]), 0);
-            let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path)
-            else {
-                continue;
-            };
-            for j in (row_node..=list_end)
-                .take_while(|&j| self.tree.is_descendant(j, row_node))
-                .filter(|&j| self.member(j, g))
-            {
-                if r == r0 && start_node.is_some_and(|sn| j < sn) {
-                    continue;
-                }
-                if r == r1 && end_node.is_some_and(|en| j > en) {
-                    break;
+            let Some(row_node) = mounted_rows.find(self, list_node, list_path, v.keys[r].as_str()) else { continue };
+            let mut started = r != r0 || start_node.is_none();
+            for j in self.tree.walk_preorder(row_node).filter(|&j| self.member(j, g)) {
+                if !started {
+                    if start_node != Some(j) { continue; }
+                    started = true;
                 }
                 let content = self.content_of(j);
                 let len = content.len();
@@ -448,9 +447,8 @@ impl RuntimeCore {
                 } else {
                     len
                 };
-                if a < b {
-                    out.push((j, a, b));
-                }
+                if a < b { out.push((j, a, b)); }
+                if r == r1 && end_node == Some(j) { break; }
             }
         }
     }
@@ -498,7 +496,7 @@ impl RuntimeCore {
             return false;
         };
         let (r0, r1) = (ra.min(rb), ra.max(rb));
-        !v.is_mounted(r0) || !v.is_mounted(r1) || r0 < v.range.start || r1 >= v.range.end
+        !v.is_mounted(r0) || !v.is_mounted(r1) || r0 < v.range.start || r1 >= v.range.end || (v.is_col_windowed() && r0 / v.grid_cols != r1 / v.grid_cols)
     }
 
     /// Full `list_path` of the active `host_owned` selection, if any.
@@ -556,12 +554,9 @@ impl RuntimeCore {
         }
         let inner_selection_copy = match (first_end, last_end) {
             (Some(virtual_selection::EndRef::Mounted(i0)), Some(virtual_selection::EndRef::Mounted(i1))) => {
-                std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent())
+                std::iter::successors(Some(i0), |&p| self.tree.node(p).parent())
                     .take_while(|&p| p != list_node)
-                    .any(|p| {
-                        self.tree.nodes[p].handlers.selection_copy.is_some()
-                            && self.tree.is_descendant(i1, p)
-                    })
+                    .any(|p| self.tree.has_selection_copy_hook(p) && self.tree.contains_descendant(p, i1))
             }
             _ => false,
         };
@@ -591,7 +586,7 @@ impl RuntimeCore {
             }
             return false;
         };
-        let path = self.tree.nodes[g].path.clone();
+        let path = self.tree.node(g).path.clone();
         let changed = if hidden {
             self.edit.selectable.hidden_ui_groups.insert(path.to_string())
         } else {
@@ -610,7 +605,7 @@ impl RuntimeCore {
             return false;
         }
         match self.resolve_selection_group(group) {
-            Some(g) => self.is_group_selection_ui_hidden(&self.tree.nodes[g].path),
+            Some(g) => self.is_group_selection_ui_hidden(&self.tree.node(g).path),
             None => self.edit.selectable.hidden_ui_groups.contains(group),
         }
     }
@@ -649,8 +644,8 @@ impl RuntimeCore {
         out
     }
 
-    /// Writes active selection highlight ranges into `out` (clearing it first and preserving its
-    /// capacity across frames).
+    /// Writes active selection highlight ranges into `out` sorted by node index (clearing it first
+    /// and preserving its capacity across frames).
     #[doc(hidden)] pub fn painted_selection_ranges_into(
         &self,
         out: &mut Vec<(usize, usize, usize)>,
@@ -665,6 +660,7 @@ impl RuntimeCore {
         }
         if sel.host_owned {
             self.host_selection_ranges_into(out);
+            if !out.is_sorted_by_key(|r| r.0) { out.sort_by_key(|r| r.0); }
             return;
         }
         let Some(h) = self.selection_holder_end() else {
@@ -695,7 +691,7 @@ impl RuntimeCore {
             return;
         };
         if let (EndRef::Mounted(i0), EndRef::Mounted(i1)) = (first, last) {
-            for j in (i0..=i1).filter(|&j| self.member(j, g)) {
+            for j in virtual_selection::order::walk_preorder_inclusive(&self.tree, g, i0, i1).filter(|&j| self.member(j, g)) {
                 let len = self.content_of(j).len();
                 let (s, e) = (
                     if j == i0 { a.min(len) } else { 0 },
@@ -705,6 +701,7 @@ impl RuntimeCore {
                     out.push((j, s, e));
                 }
             }
+            if !out.is_sorted_by_key(|r| r.0) { out.sort_by_key(|r| r.0); }
             return;
         }
         let (first_ord, last_ord) = (self.tree_order(first), self.tree_order(last));
@@ -723,6 +720,7 @@ impl RuntimeCore {
                 out.push((j, s, e));
             }
         }
+        if !out.is_sorted_by_key(|r| r.0) { out.sort_by_key(|r| r.0); }
     }
 
     /// Updates the host handle drag point (in window points, after zoom) for `group`, driving
@@ -744,7 +742,7 @@ impl RuntimeCore {
         };
         let zoom = self.host.zoom.k.max(1e-4);
         let (x, y) = (window_x / zoom, window_y / zoom);
-        let group_path = self.tree.nodes[g].path.clone();
+        let group_path = self.tree.node(g).path.clone();
         self.edit.handle_drag = HandleDrag::host(group_path.as_str(), (x, y));
         self.edge_scroll_moved(x, y);
         let delta = std::mem::take(&mut self.edit.selectable.host_scroll_delta);
@@ -778,16 +776,16 @@ impl RuntimeCore {
     /// list scoped to that group.
     #[doc(hidden)] pub fn host_edge_scroll_viewport(&self, group_path: &str, horizontal: bool) -> Option<usize> {
         let g = self.selection_live(group_path)?;
-        if let Some(anc) = std::iter::successors(Some(g), |&p| self.tree.nodes[p].parent()).find(|&p| {
-            self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(horizontal)
+        if let Some(anc) = std::iter::successors(Some(g), |&p| self.tree.node(p).parent()).find(|&p| {
+            self.tree.node(p).scroll.is_some() && self.tree.node(p).scroll_axes.has(horizontal)
         }) {
             return Some(anc);
         }
         for v in self.commit.virtuals.values() {
             if v.selection.scope.group_path.as_deref() == Some(group_path)
                 && let Some(si) = self.selection_live(&v.scroll_path)
-                && self.tree.nodes[si].scroll.is_some()
-                && self.tree.nodes[si].scroll_axes.has(horizontal)
+                && self.tree.node(si).scroll.is_some()
+                && self.tree.node(si).scroll_axes.has(horizontal)
             {
                 return Some(si);
             }

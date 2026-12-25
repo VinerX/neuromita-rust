@@ -193,11 +193,7 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
                         assert_eq!(pl.total_visual_lines(), drained.total_visual_lines(), "{label}: visual lines");
                         assert_eq!(pl.width.to_bits(), drained.width.to_bits(), "{label}: width 0-ULP");
                         assert_eq!(pl.full_width.to_bits(), drained.full_width.to_bits(), "{label}: full_width 0-ULP");
-                        if exact_y {
-                            assert_eq!(pl.height.to_bits(), drained.height.to_bits(), "{label}: height 0-ULP");
-                        } else {
-                            assert!((pl.height - drained.height).abs() <= 1e-2, "{label}: height");
-                        }
+                        assert_eq!(pl.height.to_bits(), drained.height.to_bits(), "{label}: height 0-ULP");
 
                         let (wf, df) = (TextFlow::Paragraphs(&pl), TextFlow::Paragraphs(&drained));
                         let mut saw_soft_wrap = false;
@@ -262,22 +258,38 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
         }
     }
 
-    // Fail-closed gates: `!can_shape`, `\t`, `> 2,048 B`, negative tracking, and `Justify`.
+    // Fail-closed gates: bounded wrapping `!can_shape` rows with certified exact wrap breaks defer
+    // (while `can_defer_printable` still rejects them), whereas `\t`, `> 2,048 B`, negative
+    // tracking, and `Justify` stay eager.
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let over_cap = "AV ".repeat((lazy::PROP_WRAP_MAX_BYTES / 3) + 8);
     assert!(over_cap.len() > lazy::PROP_WRAP_MAX_BYTES);
     let (gate_doc, gate_ranges) = build_doc(70, "\n", |i| match i % 5 {
         0 => format!("dirty arrow {i:02} a->b amber lantern orchard quiet harbor"),
         1 => format!("dirty fat {i:02} 12=>34 amber lantern orchard quiet harbor"),
-        2 => format!("dirty colon {i:02}: amber lantern orchard quiet harbor"),
+        2 => format!("dirty colon {i:02}:30 amber lantern orchard quiet harbor"),
         3 => format!("tabbed\t{i:02} amber lantern orchard quiet harbor"),
         _ => over_cap.clone(),
     });
     let mut ts_gate = local_text_system();
+    let gate_ascii = ts_gate.ascii_line_with(style, 1.0, false, &[]).expect("gate ascii");
+    let gate_fw = lazy::FixedWrapCfg::from_ascii(&gate_ascii, style.family, 1.0, Some(180.0), NonZeroU8::new(4).unwrap(), false).expect("gate fw");
     let pl_gate = unwrap_pl(ts_gate.layout_text(&editor_input(&gate_doc, style, false), true, 1.0, Some(180.0), Alignment::Start, None));
-    assert!(!pl_gate.waiting(), "ineligible wrapped proportional rows must stay eager");
-    assert!(pl_gate.paragraphs.iter().all(|p| p.is_shaped()));
-    assert_eq!(pl_gate.paragraphs.len(), gate_ranges.len());
+    assert!(pl_gate.waiting(), "bounded wrapping !can_shape rows must defer on edit");
+    let gate_flow = TextFlow::Paragraphs(&pl_gate);
+    for (i, &(s, e)) in gate_ranges.iter().enumerate() {
+        let row_bytes = gate_doc[s..e].as_bytes();
+        assert!(!gate_fw.can_defer_printable(&gate_ascii, row_bytes), "exact gate must still reject row {i}");
+        if i % 5 >= 3 {
+            assert!(gate_flow.piece_at(s).shaped, "tab/over-cap row {i} must stay eager");
+        } else if i >= EAGER_START && i + EAGER_END < gate_ranges.len() {
+            assert!(!gate_flow.piece_at(s).shaped, "interior wrapping !can_shape row {i} must defer");
+        }
+    }
+    let drained_gate = drain_clone(&pl_gate);
+    assert_eq!(drained_gate.paragraphs.len(), gate_ranges.len());
+    assert_eq!(pl_gate.total_visual_lines(), drained_gate.total_visual_lines(), "certified wrap lines must match drained");
+    assert_eq!(pl_gate.height.to_bits(), drained_gate.height.to_bits(), "certified wrap height must match drained");
 
     let (clean_doc, _) = make_clean_prop_doc(70, "\n");
     let neg_style = TextStyle::new(14.0, 400.0).lh(20.0).tracking(-3.5);
@@ -481,7 +493,7 @@ fn pair_cache_table_used_in_proportional_wrap_loop_with_zero_csr_lookups() {
     assert_eq!(lazy::take_pair_table_builds(), 0, "rejected lines must not allocate pair table");
 
     // 3. Cold cache (< 32 KiB) bypasses table; warm cache builds once with 0 CSR lookups.
-    let (doc, _) = build_doc(650, "\n", |i| {
+    let (doc, doc_ranges) = build_doc(650, "\n", |i| {
         if i % 10 == 5 {
             format!("dirty {i:03} a->b amber lantern orchard quiet harbor copper meadow signal")
         } else {
@@ -536,10 +548,64 @@ fn pair_cache_table_used_in_proportional_wrap_loop_with_zero_csr_lookups() {
     assert_eq!(lazy::take_pair_table_builds(), 1, "key_paragraphs narrow pass must build table once");
     assert_eq!(take_pair_delta_lookups(), 0, "key_paragraphs narrow pass must issue 0 CSR lookups");
     assert_eq!(found_tab.len(), found_ref.len());
-    let eager_dirty = found_tab.iter().filter(|f| f.5.is_none() && doc[f.0..f.1].contains("a->b")).count();
-    assert_eq!(eager_dirty, 65, "LineScan PRINTABLE must not bypass can_shape for a->b rows");
+    for (g, r) in found_tab.iter().zip(&found_ref) {
+        assert_eq!((g.0, g.1, g.5.map(|x| (x.lines, x.fixed_wrap))), (r.0, r.1, r.5.map(|x| (x.lines, x.fixed_wrap))), "LineScan PRINTABLE must match uncached keying");
+    }
+    let dirty_ranges: Vec<(usize, usize)> = doc_ranges.iter().copied().zip(lines.iter().copied())
+        .filter(|&(_, l)| l.contains("a->b"))
+        .map(|(r, _)| r)
+        .collect();
+    assert_eq!(dirty_ranges.len(), 65);
+    let eager_off: Vec<(usize, usize)> = found_tab.iter().filter(|f| f.5.is_none()).map(|f| (f.0, f.1)).collect();
+    assert_eq!(eager_off, dirty_ranges, "LineScan PRINTABLE must not bypass can_shape for any a->b row");
     let wrapped_runs = found_tab.iter().filter(|f| f.5.is_some_and(|r| r.fixed_wrap && r.lines > 1)).count();
     assert!(wrapped_runs >= 60, "clean wrapping blocks must pack into fixed_wrap runs");
+    for require_exact_width in [false, true] {
+        let (mut f_ref, mut f_tab, mut s_ref) = (Vec::new(), Vec::new(), None);
+        let r_ref = Runs { ascii: &ascii, max_width: Some(180.0 * 1.333), edit: false, eager: (0, 0), fixed_wrap: Some(fw), pairs: None, wrap_stage: None, wrap_lookup: None };
+        keying::key_paragraphs_with_bounded(&spec, &[], 0x7351, true, 0, doc.len(), Flow::Ltr, None, Some(r_ref), true, require_exact_width, &mut s_ref, &mut f_ref);
+        let r_tab = Runs { ascii: &ascii, max_width: Some(180.0 * 1.333), edit: false, eager: (0, 0), fixed_wrap: Some(fw), pairs: Some(&pass_cache), wrap_stage: None, wrap_lookup: None };
+        keying::key_paragraphs_with_bounded(&spec, &[], 0x7351, true, 0, doc.len(), Flow::Ltr, None, Some(r_tab), true, require_exact_width, &mut scan, &mut f_tab);
+        assert!(scan.is_some(), "edit=false must preserve consumed LineScan cache");
+        assert_eq!(f_tab.len(), f_ref.len());
+        for (g, r) in f_tab.iter().zip(&f_ref) {
+            assert_eq!((g.0, g.1, g.5.map(|x| (x.lines, x.fixed_wrap))), (r.0, r.1, r.5.map(|x| (x.lines, x.fixed_wrap))), "exact={require_exact_width}: LineScan PRINTABLE must match uncached keying");
+        }
+        let eager_ranges: Vec<(usize, usize)> = f_tab.iter().filter(|f| f.5.is_none()).map(|f| (f.0, f.1)).collect();
+        let expected_uncertified: Vec<(usize, usize)> = doc_ranges.iter().copied().zip(lines.iter().copied())
+            .filter(|&(_, l)| {
+                let certified = if require_exact_width {
+                    fw.measure_bounded_line_exact_width(&ascii, l, None).is_some()
+                } else {
+                    fw.measure_bounded_line(&ascii, l, None).is_some()
+                };
+                l.contains("a->b") && !certified
+            })
+            .map(|(r, _)| r)
+            .collect();
+        if !require_exact_width {
+            assert!(!expected_uncertified.is_empty() && expected_uncertified.len() < 65, "fixture must contain both certified and uncertified a->b rows (got {})", expected_uncertified.len());
+        }
+        assert_eq!(eager_ranges, expected_uncertified, "exact={require_exact_width}: each uncertified a->b row (and only those rows) must stay eager");
+        assert!(f_tab.iter().any(|f| f.5.is_some_and(|r| r.fixed_wrap && r.lines > 1)), "wrapping rows must pack into fixed_wrap runs");
+    }
+    let (mut gbuf, mut msums) = (Vec::new(), lazy::MonoCellSums::default());
+    for &line in lines.iter().filter(|l| l.contains("a->b")) {
+        assert!(!fw.can_defer_printable(&ascii, line.as_bytes()), "exact gate must still reject {line:?}");
+        for require_exact_width in [false, true] {
+            assert!(fw.measure_for_keying(&ascii, line, true, false, require_exact_width, Some(&pass_cache), None, &mut gbuf, &mut msums).is_none());
+            let want_some = if require_exact_width {
+                fw.measure_bounded_line_exact_width(&ascii, line, None).is_some()
+            } else {
+                fw.measure_bounded_line(&ascii, line, None).is_some()
+            };
+            let got = fw.measure_for_keying(&ascii, line, true, true, require_exact_width, Some(&pass_cache), None, &mut gbuf, &mut msums);
+            assert_eq!(got.is_some(), want_some, "exact={require_exact_width}: measure_for_keying mismatch for {line:?}");
+            if let Some((_, _, exact)) = got {
+                assert!(!exact, "LineScan PRINTABLE must never mark a->b as exact/cacheable");
+            }
+        }
+    }
 }
 
 fn evict_all_outside(ts: &mut TextSystem, pl: &mut Rc<ParagraphLayout>, doc: &str, keep_rows: (f32, f32)) {

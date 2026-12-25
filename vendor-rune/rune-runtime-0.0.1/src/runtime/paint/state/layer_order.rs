@@ -22,6 +22,49 @@ impl PaintState {
         self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
     }
 
+    /// Remaps cached `layer_paint_order` and `lifted_anchors` slot indices after tree/layout
+    /// compaction shrinks or permutes `TreeState`, dropping dead slots and clearing both vectors
+    /// when the remapped order matches `tree.walk_nodes()`.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn remap_layer_paint_order(
+        &mut self,
+        remap: &[u32],
+        new_len: usize,
+        tree: &types::TreeState,
+    ) {
+        if self.layer_paint_order.is_empty() && self.lifted_anchors.is_empty() {
+            return;
+        }
+        let map_slot = |old: u32| -> Option<u32> {
+            let r = *remap.get(old as usize)?;
+            (r != NONE && (r as usize) < new_len && tree.is_alive(r as usize)).then_some(r)
+        };
+        self.layer_paint_order.retain_mut(|slot| match map_slot(*slot) {
+            Some(r) => {
+                *slot = r;
+                true
+            }
+            None => false,
+        });
+        self.lifted_anchors.retain_mut(|slot| match map_slot(*slot) {
+            Some(r) => {
+                *slot = r;
+                true
+            }
+            None => false,
+        });
+        if self.lifted_anchors.len() > 1 {
+            rune_core::sort::sort_u32(&mut self.lifted_anchors);
+            self.lifted_anchors.dedup();
+        }
+        if self.layer_paint_order.iter().copied().eq(tree.walk_nodes().map(|(i, _)| i as u32)) {
+            self.layer_paint_order.clear();
+            self.lifted_anchors.clear();
+        }
+        self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
+    }
+
     #[inline]
     #[doc(hidden)] pub fn is_lifted_anchor(&self, i: usize) -> bool {
         u32::try_from(i).is_ok_and(|idx| self.lifted_anchors.binary_search(&idx).is_ok())
@@ -35,6 +78,7 @@ impl PaintState {
     /// Subtree (preorder) paint order, then each flying, raised, or lifted-anchor element's
     /// subtree on top. A sticky element paints after its normal siblings (and before overlay
     /// siblings), so it covers the rows it's stuck over.
+    #[inline]
     #[doc(hidden)] pub fn update_layer_paint_order(
         &mut self,
         tree: &types::TreeState,
@@ -44,8 +88,28 @@ impl PaintState {
         sticky_of: impl Fn(usize) -> bool,
         exiting: impl Fn(usize) -> bool,
     ) {
+        self.update_layer_paint_order_dyn(
+            tree,
+            key_index,
+            flying,
+            &is_launched,
+            &sticky_of,
+            &exiting,
+        );
+    }
+
+    #[inline(never)]
+    fn update_layer_paint_order_dyn(
+        &mut self,
+        tree: &types::TreeState,
+        key_index: Option<&crate::runtime::key_index::KeyIndex>,
+        flying: &[(NodeId, MRect)],
+        is_launched: &dyn Fn(NodeId) -> bool,
+        sticky_of: &dyn Fn(usize) -> bool,
+        exiting: &dyn Fn(usize) -> bool,
+    ) {
         self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
-        let n = tree.nodes.len();
+        let n = tree.slot_cap();
         assert!(n < u32::MAX as usize, "tree exceeds u32::MAX nodes ({n})");
         self.order_first.clear();
         self.order_first.resize(n + 1, NONE);
@@ -54,7 +118,7 @@ impl PaintState {
         // Siblings paint by `El::paint_order`, then (with sticky elements about) sticky ones over
         // the rows they're stuck over and anchored overlays and modals over both.
         let rank = |i: usize| {
-            let nd = &tree.nodes[i];
+            let nd = tree.node(i);
             let paint_order = if tree.has_paint_order { i32::from(nd.vis.paint_order) } else { 0 };
             let place: u16 = if !tree.has_sticky {
                 0
@@ -72,31 +136,36 @@ impl PaintState {
             (paint_order, place)
         };
         let prepend = |first: &mut [u32], next: &mut [u32], i: usize| {
-            let parent = tree.nodes[i].parent().map_or(0, |p| p + 1);
+            let parent = tree.parent_of(i).map_or(0, |p| p + 1);
             next[i] = first[parent];
             first[parent] = i as u32;
         };
         let mut used_ranked = false;
         if tree.has_sticky || tree.has_paint_order {
             self.order_ranks.clear();
-            for i in (0..n).rev() {
+            // Reuse `order_lifted` (cleared immediately below) to hold non-default slot IDs in
+            // reverse DFS order so `order_ranks` stores `(rank, rev_dfs_pos)` and ties break by
+            // forward DFS order rather than raw recycled `SlotId`.
+            self.order_lifted.clear();
+            for (i, _) in tree.walk_nodes_rev() {
                 let r = rank(i);
                 if r != (0, 0) {
-                    self.order_ranks.push((r, i as u32));
+                    let pos = self.order_lifted.len() as u32;
+                    self.order_lifted.push(i as u32);
+                    self.order_ranks.push((r, pos));
                 }
             }
             if !self.order_ranks.is_empty() {
                 used_ranked = true;
-                // Reuse `order_lifted` (cleared immediately below) for descending non-default indices.
-                self.order_lifted.clear();
-                self.order_lifted.extend(self.order_ranks.iter().map(|&(_, i)| i));
-                rune_core::sort::small_sort_unstable_by(&mut self.order_ranks, |a, b| a < b);
+                rune_core::sort::small_sort_unstable_by(&mut self.order_ranks, |a, b| {
+                    a.0 < b.0 || (a.0 == b.0 && a.1 > b.1)
+                });
                 let split = self.order_ranks.partition_point(|&(r, _)| r < (0, 0));
-                for &(_, i) in self.order_ranks[split..].iter().rev() {
-                    prepend(&mut self.order_first, &mut self.order_next, i as usize);
+                for &(_, pos) in self.order_ranks[split..].iter().rev() {
+                    prepend(&mut self.order_first, &mut self.order_next, self.order_lifted[pos as usize] as usize);
                 }
                 let mut skip = 0usize;
-                for i in (0..n).rev() {
+                for (i, _) in tree.walk_nodes_rev() {
                     if self.order_lifted.get(skip) == Some(&(i as u32)) {
                         skip += 1;
                     } else {
@@ -104,29 +173,39 @@ impl PaintState {
                     }
                 }
                 debug_assert_eq!(skip, self.order_lifted.len());
-                for &(_, i) in self.order_ranks[..split].iter().rev() {
-                    prepend(&mut self.order_first, &mut self.order_next, i as usize);
+                for &(_, pos) in self.order_ranks[..split].iter().rev() {
+                    prepend(&mut self.order_first, &mut self.order_next, self.order_lifted[pos as usize] as usize);
                 }
             }
         }
         if !used_ranked {
-            for i in (0..n).rev() {
+            for (i, _) in tree.walk_nodes_rev() {
                 prepend(&mut self.order_first, &mut self.order_next, i);
             }
         }
         if !tree.exit_slots.is_empty() {
-            place_exit_slots(&mut self.order_first, &mut self.order_next, tree, n, &rank);
+            place_exit_slots(
+                &mut self.order_first,
+                &mut self.order_next,
+                tree,
+                n,
+                &rank,
+                &mut self.order_lifted,
+                &mut self.order_lifted_pos,
+                &mut self.order_base_rank,
+                &mut self.order_above,
+            );
         }
         self.order_lifted.clear();
         self.order_lifted.extend(
             flying
                 .iter()
-                .filter_map(|(id, _)| tree.node_index.get(id).copied())
-                .filter(|&i| !tree.nodes[i].vis.flight_in_place || is_launched(tree.nodes[i].id))
+                .filter_map(|(id, _)| tree.slot_of_id(*id))
+                .filter(|&i| !tree.node(i).vis.flight_in_place || is_launched(tree.node(i).id))
                 .map(|i| i as u32),
         );
         if tree.has_raise {
-            self.order_lifted.extend((0..n).filter(|&i| tree.nodes[i].vis_flags.raise()).map(|i| i as u32));
+            self.order_lifted.extend(tree.walk_nodes().filter(|(_, nd)| nd.vis_flags.raise()).map(|(i, _)| i as u32));
         }
         rune_core::sort::sort_u32(&mut self.order_lifted);
         self.order_lifted.dedup();
@@ -163,7 +242,7 @@ impl PaintState {
                         cur = self.order_next[cu];
                         break;
                     }
-                    match tree.nodes[cu].parent() {
+                    match tree.parent_of(cu) {
                         Some(parent) => cur = parent as u32,
                         None => {
                             cur = NONE;
@@ -174,16 +253,16 @@ impl PaintState {
             }
             self.order_above.clear();
             self.order_above.extend(
-                (0..n)
-                    .filter(|&i| tree.nodes[i].above.is_some() || tree.nodes[i].portal_meta().is_some())
-                    .map(|i| i as u32),
+                tree.walk_nodes()
+                    .filter(|(_, nd)| nd.above.is_some() || nd.portal_meta().is_some())
+                    .map(|(i, _)| i as u32),
             );
             let pass_of = |mut k: usize, pos: &[u32]| -> u32 {
                 loop {
                     if pos[k] != 0 {
                         return pos[k];
                     }
-                    let Some(p) = tree.nodes[k].parent() else { return 0 };
+                    let Some(p) = tree.parent_of(k) else { return 0 };
                     k = p;
                 }
             };
@@ -192,7 +271,7 @@ impl PaintState {
             let key_index = match key_index {
                 Some(ix) => Some(ix),
                 None if self.order_above.len() > crate::runtime::key_index::SCAN_READS => {
-                    built_index = crate::runtime::key_index::KeyIndex::of(&tree.nodes);
+                    built_index = crate::runtime::key_index::KeyIndex::of_tree(tree);
                     Some(&built_index)
                 }
                 None => None,
@@ -201,13 +280,13 @@ impl PaintState {
                 let mut changed = false;
                 for &i_u32 in &self.order_above {
                     let i = i_u32 as usize;
-                    let anchor_dep = tree.nodes[i].above.as_ref().and_then(|a| {
-                        crate::runtime::anchor::scope_index_live_in(&tree.nodes, key_index, i, a, &exiting)
+                    let anchor_dep = tree.node(i).above.as_ref().and_then(|a| {
+                        crate::runtime::anchor::scope_index_live_in_tree(tree, key_index, i, a, exiting)
                     });
-                    let boundary_dep = tree.nodes[i].above.as_ref().filter(|a| a.rect.is_some()).and_then(|_| {
-                        crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, i, &exiting)
+                    let boundary_dep = tree.node(i).above.as_ref().filter(|a| a.rect.is_some()).and_then(|_| {
+                        crate::runtime::anchor::boundary_index_live_tree(tree, key_index, i, exiting)
                     });
-                    let owner_dep = tree.nodes[i].portal_owner_path().and_then(|owner| {
+                    let owner_dep = tree.node(i).portal_owner_path().and_then(|owner| {
                         tree.index_of_path(owner).filter(|&j| j != i && !exiting(j) && !tree.is_descendant(j, i))
                     });
                     for j in anchor_dep.into_iter().chain(boundary_dep).chain(owner_dep) {
@@ -227,7 +306,7 @@ impl PaintState {
                     if self.order_lifted_pos[u] == 0 {
                         continue;
                     }
-                    let Some(p) = tree.nodes[u].parent() else { continue };
+                    let Some(p) = tree.parent_of(u) else { continue };
                     if pass_of(p, &self.order_lifted_pos) > self.order_lifted_pos[u] {
                         self.order_lifted_pos[u] = next_pass;
                         next_pass += 1;
@@ -272,7 +351,7 @@ impl PaintState {
                         i = self.order_next[iu];
                         break;
                     }
-                    match tree.nodes[iu].parent() {
+                    match tree.parent_of(iu) {
                         Some(parent) => i = parent as u32,
                         None => {
                             i = NONE;
@@ -282,7 +361,7 @@ impl PaintState {
                 }
             }
         }
-        if self.layer_paint_order.iter().copied().eq(0..n as u32) {
+        if self.layer_paint_order.iter().copied().eq(tree.walk_nodes().map(|(i, _)| i as u32)) {
             self.layer_paint_order.clear();
             self.lifted_anchors.clear();
         }
@@ -325,61 +404,286 @@ fn move_before(first: &mut [u32], next: &mut [u32], parent: usize, e: u32, s: u3
     }
 }
 
+const EXIT_CYCLE: u32 = u32::MAX;
+const EXIT_UNVISITED: u32 = u32::MAX - 1;
+const EXIT_VISITING: u32 = u32::MAX - 2;
+
+/// Sorts `chunks` (`[exit_slot, before_slot]`) by `(ex_rank(e), e, s)` (first index in `ex`,
+/// `u32::MAX` if absent) and writes the exact anchor-first emission permutation into `order`.
+///
+/// An empty `order` means the identity sequence `0..chunks.len()` already matches the
+/// pass-round schedule (all items resolve in round 0 or all belong to/depend on cycles).
+///
+/// Preconditions: `chunks.len() > 1`, every `[e, s]` satisfies `e < n` and `s < n`.
+/// Postcondition: `table` has length `n` and every entry equals `NONE`.
+fn order_exit_pairs(
+    chunks: &mut [[u32; 2]],
+    ex: &[usize],
+    n: usize,
+    round: &mut Vec<u32>,
+    table: &mut Vec<u32>,
+    order: &mut Vec<u32>,
+) {
+    let m = chunks.len();
+    debug_assert!(m > 1);
+    assert!(m <= EXIT_VISITING as usize, "exit slot count exceeds u32::MAX - 2 ({m})");
+    table.clear();
+    table.resize(n, NONE);
+    // Preserve first occurrence in `ex`, matching `ex.iter().position(|&s| s == e)`.
+    for (pos, &slot) in ex.iter().take(NONE as usize).enumerate() {
+        if slot < n && table[slot] == NONE {
+            table[slot] = pos as u32;
+        }
+    }
+    rune_core::sort::small_sort_unstable_by(chunks, |a, b| {
+        (table[a[0] as usize], a[0], a[1]) < (table[b[0] as usize], b[0], b[1])
+    });
+    for &slot in ex.iter().take(NONE as usize) {
+        if slot < n {
+            table[slot] = NONE;
+        }
+    }
+
+    // Order chained anchors (`b -> c`, `c -> d`) anchor-first (`c -> d` before `b -> c`)
+    // while keeping independent same-anchor pairs (`b -> d`, `c -> d`) in `exiting_slots` order.
+    let mut has_dup_e = false;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let eu = chunk[0] as usize;
+        debug_assert!(eu < n && (chunk[1] as usize) < n);
+        if table[eu] == NONE {
+            table[eu] = idx as u32;
+        } else {
+            has_dup_e = true;
+        }
+    }
+    if has_dup_e {
+        for chunk in chunks.iter() {
+            table[chunk[0] as usize] = NONE;
+        }
+        order_exit_pairs_with_dups(chunks, round, order);
+        return;
+    }
+
+    // With distinct `e`, each item `u` has at most one blocker `v = table[s_u]`. In the
+    // left-to-right fixed-point scan, `u` emits on pass `round[v] + u32::from(v > u)` (or `0`
+    // when unblocked, and `EXIT_CYCLE` for cycles and nodes blocked by a cycle).
+    round.clear();
+    round.resize(m, EXIT_UNVISITED);
+    order.clear();
+    order.reserve(m);
+    let mut max_round = 0u32;
+    let mut has_acyclic = false;
+    let mut has_cycle = false;
+    for start in 0..m {
+        if round[start] != EXIT_UNVISITED {
+            continue;
+        }
+        let mut child = start as u32;
+        let mut child_round = loop {
+            let cu = child as usize;
+            let state = round[cu];
+            if state == EXIT_VISITING {
+                break EXIT_CYCLE;
+            }
+            if state != EXIT_UNVISITED {
+                break state;
+            }
+            let dep = table[chunks[cu][1] as usize];
+            if dep == NONE {
+                round[cu] = 0;
+                has_acyclic = true;
+                break 0;
+            }
+            round[cu] = EXIT_VISITING;
+            order.push(child);
+            child = dep;
+        };
+        if child_round == EXIT_CYCLE {
+            has_cycle = true;
+            while let Some(u) = order.pop() {
+                round[u as usize] = EXIT_CYCLE;
+            }
+        } else {
+            while let Some(u) = order.pop() {
+                child_round += u32::from(child > u);
+                round[u as usize] = child_round;
+                max_round = max_round.max(child_round);
+                child = u;
+            }
+        }
+    }
+    for chunk in chunks.iter() {
+        table[chunk[0] as usize] = NONE;
+    }
+    if !has_acyclic || (max_round == 0 && !has_cycle) {
+        debug_assert!(order.is_empty());
+        return;
+    }
+
+    // Stable counting sort of `0..m` by `(round[u], u)`, placing `EXIT_CYCLE` items last in
+    // ascending index order. Distinct `e < n` implies `max_round + 1 <= m <= n == table.len()`.
+    let num_buckets = (max_round as usize) + 1;
+    table[..num_buckets].fill(0);
+    for &r in round.iter() {
+        if r != EXIT_CYCLE {
+            table[r as usize] += 1;
+        }
+    }
+    let mut offset = 0u32;
+    for slot in &mut table[..num_buckets] {
+        let count = *slot;
+        *slot = offset;
+        offset += count;
+    }
+    order.resize(m, 0);
+    let mut cycle_pos = offset as usize;
+    for (idx, &r) in round.iter().enumerate() {
+        let dst = if r == EXIT_CYCLE {
+            let pos = cycle_pos;
+            cycle_pos += 1;
+            pos
+        } else {
+            let bucket = r as usize;
+            let pos = table[bucket] as usize;
+            table[bucket] = (pos + 1) as u32;
+            pos
+        };
+        order[dst] = idx as u32;
+    }
+    debug_assert_eq!(cycle_pos, m);
+    table[..num_buckets].fill(NONE);
+}
+
+#[cold]
+#[inline(never)]
+fn order_exit_pairs_with_dups(chunks: &[[u32; 2]], done: &mut Vec<u32>, order: &mut Vec<u32>) {
+    let m = chunks.len();
+    done.clear();
+    done.resize(m, 0);
+    order.clear();
+    order.reserve(m);
+    for _ in 0..m {
+        let mut progressed = false;
+        for idx in 0..m {
+            if done[idx] != 0 {
+                continue;
+            }
+            let s = chunks[idx][1];
+            let blocked = chunks
+                .iter()
+                .zip(done.iter())
+                .any(|(item, d)| *d == 0 && item[0] == s);
+            if !blocked {
+                done[idx] = 1;
+                order.push(idx as u32);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    for (idx, &d) in done.iter().enumerate() {
+        if d == 0 {
+            order.push(idx as u32);
+        }
+    }
+}
+
 fn place_exit_slots(
     first: &mut [u32],
     next: &mut [u32],
     tree: &types::TreeState,
     n: usize,
     rank: &impl Fn(usize) -> (i32, u16),
+    pairs: &mut Vec<u32>,
+    round: &mut Vec<u32>,
+    table: &mut Vec<u32>,
+    order: &mut Vec<u32>,
 ) {
-    let mut placed: Vec<(u32, u32)> = Vec::with_capacity(tree.exit_slots.len());
+    pairs.clear();
+    round.clear();
+    table.clear();
+    order.clear();
+    pairs.reserve(tree.exit_slots.len().saturating_mul(2));
     for (&exit_id, &before_id) in &tree.exit_slots {
-        let Some(&e) = tree.node_index.get(&exit_id) else { continue };
-        let Some(&s) = tree.node_index.get(&before_id) else { continue };
-        if e >= n || s >= n || e == s || tree.nodes[e].parent() != tree.nodes[s].parent() {
+        let Some(e) = tree.slot_of_id(exit_id) else { continue };
+        let Some(s) = tree.slot_of_id(before_id) else { continue };
+        if e >= n || s >= n || e == s || tree.parent_of(e) != tree.parent_of(s) {
             continue;
         }
         if (tree.has_sticky || tree.has_paint_order) && rank(e) != rank(s) {
             continue;
         }
-        placed.push((e as u32, s as u32));
+        pairs.push(e as u32);
+        pairs.push(s as u32);
     }
-    if placed.is_empty() {
+    let m = pairs.len() / 2;
+    if m == 0 {
         return;
     }
-    rune_core::sort::sort_u32_pairs(&mut placed);
-    if placed.len() <= 8 {
-        for (e, s) in placed {
-            let parent = tree.nodes[e as usize].parent().map_or(0, |p| p + 1);
-            move_before(first, next, parent, e, s);
-        }
-        return;
+    if m > 1 {
+        let chunks = pairs.as_chunks_mut::<2>().0;
+        order_exit_pairs(chunks, tree.exiting_slots_slice(), n, round, table, order);
     }
-    let mut prev = vec![NONE; n];
-    for &head in first.iter().take(n + 1) {
-        let mut cur = head;
-        while cur != NONE {
-            let nxt = next[cur as usize];
-            if nxt != NONE {
-                prev[nxt as usize] = cur;
+    let chunks = pairs.as_chunks::<2>().0;
+    if m <= 8 {
+        if order.is_empty() {
+            for item in chunks {
+                let parent = tree.parent_of(item[0] as usize).map_or(0, |p| p + 1);
+                move_before(first, next, parent, item[0], item[1]);
             }
-            cur = nxt;
+        } else {
+            for &idx in order.iter() {
+                let item = chunks[idx as usize];
+                let parent = tree.parent_of(item[0] as usize).map_or(0, |p| p + 1);
+                move_before(first, next, parent, item[0], item[1]);
+            }
+        }
+    } else {
+        for &head in first.iter().take(n + 1) {
+            let mut cur = head;
+            while cur != NONE {
+                let nxt = next[cur as usize];
+                if nxt != NONE {
+                    table[nxt as usize] = cur;
+                }
+                cur = nxt;
+            }
+        }
+        let mut splice_before = |e: u32, s: u32| {
+            let (eu, su) = (e as usize, s as usize);
+            if next[eu] == s {
+                return;
+            }
+            let parent = tree.parent_of(eu).map_or(0, |p| p + 1);
+            let pe = table[eu];
+            let ae = next[eu];
+            if pe != NONE { next[pe as usize] = ae; } else { first[parent] = ae; }
+            if ae != NONE { table[ae as usize] = pe; }
+            let ps = table[su];
+            next[eu] = s;
+            table[eu] = ps;
+            table[su] = e;
+            if ps != NONE { next[ps as usize] = e; } else { first[parent] = e; }
+        };
+        if order.is_empty() {
+            for item in chunks {
+                splice_before(item[0], item[1]);
+            }
+        } else {
+            for &idx in order.iter() {
+                let item = chunks[idx as usize];
+                splice_before(item[0], item[1]);
+            }
         }
     }
-    for (e, s) in placed {
-        let (eu, su) = (e as usize, s as usize);
-        if next[eu] == s {
-            continue;
-        }
-        let parent = tree.nodes[eu].parent().map_or(0, |p| p + 1);
-        let pe = prev[eu];
-        let ae = next[eu];
-        if pe != NONE { next[pe as usize] = ae; } else { first[parent] = ae; }
-        if ae != NONE { prev[ae as usize] = pe; }
-        let ps = prev[su];
-        next[eu] = s;
-        prev[eu] = ps;
-        prev[su] = e;
-        if ps != NONE { next[ps as usize] = e; } else { first[parent] = e; }
-    }
+    pairs.clear();
+    round.clear();
+    table.clear();
+    order.clear();
 }
+
+#[cfg(test)]
+#[path = "layer_order_fast_tests.rs"]
+mod layer_order_fast_tests;

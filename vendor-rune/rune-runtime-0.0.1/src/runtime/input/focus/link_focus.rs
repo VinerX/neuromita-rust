@@ -27,7 +27,7 @@ impl RuntimeCore {
     /// The currently focused inline link that carries an `El::on_link_focus` handler, if any.
     fn current_link_focus_target(
         &self,
-        old_nodes: Option<&[Node]>,
+        old_nodes: Option<&types::OldTreeView<'_>>,
     ) -> Option<(usize, usize, String, crate::el::LinkFocusFn, bool)> {
         let path = self.kbd.focus.path()?;
         let k = self.edit.link_focus()?;
@@ -36,7 +36,7 @@ impl RuntimeCore {
         } else {
             self.live_index(path)?
         };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.input.is_some() || n.focus.disabled || n.inert() {
             return None;
         }
@@ -46,27 +46,29 @@ impl RuntimeCore {
         if old_nodes.is_none() && (!self.allowed(i) || self.node_disabled(i)) {
             return None;
         }
-        let local_only = super::super::action::nodes_local_only(&self.tree.nodes, i);
+        let local_only = self.is_node_local_only(i);
         Some((i, k, link.id.clone(), handler, local_only))
     }
 
     /// First drawn line box `[left, top, width, height]` in window points for focused link `k`
     /// of node `i`, falling back to laid-out target bounds during `sync_requested_focus` before
     /// the newly measured tree has been painted.
-    fn link_focus_rect(&self, i: usize, k: usize, old_nodes: Option<&[Node]>) -> Option<[f32; 4]> {
+    fn link_focus_rect(&self, i: usize, k: usize, old_nodes: Option<&types::OldTreeView<'_>>) -> Option<[f32; 4]> {
         if self.tree.built
             && let Some(r) = self.link_first_rect(i, k)
         {
             return Some(r);
         }
         if let Some(old) = old_nodes
-            && self.paint.drawn.len() == old.len()
-            && let Some(&old_i) = self.tree.node_index.get(&self.tree.nodes[i].id)
-            && old.get(old_i).is_some_and(|o| {
-                o.id == self.tree.nodes[i].id && o.target == self.tree.nodes[i].target
+            && self.paint.drawn.len() == old.saved_slot_len()
+            && let Some(old_i) = old.old_slot_by_id(self.tree.node(i).id, Some(i))
+            && old.old_node(old_i).is_some_and(|o| {
+                let og = self.tree.prev_geom(&self.commit.layout);
+                o.id == self.tree.node(i).id && og.target_old(old, old_i) == self.node_target(i)
             })
             && let Some(d) = self.paint.drawn.get(old_i).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0)
         {
+            let d = self.spatial_offset_xywh(old_i, d);
             let z = self.paint.drawn_scale.get(old_i).copied().unwrap_or(1.0);
             if let Some(r) = self.link_first_rect_in_box(
                 i,
@@ -83,7 +85,7 @@ impl RuntimeCore {
             return None;
         }
         let [sx, sy] =
-            scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+            crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, i);
         let rect = [
             (f64::from(t[0]) + sx) as f32,
             (f64::from(t[1]) + sy) as f32,
@@ -99,18 +101,21 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn notify_link_focus_change(
         &mut self,
         app: &mut dyn AppDriver,
-        old_nodes: Option<&[Node]>,
+        old_nodes: Option<(&types::OldTreeScratch, &types::CommitUndo)>,
     ) -> Option<(bool, bool, Tx)> {
         if self.edit.link_focus_reported().is_none()
             && (self.kbd.focus.path().is_none() || self.edit.link_focus().is_none())
         {
             return None;
         }
-        let next = self.current_link_focus_target(old_nodes);
+        let next = {
+            let ov = old_nodes.map(|(s, u)| self.tree.old_tree_view(s, u));
+            self.current_link_focus_target(ov.as_ref())
+        };
         let same = match (self.edit.link_focus_reported(), &next) {
             (Some(cur), Some((i, k, id, _, _))) => {
-                cur.path == self.tree.nodes[*i].path
-                    && cur.node_id == self.tree.nodes[*i].id
+                cur.path == self.tree.node(*i).path
+                    && cur.node_id == self.tree.node(*i).id
                     && cur.link_index == *k
                     && cur.link_id == *id
             }
@@ -131,23 +136,26 @@ impl RuntimeCore {
         let mut calls: Vec<(crate::el::LinkFocusFn, Option<String>, Option<[f32; 4]>, bool)> =
             Vec::with_capacity(2);
         if let Some(old) = prev
-            && next.as_ref().is_none_or(|(i, ..)| old.path != self.tree.nodes[*i].path)
+            && next.as_ref().is_none_or(|(i, ..)| old.path != self.tree.node(*i).path)
         {
             let ReportedLinkFocus { path: old_path, handler: old_handler, local_only: old_local, .. } = *old;
             let (leave_handler, leave_local) = self
                 .tree
                 .find_path(&old_path, |i| old_nodes.is_some() || !self.subtree_exiting(i))
                 .and_then(|i| {
-                    let f = self.tree.nodes[i].text_spec()?.cold.get()?.on_link_focus.clone()?;
-                    Some((f, super::super::action::nodes_local_only(&self.tree.nodes, i)))
+                    let f = self.tree.node(i).text_spec()?.cold.get()?.on_link_focus.clone()?;
+                    Some((f, self.is_node_local_only(i)))
                 })
                 .unwrap_or((old_handler, old_local));
             calls.push((leave_handler, None, None, leave_local));
         }
         if let Some((i, k, id, handler, local_only)) = next {
-            let new_path = self.tree.nodes[i].path.to_string();
-            let new_node_id = self.tree.nodes[i].id;
-            let rect = self.link_focus_rect(i, k, old_nodes);
+            let new_path = self.tree.node(i).path.to_string();
+            let new_node_id = self.tree.node(i).id;
+            let rect = {
+                let ov = old_nodes.map(|(s, u)| self.tree.old_tree_view(s, u));
+                self.link_focus_rect(i, k, ov.as_ref())
+            };
             *self.edit.link_focus_reported_mut() = Some(Box::new(ReportedLinkFocus {
                 path: new_path,
                 node_id: new_node_id,

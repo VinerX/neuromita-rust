@@ -41,6 +41,7 @@ const SECONDARY_SELECTS_WORD: bool = cfg!(target_os = "macos");
 #[doc(hidden)] pub mod runs;
 #[doc(hidden)] pub mod units;
 #[doc(hidden)] pub use bands::{group_bands, pick_band_text};
+use bands::group_box_lt;
 #[doc(hidden)] pub use copy_join::CopyJoin;
 #[doc(hidden)] pub use text_selection::LazyVirtualSelection;
 #[doc(hidden)] pub use text_selection::{Heard, Snapshot};
@@ -111,14 +112,20 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
 /// Like [`TextSpec::copy_slice`], widening any unaligned [`El::uncopied`] span with
 /// [`uncopied_char_span`] so copied text stays consistent with [`trim_uncopied_in`].
 #[doc(hidden)] pub fn copy_slice_aligned(spec: &TextSpec, start: usize, end: usize) -> Option<String> {
+    copy_slice_aligned_capped(spec, start, end, usize::MAX).map(|(s, _)| s)
+}
+
+/// Like [`copy_slice_aligned`], stopping at `max_bytes` UTF-8 bytes on a character boundary
+/// without materializing the full slice first. Returns `(text, truncated)`.
+#[doc(hidden)] pub fn copy_slice_aligned_capped(spec: &TextSpec, start: usize, end: usize, max_bytes: usize) -> Option<(String, bool)> {
     if spec.redacted { return None; }
-    if end <= start { return Some(String::new()); }
+    if end <= start { return Some((String::new(), false)); }
     let raw = spec.content_str();
     let uncopied = &spec.cold.uncopied;
     if !uncopied.iter().any(|&(s, e)| {
         s < e && (!raw.is_char_boundary(s as usize) || !raw.is_char_boundary(e as usize))
     }) {
-        return spec.copy_slice(start as u32, end as u32);
+        return spec.copy_slice_capped(start as u32, end as u32, max_bytes);
     }
     let mut cuts: Vec<(usize, usize)> = uncopied
         .iter()
@@ -126,20 +133,47 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
         .filter(|&(s, e)| e > start && s < end)
         .collect();
     rune_core::sort::small_sort_unstable_by(&mut cuts, |a, b| a.0 < b.0);
-    let mut out = String::with_capacity((end - start).min(raw.len()));
+    let push = |out: &mut String, a: usize, b: usize| -> Option<bool> {
+        let (seg, cut) = spec.copy_slice_capped(a as u32, b as u32, max_bytes.saturating_sub(out.len()))?;
+        if out.is_empty() { *out = seg; } else { out.push_str(&seg); }
+        Some(cut)
+    };
+    let mut out = String::new();
     let mut at = start;
     for (s, e) in cuts {
         if e <= at { continue; }
-        if s > at { out.push_str(&spec.copy_slice(at as u32, s as u32)?); }
+        if s > at && push(&mut out, at, s)? { return Some((out, true)); }
         at = e.min(end);
     }
-    if at < end { out.push_str(&spec.copy_slice(at as u32, end as u32)?); }
-    Some(out)
+    let cut = at < end && push(&mut out, at, end)?;
+    Some((out, cut))
 }
 
 /// Node `i`'s selected bytes among `ranges` (from `selection_ranges`).
 #[doc(hidden)] pub fn range_in(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
     ranges.iter().find(|r| r.0 == i).map(|r| (r.1, r.2))
+}
+
+/// Node `i`'s first selected byte range in `ranges`, sorted by node index (`r.0`).
+#[inline]
+pub(crate) fn range_in_sorted(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
+    debug_assert!(ranges.is_sorted_by_key(|r| r.0));
+    let at = ranges.partition_point(|r| r.0 < i);
+    ranges.get(at).filter(|r| r.0 == i).map(|r| (r.1, r.2))
+}
+
+/// Borrowed selection highlight slice guaranteed sorted in ascending order of node index (`r.0`).
+/// The inner field stays private so cross-crate callers cannot forge a sorted proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct SortedSelectionRanges<'a>(&'a [(usize, usize, usize)]);
+impl<'a> SortedSelectionRanges<'a> {
+    #[doc(hidden)] pub const EMPTY: Self = Self(&[]);
+    #[inline] pub(crate) fn new_unchecked(ranges: &'a [(usize, usize, usize)]) -> Self { debug_assert!(ranges.is_sorted_by_key(|r| r.0)); Self(ranges) }
+    #[inline] #[doc(hidden)] pub fn from_slice(ranges: &'a [(usize, usize, usize)]) -> Option<Self> { ranges.is_sorted_by_key(|r| r.0).then_some(Self(ranges)) }
+    #[inline] #[doc(hidden)] pub fn as_slice(self) -> &'a [(usize, usize, usize)] { self.0 }
+    #[inline] #[doc(hidden)] pub fn is_empty(self) -> bool { self.0.is_empty() }
+    #[inline] #[doc(hidden)] pub fn len(self) -> usize { self.0.len() }
+    #[inline] #[doc(hidden)] pub fn range_in(self, i: usize) -> Option<(usize, usize)> { range_in_sorted(self.0, i) }
 }
 
 /// Whether `a` and `b` have the same keyed segments and the same unkeyed tail after their last
@@ -161,14 +195,17 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
         .eq(kb.split('/').filter(|s| !element_path::is_unkeyed_segment(s)))
 }
 
-/// Orders `selection_group` boxes by top edge (`f32::total_cmp`), then node index.
-fn group_box_lt(a: &(usize, [f32; 4]), b: &(usize, [f32; 4])) -> bool {
-    (rune_core::sort::f32_sort_key(a.1[1]), a.0) < (rune_core::sort::f32_sort_key(b.1[1]), b.0)
-}
-
 impl RuntimeCore {
+    /// Writes active selection highlight ranges into `out` sorted by node index and returns a
+    /// type-checked [`SortedSelectionRanges`] view without re-scanning.
+    #[inline]
+    #[doc(hidden)] pub fn painted_selection_ranges_sorted_into<'a>(&self, out: &'a mut Vec<(usize, usize, usize)>) -> SortedSelectionRanges<'a> {
+        self.painted_selection_ranges_into(out);
+        SortedSelectionRanges::new_unchecked(out.as_slice())
+    }
+
     #[doc(hidden)] pub fn is_selectable(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         n.input.is_none()
             && n.text().is_some_and(|t| t.selectable && !t.redacted)
             && !self.is_text_hidden(i)
@@ -178,14 +215,14 @@ impl RuntimeCore {
         self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i))
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn content_of(&self, i: usize) -> &str {
-        self.tree.nodes[i].text().map_or("", |t| t.content_str())
+        self.tree.node(i).text().map_or("", |t| t.content_str())
     }
 
     /// The selection group node `i` is in: its nearest `El::selection_group` ancestor.
     #[doc(hidden)] pub fn group_of(&self, i: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| self.tree.nodes[p].selection_group())
+        std::iter::successors(self.tree.node(i).parent(), |&p| self.tree.node(p).parent()).find(|&p| self.tree.node(p).selection_group())
     }
 
     /// Node `j` is a selectable text of group `g` (not of a group inside it).
@@ -195,16 +232,16 @@ impl RuntimeCore {
 
     /// Group `g`'s selectable texts, in tree order.
     #[doc(hidden)] pub fn group_texts(&self, g: usize) -> Vec<usize> {
-        // Nodes are in tree order, so a subtree is the run after its root.
-        let inside = |j: usize| std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == g);
-        (g + 1..self.tree.nodes.len()).take_while(|&j| inside(j)).filter(|&j| self.member(j, g)).collect()
+        let mut out = Vec::new();
+        self.visit_group_texts(g, |j| out.push(j));
+        out
     }
 
     /// The range of `unit` at byte `at` of node `i`'s text, a word without uncopied ends.
     #[doc(hidden)] pub fn unit_in(&self, i: usize, at: usize, unit: Unit) -> (usize, usize) {
         let content = self.content_of(i);
         let r = unit_at(content, at, unit);
-        match (unit, self.tree.nodes[i].text()) {
+        match (unit, self.tree.node(i).text()) {
             (Unit::Word, Some(t)) if !t.cold.uncopied.is_empty() => trim_uncopied_in(content, &t.cold.uncopied, r),
             _ => r,
         }
@@ -244,7 +281,7 @@ impl RuntimeCore {
         let Some(g_path) = self.end_group_path(h) else { return Vec::new() };
         let Some(g) = self.selection_live(g_path) else { return Vec::new() };
         if let (EndRef::Mounted(i0), EndRef::Mounted(i1)) = (first, last) {
-            return (i0..=i1).filter(|&j| self.member(j, g)).filter_map(|j| {
+            return virtual_selection::order::walk_preorder_inclusive(&self.tree, g, i0, i1).filter(|&j| self.member(j, g)).filter_map(|j| {
                 let len = self.content_of(j).len();
                 let (a, b) = (if j == i0 { a.min(len) } else { 0 }, if j == i1 { b.min(len) } else { len });
                 (a < b).then_some((j, a, b))
@@ -297,10 +334,10 @@ impl RuntimeCore {
     /// truncates the returned string on a character boundary.
     #[doc(hidden)] pub fn selected_text(&self, app: &dyn ViewDriver) -> Option<String> {
         if self.is_host_selection() {
-            return self.collect_host_selection(app, None).map(|s| s.text);
+            return self.collect_host_selection_text(app);
         }
         if self.selection_spans_unmounted() {
-            return self.collect_virtual_selection(app, None).map(|s| s.text);
+            return self.collect_virtual_text(app);
         }
         let out = self.joined(&self.selection_ranges());
         (!out.is_empty()).then_some(out)
@@ -332,10 +369,10 @@ impl RuntimeCore {
 
     /// Node `i` as a [`SelectedText`] with `range` selected, its path relative to `base`'s.
     #[doc(hidden)] pub fn selected_piece(&self, i: usize, range: Range<usize>, base: Option<usize>) -> SelectedText {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let path = match base {
             Some(b) if b == i => String::new(),
-            Some(b) => n.path.strip_prefix(self.tree.nodes[b].path.as_str()).and_then(|p| p.strip_prefix('/')).unwrap_or(&n.path).to_owned(),
+            Some(b) => n.path.strip_prefix(self.tree.node(b).path.as_str()).and_then(|p| p.strip_prefix('/')).unwrap_or(&n.path).to_owned(),
             None => n.path.to_string(),
         };
         let raw = self.content_of(i);
@@ -355,9 +392,10 @@ impl RuntimeCore {
         self.copy_content(app).map(|(text, _)| text)
     }
 
-    /// The text and HTML copying puts on the clipboard: the nearest [`El::selection_copy`] around
-    /// the selection when it answers, with its [`El::selection_copy_html`] when it has one (else
-    /// the drawn text's HTML, as before), else the text as drawn and its HTML.
+    /// The text and HTML copying puts on the clipboard: the nearest ancestor around the selection
+    /// carrying [`El::selection_copy`] or [`El::selection_copy_html`] when it answers (using the
+    /// drawn text when only `selection_copy_html` is set, and the drawn HTML when only
+    /// `selection_copy` is set), else the text as drawn and its HTML.
     #[doc(hidden)] pub fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
         if self.is_host_selection() {
             return self.copy_host_content(app);
@@ -368,27 +406,20 @@ impl RuntimeCore {
         if self.selection_spans_unmounted() {
             return self.copy_virtual_content(app);
         }
-        let ranges = self.selection_ranges();
+        let mut ranges = self.selection_ranges();
         let (&(first, ..), &(last, ..)) = (ranges.first()?, ranges.last()?);
         let drawn = self.joined(&ranges);
-        let around = |a: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent()).any(|p| p == a);
-        let provider = std::iter::successors(Some(first), |&p| self.tree.nodes[p].parent())
-            .find(|&p| self.tree.nodes[p].handlers.selection_copy.is_some() && around(p, last));
-        if let Some(p) = provider && let Some(f) = self.tree.nodes[p].handlers.selection_copy.clone() {
+        if let Some(p) = self.tree.selection_copy_provider(first, last) {
+            if !ranges.is_sorted_by_key(|r| r.0) { ranges.sort_by_key(|r| r.0); }
             let g = self.group_of(first);
-            let texts = (p..self.tree.nodes.len())
-                .take_while(|&j| around(p, j))
+            let texts = self.tree.walk_preorder(p)
                 .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first })
-                .map(|j| self.selected_piece(j, range_in(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
+                .map(|j| self.selected_piece(j, range_in_sorted(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
                 .collect();
             let sel = TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false };
-            if let Some(text) = f(&sel) {
-                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
-                    Some(h) => h(&sel),
-                    None => self.copy_html(),
-                };
-                return Some((text, html));
+            if let Some(res) = self.run_selection_copy_hooks(p, &sel) {
+                return Some(res);
             }
         }
         (!drawn.is_empty()).then(|| (drawn, self.copy_html()))
@@ -411,20 +442,23 @@ impl RuntimeCore {
         let mut prev: Option<usize> = None;
         let mut rk = 0usize;
         let mut capped = false;
-        for j in first_i..=last_i {
+        let root = g.or_else(|| self.tree.root_slot()).unwrap_or(first_i);
+        for j in virtual_selection::order::walk_preorder_inclusive(&self.tree, root, first_i, last_i) {
+            let remaining = max_bytes.saturating_sub(out.text().len());
             if ranges.get(rk).is_some_and(|r| r.0 == j) {
                 let (_, a, b) = ranges[rk];
                 rk += 1;
-                let Some(spec) = self.tree.nodes[j].text() else { continue };
-                let Some(piece) = copy_slice_aligned(spec, a, b) else { continue };
-                capped = out.push(spec, a..b, &piece, prev.is_some_and(|p| self.beside(p, j)), max_bytes);
+                let Some(spec) = self.tree.node(j).text() else { continue };
+                let Some((piece, piece_capped)) = copy_slice_aligned_capped(spec, a, b, remaining) else { continue };
+                if piece.is_empty() && piece_capped { capped = true; break; }
+                capped = out.push(spec, a..b, &piece, prev.is_some_and(|p| self.beside(p, j)), max_bytes) || piece_capped;
                 on_piece(j, a..b, &piece);
                 prev = Some(j);
                 if capped {
                     break;
                 }
-            } else if g.is_some_and(|g| self.member(j, g)) && self.content_of(j).is_empty() {
-                let Some(spec) = self.tree.nodes[j].text() else { continue };
+            } else if remaining > 0 && g.is_some_and(|g| self.member(j, g)) && self.content_of(j).is_empty() {
+                let Some(spec) = self.tree.node(j).text() else { continue };
                 out.push_empty(spec, prev.is_some_and(|p| self.beside(p, j)));
                 prev = Some(j);
             }
@@ -493,9 +527,17 @@ impl RuntimeCore {
             }
             _ => false,
         };
-        if !same { self.edit.selectable.bump_revision(); }
+        let cancelled_drag = if !same {
+            self.edit.selectable.bump_revision();
+            self.edit.text_drag.cancel_selectable()
+        } else {
+            false
+        };
         self.carry_select(effects);
         self.sync_frozen_selection();
+        if cancelled_drag {
+            self.finish_cancelled_text_drag();
+        }
     }
 
     fn carry_select(&mut self, effects: crate::machine::Effects<phase::Effect>) {
@@ -509,11 +551,11 @@ impl RuntimeCore {
 
     /// Byte offset of node `i`'s text under window point (x, y), where it was drawn this frame.
     #[doc(hidden)] pub fn text_index_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let spec = n.text()?;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         let (rect, x, y) = self.unturned_box_and_point(i, x, y);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
             let [sx, sy] = tf.to_source(x, y)?;
@@ -525,51 +567,6 @@ impl RuntimeCore {
         let px = s / z;
         let at = flow.hit((x - ox) * px, (y - oy) * px).index;
         Some(n.elided.map_or(at, |e| e.content(at)).min(spec.content.len()))
-    }
-
-    /// The text of group `g` a drag from `anchor` reaches at (x, y), and the byte there. Texts
-    /// whose boxes overlap vertically past rounding (a table row's cells) form a band; in a band
-    /// the point prefers a box containing it, then nearest across, then nearest vertically, then
-    /// `anchor` on exact overlap ties. Between bands a drag down stops at the end of the band
-    /// above, and a drag up at the start of the band below, so it reaches no further than the
-    /// pointer has.
-    #[doc(hidden)] pub fn group_point(&self, g: usize, anchor: virtual_selection::EndRef, x: f32, y: f32) -> Option<(usize, usize)> {
-        use virtual_selection::EndRef;
-        let mut boxes: Vec<_> = self.group_texts(g).into_iter().filter_map(|j| Some((j, self.shown_box(j)?))).collect();
-        rune_core::sort::small_sort_unstable_by(&mut boxes, group_box_lt);
-        let bands = group_bands(&boxes);
-        let anchor_node = match anchor { EndRef::Mounted(i) => Some(i), EndRef::Offscreen(..) => None };
-        if let Some(j) = pick_band_text(&boxes, &bands, anchor_node, x, y) {
-            return Some((j, self.text_index_at(j, x, y)?));
-        }
-        let texts = |b: &(f32, f32, usize, usize)| boxes[b.2..b.3].iter().map(|t| t.0);
-        let above = bands.iter().rev().find(|b| b.1 <= y);
-        let below = bands.iter().find(|b| b.0 > y);
-        match (above, below) {
-            (a, Some(b)) if a.is_none() || self.tree_order(EndRef::Mounted(texts(b).min()?)) <= self.tree_order(anchor) => {
-                Some((texts(b).min()?, 0))
-            }
-            (Some(a), _) => texts(a).max().map(|j| (j, self.content_of(j).len())),
-            _ => None,
-        }
-    }
-
-    /// The part of text `j` (x0, y0, x1, y1) that shows inside the clips around it, None when
-    /// none does. Text clipped out of sight can lie under the words that show (a folded part
-    /// above them, or the hidden lines of a long folded prompt), and a drag that reached it
-    /// selected everything between it and the press.
-    #[doc(hidden)] pub fn shown_box(&self, j: usize) -> Option<[f32; 4]> {
-        if self.is_text_hidden(j) { return None; }
-        let r = self.drawn_box(j);
-        if !self.tree.built || self.paint.inh_scratch.len() != self.tree.nodes.len() {
-            return Some(r);
-        }
-        if self.paint.drawn.get(j).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0) {
-            return None;
-        }
-        let c = self.presented_clip_for(j, self.screen_clip_of_parent(Some(j)).map(|v| v / self.env.scale), true);
-        let v = [r[0].max(c[0]), r[1].max(c[1]), r[2].min(c[2]), r[3].min(c[3])];
-        (v[0] < v[2] && v[1] < v[3]).then_some(v)
     }
 
     /// Snapshot of an in-progress text selection drag's endpoints, used to detect whether a
@@ -608,7 +605,7 @@ impl RuntimeCore {
         let g = self.end_group_path(h).and_then(|gp| self.live(gp));
         let Some((j, at)) = (match (g, h) {
             (Some(g), _) => self.group_point(g, h, x, y),
-            (None, EndRef::Mounted(hi)) => self.text_index_at(hi, x, y).map(|at| (hi, at)),
+            (None, EndRef::Mounted(hi)) => { self.ensure_text_layout(hi); self.text_index_at(hi, x, y).map(|at| (hi, at)) },
             (None, EndRef::Offscreen(..)) => None,
         }) else { return };
         let j_end = EndRef::Mounted(j);
@@ -623,13 +620,27 @@ impl RuntimeCore {
         let reach = if j_end == h {
             phase::Reach::Anchor
         } else {
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             phase::Reach::Far { path: &n.path, content: n.text().map_or("", |t| t.content_str()) }
         };
+        let deferred_link_focus = (armed == Some(phase::Arm::HeldSlop))
+            .then(|| {
+                self.pointer
+                    .press_held()
+                    .filter(|p| !p.touch && p.link.is_some())
+                    .and_then(|p| self.live_index(&p.path).map(|ti| (ti, p.at)))
+            })
+            .flatten();
         let effects = phase::step(&mut self.edit.selectable.phase, phase::Event::Drag { anchor, focus, reach });
         if !effects.is_empty() { self.edit.selectable.bump_revision(); }
         self.carry_select(effects);
         self.sync_frozen_selection();
+        // A link press skips focus/blur on down; replay it once dragging starts.
+        if self.edit.selectable.phase.dragging()
+            && let Some((ti, at)) = deferred_link_focus
+        {
+            self.apply_press_focus(ti, at.0, at.1, false);
+        }
     }
 
     /// Cmd+C (Ctrl+C elsewhere) copies a non-empty selection and Cmd+A selects all of the text
@@ -660,6 +671,7 @@ impl RuntimeCore {
         if c == 'a' { return self.select_all_key(app); }
         let Some(h) = holder else { return false };
         let path = self.end_path(h).to_owned();
+        self.hydrate_selection_crossed_prefixes(app);
         let Some((text, html)) = self.copy_content(app) else { return false };
         log_event!(self, "copy {path}");
         // Its formatting too, as a browser copies a page's selection.
@@ -674,10 +686,11 @@ impl RuntimeCore {
     /// is, as Chromium does. False when the app's handler should run instead.
     #[doc(hidden)] pub fn selection_menu_impl(&mut self, app: &dyn ViewDriver, path: &str, x: f32, y: f32, from_touch: bool) -> bool {
         let Some(i) = self.live(path) else { return false };
-        if !self.is_selectable(i) || self.tree.nodes[i].handlers.on_secondary_press.is_some() { return false; }
+        if !self.is_selectable(i) || self.tree.node(i).handlers.on_secondary_press.is_some() { return false; }
+        self.ensure_text_layout(i);
         if (SECONDARY_SELECTS_WORD || self.host.text_menus || from_touch)
             && let Some(at) = self.text_index_at(i, x, y)
-            && range_in(&self.selection_ranges(), i).is_none_or(|(a, b)| at < a || at >= b)
+            && self.selection_ranges().iter().find(|r| r.0 == i).is_none_or(|r| at < r.1 || at >= r.2)
         {
             let content = self.content_of(i).to_owned();
             let (a, b) = self.unit_in(i, at, Unit::Word);
@@ -706,6 +719,7 @@ impl RuntimeCore {
         x: f32,
         y: f32,
     ) -> menu::SelectionMenuOutcome {
+        self.hydrate_selection_crossed_prefixes(app);
         let (text, html) = self.copy_content(app).map_or((None, None), |(t, h)| (Some(t), h));
         let Some(built) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
@@ -769,6 +783,7 @@ impl RuntimeCore {
         }
         self.select_step(phase::Event::Release);
         self.edit.bump_touch_selection_rev();
+        if !cancelled { self.hydrate_selection_crossed_prefixes(app); }
         if !cancelled && self.copy_content(app).is_some() {
             self.queue_selection_copy_menu(app, None, x, y);
         }
@@ -777,3 +792,7 @@ impl RuntimeCore {
 
 #[path = "../virtual_list/selection.rs"]
 #[doc(hidden)] pub mod virtual_selection;
+
+#[cfg(test)]
+#[path = "index_tests.rs"]
+mod index_tests;

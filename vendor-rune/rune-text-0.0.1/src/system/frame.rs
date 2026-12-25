@@ -63,6 +63,7 @@ impl TextSystem {
         self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
         self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
         self.font_state.has_unresolved_fallback = false;
+        self.font_state.measured_unresolved_fallback = false;
         self.font_state.invalidation_epoch = self.font_state.invalidation_epoch.wrapping_add(1);
         self.font_state.clear_pending_invalidation();
         let layout_tracker = layout::cache::LayoutTracker::shared();
@@ -85,6 +86,7 @@ impl TextSystem {
         self.cluster_scratch = Vec::new();
         self.raster.ink_spans = Vec::new();
         self.coords_scratch = Vec::new();
+        self.slru_scratch = Default::default();
         self.family_stacks.clear();
         self.feature_cache.clear();
         self.raster.paths = Default::default();
@@ -102,6 +104,7 @@ impl TextSystem {
         }
         self.sync_fonts_gauge();
         crate::measure::rest();
+        crate::engine::breaker::glyph_pool::clear();
     }
 
     /// [`Self::begin_frame`] keeping the pages in `pinned_mask` (and pinning outlines whenever

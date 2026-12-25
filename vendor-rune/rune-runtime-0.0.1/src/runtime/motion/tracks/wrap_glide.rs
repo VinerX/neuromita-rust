@@ -61,7 +61,7 @@ impl Node {
             || !t.spans.is_empty() || !c.links.is_empty() || !c.pills.is_empty() || !c.highlights.is_empty()
             || !c.span_boxes.is_empty() || !c.span_styles.is_empty() || !c.text_decorations.is_empty()
             || !c.double_strikes.is_empty() || !c.double_underlines.is_empty() || !c.overlines.is_empty()
-            || !c.line_fills.is_empty() || !c.strikes.is_empty() || !c.rings.is_empty() || !c.isolates.is_empty() || !c.replacements.is_empty()
+            || !c.line_fills.is_empty() || !c.strikes.is_empty() || !c.rings.is_empty() || !c.isolates_slice().is_empty() || !c.replacements.is_empty()
             || c.live.is_some() || t.has_glyph_effects() || t.has_text_gradient() || t.has_text_path()
             || text_layout::needs_inline_placement(t)
         {
@@ -103,7 +103,9 @@ impl MotionState {
     #[doc(hidden)] pub fn track_wrap(
         &mut self,
         n: &Node,
+        new_size: (f32, f32),
         old: Option<&Node>,
+        old_h: f32,
         frame: MRect,
         scale: f32,
         incoming: bool,
@@ -111,20 +113,20 @@ impl MotionState {
     ) {
         let prev = self.wrap_glides.remove(&n.id);
         let Some(old) = old else { return };
-        if let Some(g) = prev.as_ref() && g.matches(n) {
+        if let Some(g) = prev.as_ref() && g.matches(n, new_size) {
             self.wrap_glides.insert(n.id, prev.unwrap());
             return;
         }
         let Some(target) = n.glide_layout() else { return };
         let Some(spec) = n.text_spec() else { return };
         let b = spec.content_str();
-        let (source, a) = if let Some(src) = old.glide_layout() {
+        let (source, a) = if !std::ptr::eq(old, n) && let Some(src) = old.glide_layout() {
             let Some(before) = old.text_spec() else { return };
             if before.style != spec.style || before.align != spec.align { return; }
             let a = before.content_str();
             if a != b && !(incoming && b.starts_with(a)) { return; }
             (src, a)
-        } else if old.is_moved_stub() {
+        } else if std::ptr::eq(old, n) {
             if let Some((src, style, align)) = departing_glides.get(&n.id) {
                 if *style != spec.style || *align != spec.align { return; }
                 (src, b)
@@ -139,7 +141,7 @@ impl MotionState {
         } else {
             return;
         };
-        let end = [n.local.w, n.local.h];
+        let end = [new_size.0, new_size.1];
         let mut prev = prev.filter(|g| Rc::ptr_eq(source, &g.target));
         let mut cuts = prev.as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.cuts));
         if a != b { cuts.push(a.len() as u32); }
@@ -198,7 +200,7 @@ impl MotionState {
         // A new line break at equal height must not follow a nearly finished
         // height spring. On reversal also skip a height already crossing its goal.
         let dh = (start[1] - end[1]).abs();
-        let axis = usize::from(old.local.h != end[1] && (dh > 1.0 || dh >= (start[0] - end[0]).abs()));
+        let axis = usize::from(old_h != end[1] && (dh > 1.0 || dh >= (start[0] - end[0]).abs()));
         self.wrap_glides.insert(n.id, WrapGlide {
             target: target.clone(), path: Path::Wrap(delta.into_boxed_slice()), cuts,
             axis, start: start[axis], end, from_size, to_size: size(target), remaining: 1.0,
@@ -208,8 +210,8 @@ impl MotionState {
 }
 
 impl WrapGlide {
-    #[doc(hidden)] pub fn matches(&self, n: &Node) -> bool {
-        self.end == [n.local.w, n.local.h] && n.glide_layout().is_some_and(|l| Rc::ptr_eq(l, &self.target))
+    #[doc(hidden)] pub fn matches(&self, n: &Node, size: (f32, f32)) -> bool {
+        self.end == [size.0, size.1] && n.glide_layout().is_some_and(|l| Rc::ptr_eq(l, &self.target))
     }
 
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {

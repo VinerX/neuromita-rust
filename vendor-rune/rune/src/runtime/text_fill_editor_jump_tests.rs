@@ -1,11 +1,11 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::rc::Rc;
 
 use super::*;
-use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
-use crate::render::KIND_GLYPH;
 use crate::{
     Color, Cx, El, Env, Ime, PaintCommand, Runtime, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
-    text_input,
+    text, text_input,
 };
 
 const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
@@ -29,7 +29,7 @@ fn init_without_bg_fill<S: 'static>(rt: &mut Runtime<S>) {
     rt.commit(&Tx::default());
     let _ = rt.core_mut().scene.frame();
     let _ = rt.core_mut().step_scroll(0.0);
-    rt.core_mut().paint.keep.off_once = true;
+    rt.core_mut().paint.keep.or_insert().off_once = true;
     rt.build();
 }
 
@@ -50,7 +50,7 @@ fn jump_and_paint<S: 'static>(rt: &mut Runtime<S>, scroll_key: &str, target: f64
         st.max
     );
     st.offset = target;
-    rt.core_mut().paint.keep.off_once = true;
+    rt.core_mut().paint.keep.or_insert().off_once = true;
     rt.build();
     rt.core().scroll.scrolls[&sid].offset
 }
@@ -58,8 +58,7 @@ fn jump_and_paint<S: 'static>(rt: &mut Runtime<S>, scroll_key: &str, target: f64
 fn editor_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("named editor node")
         .id
@@ -69,8 +68,7 @@ fn editor_layout<S: 'static>(rt: &Runtime<S>, key: &str) -> Rc<crate::text::Para
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("named editor node");
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
@@ -86,8 +84,7 @@ fn editor_ptr_id<S: 'static>(
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("named editor node");
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
@@ -120,8 +117,7 @@ fn is_line_shaped<S: 'static>(rt: &Runtime<S>, key: &str, target_line: usize) ->
 fn scroll_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("named scroll node")
         .id
@@ -130,7 +126,7 @@ fn scroll_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
 fn glyph_quads(instances: &[Instance]) -> Vec<([u32; 4], [u32; 4], [u32; 4])> {
     instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
         .map(|i| {
             (
                 i.rect.map(f32::to_bits),
@@ -299,7 +295,7 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
             "scale={scale}: forward jump prepaint must shape only visible rows"
         );
         rt.core_mut().fill_text_near();
-        rt.core_mut().paint.keep.off_once = true;
+        rt.core_mut().paint.keep.or_insert().off_once = true;
         rt.build();
         let fwd_settled = glyph_quads(&rt.instances);
         assert_eq!(
@@ -336,7 +332,7 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
             "scale={scale}: reverse jump must preserve waiting offscreen lines"
         );
         rt.core_mut().fill_text_near();
-        rt.core_mut().paint.keep.off_once = true;
+        rt.core_mut().paint.keep.or_insert().off_once = true;
         rt.build();
         let rev_settled = glyph_quads(&rt.instances);
         assert_eq!(
@@ -497,7 +493,7 @@ fn collapsed_and_unclipped_transforms_do_not_trigger_unbounded_synchronous_edito
         "unclipped rotate(0.1) editor must keep waiting paragraphs unshaped (shaped={shaped_rot})"
     );
     let gen_rot = rt_rotated.core().tree.text_fill_gen;
-    rt_rotated.core_mut().paint.keep.off_once = true;
+    rt_rotated.core_mut().paint.keep.or_insert().off_once = true;
     rt_rotated.build();
     assert_eq!(
         shaped_count(&rt_rotated, "editor"),
@@ -506,101 +502,6 @@ fn collapsed_and_unclipped_transforms_do_not_trigger_unbounded_synchronous_edito
     );
     assert_eq!(rt_rotated.core().tree.text_fill_gen, gen_rot);
     assert!(editor_layout(&rt_rotated, "editor").waiting());
-}
-
-#[test]
-fn retained_layer_editor_fills_visible_viewport_while_preserving_partial_coverage() {
-    struct DraftState {
-        edit: TextEdit,
-    }
-    const LAYER_ID: RetainedLayerId = RetainedLayerId(7_235);
-    fn view(s: &DraftState, _: &mut Cx<DraftState>) -> El {
-        let spec = RetainedLayerSpec::new(LAYER_ID).with_scroll(ScrollConfig::vertical(
-            PopulatedRange::vertical(0.0, 14_400.0),
-            0.0,
-        ));
-        el().w_full().h_full().fill(Color::BLACK).child(
-            col()
-                .key("scroller")
-                .absolute(10.0, 10.0)
-                .size(220.0, 120.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(
-                    text_input(&s.edit, TextStyle::new(13.0, 400.0).mono().lh(18.0))
-                        .key("editor")
-                        .w_full()
-                        .wrap(),
-                )
-                .retained_layer(spec),
-        )
-    }
-
-    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
-    let mut rt = Runtime::with_text(
-        DraftState {
-            edit: TextEdit::new(make_lines(800)),
-        },
-        view,
-        (260.0, 180.0),
-        Env::new(true, 1.0),
-        embedded_text_system(),
-    );
-    init_without_bg_fill(&mut rt);
-    assert!(
-        editor_layout(&rt, "editor").waiting(),
-        "800-line retained editor must leave offscreen paragraphs waiting on frame 0"
-    );
-    assert!(
-        !is_line_shaped(&rt, "editor", 402),
-        "mid-document target in retained layer must start unshaped"
-    );
-
-    // Jump into the middle of the retained layer without invoking 1.5 ms background fill: on-screen
-    // rows must shape and emit glyphs on jump frame 1 while offscreen overscan stays waiting.
-    jump_and_paint(&mut rt, "scroller", 7_200.0);
-    let ret_vis = assert_visible_rows_shaped_at(
-        &rt,
-        "scroller",
-        "editor",
-        7_200.0,
-        1.0,
-        120.0,
-        "retained-jump",
-    );
-    assert!(
-        ret_vis.iter().all(|&l| (380..=430).contains(&l)),
-        "retained layer jump visible lines out of expected band: {ret_vis:?}"
-    );
-
-    let content = rt
-        .present_layer_content(LAYER_ID)
-        .expect("retained layer content after scroll jump");
-    assert!(
-        !glyph_quads(&content.instances).is_empty(),
-        "retained layer editor jump frame 1 must emit visible glyphs"
-    );
-    assert!(
-        editor_layout(&rt, "editor").waiting(),
-        "retained layer jump must keep offscreen overscan waiting"
-    );
-    let shaped = shaped_count(&rt, "editor");
-    assert!(
-        shaped < 120,
-        "retained layer jump must keep synchronous fill strictly bounded to viewport (shaped={shaped})"
-    );
-    let cov = content.painted_coverage;
-    assert!(
-        cov.culled_any,
-        "offscreen waiting paragraphs in retained layer must keep culled_any=true"
-    );
-    let span = cov.painted_interval.max_y - cov.painted_interval.min_y;
-    assert!(
-        span < 2_000.0 && cov.painted_interval.max_y < 14_000.0,
-        "retained layer painted_interval must stay bounded around visible viewport: {:?}",
-        cov.painted_interval
-    );
 }
 
 #[test]

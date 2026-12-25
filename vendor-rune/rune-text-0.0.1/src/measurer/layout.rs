@@ -305,11 +305,26 @@ impl CustomTextLayout {
     #[doc(hidden)]
     pub fn range_boxes_with_lines(&self, a: usize, b: usize) -> Vec<(BoundingBox, f32, usize)> {
         let mut out = Vec::new();
+        let mut intervals = Vec::new();
+        self.range_boxes_with_lines_into(a, b, &mut out, &mut intervals);
+        out
+    }
+
+    /// Like [`Self::range_boxes_with_lines`], writing into caller-owned `out` and reusing
+    /// `intervals` scratch (clearing both at entry to retain capacity).
+    pub(crate) fn range_boxes_with_lines_into(
+        &self,
+        a: usize,
+        b: usize,
+        out: &mut Vec<(BoundingBox, f32, usize)>,
+        intervals: &mut Vec<(f64, f64)>,
+    ) {
+        out.clear();
+        intervals.clear();
         if a >= b {
-            return out;
+            return;
         }
         let s = self.scale;
-        let mut intervals: Vec<(f64, f64)> = Vec::new();
         for (line_idx, line) in self.measured.lines.iter().enumerate() {
             let line_overlaps = line.bytes.start < b && a < line.bytes.end;
             let crosses_hard_break =
@@ -347,7 +362,7 @@ impl CustomTextLayout {
             if intervals.is_empty() {
                 continue;
             }
-            rune_core::sort::small_sort_unstable_by(&mut intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
+            rune_core::sort::small_sort_unstable_by(intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
             intervals.dedup_by(|&mut (x0, x1), last| {
                 let touches = x0 <= last.1 + 1e-3
                     || (x0 <= last.1 + 0.5
@@ -360,7 +375,7 @@ impl CustomTextLayout {
             let top = finite_or_zero(line.top) * s;
             let bot = (finite_or_zero(line.top) + non_neg_finite(line.height)) * s;
             let base = finite_or_zero(line.baseline) * s;
-            for &(x0, x1) in &intervals {
+            for &(x0, x1) in intervals.iter() {
                 if x1 > x0 {
                     out.push((
                         BoundingBox::new(x0 as f32, top, x1 as f32, bot),
@@ -370,7 +385,6 @@ impl CustomTextLayout {
                 }
             }
         }
-        out
     }
 
     /// Inline bounding boxes covering byte range `a..b` in device px.
@@ -473,46 +487,51 @@ impl CustomTextLayout {
         Some(end + br)
     }
 
+    // `self.measured` and `self.scale` are `pub` fields without a mutation boundary, so keep
+    // sound linear semantics without caching monotonicity flags across them; fuse the priority
+    // passes into one scan while keeping immediate return on the first exact caret match.
     fn line_index_for_cursor(&self, at: usize, side: Affinity) -> Option<usize> {
         let lines = &self.measured.lines;
         if lines.is_empty() {
             return None;
         }
         let target_side = CaretSide::from_affinity(side);
-        if let Some(i) = lines
-            .iter()
-            .position(|l| l.carets.iter().any(|c| c.byte == at && c.side == target_side))
-        {
-            return Some(i);
-        }
-        if side == Affinity::Upstream
-            && let Some(i) = lines
-                .iter()
-                .position(|l| l.end == LineEnd::SoftWrap && l.bytes.end == at)
-        {
-            return Some(i);
-        }
-        if side == Affinity::Downstream
-            && let Some(i) = lines.iter().position(|l| l.bytes.start == at)
-        {
-            return Some(i);
-        }
-        if let Some(i) = lines.iter().position(|l| l.bytes.start <= at && at < l.bytes.end) {
-            return Some(i);
-        }
-        if let Some(i) = lines.iter().position(|l| l.bytes.start <= at && at == l.bytes.end) {
-            return Some(i);
-        }
-        if at < lines[0].bytes.start {
-            return Some(0);
-        }
-        let mut best = lines.len() - 1;
+        let mut soft_end = None;
+        let mut line_start = None;
+        let mut inside = None;
+        let mut at_end = None;
+        let mut last_le = None;
         for (i, l) in lines.iter().enumerate() {
+            if l.carets.iter().any(|c| c.byte == at && c.side == target_side) {
+                return Some(i);
+            }
+            if soft_end.is_none()
+                && side == Affinity::Upstream
+                && l.end == LineEnd::SoftWrap
+                && l.bytes.end == at
+            {
+                soft_end = Some(i);
+            }
+            if line_start.is_none() && side == Affinity::Downstream && l.bytes.start == at {
+                line_start = Some(i);
+            }
+            if inside.is_none() && l.bytes.start <= at && at < l.bytes.end {
+                inside = Some(i);
+            }
+            if at_end.is_none() && l.bytes.start <= at && at == l.bytes.end {
+                at_end = Some(i);
+            }
             if l.bytes.start <= at {
-                best = i;
+                last_le = Some(i);
             }
         }
-        Some(best)
+        soft_end.or(line_start).or(inside).or(at_end).or_else(|| {
+            if at < lines[0].bytes.start {
+                Some(0)
+            } else {
+                Some(last_le.unwrap_or(lines.len() - 1))
+            }
+        })
     }
 
     fn line_index_for_y(&self, y_pt: f32) -> Option<usize> {
@@ -521,27 +540,27 @@ impl CustomTextLayout {
             return None;
         }
         let y_pt = finite_or_zero(y_pt);
+        let mut best = lines.len() - 1;
+        let mut best_dist = f32::INFINITY;
         for (i, l) in lines.iter().enumerate() {
             let t = finite_or_zero(l.top);
             let b = t + non_neg_finite(l.height);
             if y_pt >= t && y_pt < b {
                 return Some(i);
             }
-        }
-        if y_pt < finite_or_zero(lines[0].top) {
-            return Some(0);
-        }
-        let mut best = lines.len() - 1;
-        let mut best_dist = f32::INFINITY;
-        for (i, l) in lines.iter().enumerate() {
-            let t = finite_or_zero(l.top);
-            let b = t + non_neg_finite(l.height);
             let dist = if y_pt < t { t - y_pt } else if y_pt > b { y_pt - b } else { 0.0 };
             if dist < best_dist {
                 best_dist = dist;
                 best = i;
             }
         }
+        if y_pt < finite_or_zero(lines[0].top) {
+            return Some(0);
+        }
         Some(best)
     }
 }
+
+#[cfg(test)]
+#[path = "index_tests.rs"]
+mod index_tests;

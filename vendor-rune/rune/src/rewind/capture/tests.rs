@@ -133,17 +133,17 @@ fn privacy_by_default_excludes_text_dynamic_keys_secure_and_ime_at_ingestion() {
     let mut recorder = CaptureRecorder::default();
 
     // Feed sensitive pre-routing IME and keyboard events: both must be dropped immediately.
-    let key_ev = WindowEvent::Key(RawKeyEvent {
-        physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyA),
-        logical_key: LogicalKey::Character("TOP_SECRET_CHAR_KEY".into()),
-        key_without_modifiers: Some(LogicalKey::Character("a".into())),
-        location: KeyLocation::Standard,
-        pressed: true,
-        repeat: false,
-        text: Some("TOP_SECRET_TYPED_TEXT".into()),
-        mods: Mods::default(),
-        consumed_mods: Mods::default(),
-    });
+    let key_ev = WindowEvent::Key(RawKeyEvent::from_parts(
+        PhysicalKey::Code(PhysicalKeyCode::KeyA),
+        LogicalKey::Character("TOP_SECRET_CHAR_KEY".into()),
+        Some(LogicalKey::Character("a".into())),
+        KeyLocation::Standard,
+        true,
+        false,
+        Some("TOP_SECRET_TYPED_TEXT".into()),
+        Mods::default(),
+        Mods::default(),
+    ));
     let ime_ev = WindowEvent::Ime(Ime::Commit("TOP_SECRET_IME_COMMIT".into()));
     let ptr_secure = WindowEvent::PointerButton {
         button: PointerButton::Primary,
@@ -667,4 +667,48 @@ fn runecap_scrubs_timeline_name_on_secure_transition_and_stale_clip() {
         .collect();
     assert_eq!(named, vec!["public_root"]);
     assert_eq!(stale_cap.privacy.omitted.unmarked_keys, base_omitted + 2);
+}
+
+#[test]
+fn record_semantic_skips_unchanged_revision_and_prunes_ids_on_eviction() {
+    fn view(step: &u32, _: &mut Cx<u32>) -> El {
+        crate::col()
+            .key("root")
+            .size(120.0, 60.0)
+            .child(crate::el().key(format!("row-{step}")).size(20.0, 20.0))
+    }
+
+    let mut rt = Runtime::new(0u32, view, (120.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut recorder = CaptureRecorder::default();
+
+    let (_, first_builds) =
+        crate::runtime::elements::count_elements_builds(|| recorder.record_semantic(&rt));
+    assert_eq!(first_builds, 1);
+    let base_ids = recorder.id_table().len();
+    assert_eq!(recorder.deltas.len(), 0);
+
+    // Another frame at the same commit count must skip `snapshot_semantic_core` altogether.
+    let rev = rt.core().commit.commits;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.commits, rev);
+    let (_, idle_builds) =
+        crate::runtime::elements::count_elements_builds(|| recorder.record_semantic(&rt));
+    assert_eq!(idle_builds, 0);
+    assert_eq!(recorder.deltas.len(), 0);
+    assert_eq!(recorder.id_table().len(), base_ids);
+
+    // Advance past the 64-delta ring cap with ephemeral keyed rows so evicted deltas carry
+    // removals and trigger `prune_ids`.
+    for step in 1..=80u32 {
+        rt.update(|s, tx| {
+            *s = step;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        recorder.record_semantic(&rt);
+    }
+    assert_eq!(recorder.deltas.len(), 64);
+    assert_eq!(recorder.dropped_deltas, 16);
+    assert_eq!(recorder.id_table().len(), base_ids + recorder.deltas.len());
 }

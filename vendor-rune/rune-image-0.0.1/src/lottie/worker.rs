@@ -188,7 +188,7 @@ pub(super) fn preflight_decoded_image_bytes(
     image_limits: ImageLimits,
 ) -> Result<usize, LottieError> {
     let dims = if crate::decode::is_svg(raw) {
-        crate::svg::svg_preflight_dimensions(raw, image_limits)
+        crate::cache::svg_fonts::preflight_dimensions(raw, image_limits, &crate::cache::SvgFontSnapshot::empty())
     } else {
         crate::header::probe_dimensions_with_limits(raw, image_limits)
     };
@@ -313,11 +313,9 @@ static LOTTIE_QUEUE: Mutex<(VecDeque<Job>, usize)> = Mutex::new((VecDeque::new()
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn enqueue_job(job: Job) -> bool {
+    let max_workers = LOTTIE_WORKERS.min(crate::decode::cached_parallelism());
     let mut q = LOTTIE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     q.0.push_back(job);
-    let max_workers = LOTTIE_WORKERS.min(
-        std::thread::available_parallelism().map_or(1, |n| n.get()),
-    );
     if q.1 >= max_workers {
         return true;
     }

@@ -1,3 +1,4 @@
+mod virtual_keep_mounted;
 mod virtual_rows_overscan;
 mod virtual_rows_reveal;
 mod focus_no_rescue;
@@ -10,4 +11,6 @@ mod paste_requests;
 mod copy_requests;
 mod clipboard_read_requests;
 mod motion_reexports;
+mod process_command;
 mod retained_region_latch;
+mod hosted_native_view;

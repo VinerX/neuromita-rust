@@ -1,5 +1,7 @@
 //! Accessibility value actions on ranged controls, including degenerate and non-finite inputs.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData, ActionRequest, TreeId};
 
 use crate::{Cx, El, Env, Runtime, TextEdit, col, el, row, text_input};
@@ -853,7 +855,7 @@ fn scroll_actions_match_the_axes_a_viewport_can_actually_scroll() {
     rt.frame(0.0);
     // The scroll step lands the viewport limits after the first layout.
     rt.frame(0.5 / 60.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).expect("strip").id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("strip")).expect("strip").id;
     assert!(rt.core().semantic_view().scroll_state(id).unwrap().x.max > 0.0, "fixture must overflow horizontally");
     assert_eq!(rt.core().semantic_view().scroll_state(id).unwrap().max, 0.0, "fixture must not overflow vertically");
 

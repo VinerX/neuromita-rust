@@ -2,7 +2,7 @@
 //! `EnterKeyHint`, `Autofill`, and `ImePurpose` to UIKit `UITextInputTraits` integer constants
 //! and `UITextContentType` symbols.
 
-use crate::{Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode};
+use crate::{Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode, WritingTools};
 
 // UIKit `UIKeyboardType` raw values.
 pub(crate) const UI_KEYBOARD_TYPE_DEFAULT: isize = 0;
@@ -39,6 +39,47 @@ pub(crate) const UI_TEXT_SPELL_CHECKING_YES: isize = 2;
 // UIKit `UITextSmartQuotesType` / `UITextSmartDashesType` / `UITextSmartInsertDeleteType`.
 pub(crate) const UI_TEXT_SMART_DEFAULT: isize = 0;
 pub(crate) const UI_TEXT_SMART_NO: isize = 1;
+
+// UIKit `UIWritingToolsBehavior` (`NSInteger`, iOS 18.0+) raw values.
+pub(crate) const UI_WRITING_TOOLS_BEHAVIOR_NONE: isize = -1;
+pub(crate) const UI_WRITING_TOOLS_BEHAVIOR_DEFAULT: isize = 0;
+pub(crate) const UI_WRITING_TOOLS_BEHAVIOR_COMPLETE: isize = 1;
+pub(crate) const UI_WRITING_TOOLS_BEHAVIOR_LIMITED: isize = 2;
+
+// UIKit `UIWritingToolsResultOptions` (`NSUInteger`, iOS 18.0+) raw bitmask values.
+pub(crate) const UI_WRITING_TOOLS_RESULT_DEFAULT: usize = 0;
+pub(crate) const UI_WRITING_TOOLS_RESULT_PLAIN_TEXT: usize = 1 << 0;
+
+/// Maps a Rune [`WritingTools`] policy, [`InputMode`], and `secure` flag to UIKit's
+/// `UIWritingToolsBehavior` (`NSInteger`). Secure fields and non-prose input modes always
+/// resolve to [`UI_WRITING_TOOLS_BEHAVIOR_NONE`].
+pub(crate) const fn ui_writing_tools_behavior(
+    mode: InputMode,
+    secure: bool,
+    policy: WritingTools,
+) -> isize {
+    if secure || !matches!(mode, InputMode::Text | InputMode::Search) {
+        return UI_WRITING_TOOLS_BEHAVIOR_NONE;
+    }
+    match policy {
+        WritingTools::None => UI_WRITING_TOOLS_BEHAVIOR_NONE,
+        WritingTools::Default => UI_WRITING_TOOLS_BEHAVIOR_DEFAULT,
+        WritingTools::Complete => UI_WRITING_TOOLS_BEHAVIOR_COMPLETE,
+        WritingTools::Limited => UI_WRITING_TOOLS_BEHAVIOR_LIMITED,
+    }
+}
+
+/// Maps a resolved `UIWritingToolsBehavior` raw value to UIKit's `UIWritingToolsResultOptions`.
+/// Disabled fields report `0` (`UIWritingToolsResultDefault`); enabled fields request plain text
+/// because the iOS bridge synchronizes plain UTF-8 text into `TextEdit`.
+#[inline]
+pub(crate) const fn ui_writing_tools_result_options(behavior: isize) -> usize {
+    if behavior == UI_WRITING_TOOLS_BEHAVIOR_NONE {
+        UI_WRITING_TOOLS_RESULT_DEFAULT
+    } else {
+        UI_WRITING_TOOLS_RESULT_PLAIN_TEXT
+    }
+}
 
 /// Maps a Rune [`Autofill`] hint to the corresponding UIKit `UITextContentType` framework global
 /// symbol name (all available since iOS 10–12, within Rune's iOS 15.0 deployment target).
@@ -90,10 +131,47 @@ pub(crate) struct TextTraits {
     pub(crate) secure_text_entry: bool,
     pub(crate) single_line: bool,
     pub(crate) return_inserts_newline: bool,
+    /// Whether an `El::ime_cursor` session (`ImePurpose::Terminal`) should keep a synthetic
+    /// delete sentinel before the caret so UIKit repeats held Delete and emits word deletes.
+    pub(crate) delete_sentinel: bool,
     pub(crate) autofill: Option<Autofill>,
+    pub(crate) writing_tools_behavior: isize,
+    pub(crate) allowed_writing_tools_result_options: usize,
+    pub(crate) supports_adaptive_image_glyph: bool,
 }
 
 impl TextTraits {
+    /// Whether inline adaptive image glyphs (such as Genmoji on iOS 18.0+) are enabled for this
+    /// session (never true on secure fields).
+    #[inline]
+    pub(crate) const fn adaptive_image_glyph_enabled(self) -> bool {
+        !self.secure_text_entry && self.supports_adaptive_image_glyph
+    }
+
+    /// Returns a copy of `self` with `supports_adaptive_image_glyph` applied, clamped to `false`
+    /// on secure fields.
+    #[inline]
+    pub(crate) const fn with_adaptive_image_glyph(mut self, enabled: bool) -> Self {
+        self.supports_adaptive_image_glyph = !self.secure_text_entry && enabled;
+        self
+    }
+
+    /// Whether Writing Tools is enabled for this session (never true on secure fields).
+    #[inline]
+    pub(crate) const fn writing_tools_enabled(self) -> bool {
+        !self.secure_text_entry && self.writing_tools_behavior != UI_WRITING_TOOLS_BEHAVIOR_NONE
+    }
+
+    /// Returns a copy of `self` with `policy` applied for `(mode, self.secure_text_entry)`.
+    /// Secure fields and non-prose input modes stay clamped to [`UI_WRITING_TOOLS_BEHAVIOR_NONE`].
+    #[inline]
+    pub(crate) const fn with_writing_tools(mut self, mode: InputMode, policy: WritingTools) -> Self {
+        let behavior = ui_writing_tools_behavior(mode, self.secure_text_entry, policy);
+        self.writing_tools_behavior = behavior;
+        self.allowed_writing_tools_result_options = ui_writing_tools_result_options(behavior);
+        self
+    }
+
     /// Returns the UIKit `UITextContentType` global symbol name for `self.autofill`, or `None`
     /// when `textContentType` should report `nil`.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -194,7 +272,11 @@ impl TextTraits {
                 secure_text_entry: true,
                 single_line,
                 return_inserts_newline: effective_newline,
+                delete_sentinel: false,
                 autofill,
+                writing_tools_behavior: UI_WRITING_TOOLS_BEHAVIOR_NONE,
+                allowed_writing_tools_result_options: UI_WRITING_TOOLS_RESULT_DEFAULT,
+                supports_adaptive_image_glyph: false,
             });
         }
 
@@ -268,6 +350,11 @@ impl TextTraits {
             None => (auto_corr, spell, smart),
         };
 
+        let writing_tools_behavior =
+            ui_writing_tools_behavior(mode, false, WritingTools::Default);
+        let allowed_writing_tools_result_options =
+            ui_writing_tools_result_options(writing_tools_behavior);
+
         Some(Self {
             keyboard_type,
             return_key_type,
@@ -280,7 +367,11 @@ impl TextTraits {
             secure_text_entry: false,
             single_line,
             return_inserts_newline: effective_newline,
+            delete_sentinel: false,
             autofill,
+            writing_tools_behavior,
+            allowed_writing_tools_result_options,
+            supports_adaptive_image_glyph: false,
         })
     }
 
@@ -299,7 +390,11 @@ impl TextTraits {
                 secure_text_entry: true,
                 single_line: false,
                 return_inserts_newline: false,
+                delete_sentinel: false,
                 autofill: None,
+                writing_tools_behavior: UI_WRITING_TOOLS_BEHAVIOR_NONE,
+                allowed_writing_tools_result_options: UI_WRITING_TOOLS_RESULT_DEFAULT,
+                supports_adaptive_image_glyph: false,
             },
             ImePurpose::Terminal => Self {
                 keyboard_type: UI_KEYBOARD_TYPE_DEFAULT,
@@ -313,7 +408,11 @@ impl TextTraits {
                 secure_text_entry: false,
                 single_line: false,
                 return_inserts_newline: false,
+                delete_sentinel: true,
                 autofill: None,
+                writing_tools_behavior: UI_WRITING_TOOLS_BEHAVIOR_NONE,
+                allowed_writing_tools_result_options: UI_WRITING_TOOLS_RESULT_DEFAULT,
+                supports_adaptive_image_glyph: false,
             },
             ImePurpose::Normal | _ => Self {
                 keyboard_type: UI_KEYBOARD_TYPE_DEFAULT,
@@ -327,7 +426,11 @@ impl TextTraits {
                 secure_text_entry: false,
                 single_line: false,
                 return_inserts_newline: false,
+                delete_sentinel: false,
                 autofill: None,
+                writing_tools_behavior: UI_WRITING_TOOLS_BEHAVIOR_DEFAULT,
+                allowed_writing_tools_result_options: UI_WRITING_TOOLS_RESULT_PLAIN_TEXT,
+                supports_adaptive_image_glyph: false,
             },
         }
     }

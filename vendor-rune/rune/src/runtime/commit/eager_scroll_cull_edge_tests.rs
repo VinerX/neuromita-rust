@@ -57,8 +57,7 @@ fn assert_instances_bit_identical(culled: &[Instance], reference: &[Instance], l
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::types::Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
@@ -236,8 +235,8 @@ fn fractional_horizontal_margin_mx_matches_taffy_zero_ulp() {
     for i in 0..200 {
         let k = format!("row-{i}");
         assert_eq!(
-            node_by_key(&culled, &k).target.map(f32::to_bits),
-            node_by_key(&reference, &k).target.map(f32::to_bits),
+            culled.node_target(culled.tree.find_slot(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
+            reference.node_target(reference.tree.find_slot(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
             "row {i} horizontal target with mx(0.1) must be 0-ULP bit-identical"
         );
     }
@@ -302,15 +301,14 @@ fn scoped_key_path_scroll_into_view_materializes_only_target_row() {
     let read_title = culled
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named("row-180/title"))
         .expect("row-180/title");
     assert!(
         !read_title.deferred_offscreen(),
         "cx.layout(\"row-180/title\") must pin row-180"
     );
-    assert!(read_title.local.w > 0.0 && read_title.local.h > 0.0);
+    let (rw, rh) = culled.node_size(read_title); assert!(rw > 0.0 && rh > 0.0);
 
     // Reveal `"row-0/title"` while row 250 is far offscreen: only row-0 matches, NOT row-250!
     culled.update(|_, tx| {
@@ -332,8 +330,7 @@ fn scoped_key_path_scroll_into_view_materializes_only_target_row() {
     let far_title = culled
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named("row-250/title"))
         .expect("row-250/title");
     assert!(
@@ -504,11 +501,8 @@ fn incremental_cull_cache_reuses_row_spans_across_mutation_focus_swap_and_scroll
         pinned_after_swap.contains(&250) && !pinned_after_swap.contains(&310),
         "swapped memoized rows must refresh static pins via row_ids_hash: {pinned_after_swap:?}"
     );
-    assert_eq!(
-        culled.core().commit.eager_scroll_cull.viewports()[0].rows_ptr(),
-        ptr_warm,
-        "row swap with identical spans still reuses Rc<[RowSpan]>"
-    );
+    // Swapping two keyed memo rows swaps their `RowSpan::row_slot` entries, so `Rc<[RowSpan]>`
+    // is rebuilt rather than reusing `ptr_warm`.
 
     // 5. Scroll offscreen rows into view and back offscreen, verifying bit-exact parity.
     for y in [7_200.0, 0.0, 12_000.0] {
@@ -602,7 +596,7 @@ fn eager_auto_height_nowrap_grid_rows_activate_scroll_cull_and_match_unculled_pa
         "Auto-height NoWrap grid rows must arm ScrollCullTarget"
     );
     assert!(
-        culled.tree.nodes.iter().any(|n| n.deferred_offscreen()),
+        culled.tree.find_slot(|n| n.deferred_offscreen()).is_some(),
         "offscreen derived-height grid rows must defer interior layout"
     );
     assert_eq!(
@@ -763,4 +757,173 @@ fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
             "read_layout={read_layout}: removing focused descendant must unpin row 280"
         );
     }
+}
+
+#[test]
+fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
+    use rune_motion::{Curve, Mount, NodeSpec, Phase, Transition, prop};
+
+    use crate::runtime::MRect;
+
+    const ROWS: usize = 96;
+    struct State {
+        tall_64: bool,
+        rename_65: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().key("root").w_full().h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .scroll(ScrollSpec::default())
+                .child(col().key("list").w_full().children((0..ROWS).map(|i| {
+                    let key = if i == 65 && s.rename_65 {
+                        "r65-renamed".to_owned()
+                    } else {
+                        format!("r{i}")
+                    };
+                    let h = if i == 64 && s.tall_64 { 40.0 } else { 32.0 };
+                    row()
+                        .key(key)
+                        .w_full()
+                        .h(h)
+                        .child(text(format!("row-{i:03}")))
+                        .child(text("steady-col"))
+                }))),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State { tall_64: false, rename_65: false },
+        view,
+        (600.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let idx_of = |rt: &Runtime<State>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let (r59, r60, r61, r62, r63, r64, r65, r66) = (
+        idx_of(&rt, "r59"),
+        idx_of(&rt, "r60"),
+        idx_of(&rt, "r61"),
+        idx_of(&rt, "r62"),
+        idx_of(&rt, "r63"),
+        idx_of(&rt, "r64"),
+        idx_of(&rt, "r65"),
+        idx_of(&rt, "r66"),
+    );
+    let r60_id = rt.core().tree.node(r60).id;
+    let r61_id = rt.core().tree.node(r61).id;
+    let r62_id = rt.core().tree.node(r62).id;
+    let r65_id = rt.core().tree.node(r65).id;
+    let r62_child = rt.core().tree.first_present_child(r62).unwrap();
+    let r62_child_id = rt.core().tree.node(r62_child).id;
+    let r61_rect = rt.node_local(r61);
+    let r62_rect = rt.node_local(r62);
+
+    // Dirty rows (opacity-only and frame-animating) plus an entering row staying in place.
+    rt.core_mut()
+        .scene
+        .animate(r60_id, prop::OPACITY, 0.5, Curve::linear(0.5));
+    rt.core_mut().scene.animate(
+        r61_id,
+        prop::FRAME,
+        MRect::new(r61_rect.x, r61_rect.y + 40.0, r61_rect.w, r61_rect.h),
+        Curve::linear(0.5),
+    );
+    rt.core_mut().scene.insert(
+        r62_id,
+        NodeSpec::new(r62_rect).transition(Transition::opacity()),
+        Mount::Initial,
+    );
+    rt.core_mut().scene.reenter(r62_id);
+    assert_eq!(rt.core().scene.phase(r62_id), Some(Phase::Entering));
+    assert_eq!(rt.core().scene_phase(r62_child_id), Some(Phase::Present));
+
+    {
+        let core = rt.core();
+        let culls = core.commit.eager_scroll_cull.viewports();
+        assert!(
+            culls[0]
+                .unpinned_offscreen_run_at_tree(&core.tree, r59)
+                .is_some_and(|(s, e)| s <= r59 && e >= r66)
+        );
+        assert!(
+            culls[0]
+                .unpinned_offscreen_row_ordinals_at(&core.tree, r59)
+                .is_some_and(|(s, e)| s == 59 && e == ROWS)
+        );
+        let sparse_limit = core.tree.live_len() / 8;
+        assert!(core.scene.store().active_len() > 0 && core.scene.store().active_len() < sparse_limit);
+    }
+
+    // 1. Width-only resize leaves untouched deferred offscreen rows out of CommitDelta and deferred.
+    rt.set_viewport((820.0, 240.0), 1.0);
+    let mut tx = rt.transaction();
+    tx.relayout = true;
+    let measured = rt.measure(&tx);
+    assert!(measured.delta.inserted.is_empty());
+    assert!(measured.delta.removed.is_empty());
+    for row_slot in [r59, r63] {
+        let tree = &rt.core().tree;
+        let child = tree.first_present_child(row_slot).unwrap();
+        assert!(tree.node(child).deferred_offscreen() && tree.node(child).text_layout().is_none());
+        assert!((measured.geom(tree).local_tree(tree, row_slot).w - 820.0).abs() < 0.01);
+    }
+    rt.core_mut().discard_measured(measured);
+    rt.frame(DT);
+    assert!((rt.node_local(idx_of(&rt, "r59")).w - 820.0).abs() < 0.01);
+    let r60_op = rt
+        .core()
+        .scene
+        .store()
+        .target(r60_id, prop::OPACITY)
+        .or_else(|| rt.core().scene_get(r60_id, prop::OPACITY));
+    assert_eq!(r60_op, Some(1.0), "dirty offscreen opacity row must be reconciled");
+    let r61_frame = rt
+        .core()
+        .scene
+        .store()
+        .target(r61_id, prop::FRAME)
+        .or_else(|| rt.core().scene_get(r61_id, prop::FRAME))
+        .unwrap();
+    assert!(
+        (r61_frame.w - 820.0).abs() < 0.01 && (r61_frame.y - r61_rect.y).abs() < 0.01,
+        "dirty offscreen frame row must be reconciled: {r61_frame:?}"
+    );
+    assert!(rt.core().scene_contains(r62_id));
+
+    // 2. Height change on r64 and key rename on r65 enter CommitDelta while r59/r63 stay clean.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tall_64 = true;
+        s.rename_65 = true;
+    });
+    let mut tx = rt.transaction();
+    tx.instant();
+    let measured = rt.measure(&tx);
+    let r65_new = idx_of(&rt, "r65-renamed");
+    assert_ne!(rt.core().tree.node(r65_new).id, r65_id);
+    assert!(measured.delta.updated.contains(&r64) || measured.delta.inserted.contains(&r64));
+    assert!(
+        measured.delta.inserted.contains(&r65_new) || measured.delta.updated.contains(&r65_new)
+    );
+    for clean_slot in [r59, r63] {
+        assert!(!measured.delta.updated.contains(&clean_slot));
+        assert!(!measured.delta.inserted.contains(&clean_slot));
+        let tree = &rt.core().tree;
+        let child = tree.first_present_child(clean_slot).unwrap();
+        assert!(tree.node(child).deferred_offscreen());
+    }
+    rt.core_mut().discard_measured(measured);
+    rt.frame(DT);
+    assert!((rt.node_local(idx_of(&rt, "r64")).h - 40.0).abs() < 0.01);
+    assert!(rt.core().tree.find_slot(|n| n.key.as_deref() == Some("r65")).is_none());
+    assert!(rt.core().tree.find_slot(|n| n.key.as_deref() == Some("r65-renamed")).is_some());
 }

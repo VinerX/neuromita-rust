@@ -68,6 +68,7 @@ fn a_hidden_name_that_is_not_the_system_fonts_has_no_files() {
 /// `public_family` so `SFNS.ttf`'s descriptors are never read and discarded.
 #[test]
 fn system_font_chars_skip_public_family_scan() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let cyrillic: Vec<char> = "абвгдежзийклмноп".chars().collect();
     let mut scans = 0usize;
     let mut chinese = Chinese::default();
@@ -83,6 +84,7 @@ fn system_font_chars_skip_public_family_scan() {
 /// `.Hiragino Kaku Gothic Interface`) resolve its public family at most once per call.
 #[test]
 fn hidden_fallback_family_deduplicates_public_family_scan() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let japanese: Vec<char> = "あいうえおかきくけこ".chars().collect();
     let mut scans = 0usize;
     let mut chinese = Chinese::default();
@@ -145,6 +147,7 @@ fn public_family_cache_bounds_entries_and_bytes() {
 /// scanning its descriptors.
 #[test]
 fn uncovered_chars_skip_last_resort() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let uncovered = ['\u{0378}', '\u{FDD0}'];
     let mut scans = 0usize;
     let mut chinese = Chinese::default();
@@ -160,21 +163,53 @@ fn uncovered_chars_skip_last_resort() {
 /// uncovered code point, without pulling LastResort along.
 #[test]
 fn symbol_resolves_without_last_resort_beside_uncovered_char() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let symbol = fresh_fallback(&['⏵'], None);
     assert!(!symbol.is_empty(), "symbol fallback should find a system font for ⏵");
     let mixed = fresh_fallback(&['\u{0378}', '\u{FDD0}', '⏵'], None);
     assert_eq!(mixed, symbol, "uncovered chars must not add files beside a real fallback symbol");
 }
 
-/// CoreText offers PingFang for Chinese, which Rune can't draw: Simplified takes Hiragino Sans
-/// GB and Traditional Heiti TC, once however many characters ask.
+/// Whether CoreText's Chinese fallback for `locale` on this host is a PingFang face that lacks
+/// readable outlines (`hvgl`-only on macOS 15+). Returns `None` when CoreText resolves another
+/// family or no font at all.
+fn system_chinese_pingfang_is_unsupported(locale: &str) -> Option<bool> {
+    let base = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)?;
+    let text = CFString::from_str("\u{4E2D}");
+    let lang = CFString::from_str(locale);
+    let font = base.for_string_with_language(
+        &text,
+        CFRange::new(0, text.utf16_len() as CFIndex),
+        Some(&lang),
+    )?;
+    // SAFETY: `font` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
+    let (family, path) =
+        unsafe { (font_family_name(&font), path_of(font.copy_attribute(kCTFontURLAttribute))) };
+    let fam = family.as_deref().unwrap_or("");
+    is_pingfang(fam, path.as_deref()).then(|| is_unsupported_pingfang(&font, fam, path.as_deref()))
+}
+
+/// CoreText offers PingFang for Chinese: when PingFang lacks supported outlines, Simplified takes
+/// Hiragino Sans GB and Traditional takes Heiti TC; when PingFang exposes supported outlines
+/// (`glyf`/`CFF `/`CFF2`/`hvgl`), it is loaded directly.
 #[test]
-fn chinese_loads_a_family_that_is_not_pingfang() {
-    if let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) {
+fn chinese_loads_supported_pingfang_or_non_pingfang_fallback() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
+    if system_chinese_pingfang_is_unsupported("zh-Hans") == Some(false) {
+        let single = fresh_fallback(&['\u{4E2D}'], Some("zh-Hans"));
+        assert!(single.iter().any(|p| is_pingfang("", Some(p))), "expected PingFang: {single:?}");
+        assert_eq!(fresh_fallback(&['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'], Some("zh-Hans")), single);
+    } else if let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) {
         assert_eq!(names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hans"))), simplified);
-        assert_eq!(names(&fresh_fallback(&['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'], Some("zh-Hans"))), simplified);
+        assert_eq!(
+            names(&fresh_fallback(&['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'], Some("zh-Hans"))),
+            simplified
+        );
     }
-    if let Some(traditional) = installed(&["STHeiti Light.ttc", "STHeiti Medium.ttc"]) {
+    if system_chinese_pingfang_is_unsupported("zh-Hant") == Some(false) {
+        let trad = fresh_fallback(&['\u{4E2D}'], Some("zh-Hant"));
+        assert!(trad.iter().any(|p| is_pingfang("", Some(p))), "expected PingFang: {trad:?}");
+    } else if let Some(traditional) = installed(&["STHeiti Light.ttc", "STHeiti Medium.ttc"]) {
         assert_eq!(names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hant"))), traditional);
     }
 }
@@ -182,11 +217,24 @@ fn chinese_loads_a_family_that_is_not_pingfang() {
 /// What the first Chinese character found answers the later ones, through one kept state.
 #[test]
 fn later_chinese_characters_take_the_family_already_found() {
-    let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) else { return };
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
+    let expected = if system_chinese_pingfang_is_unsupported("zh-Hans") == Some(false) {
+        let files = names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hans")));
+        assert!(!files.is_empty(), "expected readable PingFang fallback");
+        files
+    } else {
+        let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) else { return };
+        simplified
+    };
     let mut chinese = Chinese::default();
     for ch in ['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'] {
-        let got = fallback_family_files_with(&[ch], Some("zh-Hans"), &mut ChineseStore::Local(&mut chinese), public_family);
-        assert_eq!(names(&got), simplified, "{ch}");
+        let got = fallback_family_files_with(
+            &[ch],
+            Some("zh-Hans"),
+            &mut ChineseStore::Local(&mut chinese),
+            public_family,
+        );
+        assert_eq!(names(&got), expected, "{ch}");
     }
 }
 
@@ -194,6 +242,7 @@ fn later_chinese_characters_take_the_family_already_found() {
 /// autorelease pool that drains on both normal return and unwind.
 #[test]
 fn core_text_queries_drain_autorelease_pool_on_plain_background_thread() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     std::thread::Builder::new()
         .name("core-text-pool-test".into())
         .spawn(|| {
@@ -398,10 +447,14 @@ struct RegisteredTempFont {
 
 impl RegisteredTempFont {
     fn create(bytes: &[u8], register: bool) -> Self {
+        Self::create_named(bytes, "rune-text-nameless", register)
+    }
+
+    fn create_named(bytes: &[u8], prefix: &str, register: bool) -> Self {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-        let path = dir.join(format!("rune-text-nameless-{}-{id}.ttf", std::process::id()));
+        let path = dir.join(format!("{prefix}-{}-{id}.ttf", std::process::id()));
         std::fs::write(&path, bytes).expect("write temporary nameless font");
         let url = CFURL::from_file_system_representation(path.as_os_str().as_encoded_bytes(), false)
             .expect("file URL for temporary nameless font");
@@ -521,6 +574,7 @@ fn nameless_font_family_name_and_stand_in_do_not_panic() {
 /// `resolve_public` or `matching("")` / `family_paths("")`.
 #[test]
 fn fallback_family_files_handles_process_registered_nameless_font() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let chars = find_uncovered_bmp_chars(2);
     if chars.len() < 2 {
         eprintln!("skipping: fewer than 2 uncovered BMP codepoints available");
@@ -586,4 +640,195 @@ fn fallback_family_files_handles_process_registered_nameless_font() {
         vec![temp_a.canonical_path(), temp_b.canonical_path()],
         "fallback must return each distinct nameless font path once without falsely deduplicating them"
     );
+}
+
+#[test]
+fn pingfang_rejection_tracks_outline_tables_and_skips_non_pingfang_probe() {
+    use rune_objc::core_text::{
+        CTFontTableTag, has_supported_outline_tags, kCTFontTableCFF, kCTFontTableCFF2,
+        kCTFontTableGlyf, kCTFontTableHvgl,
+    };
+
+    const CMAP: CTFontTableTag = u32::from_be_bytes(*b"cmap");
+
+    let pingfang_path = Path::new("/System/Library/Fonts/PingFang.ttc");
+    let pingfang_ui_path = Path::new(
+        "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+    );
+
+    for (family, path) in [
+        ("PingFang SC", None),
+        (".PingFang UI SC", None),
+        ("PingFang HK", Some(Path::new("/System/Library/Fonts/Hiragino Sans GB.ttc"))),
+        ("Heiti SC", Some(pingfang_path)),
+        ("Heiti SC", Some(pingfang_ui_path)),
+        ("", Some(pingfang_path)),
+    ] {
+        for supported in [
+            [CMAP, kCTFontTableGlyf].as_slice(),
+            [kCTFontTableCFF].as_slice(),
+            [CMAP, kCTFontTableCFF2].as_slice(),
+            [kCTFontTableHvgl].as_slice(),
+            [CMAP, kCTFontTableHvgl].as_slice(),
+            [kCTFontTableHvgl, kCTFontTableGlyf].as_slice(),
+        ] {
+            assert!(
+                !is_unsupported_pingfang_with(family, path, || has_supported_outline_tags(
+                    supported.iter().copied()
+                )),
+                "{family:?} ({path:?}) with supported tags {supported:?} must be accepted"
+            );
+        }
+        for unsupported in [[CMAP].as_slice(), [].as_slice()] {
+            assert!(
+                is_unsupported_pingfang_with(family, path, || has_supported_outline_tags(
+                    unsupported.iter().copied()
+                )),
+                "{family:?} ({path:?}) with unsupported tags {unsupported:?} must be rejected"
+            );
+        }
+    }
+
+    for (family, path) in [
+        ("Hiragino Sans GB", None),
+        ("Heiti SC", Some(Path::new("/System/Library/Fonts/STHeiti Light.ttc"))),
+        ("Other", Some(Path::new("/Fonts/PingFang/Other.ttc"))),
+        (".AppleSimplifiedChineseFont", None),
+    ] {
+        assert!(
+            !is_unsupported_pingfang_with(family, path, || {
+                panic!("non-PingFang face {family:?} ({path:?}) must not probe outline tables")
+            }),
+            "{family:?} ({path:?}) must not be rejected as PingFang"
+        );
+    }
+}
+
+#[test]
+fn pingfang_named_glyf_font_is_accepted_by_core_text_helpers() {
+    use rune_objc::core_text::CTFontTableOptions;
+
+    let ch = '\u{E124}';
+    let temp = RegisteredTempFont::create_named(&nameless_sfnt(ch), "PingFangSC-test", false);
+    let desc = descriptor_from_url(&temp.url);
+    let font =
+        CTFont::with_font_descriptor(&desc, 12.0, None).expect("font from PingFang-named .ttf");
+
+    let tables = font
+        .copy_available_tables(CTFontTableOptions::NoOptions)
+        .expect("available tables for synthetic glyf font");
+    assert!(!tables.is_empty());
+    assert!(font.has_supported_outlines());
+    let path = temp.path.as_path();
+    assert!(is_pingfang("", Some(path)));
+    assert!(!is_unsupported_pingfang(&font, "PingFang SC", Some(path)));
+    assert!(!is_unsupported_pingfang(&font, "", Some(path)));
+
+    let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
+    assert!(
+        stand_in(&[CascadeFont { font, via: None }], ch, &text).is_some(),
+        "stand_in must accept a PingFang-named font carrying glyf outlines"
+    );
+}
+
+#[test]
+fn rest_clears_chinese_and_public_family_caches_and_skips_when_locked() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
+    use std::sync::{Arc, mpsc};
+
+    const REST_CANDIDATES: &[&str] = &["RuneCoreTextRestFixture"];
+    const REST_LOCALE: &str = "zh-x-runerest";
+    const REST_PATH: &str = "/System/Library/Fonts/RuneCoreTextRestFixture.ttc";
+
+    rest();
+
+    // Isolated helper check: exact capacity/byte reset and non-blocking skip while contended.
+    let local = Arc::new(Mutex::new(PublicFamilyCache::new()));
+    assert!(local.lock().unwrap().is_empty());
+    assert!(take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).is_none());
+    local.lock().unwrap().insert("/local/a.ttc".into(), Some("A".into()));
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let local_bg = Arc::clone(&local);
+    let handle = std::thread::spawn(move || {
+        let _guard = local_bg.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    assert!(take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).is_none());
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    let taken = take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).expect("must take when unlocked");
+    assert_eq!(taken.entries.len(), 1);
+    assert!(local.lock().unwrap().is_empty());
+    assert_eq!(local.lock().unwrap().bytes, 0);
+    assert!(take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).is_none());
+    drop(taken);
+
+    // Populate both global caches with unique fixture keys (and a retained CTFont cascade when available).
+    {
+        let mut chinese = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+        chinese.store_family(REST_CANDIDATES, Some(vec![PathBuf::from("Fixture.ttc")]));
+        if let Some(font) = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) {
+            drop(chinese.store_cascade(Some(REST_LOCALE), vec![CascadeFont { font, via: None }]));
+        }
+    }
+    PUBLIC_FAMILIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(REST_PATH.into(), Some("Fixture".into()));
+
+    // Holding CHINESE on another thread skips it while still clearing PUBLIC_FAMILIES.
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _guard = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    rest();
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    assert!(CHINESE.lock().unwrap_or_else(|e| e.into_inner()).cached_family(REST_CANDIDATES).is_some());
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_none());
+
+    // Holding PUBLIC_FAMILIES on another thread skips it while still clearing CHINESE.
+    PUBLIC_FAMILIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(REST_PATH.into(), Some("Fixture".into()));
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _guard = PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    crate::fonts::system_fonts::rest_platform();
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    {
+        let chinese = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(chinese.cached_family(REST_CANDIDATES).is_none());
+        assert!(chinese.cached_cascade(Some(REST_LOCALE)).is_none());
+    }
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_some());
+
+    // Uncontended rest_platform clears PUBLIC_FAMILIES; both caches repopulate cleanly afterward.
+    crate::fonts::system_fonts::rest_platform();
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_none());
+    CHINESE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .store_family(REST_CANDIDATES, Some(vec![PathBuf::from("Fixture.ttc")]));
+    PUBLIC_FAMILIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(REST_PATH.into(), Some("Fixture".into()));
+    assert!(CHINESE.lock().unwrap_or_else(|e| e.into_inner()).cached_family(REST_CANDIDATES).is_some());
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_some());
+    rest();
 }

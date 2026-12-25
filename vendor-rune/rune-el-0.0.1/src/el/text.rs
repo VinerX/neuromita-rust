@@ -55,17 +55,27 @@ fn rich_shared_inner(content: TextStr, spans: Rc<[Span]>) -> El {
     e
 }
 
-fn apply_hanging_indent(t: &mut TextSpec, next: crate::text::HangingIndent) {
-    if next.is_none() {
-        if let Some(rare) = t
-            .cold
-            .get_mut_if_some()
-            .and_then(|c| c.rare.get_mut_if_some())
-        {
-            rare.hanging_indent = next;
+fn apply_hanging_indent(
+    text: &mut Option<crate::cold::SharedBox<TextSpec>>,
+    next: crate::text::HangingIndent,
+) {
+    if text
+        .as_deref()
+        .is_some_and(|spec| spec.cold.hanging_indent != next)
+        && let Some(t) = text.as_mut()
+    {
+        if next.is_none() {
+            if let Some(extra) = t
+                .cold
+                .get_mut_if_some()
+                .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
+            {
+                extra.hanging_indent = next;
+            }
+        } else {
+            t.cold.hanging_indent = next;
         }
-    } else if t.cold.hanging_indent != next {
-        t.cold.hanging_indent = next;
     }
 }
 
@@ -77,7 +87,9 @@ impl El {
         if self.cold.input.is_some() {
             return None;
         }
-        self.text.as_mut()
+        let t = self.text.as_mut()?;
+        TextSpec::ensure_unsealed_isolates(t);
+        Some(t)
     }
 
     /// Text with shared, reference-counted styled byte ranges; wraps at its width.
@@ -106,11 +118,9 @@ impl El {
             let redacted = t.redacted;
             if redacted {
                 t.replace_content(content);
-                if let Some(mut src) = t.take_source() {
-                    text_spec::wipe_string(&mut src.text);
-                }
             } else {
                 t.content = content;
+                t.flags.set_sealed_isolates(false);
                 t.clear_shape();
                 t.clear_source();
             }
@@ -121,66 +131,128 @@ impl El {
         }
     }
 
+    /// Align text horizontally inside text elements only (`text(..)`, `rich(..)`, `text_input(..)`; no effect on containers — use `items_*` / `justify_*`).
+    ///
+    /// Does not propagate to child elements. In debug builds, calling this on a non-text element
+    /// logs a once-per-call-site warning on stderr (silenced by `RUNE_PERF_WARN=0`).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn align(mut self, a: Align) -> Self {
+        if let Some(t) = &mut self.text {
+            t.align = a;
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_align_ignored(
+                ".align(..)",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
+    /// [`El::align`] in place.
+    ///
+    /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`) and does not
+    /// propagate to child elements. In debug builds, calling this on a non-text element logs a
+    /// once-per-call-site warning on stderr (silenced by `RUNE_PERF_WARN=0`).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn set_align(&mut self, a: Align) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            t.align = a;
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_align_ignored(
+                ".set_align(..)",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
+    /// Align text lines vertically inside a taller text element only (`text(..)`, `rich(..)`, `text_input(..)`; no effect on containers — use `items_*` / `justify_*`).
+    ///
+    /// Matches CSS Box Alignment `align-content` (`Align::Center` matches HTML `<input type="text">`
+    /// vertical centring) and defaults to [`Align::Start`] (top of the content box). Does not
+    /// propagate to child elements; in debug builds, calling this on a non-text element logs a
+    /// once-per-call-site warning on stderr (silenced by `RUNE_PERF_WARN=0`).
+    ///
+    /// Moves glyphs, placeholder, selection highlight, caret, IME candidate area, inline links,
+    /// pills, pointer hit-testing, [`Runtime::text_offset_at`](crate::Runtime::text_offset_at),
+    /// [`Cx::caret`](crate::Cx::caret), [`Cx::field_selection_rects`](crate::Cx::field_selection_rects),
+    /// and accessibility text-run bounds together. Auto-height fields and boxes no taller than the
+    /// text receive zero vertical shift.
+    ///
+    /// ```no_run
+    /// # use rune::{Align, TextEdit, TextStyle, text_input};
+    /// let edit = TextEdit::new("Search");
+    /// let field = text_input(&edit, TextStyle::new(14.0, 400.0).lh(20.0))
+    ///     .single_line()
+    ///     .h(56.0)
+    ///     .px(12.0)
+    ///     .align_y(Align::Center);
+    /// ```
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn align_y(mut self, a: Align) -> Self {
+        if let Some(t) = &mut self.text {
+            if t.cold.align_y != a {
+                t.cold.align_y = a;
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_align_ignored(
+                ".align_y(..)",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
+    /// [`El::align_y`] in place.
+    ///
+    /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`) and does not
+    /// propagate to child elements. In debug builds, calling this on a non-text element logs a
+    /// once-per-call-site warning on stderr (silenced by `RUNE_PERF_WARN=0`).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn set_align_y(&mut self, a: Align) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            if t.cold.align_y != a {
+                t.cold.align_y = a;
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_align_ignored(
+                ".set_align_y(..)",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
     el_setter_pairs! {
         [fn(e)] font / set_font(s: TextStyle) => {
-            if let Some(t) = &mut e.text {
-                t.set_style(s);
-            }
-            if e.cold.input.is_some() {
-                e.sync_input_rich();
+            if e.text.as_deref().is_some_and(|t| !t.style_ref.matches_ref(&s)) {
+                if let Some(t) = &mut e.text {
+                    t.set_style_changed(&s);
+                }
+                if e.cold.input.is_some() {
+                    e.sync_input_rich();
+                }
             }
         };
         [fn(e)] color / set_color(c: Color) => {
-            if let Some(t) = &mut e.text {
+            let text_changed = e
+                .text
+                .as_deref()
+                .is_some_and(|t| t.color != c || !t.inked());
+            if text_changed && let Some(t) = e.text.as_deref_mut() {
                 t.color = c;
                 t.set_inked(true);
             }
-            if let Some(cold) = e.vis.cold.get_mut_if_some()
-                && let Some((_, ic)) = &mut cold.icon
-            {
-                *ic = c;
-                cold.icon_inked = true;
-            }
-            let has_input = if let Some(i) = e.cold.get_mut_if_some().and_then(|cold| cold.input.as_deref_mut()) {
-                if !i.placeholder_inked { i.placeholder_color = c.alpha(0.4); }
-                if !i.caret_inked { i.caret = c; }
-                if !i.selection_inked { i.selection = c.alpha(0.2); }
-                true
-            } else {
-                false
-            };
-            if has_input {
-                e.sync_input_rich();
-            }
-        };
-        [fn(e)] align / set_align(a: Align) => {
-            if let Some(t) = &mut e.text {
-                t.align = a;
-            }
-        };
-        /// Vertically aligns a text element's or [`text_input`]'s laid-out lines
-        /// inside its content box when the box is taller than the text, as CSS Box Alignment
-        /// `align-content` does (`Align::Center` matches HTML `<input type="text">` vertical
-        /// centring). Defaults to [`Align::Start`] (top of the content box).
-        ///
-        /// Moves glyphs, placeholder, selection highlight, caret, IME candidate area, inline links,
-        /// pills, pointer hit-testing, [`Runtime::text_offset_at`](crate::Runtime::text_offset_at),
-        /// [`Cx::caret`](crate::Cx::caret), [`Cx::field_selection_rects`](crate::Cx::field_selection_rects),
-        /// and accessibility text-run bounds together. Auto-height fields and boxes no taller than the
-        /// text receive zero vertical shift.
-        ///
-        /// ```no_run
-        /// # use rune::{Align, TextEdit, TextStyle, text_input};
-        /// let edit = TextEdit::new("Search");
-        /// let field = text_input(&edit, TextStyle::new(14.0, 400.0).lh(20.0))
-        ///     .single_line()
-        ///     .h(56.0)
-        ///     .px(12.0)
-        ///     .align_y(Align::Center);
-        /// ```
-        [fn(e)] align_y / set_align_y(a: Align) => {
-            if let Some(t) = &mut e.text && t.cold.align_y != a {
-                t.cold.align_y = a;
+            if e.vis.cold.0.get().is_some() || e.cold.0.is_some() {
+                e.apply_color_cold(c, text_changed);
             }
         };
         /// Indents the first formatted line of a [`text`](crate::text()), [`rich`], or
@@ -226,10 +298,8 @@ impl El {
         ///     .hanging_indent(64.0);
         /// ```
         [fn(e)] hanging_indent / set_hanging_indent(points: f32) => {
-            if let Some(next) = crate::text::HangingIndent::points(points)
-                && let Some(t) = &mut e.text
-            {
-                apply_hanging_indent(t, next);
+            if let Some(next) = crate::text::HangingIndent::points(points) {
+                apply_hanging_indent(&mut e.text, next);
             }
         };
         /// Indents every wrapped continuation line of each paragraph by the shaped advance of that
@@ -250,9 +320,27 @@ impl El {
         ///     .hanging_indent_chars(9);
         /// ```
         [fn(e)] hanging_indent_chars / set_hanging_indent_chars(chars: usize) => {
-            if let Some(t) = &mut e.text {
-                apply_hanging_indent(t, crate::text::HangingIndent::chars(chars));
-            }
+            apply_hanging_indent(&mut e.text, crate::text::HangingIndent::chars(chars));
+        };
+        /// Indents every wrapped continuation line of each paragraph to that paragraph's own
+        /// leading whitespace (tabs expanded to their tab stops) plus `extra_cols` more columns,
+        /// clamped to half the line width, while keeping line 0 and every line after an explicit
+        /// `\n` flush at the inline-start edge. Suits wrapped source code: a continuation reads as
+        /// part of its line instead of a new statement at column 0.
+        ///
+        /// The indent is layout only: the text, selection, copy and span byte offsets are unchanged.
+        /// Replaces any [`El::hanging_indent`] or [`El::hanging_indent_chars`].
+        ///
+        /// ```no_run
+        /// # use rune::text;
+        /// let code = text("fn main() {\n    let x = compute(a, b, c);\n}")
+        ///     .w(320.0)
+        ///     .wrap_anywhere()
+        ///     .by_line()
+        ///     .hanging_indent_leading_whitespace(2);
+        /// ```
+        [fn(e)] hanging_indent_leading_whitespace / set_hanging_indent_leading_whitespace(extra_cols: u8) => {
+            apply_hanging_indent(&mut e.text, crate::text::HangingIndent::LeadingWhitespace { extra_cols });
         };
         /// Attaches optional per-source-line horizontal layout overrides to a [`text`](crate::text()),
         /// [`rich`], or [`text_input`] element.
@@ -279,8 +367,14 @@ impl El {
                 }
             } else if let Some(t) = &mut e.text {
                 if layouts.is_empty() {
-                    if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-                        rare.line_layouts.clear();
+                    if !t.cold.line_layouts.is_empty()
+                        && let Some(extra) = t
+                            .cold
+                            .get_mut_if_some()
+                            .and_then(|c| c.rare.get_mut_if_some())
+                            .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.line_layouts.clear();
                     }
                 } else if t.cold.line_layouts != layouts {
                     t.cold.line_layouts = layouts;
@@ -324,8 +418,13 @@ impl El {
         [fn(e)] line_height_mode / set_line_height_mode(mode: crate::text::LineHeightMode) => {
             if let Some(t) = &mut e.text && t.cold.line_height_mode != mode {
                 if mode == crate::text::LineHeightMode::Relative {
-                    if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-                        rare.line_height_mode = mode;
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.line_height_mode = mode;
                     }
                 } else {
                     t.cold.line_height_mode = mode;
@@ -349,8 +448,14 @@ impl El {
                     if t.cold.text_stroke != next {
                         t.cold.text_stroke = next;
                     }
-                } else if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-                    rare.text_stroke = None;
+                } else if t.cold.text_stroke.is_some()
+                    && let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                {
+                    extra.text_stroke = None;
                 }
             }
         };
@@ -372,8 +477,9 @@ impl El {
         /// ranges stay byte ranges of it. Casing follows `str::to_uppercase`, so "ß" draws "SS".
         /// Text fields draw what is typed and ignore it.
         [text(t)] text_case(case: crate::TextCase) => t.set_case(Some(case));
-        /// Spread each wrapped line but the last to fill the width; the last line and unwrapped text
-        /// keep [`El::align`].
+        /// Spread each wrapped text line except the last to fill the width (text elements only; for flex containers use [`El::justify_center`] / `justify_*`).
+        ///
+        /// The last line and unwrapped text keep [`El::align`].
         [text(t)] justify() => t.justify = true;
         /// [`El::justify`] with every line break of a paragraph chosen together, as TeX sets
         /// paragraphs (Knuth and Plass's total fit), and spaces that shrink as well as stretch, so
@@ -391,7 +497,190 @@ impl El {
         /// style, instead of on its own rounded up to a device pixel. Neighbouring cells of one run
         /// then sit at its fractional, kerned advances and together take its width, and each draws
         /// the run's own glyphs for its grapheme (contextual forms included).
-        [text(t)] advance_in(run: &crate::text::Run, at: usize) =>
+        [text(t)] advance_in(run: &crate::text::Run, at: usize) => {
+            TextSpec::ensure_unsealed_isolates(t);
             t.cold.advance_in = Some((run.clone(), at));
+        };
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_color_cold(&mut self, c: Color, text_changed: bool) {
+        let (update_icon, update_grid) = match self.vis.cold.get() {
+            Some(cold) => (
+                cold.icon
+                    .as_ref()
+                    .is_some_and(|(_, ic)| *ic != c || !cold.icon_inked),
+                cold.rare
+                    .get()
+                    .is_some_and(|r| r.grid.is_some() && r.grid_color != Some(c)),
+            ),
+            None => (false, false),
+        };
+        if (update_icon || update_grid)
+            && let Some(cold) = self.vis.cold.get_mut_if_some()
+        {
+            if update_icon && let Some((_, ic)) = &mut cold.icon {
+                *ic = c;
+                cold.icon_inked = true;
+            }
+            if update_grid && let Some(rare) = cold.rare.get_mut_if_some() {
+                rare.grid_color = Some(c);
+            }
+        }
+        if let Some(input_changed) = self.cold.input.as_deref().map(|i| {
+            (!i.placeholder_inked && i.placeholder_color != c.alpha(0.4))
+                || (!i.caret_inked && i.caret != c)
+                || (!i.selection_inked && i.selection != c.alpha(0.2))
+        }) {
+            if input_changed
+                && let Some(i) = self
+                    .cold
+                    .get_mut_if_some()
+                    .and_then(|cold| cold.input.as_deref_mut())
+            {
+                if !i.placeholder_inked {
+                    i.placeholder_color = c.alpha(0.4);
+                }
+                if !i.caret_inked {
+                    i.caret = c;
+                }
+                if !i.selection_inked {
+                    i.selection = c.alpha(0.2);
+                }
+            }
+            if text_changed {
+                self.sync_input_rich();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cold::{Cold, SharedBox};
+    use crate::edit::CodeBlockStyle;
+    use crate::text::{HangingIndent, LineHeightMode, LineLayout, SPAN_RADIUS};
+
+    #[test]
+    fn default_text_setters_skip_allocations_and_cow_and_clear_when_set() {
+        let base = text("hello world").uncopied(0..1);
+        let base_spec = base.text.as_deref().unwrap();
+        assert!(!base_spec.cold.rare.is_empty());
+        assert!(base_spec.cold.rare.extra.is_empty());
+
+        let unchanged = base
+            .clone()
+            .hanging_indent(0.0)
+            .hanging_indent(-0.0)
+            .hanging_indent(-4.0)
+            .hanging_indent(f32::NAN)
+            .hanging_indent(f32::INFINITY)
+            .hanging_indent_chars(0)
+            .line_layouts(Vec::new())
+            .line_layouts(vec![
+                LineLayout::default(),
+                LineLayout { first_line_x: -0.0, wrap_x: f32::NAN, nowrap: false },
+            ])
+            .line_height_mode(LineHeightMode::Relative)
+            .text_stroke(0.0, Color::WHITE)
+            .text_stroke(-0.0, Color::WHITE)
+            .text_stroke(-2.0, Color::WHITE)
+            .text_stroke(f32::NAN, Color::WHITE)
+            .text_stroke(2.0, Color::TRANSPARENT)
+            .code_block_style(CodeBlockStyle::DEFAULT)
+            .code_line_numbers(false)
+            .code_spacing(0.0)
+            .copy_breaks(1, 1)
+            .selection_color(DEFAULT_SELECTION)
+            .span_radius(SPAN_RADIUS)
+            .no_wrap_ranges(std::iter::empty())
+            .no_wrap_ranges([2..2, 99..120])
+            .no_wrap_range(0..0);
+        let unchanged_spec = unchanged.text.as_deref().unwrap();
+        assert!(unchanged_spec.cold.rare.extra.is_empty());
+        assert!(SharedBox::ptr_eq(base.text.as_ref().unwrap(), unchanged.text.as_ref().unwrap()));
+        assert!(Cold::ptr_eq(&base_spec.cold, &unchanged_spec.cold));
+        assert!(Cold::ptr_eq(&base_spec.cold.rare, &unchanged_spec.cold.rare));
+
+        let plain = text("hello world");
+        let plain_unchanged = plain
+            .clone()
+            .copy_breaks(1, 1)
+            .selection_color(DEFAULT_SELECTION)
+            .span_radius(SPAN_RADIUS)
+            .code_block_style(CodeBlockStyle::DEFAULT)
+            .code_line_numbers(false)
+            .code_spacing(0.0)
+            .no_wrap_ranges(std::iter::empty())
+            .no_wrap_ranges([3..3, 50..60])
+            .no_wrap_range(0..0);
+        assert!(plain_unchanged.text.as_deref().unwrap().cold.is_empty());
+        assert!(SharedBox::ptr_eq(plain.text.as_ref().unwrap(), plain_unchanged.text.as_ref().unwrap()));
+
+        let el = text("hello world").uncopied(0..1).hanging_indent(12.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::Points(12.0));
+        let el = el.hanging_indent(f32::NAN);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::Points(12.0));
+        let el = el.hanging_indent(0.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::None);
+        let el = el.hanging_indent_chars(4);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::Chars(4));
+        let el = el.hanging_indent_chars(0);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::None);
+        let el = el.hanging_indent(8.0).hanging_indent(-0.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.hanging_indent, HangingIndent::None);
+
+        let el = el.line_layouts(vec![LineLayout { first_line_x: 10.0, wrap_x: 0.0, nowrap: false }]);
+        assert_eq!(el.text.as_deref().unwrap().cold.line_layouts.len(), 1);
+        let el = el.line_layouts(Vec::new());
+        assert!(el.text.as_deref().unwrap().cold.line_layouts.is_empty());
+
+        let el = el.line_height_mode(LineHeightMode::Absolute);
+        assert_eq!(el.text.as_deref().unwrap().cold.line_height_mode, LineHeightMode::Absolute);
+        let el = el.line_height_mode(LineHeightMode::Relative);
+        assert_eq!(el.text.as_deref().unwrap().cold.line_height_mode, LineHeightMode::Relative);
+
+        let el = el.text_stroke(2.0, Color::WHITE);
+        assert!(el.text.as_deref().unwrap().cold.text_stroke.is_some());
+        let el = el.text_stroke(0.0, Color::WHITE);
+        assert!(el.text.as_deref().unwrap().cold.text_stroke.is_none());
+        let el = el.text_stroke(2.0, Color::WHITE).text_stroke(2.0, Color::TRANSPARENT);
+        assert!(el.text.as_deref().unwrap().cold.text_stroke.is_none());
+
+        let el = el.code_line_numbers(true);
+        assert_ne!(el.text.as_deref().unwrap().cold.code_block_style, CodeBlockStyle::DEFAULT);
+        let el = el.code_line_numbers(false);
+        assert_eq!(el.text.as_deref().unwrap().cold.code_block_style, CodeBlockStyle::DEFAULT);
+
+        let el = el.copy_breaks(2, 2);
+        assert_eq!(el.text.as_deref().unwrap().cold.copy_breaks, [2, 2]);
+        let el = el.copy_breaks(1, 1);
+        assert_eq!(el.text.as_deref().unwrap().cold.copy_breaks, [1, 1]);
+
+        let el = el.selection_color(Color::BLACK);
+        assert_eq!(el.text.as_deref().unwrap().cold.selection, Color::BLACK);
+        let el = el.selection_color(DEFAULT_SELECTION);
+        assert_eq!(el.text.as_deref().unwrap().cold.selection, DEFAULT_SELECTION);
+
+        let el = el.span_radius(2.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.span_radius.to_bits(), 2.0_f32.to_bits());
+        let el = el.span_radius(-0.0);
+        assert_eq!(el.text.as_deref().unwrap().cold.span_radius.to_bits(), 0.0_f32.to_bits());
+        let el = el.span_radius(SPAN_RADIUS);
+        assert_eq!(el.text.as_deref().unwrap().cold.span_radius.to_bits(), SPAN_RADIUS.to_bits());
+
+        let wrapped = text("hello world").no_wrap_ranges([1..1, 0..3, 2..5, 9..11]);
+        let wrapped_spec = wrapped.text.as_deref().unwrap();
+        assert_eq!(wrapped_spec.cold.no_wrap_ranges, [(0, 5), (9, 11)]);
+        assert!(wrapped_spec.cold.rare.extra.is_empty());
+
+        let list = col().virtual_selection_skip_eager(false);
+        assert!(list.cold.is_empty());
+        let list = list.virtual_selection_skip_eager(true);
+        assert!(list.cold.virtual_selection_skip_eager);
+        let list = list.virtual_selection_skip_eager(false);
+        assert!(!list.cold.virtual_selection_skip_eager);
     }
 }

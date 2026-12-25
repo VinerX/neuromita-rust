@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 #[doc(hidden)] pub static USED_TIFF_TO_PNG: AtomicBool = AtomicBool::new(false);
 /// Set by `Tx::snapshot_static_html` and `Tx::snapshot_static_html_erased`.
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub static USED_STATIC_HTML_SNAPSHOT: AtomicBool = AtomicBool::new(false);
 /// Set by file-dialog, photo-picker, and `FileDialogs` builders.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -55,12 +55,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[doc(hidden)] pub static USED_APP_DRAG: AtomicBool = AtomicBool::new(false);
 /// Set by `El::text_gradient` and `El::set_text_gradient` for non-empty text gradients.
 #[doc(hidden)] pub static USED_TEXT_GRADIENT: AtomicBool = AtomicBool::new(false);
-/// Set by `Tx::capture_subtree`, `Tx::capture_subtree_erased`, `CpuPainter::capture_subtree`,
+/// Set by `Tx::capture_subtree`, `Tx::capture_subtree_with`, `Tx::capture_subtree_erased`,
+/// `Tx::capture_subtree_with_erased`, `CpuPainter::capture_subtree`,
 /// `Renderer::capture_subtree_pixels`, and `Runtime::capture_subtree_pixels`.
 #[doc(hidden)] pub static USED_SUBTREE_CAPTURE: AtomicBool = AtomicBool::new(false);
 /// Set by `RetainedRegion::new` and `RetainedRegion::make_spec` (and synchronized on `hot`
 /// builds when expanding an element carrying `ElFlags::HAS_RETAINED`).
 static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
+/// Set by `Tx::read_elements` and `Tx::read_elements_erased`.
+#[doc(hidden)] pub static USED_ELEMENTS_READ: AtomicBool = AtomicBool::new(false);
+/// Set by `Tx::capture_frame*` and `CaptureQueue::enqueue_raw`.
+#[doc(hidden)] pub static USED_FRAME_CAPTURE: AtomicBool = AtomicBool::new(false);
+/// Set by `El::set_virtual_grid` (`El::virtual_grid*` and `El::virtual_grid_sections*`).
+#[doc(hidden)] pub static USED_VIRTUAL_GRID: AtomicBool = AtomicBool::new(false);
 
 /// Marks the text-editing subsystem used and preserves immediate `LAYER_EFFECTS_HOOK`
 /// registration (matching `register_edit_cold`).
@@ -144,7 +151,7 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
 /// Marks the static-HTML snapshot subsystem used.
 #[inline(always)]
 #[doc(hidden)] pub fn mark_static_html_snapshot() {
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
     USED_STATIC_HTML_SNAPSHOT.store(true, Ordering::Relaxed);
 }
 
@@ -211,6 +218,26 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
     rune_core::render_used::mark_layer_isolation();
 }
 
+/// Marks deferred presented-element inspection (`Tx::read_elements*`) used.
+#[inline(always)]
+#[doc(hidden)] pub fn mark_elements_read() {
+    USED_ELEMENTS_READ.store(true, Ordering::Release);
+}
+
+/// Marks non-blocking frame-capture readback (`Tx::capture_frame*` / `CaptureQueue::enqueue_raw`)
+/// used.
+#[inline(always)]
+#[doc(hidden)] pub fn mark_frame_capture() {
+    USED_FRAME_CAPTURE.store(true, Ordering::Release);
+}
+
+/// Marks 2D virtual-grid layout (`El::virtual_grid*`) used so 1-column `virtual_rows` keeps
+/// `VirtualList::apply_grid_style` (and `USED_CSS_GRID`) unreachable under LTO.
+#[inline(always)]
+#[doc(hidden)] pub fn mark_virtual_grid() {
+    USED_VIRTUAL_GRID.store(true, Ordering::Release);
+}
+
 /// Whether selection hooks are needed (directly or transitively through `text-edit`).
 #[inline(always)]
 #[doc(hidden)] pub fn selection_used() -> bool {
@@ -227,15 +254,11 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
     USED_CLIPBOARD.load(Ordering::Relaxed) || selection_used()
 }
 
-/// Whether drag-out host hooks are needed (directly or transitively through `text-edit`).
+/// Whether drag-out host hooks are needed (directly or transitively through selection / `text-edit`).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(always)]
 #[doc(hidden)] pub fn drag_out_used() -> bool {
-    #[cfg(feature = "text-edit")]
-    if USED_EDIT.load(Ordering::Relaxed) {
-        return true;
-    }
-    USED_DRAG_OUT.load(Ordering::Relaxed)
+    USED_DRAG_OUT.load(Ordering::Relaxed) || selection_used()
 }
 
 /// Whether file-dialog presenter hooks are needed.
@@ -288,4 +311,22 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
 #[inline(always)]
 #[doc(hidden)] pub fn retained_region_used() -> bool {
     USED_RETAINED_REGION.load(Ordering::Acquire)
+}
+
+/// Whether any `Tx::read_elements*` entry point has been called in this process.
+#[inline(always)]
+#[doc(hidden)] pub fn elements_read_used() -> bool {
+    USED_ELEMENTS_READ.load(Ordering::Acquire)
+}
+
+/// Whether any frame-capture entry point has been called in this process.
+#[inline(always)]
+#[doc(hidden)] pub fn frame_capture_used() -> bool {
+    USED_FRAME_CAPTURE.load(Ordering::Acquire)
+}
+
+/// Whether any `El::virtual_grid*` builder has been called in this process.
+#[inline(always)]
+#[doc(hidden)] pub fn virtual_grid_used() -> bool {
+    USED_VIRTUAL_GRID.load(Ordering::Acquire)
 }

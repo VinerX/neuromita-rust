@@ -30,12 +30,12 @@ use rune::{
     PopupMenu, Runtime, ScrollSpec, SecretEditLens, SecretInput, TextEdit, TextStyle, Tx, a11y,
     col, el, row, text, text_input,
 };
-use rune_render::layers::layer_effects_registered;
-use rune_render::{Kind, Renderer};
+use rune_render_fx::layers::layer_effects_registered;
+use rune_render_core::{Kind, Renderer};
 
 const CHILD_ENV: &str = "RUNE_LAYER_HOOK_CASE";
 
-fn layer_counts(instances: &[rune_render::Instance]) -> (usize, usize) {
+fn layer_counts(instances: &[rune_render_core::Instance]) -> (usize, usize) {
     let mut opens = 0usize;
     let mut closes = 0usize;
     let mut depth = 0isize;
@@ -465,6 +465,9 @@ const REGISTER_CASES: &[(&str, fn())] = &[
     }),
     ("on_a11y_action", || {
         let _ = el().on_a11y_action(|_: &mut (), _, _: a11y::Action, _: &mut Tx| false);
+    }),
+    ("on_a11y_text_action", || {
+        let _ = el().on_a11y_text_action(|_: &mut (), _: a11y::A11yTextAction, _: &mut Tx| false);
     }),
     ("on_magic_tap", || {
         let _ = el().on_magic_tap(|_: &mut (), _: &mut Tx| false);

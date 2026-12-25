@@ -13,7 +13,8 @@ use crate::{
 use super::Host;
 use super::keys::clear_unfocused_blur_pointer;
 use super::pointer::{
-    CursorMoveStep, for_each_cursor_move_step, should_sync_cursor_after_mouse_button,
+    ButtonTarget, CursorMoveStep, for_each_cursor_move_step, resolve_button_target,
+    should_sync_cursor_after_mouse_button,
 };
 
 fn collect_steps(redraw: bool, has_input_time: bool) -> Vec<CursorMoveStep> {
@@ -53,11 +54,11 @@ fn cursor_moved_applies_cursor_unconditionally_and_notes_input_before_redraw() {
 
 #[test]
 fn cursor_moved_and_left_sync_cursor_before_requesting_redraw() {
-    let src = include_str!("pointer.rs");
+    let src = include_str!("../../../../../../rune-host/src/window/host/events/window/pointer.rs");
     let moved_start = src.find("fn on_cursor_moved_inner(").expect("find on_cursor_moved_inner");
-    let left_start = src.find("pub(super) fn on_cursor_left(").expect("find on_cursor_left");
-    let cap_start = src.find("pub(super) fn on_capture_lost(").expect("find on_capture_lost");
-    let touch_start = src.find("pub(super) fn on_touch(").expect("find on_touch");
+    let left_start = src.find("pub fn on_cursor_left(").expect("find on_cursor_left");
+    let cap_start = src.find("pub fn on_capture_lost(").expect("find on_capture_lost");
+    let touch_start = src.find("pub fn on_touch(").expect("find on_touch");
 
     let moved_body = &src[moved_start..left_start];
     assert!(moved_body.contains("for_each_cursor_move_step("));
@@ -77,7 +78,7 @@ fn cursor_moved_and_left_sync_cursor_before_requesting_redraw() {
     let cap_redraw_pos = cap_body.find("request_redraw()").expect("find request_redraw");
     assert!(cancel_pos < cap_apply_pos && cap_apply_pos < cap_redraw_pos);
 
-    let mod_src = include_str!("mod.rs");
+    let mod_src = include_str!("../../../../../../rune-host/src/window/host/events/window/mod.rs");
     assert!(mod_src.contains("WindowEvent::CaptureLost => self.on_capture_lost()"));
 }
 
@@ -146,7 +147,7 @@ fn repeat_blur_keys_lost_path_cancels_active_pointer_without_refiring_focus() {
     assert_eq!(rt.state.app_focus, [true, false]);
     assert_eq!(rt.state.el_focus, [true, false]);
 
-    let keys_src = include_str!("keys.rs");
+    let keys_src = include_str!("../../../../../../rune-host/src/window/host/events/window/keys.rs");
     let prol_start = keys_src.find("fn on_focus_prologue(").expect("find on_focus_prologue");
     let mod_start = keys_src.find("fn on_modifiers_changed(").expect("find on_modifiers_changed");
     let prol_body = &keys_src[prol_start..mod_start];
@@ -276,28 +277,28 @@ fn finish_host_titlebar_drag_cancels_element_capture_while_preserving_bare_doubl
     let sites = [
         (
             "pointer.rs",
-            include_str!("pointer.rs"),
+            include_str!("../../../../../../rune-host/src/window/host/events/window/pointer.rs"),
             3usize,
             "&& l.run_titlebar_action(app.rt_mut(), action)",
             "finish_host_titlebar_action(app, action);",
         ),
         (
             "events/mod.rs",
-            include_str!("../mod.rs"),
+            include_str!("../../../../../../rune-host/src/window/host/events/mod.rs"),
             1,
             "&& l.run_titlebar_action(self.app.rt_mut(), action)",
             "finish_host_titlebar_action(&mut *self.app, action);",
         ),
         (
             "events/window/mod.rs",
-            include_str!("mod.rs"),
+            include_str!("../../../../../../rune-host/src/window/host/events/window/mod.rs"),
             1,
             "&& l.run_titlebar_action(self.app.rt_mut(), action)",
             "finish_host_titlebar_action(&mut *self.app, action);",
         ),
         (
             "stepping.rs",
-            include_str!("../../stepping.rs"),
+            include_str!("../../../../../../rune-host/src/window/host/stepping.rs"),
             1,
             "&& w.run_titlebar_action(self.app.rt_mut(), action)",
             "finish_host_titlebar_action(&mut *self.app, action)",
@@ -378,17 +379,17 @@ fn touch_window_resize_and_drag_cancel_active_touch_so_mouse_input_is_not_droppe
     // 3. Verify `cancel_os_grab_pointer` cancels touches before `cancel_pointer()`, and
     //    `Host::on_touch` gates `finish_host_titlebar_action` on `run_titlebar_action` and
     //    `cancel_os_grab_pointer` on `drag_resize_window` before syncing the OS cursor.
-    let ev_src = include_str!("../mod.rs");
-    let helper_start = ev_src.find("pub(in crate::window) fn cancel_os_grab_pointer(").expect("find cancel_os_grab_pointer");
-    let finish_start = ev_src.find("pub(in crate::window) fn finish_os_grab(").expect("find finish_os_grab");
+    let ev_src = include_str!("../../../../../../rune-host/src/window/host/events/mod.rs");
+    let helper_start = ev_src.find("pub fn cancel_os_grab_pointer(").expect("find cancel_os_grab_pointer");
+    let finish_start = ev_src.find("pub fn finish_os_grab(").expect("find finish_os_grab");
     let helper_body = &ev_src[helper_start..finish_start];
     let touch_pos = helper_body.find("rt.cancel_touch(").expect("cancel_touch");
     let ptr_pos = helper_body.find("app.rt_mut().cancel_pointer()").expect("cancel_pointer");
     assert!(touch_pos < ptr_pos);
 
-    let src = include_str!("pointer.rs");
-    let touch_start = src.find("pub(super) fn on_touch(").expect("find on_touch");
-    let diverted_start = src.find("pub(super) fn on_mouse_diverted(").expect("find on_mouse_diverted");
+    let src = include_str!("../../../../../../rune-host/src/window/host/events/window/pointer.rs");
+    let touch_start = src.find("pub fn on_touch(").expect("find on_touch");
+    let diverted_start = src.find("pub fn on_mouse_diverted(").expect("find on_mouse_diverted");
     let touch_body = &src[touch_start..diverted_start];
     assert!(touch_body.contains("&& l.run_titlebar_action(app.rt_mut(), action)"));
     assert!(touch_body.contains("os_grab = finish_host_titlebar_action(app, action);"));
@@ -400,10 +401,10 @@ fn touch_window_resize_and_drag_cancel_active_touch_so_mouse_input_is_not_droppe
 
 #[test]
 fn rejected_drag_window_leaves_mouse_and_touch_state_untouched() {
-    let win_src = include_str!("../../../surface/win.rs");
-    let ta_start = win_src.find("pub(in crate::window) fn titlebar_action(").expect("find titlebar_action");
-    let rta_start = win_src.find("pub(in crate::window) fn run_titlebar_action(").expect("find run_titlebar_action");
-    let toggle_start = win_src.find("pub(in crate::window) fn toggle_maximized(").expect("find toggle_maximized");
+    let win_src = include_str!("../../../../../../rune-host/src/window/surface/win.rs");
+    let ta_start = win_src.find("pub fn titlebar_action(").expect("find titlebar_action");
+    let rta_start = win_src.find("pub fn run_titlebar_action(").expect("find run_titlebar_action");
+    let toggle_start = win_src.find("pub fn toggle_maximized(").expect("find toggle_maximized");
     let ta_body = &win_src[ta_start..rta_start];
     let rta_body = &win_src[rta_start..toggle_start];
     assert!(ta_body.contains("action: crate::runtime::TitlebarAction) -> bool"));
@@ -523,13 +524,13 @@ fn deferred_tx_drag_and_resize_cancel_active_touch_contacts() {
 
     // 3. Verify `events/mod.rs`, `events/window/mod.rs`, and `stepping.rs` all invoke
     //    `cancel_os_grab_pointer` / `finish_os_grab` on deferred `Tx` resize grabs.
-    for (name, src) in [("events/mod.rs", include_str!("../mod.rs")), ("events/window/mod.rs", include_str!("mod.rs"))] {
+    for (name, src) in [("events/mod.rs", include_str!("../../../../../../rune-host/src/window/host/events/mod.rs")), ("events/window/mod.rs", include_str!("../../../../../../rune-host/src/window/host/events/window/mod.rs"))] {
         let pos = src.find("take_window_resize_drag()").expect(name);
         let tail = &src[pos..pos + 200];
         assert!(tail.contains("l.drag_resize_window(edge)"), "{name} gates resize drag");
         assert!(tail.contains("cancel_os_grab_pointer(&mut *self.app);"), "{name} cancels touch + pointer");
     }
-    let step_src = include_str!("../../stepping.rs");
+    let step_src = include_str!("../../../../../../rune-host/src/window/host/stepping.rs");
     let frame_req = step_src.find("fn take_frame_request(").expect("find take_frame_request");
     let resize_pos = step_src[frame_req..].find("request.resize_drag").expect("find request.resize_drag") + frame_req;
     let resize_tail = &step_src[resize_pos..resize_pos + 220];
@@ -567,7 +568,7 @@ fn lifecycle_long_press_window_menu_cancels_touch_and_pointer_state() {
     assert_eq!(app.rt.take_titlebar_action(), None);
     assert!(!app.rt.touching());
 
-    let life_src = include_str!("../../lifecycle.rs");
+    let life_src = include_str!("../../../../../../rune-host/src/window/host/lifecycle.rs");
     let menu_start = life_src.find("take_window_menu()").expect("find take_window_menu in lifecycle.rs");
     let menu_tail = &life_src[menu_start..menu_start + 420];
     assert!(menu_tail.contains("self.life.shown()"));
@@ -575,9 +576,9 @@ fn lifecycle_long_press_window_menu_cancels_touch_and_pointer_state() {
     let finish_pos = menu_tail.find("super::events::finish_os_grab(&mut *self.app, w);").expect("find finish_os_grab");
     assert!(open_pos < finish_pos);
 
-    let ev_src = include_str!("../mod.rs");
-    let fg_start = ev_src.find("pub(in crate::window) fn finish_os_grab(").expect("find finish_os_grab");
-    let fg_end = ev_src.find("pub(in crate::window) fn finish_host_titlebar_action(").expect("find finish_host_titlebar_action");
+    let ev_src = include_str!("../../../../../../rune-host/src/window/host/events/mod.rs");
+    let fg_start = ev_src.find("pub fn finish_os_grab(").expect("find finish_os_grab");
+    let fg_end = ev_src.find("pub fn finish_host_titlebar_action(").expect("find finish_host_titlebar_action");
     let fg_body = &ev_src[fg_start..fg_end];
     let c_pos = fg_body.find("cancel_os_grab_pointer(app);").expect("cancel in finish_os_grab");
     let a_pos = fg_body.find("apply_cursor_core(").expect("cursor sync in finish_os_grab");
@@ -657,7 +658,7 @@ fn mouse_button_release_and_autoscroll_sync_cursor_before_redraw_under_batched_d
 
     // 4. Verify `Host::dispatch_mouse_button` gates resize cancel, cancels on `window_menu`, and
     //    calls `apply_cursor_core` via `should_sync_cursor_after_mouse_button` before redraw.
-    let src = include_str!("pointer.rs");
+    let src = include_str!("../../../../../../rune-host/src/window/host/events/window/pointer.rs");
     let btn_start = src.find("fn dispatch_mouse_button(").expect("find dispatch_mouse_button");
     let target_start = src.find("enum ButtonTarget").expect("find ButtonTarget");
     let btn_body = &src[btn_start..target_start];
@@ -671,4 +672,104 @@ fn mouse_button_release_and_autoscroll_sync_cursor_before_redraw_under_batched_d
     let redraw_pos = btn_body.find("l.request_redraw()").expect("request_redraw in dispatch_mouse_button");
     assert!(menu_pos + menu_cancel_rel < imm_pos);
     assert!(imm_pos < gate_pos && gate_pos < apply_pos && apply_pos < redraw_pos);
+}
+
+#[test]
+fn wayland_button_target_recovers_stationary_press_after_blur_without_reviving_release_hover() {
+    let spec = AppSpec::new("wl-blur-press", (120.0, 80.0), PressState::default, press_view);
+    let mut app = TypedWindowApp::from_app(App::new(spec), Arc::new(|| {}));
+    app.rt.frame(0.0);
+    app.rt.window_focus(true);
+    app.rt.frame(0.0);
+
+    // Hover the button, then lose keyboard focus while the pointer stays stationary.
+    app.rt.pointer_move(40.0, 20.0);
+    app.rt.frame(0.0);
+    assert_eq!(app.rt.pointer(), Some((40.0, 20.0)));
+    app.rt.window_focus(false);
+    app.rt.frame(0.0);
+    assert_eq!(app.rt.pointer(), None);
+    assert!(app.rt.core().pointer_left());
+
+    // 1. Orphaned Wayland release after blur returns ReleaseOffPlane without sampling or moving.
+    let mut sampled = 0usize;
+    let release = resolve_button_target(&mut app, None, true, false, || {
+        sampled += 1;
+        Some((40.0, 20.0))
+    });
+    assert_eq!(release, ButtonTarget::ReleaseOffPlane);
+    assert_eq!(sampled, 0, "Wayland release with cleared pointer must not sample");
+    assert_eq!(app.rt.pointer(), None, "Wayland release after blur must not revive hover");
+    assert_eq!(app.rt.state.presses, 0);
+
+    // 2. Stationary Wayland press after blur samples entered position, scales by zoom, and lands.
+    assert!(app.rt.core_mut().host.set_zoom(2.0).is_some());
+    assert_eq!(app.rt.core().zoom(), 2.0);
+    let press = resolve_button_target(&mut app, None, true, true, || {
+        sampled += 1;
+        Some((80.0, 40.0))
+    });
+    assert_eq!(press, ButtonTarget::At(40.0, 20.0));
+    assert_eq!(sampled, 1);
+    assert_eq!(app.rt.pointer(), Some((40.0, 20.0)), "press must restore hover before pointer_down");
+    app.rt.pointer_down(40.0, 20.0);
+    app.rt.frame(0.0);
+    assert!(app.rt.pressing());
+
+    // 3. Subsequent stationary release uses the live runtime pointer and completes the click.
+    let up = resolve_button_target(&mut app, None, true, false, || {
+        sampled += 1;
+        None
+    });
+    assert_eq!(up, ButtonTarget::At(40.0, 20.0));
+    assert_eq!(sampled, 1, "live runtime pointer skips fallback sampling on release");
+    app.rt.pointer_up(40.0, 20.0);
+    app.rt.frame(0.0);
+    assert_eq!(app.rt.state.presses, 1);
+
+    // 4. Wayland press with no entered pointer or non-finite coordinates stays OffPlane.
+    assert!(app.rt.core_mut().host.set_zoom(1.0).is_some());
+    app.rt.pointer_leave();
+    assert_eq!(resolve_button_target(&mut app, None, true, true, || None), ButtonTarget::OffPlane);
+    assert_eq!(
+        resolve_button_target(&mut app, None, true, true, || Some((f32::NAN, 10.0))),
+        ButtonTarget::OffPlane,
+    );
+    assert_eq!(app.rt.pointer(), None);
+
+    // 5. Pointer-map surface: press after blur recovers mapped point; off-plane stays OffPlane;
+    //    release stays ReleaseOffPlane without sampling.
+    app.rt.set_pointer_map(|_, (x, y)| (x < 100.0).then_some((x * 0.5, y * 0.5)));
+    assert!(app.rt.core().pointer_left());
+    let mapped_rel = resolve_button_target(&mut app, None, true, false, || {
+        panic!("release on pointer-map after pointer_left must not sample");
+    });
+    assert_eq!(mapped_rel, ButtonTarget::ReleaseOffPlane);
+    assert_eq!(
+        resolve_button_target(&mut app, None, true, true, || Some((110.0, 20.0))),
+        ButtonTarget::OffPlane,
+    );
+    assert_eq!(app.rt.pointer(), None);
+    assert_eq!(
+        resolve_button_target(&mut app, None, true, true, || Some((60.0, 30.0))),
+        ButtonTarget::At(30.0, 15.0),
+    );
+    assert_eq!(app.rt.pointer(), Some((30.0, 15.0)));
+
+    // 6. Non-Wayland fallback keeps sampling on release when no pointer map is installed.
+    app.rt.clear_pointer_map();
+    app.rt.pointer_leave();
+    assert_eq!(
+        resolve_button_target(&mut app, None, false, false, || Some((10.0, 12.0))),
+        ButtonTarget::At(10.0, 12.0),
+    );
+    assert_eq!(app.rt.pointer(), Some((10.0, 12.0)));
+
+    // 7. Verify `drop_pointer.rs` checks `is_wayland()` before `Self::new()` / X11 connect.
+    let dp_src = include_str!("../../../../../../rune-host/src/input/drop_pointer.rs");
+    let once_start = dp_src.find("pub fn sample_window_once(").expect("find sample_window_once");
+    let once_end =
+        dp_src[once_start..].find("Self::new().sample_window(window)").expect("find Self::new");
+    assert!(dp_src[once_start..once_start + once_end].contains("wayland_pointer_position(window)"));
+    assert!(dp_src.contains("window.is_wayland().then("));
 }

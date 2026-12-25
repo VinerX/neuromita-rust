@@ -4,11 +4,11 @@ use std::rc::Rc;
 
 use rune::{El, PointerPress, Tx};
 
-use super::{GetFn, GetMutFn, Table, TableCore, TableHandlers};
+use super::{GetFn, GetMutFn, LenFn, RowIdFn, Table, TableBind, TableCore, TableHandlers};
 use crate::Kit;
-use crate::containers::table::render::resolve_header_fn;
+use crate::containers::table::render::{HeaderCellFn, resolve_header_fn};
 use crate::containers::table::tree::DEFAULT_TREE_INDENT;
-use crate::containers::table::{Cell, SortDir, TableColumn, TableRole, TableState, TableStyle, ViewportScrollBar, scroll_bar_setters};
+use crate::containers::table::{Cell, ColumnResizeMode, SortDir, TableColumn, TableRole, TableState, TableStyle, ViewportScrollBar, scroll_bar_setters};
 use crate::overlays::combobox::builder_setters;
 
 fn pin_get_opt<S, F: for<'a> Fn(&'a S) -> Option<&'a TableState> + 'static>(f: F) -> F {
@@ -19,26 +19,66 @@ fn pin_get_mut_opt<S, F: for<'a> Fn(&'a mut S) -> Option<&'a mut TableState> + '
     f
 }
 
+#[inline(never)]
+fn empty_table_core(role: Option<TableRole>) -> TableCore {
+    TableCore {
+        columns: Vec::new(), header_els: HashMap::default(), zebra: false, stick_bottom: false,
+        cursor_outline: true, scroll_wide: false, resize_mode: ColumnResizeMode::Pair, keyboard_resize: false, scroll_bar: ViewportScrollBar::None,
+        scroll_fade: None, selectable_cells: false, virtual_columns: false, frozen_columns: 0,
+        frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,
+        tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
+        role, key: None,
+    }
+}
+
+#[inline(never)]
+fn set_table_key(core: &mut TableCore, key: String) {
+    if !key.is_empty() {
+        core.key = Some(key);
+    }
+}
+
+#[inline(never)]
+fn finish_table(
+    mut core: TableCore,
+    resolved: Option<&TableState>,
+    count: Option<usize>,
+    k: &Kit,
+    bind: &dyn TableBind,
+    has_nesting: bool,
+    header_cell: &dyn Fn(&str) -> Option<El>,
+) -> El {
+    let fallback;
+    let state = match resolved {
+        Some(st) => st,
+        None => {
+            fallback = TableState::new();
+            &fallback
+        }
+    };
+    let mut header_els = std::mem::take(&mut core.header_els);
+    let mut from_map = resolve_header_fn(&mut header_els, None::<&HeaderCellFn<()>>, &(), k);
+    let mut custom = |col_id: &str| from_map(col_id).or_else(|| header_cell(col_id));
+    match count {
+        Some(n) => core.build(state, n, k, bind, has_nesting, &mut custom),
+        None => core.header(state, k, bind, has_nesting, &mut custom),
+    }
+}
+
 impl<S: 'static> Table<S> {
+    #[inline(never)]
     fn empty(
         role: Option<TableRole>,
         get: Option<GetFn<S>>,
         get_mut: Option<GetMutFn<S>>,
-        len: impl Fn(&S) -> usize + 'static,
-        row_id: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+        len: LenFn<S>,
+        row_id: RowIdFn<S>,
     ) -> Self {
         Table {
-            core: TableCore {
-                columns: Vec::new(), header_els: HashMap::new(), zebra: false, stick_bottom: false,
-                cursor_outline: true, scroll_wide: false, scroll_bar: ViewportScrollBar::None,
-                scroll_fade: None, selectable_cells: false, virtual_columns: false, frozen_columns: 0,
-                frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,
-                tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
-                role, key: None, fallback_state: TableState::new(),
-            },
+            core: empty_table_core(role),
             handlers: TableHandlers {
-                get, get_mut, len: Rc::new(len), row_id: Rc::new(row_id),
-                cell: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
+                get, get_mut, len, row_id,
+                cell: None, fit_measure: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
                 on_sort: None, on_select: None, on_open: None, on_toggle: None,
                 on_header_secondary_press: None, on_column_fit: None, on_column_fit_with: None,
                 on_column_resize_end: None, fit_on_double_click: false, on_reorder: None,
@@ -80,7 +120,7 @@ impl<S: 'static> Table<S> {
     ) -> Self {
         let get: GetFn<S> = Rc::new(get);
         let get_mut: GetMutFn<S> = Rc::new(get_mut);
-        Self::empty(None, Some(get), Some(get_mut), len, row_id)
+        Self::empty(None, Some(get), Some(get_mut), Rc::new(len), Rc::new(row_id))
     }
 
     /// Creates a static, non-interactive table (`role="table"`) without requiring a [`TableState`].
@@ -93,7 +133,7 @@ impl<S: 'static> Table<S> {
         len: impl Fn(&S) -> usize + 'static,
         row_id: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
     ) -> Self {
-        Self::empty(Some(TableRole::Table), None, None, len, row_id)
+        Self::empty(Some(TableRole::Table), None, None, Rc::new(len), Rc::new(row_id))
     }
 
     /// Overrides the WAI-ARIA container role (`Table`, `Grid`, or `TreeGrid`).
@@ -107,12 +147,9 @@ impl<S: 'static> Table<S> {
 
     /// Overrides the table root's element key (defaults to [`TableState::key`] or `"table"` for
     /// [`Self::new_static`]). Empty strings are ignored.
+    #[inline]
     pub fn key(mut self, key: impl Into<String>) -> Self {
-        let key = key.into();
-        if !key.is_empty() {
-            self.core.fallback_state = std::mem::take(&mut self.core.fallback_state).key(key.clone());
-            self.core.key = Some(key);
-        }
+        set_table_key(&mut self.core, key.into());
         self
     }
     scroll_bar_setters!(core.scroll_bar);
@@ -266,6 +303,23 @@ impl<S: 'static> Table<S> {
         ///     .build(&app, &k);
         /// ```
         [set] scroll_wide(on: bool) => core.scroll_wide;
+        /// Controls how dragging a resizable header divider distributes width changes (defaults to
+        /// [`ColumnResizeMode::Pair`], even when [`Self::scroll_wide`] is enabled).
+        ///
+        /// Set [`ColumnResizeMode::Single`] for horizontally scrolling tables where dragging a
+        /// divider should widen or narrow only its own column and shift subsequent columns rather
+        /// than trading width with the right neighbour.
+        [set] resize_mode(mode: ColumnResizeMode) => core.resize_mode;
+        /// Makes resizable column header dividers keyboard Tab stops with a visible focus ring
+        /// (default `false`, matching `SplitPane::tab_stop` and `SplitView::grip_tab_stop`;
+        /// assistive technology can still inspect and step column widths via range actions).
+        ///
+        /// While a divider is focused, `Left`/`Right` resize by 16 points (`Shift` + arrow by 64
+        /// points), mirroring under RTL; `Home`/`End` jump to the clamped minimum and finite
+        /// maximum width; `Enter`/`Space` fit to content or reset (matching double-click); and
+        /// `Escape` restores the widths from when the divider gained focus. Committed keyboard
+        /// changes invoke [`Self::on_column_resize_end`] once on key release or blur.
+        [set] keyboard_resize(on: bool) => core.keyboard_resize;
         /// Fades the table's internal scroll viewport edges where content is hidden under them,
         /// forwarding `fade` to [`El::scroll_fade`](rune::El::scroll_fade) before any scroll bars
         /// wrap it (off by default).
@@ -432,8 +486,16 @@ impl<S: 'static> Table<S> {
     /// under [`Self::header`] size each cell with [`TableColumn::size_el`] and
     /// [`TableState::column_width`], so they line up with the header's columns.
     pub fn visible_columns(&self, s: &S) -> Vec<TableColumn> {
-        let state = self.handlers.get.as_ref().and_then(|g| g(s)).unwrap_or(&self.core.fallback_state);
-        state.visible_columns(&self.core.columns)
+        match self.handlers.get.as_ref().and_then(|g| g(s)) {
+            Some(state) => state.visible_columns(&self.core.columns),
+            None => {
+                let mut cols = self.core.columns.clone();
+                for c in &mut cols {
+                    c.layout_flex = None;
+                }
+                cols
+            }
+        }
     }
 
     /// Only the header row, with its sorting, resizing, reordering and header hooks, to put over
@@ -465,27 +527,23 @@ impl<S: 'static> Table<S> {
     ///     list = list.child(r);
     /// }
     /// ```
-    pub fn header(mut self, s: &S, k: &Kit) -> El {
-        let fallback = std::mem::take(&mut self.core.fallback_state);
-        let resolved = self.handlers.get.as_ref().and_then(|g| g(s));
-        let missing = self.handlers.get.is_some() && resolved.is_none();
-        let state = resolved.unwrap_or(&fallback);
-        let mut header_els = std::mem::take(&mut self.core.header_els);
-        let header_cell = self.handlers.header_cell.as_ref().filter(|_| !missing);
-        let mut custom = resolve_header_fn(&mut header_els, header_cell, s, k);
-        self.core.header(state, k, &self.handlers, self.handlers.row_nesting.is_some(), &mut custom)
+    #[inline]
+    pub fn header(self, s: &S, k: &Kit) -> El {
+        self.finish(s, k, false)
     }
 
     /// The table, filling the height its parent gives it.
-    pub fn build(mut self, s: &S, k: &Kit) -> El {
-        let fallback = std::mem::take(&mut self.core.fallback_state);
+    #[inline]
+    pub fn build(self, s: &S, k: &Kit) -> El {
+        self.finish(s, k, true)
+    }
+
+    fn finish(self, s: &S, k: &Kit, with_rows: bool) -> El {
         let resolved = self.handlers.get.as_ref().and_then(|g| g(s));
         let missing = self.handlers.get.is_some() && resolved.is_none();
-        let state = resolved.unwrap_or(&fallback);
-        let count = if missing { 0 } else { (self.handlers.len)(s) };
-        let mut header_els = std::mem::take(&mut self.core.header_els);
+        let count = with_rows.then(|| if missing { 0 } else { (self.handlers.len)(s) });
         let header_cell = self.handlers.header_cell.as_ref().filter(|_| !missing);
-        let mut custom = resolve_header_fn(&mut header_els, header_cell, s, k);
-        self.core.build(state, count, k, &self.handlers, self.handlers.row_nesting.is_some(), &mut custom)
+        let lookup = |col_id: &str| header_cell.and_then(|f| f(s, col_id, k));
+        finish_table(self.core, resolved, count, k, &self.handlers, self.handlers.row_nesting.is_some(), &lookup)
     }
 }

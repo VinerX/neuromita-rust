@@ -258,6 +258,8 @@ impl AnimationStore {
         }
         self.t_slot[t] = NONE;
         self.t_meta[t].flags &= !META_REFLOW;
+        let m = self.t_meta[t];
+        self.record_touch(m.node, m.prop, m.class);
     }
 
     pub(super) fn push_pending(&mut self, l: usize, mut ev: Pending) {
@@ -383,6 +385,7 @@ impl AnimationStore {
         if !self.t_meta[t].is_alive() {
             return;
         }
+        self.track_remove_gen = self.track_remove_gen.wrapping_add(1);
         let l0 = self.t_lane0[t] as usize;
         let n = self.t_n[t] as usize;
         for l in l0..l0 + n {
@@ -394,7 +397,9 @@ impl AnimationStore {
             self.deactivate(t, slot);
         }
         let m = self.t_meta[t];
-        self.index.remove(&(m.node.0, m.prop.0));
+        if self.index.remove(&(m.node.0, m.prop.0)).is_some() {
+            self.note_prop_remove(m.prop);
+        }
         self.lane_free[n].push(l0 as u32);
         // Removal cancels the animation: whoever waits on its completion hears so.
         self.take_token(t, false);

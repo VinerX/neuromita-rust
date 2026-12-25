@@ -9,7 +9,7 @@ use crate::runtime::{RuntimeCore, ViewDriver};
 impl RuntimeCore {
     /// Carries out a `Tx::select_text`, `select_all_text` or `clear_text_selection`.
     #[doc(hidden)] pub fn select_request(&mut self, app: &dyn ViewDriver, request: SelectRequest) {
-        let named = |key: &str| (0..self.tree.nodes.len()).find(|&i| self.tree.nodes[i].named(key) && !self.subtree_exiting(i) && self.allowed(i));
+        let named = |key: &str| self.tree.walk_present().find(|&i| self.tree.node(i).named(key) && !self.subtree_exiting(i) && self.allowed(i));
         match request {
             SelectRequest::Clear => self.clear_text_selection(),
             SelectRequest::Range(key, range) => {
@@ -19,7 +19,7 @@ impl RuntimeCore {
                 };
                 let content = self.content_of(i).to_owned();
                 let (a, b) = (floor_boundary(&content, range.start), floor_boundary(&content, range.end.max(range.start)));
-                let path = self.tree.nodes[i].path.clone();
+                let path = self.tree.node(i).path.clone();
                 self.select_step(phase::Event::Select(Selection::new(path.to_string(), content, (a, b), (a, b))));
             }
             SelectRequest::All(key) => {
@@ -31,14 +31,14 @@ impl RuntimeCore {
                     self.select_span_ends(first, last);
                     return;
                 }
-                if self.tree.nodes[i].selection_group() {
+                if self.tree.node(i).selection_group() {
                     let members = self.group_texts(i);
                     if let (Some(&first), Some(&last)) = (members.first(), members.last()) {
                         self.select_span(first, last);
                         return;
                     }
                 }
-                let texts = || (i..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, i))
+                let texts = || self.tree.walk_preorder(i)
                     .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j));
                 let Some(first) = texts().next() else { return };
                 let last = match self.group_of(first) {
@@ -55,6 +55,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn apply_select_request_impl(&mut self, app: &dyn ViewDriver, request: SelectRequest, from_change: bool) {
         if !matches!(request, SelectRequest::Clear) {
             self.materialize_all_eager_scroll_culls();
+            self.ensure_all_released_text_layouts();
         }
         self.select_request(app, request);
         if from_change {
@@ -75,11 +76,18 @@ impl RuntimeCore {
             .collect();
 
         for list_path in lists {
+            if self
+                .commit
+                .virtuals
+                .get(&list_path)
+                .is_some_and(|v| v.has_unhydrated_prefix())
+            {
+                self.hydrate_virtual_prefix_to(app, &list_path, usize::MAX);
+            }
             let Some(v) = self.commit.virtuals.get(&list_path) else { continue };
             let count = v.keys.len();
-            let range = v.range.clone();
             let mut candidate_rows: Vec<usize> = (0..count)
-                .filter(|r| !range.contains(r))
+                .filter(|&r| !v.is_mounted(r))
                 .filter(|&r| {
                     let rk = &v.keys[r];
                     selector == rk
@@ -88,7 +96,7 @@ impl RuntimeCore {
                 })
                 .collect();
             if candidate_rows.is_empty() {
-                candidate_rows.extend((0..count).filter(|r| !range.contains(r)).take(MAX_VIRTUAL_COPY_ROWS));
+                candidate_rows.extend((0..count).filter(|&r| !v.is_mounted(r)).take(MAX_VIRTUAL_COPY_ROWS));
             }
             for r in candidate_rows {
                 let (mut texts, mut providers) = (Vec::new(), Vec::new());

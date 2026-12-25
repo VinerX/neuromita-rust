@@ -1,15 +1,17 @@
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 use crate::be::{
-    F2Dot14, GlyphId, Tag, f2dot14_at, slice_at, tags, tail_at, try_reserve, try_resize_fill,
-    u16_at, u32_at,
+    F2Dot14, GlyphId, Tag, f2dot14_at, tags, tail_at, try_reserve, try_resize_fill, u16_at, u32_at,
 };
 use crate::error::FontError;
+use crate::ot::digest::NO_DIGEST;
 use crate::ot::features::{RangedPlan, TAG_LTRA, TAG_LTRM};
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::normalize::legacy_script_tag;
 use crate::ot::shape::{DEFAULT_FEATURES, FeatureSetting};
+
+mod tables;
+pub(crate) use tables::{class_def, coverage_index};
 
 /// OpenType `LookupFlag` bit masks shared by `GSUB` and `GPOS`.
 pub mod lookup_flag {
@@ -51,13 +53,16 @@ pub(crate) struct GlyphInfo {
     pub substituted: bool,
     pub hidden_ignorable: bool,
     pub attach_type: u8,
+    pub gdef_class: u8,
     pub attach_chain: i32,
 }
 
-/// Active lookup index, feature value, optional per-glyph mask (`0` = global), and execution stage.
+/// Active lookup index, feature value, optional per-glyph mask (`0` = global), execution stage,
+/// and optional index into [`crate::ShapePlan`]'s precomputed first-glyph digest table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LookupEntry {
     pub index: u16,
+    pub digest: u16,
     pub value: u32,
     pub only_rtlm: bool,
     pub mask: u32,
@@ -231,15 +236,8 @@ impl<'a> LayoutTable<'a> {
         let req_idx = u16_at(lang_sys, 2).unwrap_or(0xFFFF);
         if req_idx != 0xFFFF && mark_seen(req_idx) {
             has_kern |= self.add_feature(
-                req_idx,
-                true,
-                is_rtl,
-                features,
-                ranged,
-                subst,
-                &mut remaining_links,
-                &mut next_dedup,
-                out,
+                req_idx, true, is_rtl, features, ranged, subst, &mut remaining_links,
+                &mut next_dedup, out,
             )?;
         }
         let feat_count = u16_at(lang_sys, 4).unwrap_or(0) as usize;
@@ -252,15 +250,8 @@ impl<'a> LayoutTable<'a> {
                 && mark_seen(fi)
             {
                 has_kern |= self.add_feature(
-                    fi,
-                    false,
-                    is_rtl,
-                    features,
-                    ranged,
-                    subst,
-                    &mut remaining_links,
-                    &mut next_dedup,
-                    out,
+                    fi, false, is_rtl, features, ranged, subst, &mut remaining_links,
+                    &mut next_dedup, out,
                 )?;
             }
         }
@@ -313,6 +304,7 @@ impl<'a> LayoutTable<'a> {
                     {
                         out.push(LookupEntry {
                             index: li,
+                            digest: NO_DIGEST,
                             value,
                             only_rtlm: tag == tags::RTLM,
                             mask: 0,
@@ -400,7 +392,9 @@ impl<'a> LayoutTable<'a> {
 }
 
 fn dedup_lookups(out: &mut Vec<LookupEntry>) {
-    out.sort_unstable_by_key(|e| (e.index, e.value, e.feat_mask));
+    rune_alloc::sort::small_sort_unstable_by(out, |a, b| {
+        (a.index, a.value, a.feat_mask) < (b.index, b.value, b.feat_mask)
+    });
     let mut write = 0usize;
     for read in 0..out.len() {
         let entry = out[read];
@@ -491,7 +485,7 @@ pub(crate) fn build_feature_subst_index(subst: &[u8]) -> Result<Vec<(u16, u16, u
         records.push((fi, i as u16, off));
     }
     if !sorted {
-        records.sort_unstable_by_key(|&(idx, pos, _)| (idx, pos));
+        rune_alloc::sort::small_sort_unstable_by(&mut records, |a, b| (a.0, a.1) < (b.0, b.1));
     }
     records.dedup_by_key(|r| r.0);
     Ok(records)
@@ -593,32 +587,52 @@ impl<'a> LookupHeader<'a> {
         }
     }
 
+    /// Returns `true` when this lookup cannot skip any glyph given `has_gdef` and `has_marks`.
+    #[inline]
+    pub const fn skips_none(&self, has_gdef: bool, has_marks: bool) -> bool {
+        const NON_MARK: u16 = lookup_flag::IGNORE_BASE_GLYPHS | lookup_flag::IGNORE_LIGATURES;
+        const MARK: u16 = lookup_flag::IGNORE_MARKS
+            | lookup_flag::USE_MARK_FILTERING_SET
+            | lookup_flag::MARK_ATTACHMENT_TYPE_MASK;
+        !has_gdef || ((self.flag & NON_MARK) == 0 && (!has_marks || (self.flag & MARK) == 0))
+    }
+
     /// Returns `true` when `gid` should be ignored under this lookup's `LookupFlag`.
     #[inline]
     pub fn should_skip(&self, gdef: Option<&Gdef<'_>>, gid: GlyphId) -> bool {
-        let Some(gdef) = gdef else {
-            return false;
-        };
-        if self.flag & (0x001E | lookup_flag::MARK_ATTACHMENT_TYPE_MASK) == 0 {
+        let Some(gd) = gdef else { return false };
+        !self.skips_none(true, true) && self.should_skip_class(Some(gd), gid, gd.glyph_class(gid), true)
+    }
+
+    /// Like [`Self::should_skip`], reusing a pre-cached `GDEF` [`GlyphClass`] and run mark flag.
+    #[inline]
+    pub fn should_skip_class(
+        &self,
+        gdef: Option<&Gdef<'_>>,
+        gid: GlyphId,
+        cls: GlyphClass,
+        has_marks: bool,
+    ) -> bool {
+        let Some(gdef) = gdef else { return false };
+        debug_assert_eq!(cls, gdef.glyph_class(gid));
+        debug_assert!(has_marks || cls != GlyphClass::Mark);
+        if self.skips_none(true, has_marks) {
             return false;
         }
-        match gdef.glyph_class(gid) {
+        match cls {
             GlyphClass::Base => (self.flag & lookup_flag::IGNORE_BASE_GLYPHS) != 0,
             GlyphClass::Ligature => (self.flag & lookup_flag::IGNORE_LIGATURES) != 0,
             GlyphClass::Mark => {
                 if (self.flag & lookup_flag::IGNORE_MARKS) != 0 {
                     return true;
                 }
-                if (self.flag & lookup_flag::USE_MARK_FILTERING_SET) != 0 {
-                    if let Some(set_idx) = self.mark_filtering_set {
-                        return !gdef.mark_glyph_set_contains(set_idx, gid);
-                    }
+                if (self.flag & lookup_flag::USE_MARK_FILTERING_SET) != 0
+                    && let Some(set_idx) = self.mark_filtering_set
+                {
+                    return !gdef.mark_glyph_set_contains(set_idx, gid);
                 }
                 let mac = (self.flag & lookup_flag::MARK_ATTACHMENT_TYPE_MASK) >> 8;
-                if mac != 0 && gdef.mark_attach_class(gid) != mac {
-                    return true;
-                }
-                false
+                mac != 0 && gdef.mark_attach_class(gid) != mac
             }
             GlyphClass::Unclassified | GlyphClass::Component => false,
         }
@@ -661,105 +675,4 @@ pub(crate) fn prev_glyph(
         }
     }
     None
-}
-
-/// Looks up `gid` inside an OpenType `Coverage` table (formats 1 and 2).
-pub(crate) fn coverage_index(cov: &[u8], gid: GlyphId) -> Option<usize> {
-    match u16_at(cov, 0)? {
-        1 => {
-            let count = u16_at(cov, 2)? as usize;
-            let glyphs = slice_at(cov, 4, count.checked_mul(2)?)?;
-            let mut lo = 0usize;
-            let mut hi = count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                match u16_at(glyphs, mid * 2)?.cmp(&gid.0) {
-                    Ordering::Less => lo = mid + 1,
-                    Ordering::Greater => hi = mid,
-                    Ordering::Equal => return Some(mid),
-                }
-            }
-            None
-        }
-        2 => {
-            let count = u16_at(cov, 2)? as usize;
-            let ranges = slice_at(cov, 4, count.checked_mul(6)?)?;
-            let mut lo = 0usize;
-            let mut hi = count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let end = u16_at(ranges, mid * 6 + 2)?;
-                if end < gid.0 {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            if lo >= count {
-                return None;
-            }
-            let base = lo * 6;
-            let start = u16_at(ranges, base)?;
-            if gid.0 < start {
-                return None;
-            }
-            let start_idx = u16_at(ranges, base + 4)? as usize;
-            Some(start_idx + (gid.0 - start) as usize)
-        }
-        _ => None,
-    }
-}
-
-/// Looks up the class value for `gid` inside an OpenType `ClassDef` table (formats 1 and 2).
-pub(crate) fn class_def(cd: &[u8], gid: GlyphId) -> u16 {
-    let Some(format) = u16_at(cd, 0) else {
-        return 0;
-    };
-    match format {
-        1 => {
-            let (Some(start), Some(count)) = (u16_at(cd, 2), u16_at(cd, 4)) else {
-                return 0;
-            };
-            let Some(delta) = gid.0.checked_sub(start) else {
-                return 0;
-            };
-            if delta >= count {
-                return 0;
-            }
-            u16_at(cd, 6 + delta as usize * 2).unwrap_or(0)
-        }
-        2 => {
-            let Some(count) = u16_at(cd, 2).map(|c| c as usize) else {
-                return 0;
-            };
-            let Some(ranges) = count.checked_mul(6).and_then(|n| slice_at(cd, 4, n)) else {
-                return 0;
-            };
-            let mut lo = 0usize;
-            let mut hi = count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let Some(end) = u16_at(ranges, mid * 6 + 2) else {
-                    return 0;
-                };
-                if end < gid.0 {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            if lo >= count {
-                return 0;
-            }
-            let base = lo * 6;
-            let Some(start) = u16_at(ranges, base) else {
-                return 0;
-            };
-            if gid.0 < start {
-                return 0;
-            }
-            u16_at(ranges, base + 4).unwrap_or(0)
-        }
-        _ => 0,
-    }
 }

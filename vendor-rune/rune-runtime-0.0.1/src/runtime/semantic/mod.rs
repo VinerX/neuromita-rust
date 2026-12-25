@@ -7,18 +7,29 @@ use crate::runtime::RuntimeCore;
 #[doc(hidden)] pub mod forward;
 #[doc(hidden)] pub mod hooks;
 #[doc(hidden)] pub mod host;
+#[doc(hidden)] pub mod host_bridge;
+#[doc(hidden)] pub mod link;
+#[cfg(any(feature = "a11y-tree", test))]
+#[doc(hidden)] pub mod throttle;
+#[cfg(not(any(feature = "a11y-tree", test)))]
+#[doc(hidden)] pub mod throttle {
+    #[doc(hidden)] pub use super::host_bridge::MOTION_MAX_DEFER;
+}
 #[doc(hidden)] pub mod view;
 
+pub use link::AccessibilityLink;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub use hooks::A11yWalkStats;
 #[doc(hidden)]
 pub use hooks::{
     A11yAct, A11yAuditOptions, A11yAuditRule, A11yIssue, A11yModalMask, A11yTreeSlot,
-    ANNOUNCER, AccessibilityLink, Changes, DelegateAct, Line, QueuedActionFence, ROOT,
+    ANNOUNCER, Changes, DelegateAct, Line, QueuedActionFence, ROOT,
     SelectTextAct, SemanticActionFence, SemanticActionRejection, SemanticRevision, TOOLTIP,
     covered, element_id, link_id, split_id,
 };
+#[doc(hidden)]
+pub use host_bridge::*;
 
 /// Order-sensitive non-zero hash over active modal `(node_id, optional_host_id)` pairs; returns
 /// `0` only when no modal layer is active.
@@ -46,6 +57,14 @@ pub use hooks::{
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct SemanticView<'a> {
     core: &'a RuntimeCore,
+}
+
+impl<'a> SemanticView<'a> {
+    /// Whether non-editable static selectable text emits child `Role::TextRun` nodes.
+    #[inline(always)]
+    #[doc(hidden)] pub fn a11y_expand_static_text_runs(self) -> bool {
+        self.core.host.a11y_expand_static_text_runs
+    }
 }
 
 /// Narrow mutable boundary over [`RuntimeCore`] for accessibility lifecycle, tree-cache updates,

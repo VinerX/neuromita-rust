@@ -4,7 +4,6 @@ use rune_motion::NodeId;
 
 use super::{SemanticView, hash_modal_layers};
 use crate::a11y::Announcement;
-use crate::a11y::tree::A11yTree;
 use crate::el::PointerEvent;
 use crate::el::virtual_list::VirtualList;
 use crate::runtime::types::ScrollState;
@@ -12,8 +11,168 @@ use crate::runtime::{HashMap, Node};
 
 impl<'a> SemanticView<'a> {
     #[inline(always)]
-    #[doc(hidden)] pub fn nodes(self) -> &'a [Node] {
-        &self.core.tree.nodes
+    #[track_caller]
+    #[doc(hidden)] pub fn node(self, i: usize) -> &'a Node {
+        self.core.tree.node(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn get_node(self, i: usize) -> Option<&'a Node> {
+        self.core.tree.get_node(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn tree(self) -> &'a crate::runtime::types::TreeState {
+        &self.core.tree
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn live_len(self) -> usize {
+        self.core.tree.live_len()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_empty(self) -> bool {
+        self.core.tree.is_empty()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn slot_cap(self) -> usize {
+        self.core.tree.slot_cap()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn present_count(self) -> usize {
+        self.core.tree.present_count()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn exiting_count(self) -> usize {
+        self.core.tree.exiting_count()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_alive(self, i: usize) -> bool {
+        self.core.tree.is_alive(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn storage_ptr(self) -> usize {
+        self.core.tree.storage_ptr()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn root_slot(self) -> Option<usize> {
+        self.core.tree.root_slot()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_present(self, i: usize) -> bool {
+        self.core.tree.is_present(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_slot_exiting(self, i: usize) -> bool {
+        self.core.tree.is_exiting(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn exiting_slots(self) -> crate::runtime::types::ExitingSlots<'a> {
+        self.core.tree.exiting_slots()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn contains_descendant(self, ancestor: usize, candidate: usize) -> bool {
+        self.core.tree.contains_descendant(ancestor, candidate)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn next_sibling(self, i: usize) -> Option<usize> {
+        self.core.tree.next_sibling(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn prev_sibling(self, i: usize) -> Option<usize> {
+        self.core.tree.prev_sibling(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn children(self, parent: usize) -> crate::runtime::types::ChildrenIter<'a> {
+        self.core.tree.children(parent)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn children_rev(
+        self,
+        parent: usize,
+    ) -> crate::runtime::types::ChildrenRevIter<'a> {
+        self.core.tree.children_rev(parent)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_present(self) -> crate::runtime::types::PreorderIter<'a> {
+        self.core.tree.walk_present()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_preorder(
+        self,
+        root: usize,
+    ) -> crate::runtime::types::PreorderIter<'a> {
+        self.core.tree.walk_preorder(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_preorder_skip(
+        self,
+        root: usize,
+    ) -> crate::runtime::types::PreorderCursor<'a> {
+        self.core.tree.walk_preorder_skip(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn first_child(self, i: usize) -> Option<usize> {
+        self.core.tree.first_child(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn last_child(self, i: usize) -> Option<usize> {
+        self.core.tree.last_child(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn parent_of(self, i: usize) -> Option<usize> {
+        self.core.tree.parent_of(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn subtree_skip_next(self, root: usize) -> Option<usize> {
+        self.core.tree.subtree_skip_next(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn topo(self) -> &'a [crate::runtime::types::SlotTopo] {
+        self.core.tree.topo()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_nodes(self) -> impl Iterator<Item = (usize, &'a Node)> + 'a {
+        self.core.tree.walk_nodes()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_nodes_rev(self) -> impl Iterator<Item = (usize, &'a Node)> + 'a {
+        self.core.tree.walk_nodes_rev()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn iter_slot_nodes(self) -> crate::runtime::types::SlotNodesIter<'a> {
+        self.core.tree.iter_slot_nodes()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn topo_is_synced(self) -> bool {
+        self.core.tree.topo_is_synced()
     }
 
     #[inline(always)]
@@ -23,7 +182,17 @@ impl<'a> SemanticView<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn node_inset(self, n: &Node) -> [f32; 4] {
-        self.core.tree.tables.node_inset(n)
+        self.core.node_inset(n)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn node_size(self, n: &Node) -> (f32, f32) {
+        self.core.node_size(n)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn geom(self) -> crate::runtime::types::NodeGeom<'a> {
+        self.core.geom()
     }
 
     #[inline(always)]
@@ -34,6 +203,21 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn drawn(self) -> &'a [[f32; 4]] {
         &self.core.paint.drawn
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn drawn_at(self, i: usize) -> [f32; 4] {
+        self.core.spatial_offset_xywh(i, self.core.paint.drawn[i])
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn drawn_get(self, i: usize) -> Option<[f32; 4]> {
+        self.core.paint.drawn.get(i).copied().map(|d| self.core.spatial_offset_xywh(i, d))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_spatial_nodes(self) -> bool {
+        self.core.paint.spatial.is_active()
     }
 
     #[inline(always)]
@@ -112,6 +296,26 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn live_paint_text_gen(self) -> u64 {
+        self.core.frame.live_paint_text_gen
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn live_range_hash_delta(self) -> u64 {
+        self.core.frame.live.range_hash_delta()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn dirty_range_nodes(self) -> &'a [NodeId] {
+        self.core.frame.live.dirty_ranges()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_dirty_range_overflow(self) -> bool {
+        self.core.frame.live.dirty_range_overflow()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn live_layout_gen(self) -> u64 {
         self.core.frame.live_layout_gen
     }
@@ -127,24 +331,8 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn present_len(self) -> usize {
-        self.core.commit.memo.present_len.min(self.core.tree.nodes.len())
-    }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn is_preorder(self) -> bool {
-        self.core.commit.memo.present_len == self.core.tree.nodes.len()
-    }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn a11y_reused_spans(
-        self,
-        prev_nodes_gen: u64,
-    ) -> &'a [crate::runtime::memo_reuse::A11yReusedSpan] {
-        self.core
-            .commit
-            .a11y_reused
-            .spans_for(prev_nodes_gen, self.core.tree.nodes_gen())
+    #[doc(hidden)] pub fn a11y_deltas(self) -> &'a crate::runtime::memo_reuse::A11yDeltaTracker {
+        &self.core.commit.a11y_reused
     }
 
     #[inline(always)]
@@ -173,18 +361,13 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn tree_subtree_end(self, root: usize) -> usize {
-        self.core.tree.subtree_end(root)
-    }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn subtree_end(self, root: usize) -> usize {
-        self.core.subtree_end(root)
-    }
-
-    #[inline(always)]
     #[doc(hidden)] pub fn scene_contains(self, id: NodeId) -> bool {
-        self.core.scene.contains(id)
+        self.core.scene_contains(id)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn presence_gen(self) -> u64 {
+        self.core.scene.presence_gen()
     }
 
     #[inline(always)]
@@ -234,12 +417,26 @@ impl<'a> SemanticView<'a> {
         let Some(scope) = self.core.kbd.modal_scope.as_ref() else {
             return 0;
         };
-        let nodes = &self.core.tree.nodes;
-        hash_modal_layers(scope.layers.iter().map(|layer| {
-            let id = nodes.get(layer.index).map_or(0, |n| n.id.0);
-            let host = layer.host.and_then(|hi| nodes.get(hi)).map(|n| n.id.0);
+        let tree = &self.core.tree;
+        let mut sig = hash_modal_layers(scope.layers.iter().map(|layer| {
+            let id = tree.get_node(layer.index).map_or(0, |n| n.id.0);
+            let host = layer.host.and_then(|hi| tree.get_node(hi)).map(|n| n.id.0);
             (id, host)
-        }))
+        }));
+        if let Some(exempt) = scope.exempt.as_deref() {
+            let mut count = 0u64;
+            for (i, &ex) in exempt.iter().enumerate() {
+                if ex {
+                    let id = tree.get_node(i).map_or(0, |n| n.id.0);
+                    sig = (sig.rotate_left(5) ^ id).wrapping_mul(0x517c_c1b7_2722_0a95);
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                sig = (sig.rotate_left(5) ^ count).wrapping_mul(0x517c_c1b7_2722_0a95).max(1);
+            }
+        }
+        sig
     }
 
     #[inline(always)]
@@ -273,8 +470,8 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn a11y(self) -> Option<&'a A11yTree> {
-        self.core.host.a11y()
+    #[doc(hidden)] pub fn a11y_slot(self) -> Option<&'a dyn super::A11yTreeSlot> {
+        self.core.host.a11y_slot()
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -291,6 +488,11 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn can_focus(self, i: usize) -> bool {
         self.core.can_focus(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn textbox_input(self, i: usize) -> Option<usize> {
+        self.core.textbox_input(i)
     }
 
     #[inline(always)]
@@ -496,5 +698,84 @@ impl<'a> SemanticView<'a> {
             || (self.core.animating
                 && (self.core.motion.anim_sources() == 0
                     || (self.core.motion.anim_sources() & !STREAMING) != 0))
+    }
+
+    /// Whether non-streaming spatial motion is active (scroll, drag, `live_size_springs`,
+    /// window move, or animation sources outside pure `GROWTH | REVEAL` streaming and non-spatial
+    /// ambient/visual sources `CARET_PULSE | ICON_ANIM | LOOP | TEXT_FILL | VIDEO | SHADER_CLOCK`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn spatial_non_streaming_motion_active(self) -> bool {
+        self.spatial_motion_ignoring(0)
+    }
+
+    /// Whether non-streaming spatial motion should defer concurrent `GROWTH | REVEAL` streaming.
+    ///
+    /// Matches [`Self::spatial_non_streaming_motion_active`] except when `AnimSource::TRACKS` is
+    /// active alongside `GROWTH | REVEAL`: scans active scene tracks and exempts only non-spatial
+    /// tracks and the purely vertical `prop::FRAME` height resize of an actively moving `.growth()`
+    /// stack or fading `.reveal()` node. Concurrent `prop::OFFSET` slides, horizontal frame
+    /// springs, scales, scrolls, drags, `live_size_springs`, window moves, and other spatial
+    /// sources (`LIVE`, `SCALE_SETTLE`, `TEXT_FLIGHT`, `VIRTUAL_FILL`) still keep streaming
+    /// deferred.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn spatial_motion_blocking_streaming(self) -> bool {
+        use crate::runtime::AnimSource;
+        self.spatial_motion_ignoring(AnimSource::TRACKS)
+            || (self.core.animating
+                && (self.core.motion.anim_sources() & AnimSource::TRACKS) != 0
+                && self.has_non_streaming_spatial_track())
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    fn has_non_streaming_spatial_track(self) -> bool {
+        use crate::runtime::motion::props::is_spatial_prop;
+        use rune_motion::prop;
+        let store = self.core.scene.store();
+        store.active().any(|(id, prop_id)| {
+            if !is_spatial_prop(prop_id) {
+                return false;
+            }
+            if prop_id != prop::FRAME.id {
+                return true;
+            }
+            if !store.is_moving(id, prop::FRAME) {
+                return false;
+            }
+            if store.is_lane_animating(id, prop::FRAME, 0)
+                || store.is_lane_animating(id, prop::FRAME, 2)
+            {
+                return true;
+            }
+            !self.core.motion.stacks.get(&id).is_some_and(|s| s.moving)
+                && !self.core.motion.reveal_fading(id)
+        })
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
+    fn spatial_motion_ignoring(self, extra_ignored: u16) -> bool {
+        use crate::runtime::AnimSource;
+        const STREAMING: u16 = AnimSource::GROWTH | AnimSource::REVEAL;
+        const NON_SPATIAL: u16 = AnimSource::CARET_PULSE
+            | AnimSource::ICON_ANIM
+            | AnimSource::LOOP
+            | AnimSource::TEXT_FILL
+            | AnimSource::VIDEO
+            | AnimSource::SHADER_CLOCK;
+        self.core.a11y_scroll_active()
+            || self.core.pointer_captured()
+            || self.core.is_app_dragging()
+            || self.core.has_active_drag_out()
+            || self.core.frame.live_size_springs
+            || self.core.host.window_motion_moving()
+            || (self.core.animating && {
+                let sources = self.core.motion.anim_sources();
+                sources == 0 || (sources & !(STREAMING | NON_SPATIAL | extra_ignored)) != 0
+            })
     }
 }

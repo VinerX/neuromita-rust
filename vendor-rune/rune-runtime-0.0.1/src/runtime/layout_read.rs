@@ -3,7 +3,7 @@ use super::*;
 #[doc(hidden)] pub mod resolve;
 #[doc(hidden)] pub use rune_el::runtime::layout_read::*;
 #[doc(hidden)] pub use super::selection_rects_host as selection_rects;
-#[doc(hidden)] pub use selection_rects::FieldSelectionCache;
+#[doc(hidden)] pub use selection_rects::{FieldSelectionBoundsCache, FieldSelectionCache};
 
 /// Maximum retained cold `LayoutSeen` rect entries across inactive tabs.
 #[doc(hidden)] pub const COLD_LAYOUT_RECTS_CAP: usize = 256;
@@ -85,14 +85,44 @@ impl RetentionPhase {
     settled_env: Option<ColdLayoutEnv>,
     /// Cached unclipped selection rectangles for the active watched text field (no layout `Rc` held).
     #[doc(hidden)] pub field_selection_cache: std::cell::RefCell<Option<FieldSelectionCache>>,
+    /// Cached device-pixel union bounds and incremental paragraph summary for `Cx::field_selection_bounds`.
+    #[doc(hidden)] pub field_selection_bounds_cache: std::cell::RefCell<Option<FieldSelectionBoundsCache>>,
     /// Whether `rects` are the last launch's, for the first view (`layout_seed`).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub seeded: super::layout_seed::Seeded,
+    /// Outer-frame ID that already ran a post-motion layout-read re-commit (caps re-commits
+    /// and feedback reopens to one per outer frame across timer substeps).
+    #[doc(hidden)] pub scroll_read_recommitted_frame: Option<u64>,
+    /// Fallback per-`frame_step` guard used only when `last_outer_frame_id() == 0`.
+    #[doc(hidden)] pub scroll_read_recommitted: bool,
+    /// Whether `last_scroll_offsets` currently holds a recorded snapshot (distinct from empty).
+    #[doc(hidden)] pub has_scroll_offsets: bool,
+    /// Exact sorted `(node_id, offset_bits, x_shift_bits)` snapshot recorded when layout reads
+    /// were last checked or committed; populated only while `!self.is_empty()`.
+    #[doc(hidden)] pub last_scroll_offsets: Vec<(u64, u64, u64)>,
+    /// Preserves unprompted commit semantics across a `PoseOnly` rejection or deferred
+    /// post-clamp / timer-substep follow-up frame.
+    #[doc(hidden)] pub pending_unprompted_scroll_read: bool,
 }
 
 impl LayoutSeen {
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
         self.reads.is_empty()
+    }
+
+    /// Drops the cached scroll-offset snapshot and pending unprompted flag when no layout reads
+    /// remain, releasing any heap allocation once unused.
+    #[inline]
+    #[doc(hidden)] pub fn clear_scroll_offsets(&mut self) {
+        if self.has_scroll_offsets
+            || self.pending_unprompted_scroll_read
+            || self.last_scroll_offsets.capacity() > 0
+        {
+            self.has_scroll_offsets = false;
+            self.pending_unprompted_scroll_read = false;
+            self.last_scroll_offsets.clear();
+            self.last_scroll_offsets.shrink_to_fit();
+        }
     }
 }
 
@@ -101,6 +131,11 @@ impl RuntimeCore {
     /// Whether layout feedback may still cause a commit (see the module docs).
     #[doc(hidden)] pub fn layout_feedback_open(&self) -> bool {
         self.commit.feedback_open()
+    }
+
+    /// Non-mutating check for whether any recorded layout read differs from `layout_seen`.
+    #[doc(hidden)] pub fn layout_reads_moved_peek(&mut self) -> bool {
+        !self.commit.layout_seen.is_empty() && self.layout_moved_inner(None, None, false, false)
     }
 
     /// Counts a frame's commit toward [`ECHOES`]: `feedback` when layout reads or `on_layout`

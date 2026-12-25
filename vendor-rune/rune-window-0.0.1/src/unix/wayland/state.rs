@@ -1,9 +1,9 @@
 //! Wayland protocol state, global registry bindings, and core `Dispatch` implementations.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rune_core::FxHashMap;
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_compositor::WlCompositor;
 use rune_wayland::protocol::wl_output::WlOutput;
@@ -114,14 +114,15 @@ pub(crate) struct WaylandState {
     pub(crate) monitors: Arc<Mutex<Vec<OutputInfo>>>,
     pub(crate) outputs_generation: Arc<AtomicU64>,
     pub(crate) serial_tracker: Arc<Mutex<WaylandSerialTracker>>,
-    pub(crate) seats: HashMap<ObjectId, SeatState>,
-    pub(crate) windows: HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
-    pub(crate) closed_flags: HashMap<WindowId, Arc<AtomicBool>>,
-    pub(crate) redraw_flags: HashMap<WindowId, Arc<AtomicBool>>,
+    pub(crate) seats: FxHashMap<ObjectId, SeatState>,
+    pub(crate) seats_activated: bool,
+    pub(crate) windows: FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
+    pub(crate) closed_flags: FxHashMap<WindowId, Arc<AtomicBool>>,
+    pub(crate) redraw_flags: FxHashMap<WindowId, Arc<AtomicBool>>,
 
     pub(crate) events_sink: EventSink,
     pub(crate) timer_queue: TimerQueue,
-    pub(crate) repeat_timer_seats: HashMap<TimerId, ObjectId>,
+    pub(crate) repeat_timer_seats: FxHashMap<TimerId, ObjectId>,
     #[cfg(feature = "wayland-full")]
     pub(crate) device_events: DeviceEvents,
     pub(crate) dispatched_events: bool,
@@ -155,13 +156,14 @@ impl WaylandState {
             monitors: Arc::new(Mutex::new(Vec::new())),
             outputs_generation: Arc::new(AtomicU64::new(1)),
             serial_tracker: Arc::new(Mutex::new(WaylandSerialTracker::default())),
-            seats: HashMap::new(),
-            windows: HashMap::new(),
-            closed_flags: HashMap::new(),
-            redraw_flags: HashMap::new(),
+            seats: FxHashMap::default(),
+            seats_activated: false,
+            windows: FxHashMap::default(),
+            closed_flags: FxHashMap::default(),
+            redraw_flags: FxHashMap::default(),
             events_sink: EventSink::new(),
             timer_queue: TimerQueue::default(),
-            repeat_timer_seats: HashMap::new(),
+            repeat_timer_seats: FxHashMap::default(),
             #[cfg(feature = "wayland-full")]
             device_events: DeviceEvents::default(),
             dispatched_events: true,
@@ -183,23 +185,31 @@ impl WaylandState {
         })
     }
 
-    /// Collects configured windows with a pending redraw and no in-flight frame callback,
-    /// clearing each returned window's redraw flag and consuming any completed callback latch.
+    /// Collects configured windows with a pending redraw and no in-flight frame callback into
+    /// `out` (clearing `out` first), clearing each returned window's redraw flag and consuming any
+    /// completed callback latch.
+    pub(crate) fn take_ready_redraws_into(&self, out: &mut Vec<WindowId>) {
+        out.clear();
+        for (&wid, flag) in &self.redraw_flags {
+            if !flag.load(Ordering::Acquire) {
+                continue;
+            }
+            let ready = self.windows.get(&wid).is_some_and(|w| {
+                w.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_redraw_ready()
+            });
+            if ready && flag.swap(false, Ordering::AcqRel) {
+                out.push(wid);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_ready_redraws(&self) -> Vec<WindowId> {
-        self.redraw_flags
-            .iter()
-            .filter_map(|(&wid, flag)| {
-                if !flag.load(Ordering::Acquire) {
-                    return None;
-                }
-                let ready = self.windows.get(&wid).is_some_and(|w| {
-                    w.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take_redraw_ready()
-                });
-                (ready && flag.swap(false, Ordering::AcqRel)).then_some(wid)
-            })
-            .collect()
+        let mut ready_windows = Vec::new();
+        self.take_ready_redraws_into(&mut ready_windows);
+        ready_windows
     }
 
     /// Destroys Wayland protocol objects for every already-dropped window, returning removed
@@ -252,21 +262,28 @@ impl WaylandState {
         removed
     }
 
-    /// Synchronizes dirty window cursor/IME changes onto live pointers and text-inputs.
-    pub(crate) fn sync_dirty_window_state(&mut self, qh: &QueueHandle<Self>) {
-        let dirty_wins: Vec<(WindowId, Arc<Mutex<WaylandWindowState>>)> = self
-            .windows
-            .iter()
-            .filter_map(|(&id, w)| {
+    /// Synchronizes dirty window cursor/IME changes onto live pointers and text-inputs, reusing
+    /// caller-owned scratch `dirty_wins` across turns.
+    pub(crate) fn sync_dirty_window_state_into(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        dirty_wins: &mut Vec<(WindowId, Arc<Mutex<WaylandWindowState>>)>,
+    ) {
+        dirty_wins.clear();
+        for (&id, w) in &self.windows {
+            let dirty = {
                 let st = w.lock().unwrap();
                 #[cfg(feature = "wayland-full")]
                 let dirty = st.cursor_dirty || st.ime_config_dirty || st.ime_cursor_dirty;
                 #[cfg(not(feature = "wayland-full"))]
                 let dirty = st.cursor_dirty;
-                dirty.then(|| (id, Arc::clone(w)))
-            })
-            .collect();
-        for (wid, win) in dirty_wins {
+                dirty
+            };
+            if dirty {
+                dirty_wins.push((id, Arc::clone(w)));
+            }
+        }
+        for (wid, win) in dirty_wins.drain(..) {
             #[cfg(feature = "wayland-full")]
             let (
                 cursor_dirty,
@@ -493,8 +510,10 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 #[cfg(feature = "wayland-full")]
                 "zwp_text_input_manager_v3" => {
                     let mgr: ZwpTextInputManagerV3 = registry.bind(name, version.min(1), qh, ());
-                    for seat in state.seats.values_mut() {
-                        seat.ensure_text_input(Some(&mgr), qh);
+                    if state.seats_activated {
+                        for seat in state.seats.values_mut() {
+                            seat.ensure_text_input(Some(&mgr), qh);
+                        }
                     }
                     state.text_input_manager = Some(mgr);
                 }
@@ -540,7 +559,9 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     #[cfg(not(feature = "wayland-full"))]
                     let seat_state = SeatState::new(name, seat);
                     #[cfg(feature = "wayland-full")]
-                    seat_state.ensure_text_input(state.text_input_manager.as_ref(), qh);
+                    if state.seats_activated {
+                        seat_state.ensure_text_input(state.text_input_manager.as_ref(), qh);
+                    }
                     state.serial_tracker.lock().unwrap().on_seat_added(name);
                     state.seats.insert(seat_id, seat_state);
                 }
@@ -624,5 +645,50 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_ready_redraws_is_zero_alloc_when_idle_and_tracks_multiple_flags() {
+        let mut state = WaylandState::new();
+        let w1 = WindowId(1);
+        let w2 = WindowId(2);
+        let f1 = Arc::new(AtomicBool::new(false));
+        let f2 = Arc::new(AtomicBool::new(false));
+        state.redraw_flags.insert(w1, Arc::clone(&f1));
+        state.redraw_flags.insert(w2, Arc::clone(&f2));
+        assert_eq!(state.redraw_flags.len(), 2);
+        assert!(state.redraw_flags.contains_key(&w1));
+        assert!(state.redraw_flags.contains_key(&w2));
+
+        let idle = state.take_ready_redraws();
+        assert!(idle.is_empty());
+        assert_eq!(idle.capacity(), 0);
+        assert!(!state.has_pending_redraws());
+
+        // A set flag whose window is absent (or not ready) must stay unswapped and not allocate.
+        f1.store(true, Ordering::Release);
+        let unready = state.take_ready_redraws();
+        assert!(unready.is_empty());
+        assert_eq!(unready.capacity(), 0);
+        assert!(f1.load(Ordering::Acquire));
+
+        let mut scratch = vec![WindowId(99); 4];
+        let (cap, ptr) = (scratch.capacity(), scratch.as_ptr());
+        state.take_ready_redraws_into(&mut scratch);
+        assert!(scratch.is_empty());
+        assert_eq!((scratch.capacity(), scratch.as_ptr()), (cap, ptr));
+
+        state.closed_flags.insert(w1, Arc::new(AtomicBool::new(false)));
+        assert!(state.closed_flags.remove(&w1).is_some());
+
+        assert!(state.redraw_flags.remove(&w1).is_some());
+        assert!(!state.redraw_flags.contains_key(&w1));
+        assert!(state.redraw_flags.contains_key(&w2));
+        assert_eq!(state.redraw_flags.len(), 1);
     }
 }

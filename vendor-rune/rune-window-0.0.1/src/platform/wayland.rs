@@ -157,6 +157,8 @@ pub trait WindowExtWayland {
 
     /// Returns the structured [`WaylandWmState`] configure snapshot, if configured.
     fn wayland_wm_state_info(&self) -> Option<WaylandWmState>;
+    /// Returns the most recently active entered pointer's surface-local position on Wayland.
+    fn wayland_pointer_position(&self) -> Option<(f64, f64)>;
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
@@ -250,6 +252,9 @@ impl WindowExtWayland for Window {
     }
     fn wayland_wm_state_info(&self) -> Option<WaylandWmState> {
         if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_wm_state), else None)
+    }
+    fn wayland_pointer_position(&self) -> Option<(f64, f64)> {
+        if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_pointer_position), else None)
     }
 }
 
@@ -375,10 +380,13 @@ pub fn latest_popup_grab_serial(
 /// Returns the latest input serial (pointer, touch, or keyboard) across all seats on the live
 /// `WaylandEventLoop` owning `display_ptr`.
 pub fn latest_input_serial(display_ptr: usize) -> Option<WaylandCapturedSerial> {
-    if_wayland!(wl_serial::latest_input_serial(display_ptr), else {
-        let _ = display_ptr;
-        None
-    })
+    if_wayland!(wl_serial::latest_input_serial(display_ptr), else { let _ = display_ptr; None })
+}
+
+/// Returns the latest press/down serial across all seats (falling back to the latest input serial).
+#[doc(hidden)]
+pub fn latest_selection_serial(display_ptr: usize) -> Option<WaylandCapturedSerial> {
+    if_wayland!(wl_serial::latest_selection_serial(display_ptr), else { let _ = display_ptr; None })
 }
 
 /// Injects a protocol-ordered event directly into `rune-window`'s primary Wayland serial tracker
@@ -388,6 +396,11 @@ pub fn record_test_serial_event(display_ptr: usize, event: WaylandSerialEvent) {
     if_wayland!(wl_serial::record_serial_event_for_test(display_ptr, event), else {
         let _ = (display_ptr, event);
     })
+}
+
+/// Records `event` into `rune-window`'s live Wayland serial tracker (no-op if unregistered).
+pub fn record_live_serial_event(display_ptr: usize, event: WaylandSerialEvent) {
+    if_wayland!(wl_serial::record_live_serial_event(display_ptr, event), else { let _ = (display_ptr, event); })
 }
 
 /// Removes a synthetic test serial tracker entry created by `record_test_serial_event`.

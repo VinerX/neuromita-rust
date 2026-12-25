@@ -53,10 +53,22 @@ impl Browser {
     /// text/image atlases via `window::cpu_takes_atlases_back` and switching `RuntimeCore` back to
     /// `RendererKind::Cpu`. Releases the `self.running` borrow before returning so callers can
     /// safely emit fallback notifications or end the event loop.
+    #[inline]
     pub(super) fn fall_back_to_cpu_canvas(
         &mut self,
         window: Option<&Arc<Window>>,
         make_event: impl Fn(bool) -> web_math::draw_mode::WebDrawEvent,
+        warn: Option<&str>,
+        mark: Option<&'static str>,
+    ) -> CpuCanvasFallback {
+        self.fall_back_to_cpu_canvas_dyn(window, &make_event, warn, mark)
+    }
+
+    #[inline(never)]
+    fn fall_back_to_cpu_canvas_dyn(
+        &mut self,
+        window: Option<&Arc<Window>>,
+        make_event: &dyn Fn(bool) -> web_math::draw_mode::WebDrawEvent,
         warn: Option<&str>,
         mark: Option<&'static str>,
     ) -> CpuCanvasFallback {
@@ -66,11 +78,16 @@ impl Browser {
         let mut side = match r.draw.fallback_to_cpu(canvas.as_ref(), self.transparent, make_event) {
             CpuFallbackOutcome::Switched { side, clear_last_presented } => {
                 if clear_last_presented { r.last_presented = None; }
-                if let Some(cpu) = r.draw.cpu_mut() { cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent); }
+                if let Some(cpu) = r.draw.cpu_mut() {
+                    cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
+                    cpu.set_wake(&self.proxy);
+                }
                 side
             }
             CpuFallbackOutcome::NoCpuCanvas => return CpuCanvasFallback::NoCpuCanvas,
             CpuFallbackOutcome::UpdatedReason => {
+                let tier = r.draw.cpu_render_tier();
+                let tier_changed = r.app.rt_mut().set_render_tier(tier) | r.in_canvas.set_cpu_render_tier(tier);
                 let (native_scale, paint_native) = {
                     let rt = r.app.rt();
                     (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
@@ -80,7 +97,12 @@ impl Browser {
                     cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
                     web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled))
                 });
-                if upgrade && let Some(w) = window {
+                let blocked = r.cpu_blocked_on_gpu && !r.presented;
+                if blocked {
+                    r.frame_touch.mark_full();
+                    r.note_covered_dirty();
+                }
+                if (upgrade || tier_changed || blocked) && let Some(w) = window {
                     r.request_redraw(w);
                 }
                 return CpuCanvasFallback::UpdatedReason;
@@ -110,15 +132,14 @@ impl Browser {
         drop(side);
         r.mark_gpu_device_lost(Some(lost_epoch));
         r.sync_gpu_panic_state();
-        r.note_retained_present_device_lost();
         r.app.release_compositor_gpu();
-        r.in_canvas.release_gpu();
+        let tier = r.draw.cpu_render_tier();
+        r.in_canvas.release_gpu(tier);
         let rt = r.app.rt_mut();
         rt.transparent = self.transparent;
         self.shared.set_gpu_adapter_info(None);
         crate::window::cpu_takes_atlases_back(rt);
-        rt.set_renderer_kind(crate::RendererKind::Cpu);
-        rt.set_gpu_adapter_info(None);
+        super::draw::sync_rt_cpu(rt, tier);
         rt.reset_shader_statuses();
         if let Some(w) = window.or(self.window.as_ref()) {
             let _ = r.sync_surface_scale(w);
@@ -144,6 +165,41 @@ impl Browser {
         prevented
     }
 
+    /// Handles a fatal error reported by `WebFrameHost`: routes swapchain acquisition failures
+    /// through [`Self::handle_swapchain_error`] (falling back to `CpuCanvas` on full-window
+    /// `CpuFirst` pages instead of terminating the loop), latches `GpuLossPolicy::Terminal`, and
+    /// reports fatal pre-Frame-0 CPU paint failures via [`Self::fail_cpu_pre_present_fatal`].
+    pub(super) fn finish_frame_fatal(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        kind: super::frame::FrameFatalKind,
+        msg: String,
+        embedded: bool,
+        document: bool,
+    ) {
+        if kind == super::frame::FrameFatalKind::Swapchain
+            && let Some(window) = self.window.clone()
+        {
+            self.handle_swapchain_error(event_loop, &window, &msg);
+            return;
+        }
+        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
+            self.enter_terminal_gpu_loss(msg);
+            return;
+        }
+        if let super::frame::FrameFatalKind::CpuPaint(cpu_reason) = kind {
+            self.fail_cpu_pre_present_fatal(event_loop, cpu_reason, &msg);
+            return;
+        }
+        super::error(
+            &msg,
+            self.window.as_ref().and_then(|w| w.html_canvas()).as_ref(),
+            embedded,
+            document,
+        );
+        self.end(event_loop);
+    }
+
     /// Terminates the web app after a fatal GPU failure: restores borrowed page/canvas inline
     /// styles first (keeping `data-rune-canvas` during dispatch so host style edits survive
     /// `exiting`), records `window_error`, dispatches `runegpufallback` + `App::on_gpu_fallback`,
@@ -156,7 +212,7 @@ impl Browser {
         reason: &str,
         message: &str,
     ) {
-        self.fail_gpu_fatal_inner(event_loop, stage, reason, message, false);
+        self.fail_gpu_fatal_inner(event_loop, Some((stage, reason)), message, false);
     }
 
     /// Fatal handler for per-canvas `Loss::SwapchainError`: when an inline primary canvas shares
@@ -170,14 +226,28 @@ impl Browser {
         reason: &str,
         message: &str,
     ) {
-        self.fail_gpu_fatal_inner(event_loop, stage, reason, message, true);
+        self.fail_gpu_fatal_inner(event_loop, Some((stage, reason)), message, true);
+    }
+
+    /// Fatal handler for an unrecoverable pre-Frame-0 `CpuCanvas::paint` failure. Omits
+    /// `runegpufallback` / `App::on_gpu_fallback` (excluded under `CpuFirst::Only`, and already
+    /// dispatched when any permanent GPU-failure fallback entered `Draw::Cpu`), and preserves live
+    /// sibling islands instead of exiting the shared event loop.
+    fn fail_cpu_pre_present_fatal(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        cpu_reason: web_math::draw_mode::CpuReason,
+        message: &str,
+    ) {
+        let fallback = web_math::cpu_canvas::cpu_fatal_notifies_gpu_fallback(cpu_reason)
+            .then_some((crate::GpuFallbackStage::Init, message));
+        self.fail_gpu_fatal_inner(event_loop, fallback, message, true);
     }
 
     fn fail_gpu_fatal_inner(
         &mut self,
         event_loop: &ActiveEventLoop,
-        stage: crate::GpuFallbackStage,
-        reason: &str,
+        fallback: Option<(crate::GpuFallbackStage, &str)>,
         message: &str,
         preserve_siblings: bool,
     ) {
@@ -185,7 +255,8 @@ impl Browser {
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
         self.shared.set_window_error(Some(message.to_owned()));
-        let fallback_prevented = self.notify_gpu_fallback(stage, reason);
+        let fallback_prevented =
+            fallback.is_some_and(|(stage, reason)| self.notify_gpu_fallback(stage, reason));
         let canvas_hidden_after = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
         let quitting = self.shared.quitting.load(Ordering::Acquire);
         error_with_options(
@@ -256,10 +327,10 @@ impl Browser {
                         side.gpu.device.destroy();
                         drop(side);
                         r.mark_gpu_device_lost(Some(lost_epoch));
-                        r.note_retained_present_device_lost();
                         r.app.release_compositor_gpu();
-                        r.in_canvas.release_gpu();
+                        r.in_canvas.release_gpu(None);
                         let rt = r.app.rt_mut();
+                        rt.set_render_tier(None);
                         rt.images.invalidate();
                         rt.reset_shader_statuses();
                     }
@@ -436,8 +507,7 @@ impl Browser {
                             r.sync_gpu_panic_state();
                             self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                             let rt = r.app.rt_mut();
-                            rt.set_renderer_kind(crate::RendererKind::Gpu);
-                            rt.set_gpu_adapter_info(Some(adapter_info));
+                            super::draw::sync_rt_gpu(rt, Some(adapter_info));
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
                             if let Some(window) = &self.window {
@@ -448,7 +518,12 @@ impl Browser {
                         }
                         Some(WebDrawEffect::StartHandover { restored }) => {
                             side.gpu.queue.submit([]);
-                            let barrier = gpu::when_done(&side, &self.proxy, Wake::HandoverBuilt);
+                            let barrier = gpu::when_done_or_timeout(
+                                &side,
+                                &self.proxy,
+                                Wake::HandoverBuilt,
+                                Wake::HandoverBuiltTimeout(side.gpu.device_key().as_u64()),
+                            );
                             {
                                 let rt = r.app.rt_mut();
                                 rt.text.atlas.resident_caches.clear();
@@ -518,10 +593,11 @@ impl Browser {
             if let Some(r) = &mut *self.running.borrow_mut() {
                 r.last_presented = None;
                 if r.draw.release_gpu_on_exhausted_fatal() {
-                    r.note_retained_present_device_lost();
                     r.app.release_compositor_gpu();
-                    r.in_canvas.release_gpu();
-                    r.app.rt_mut().reset_shader_statuses();
+                    r.in_canvas.release_gpu(None);
+                    let rt = r.app.rt_mut();
+                    rt.set_render_tier(None);
+                    rt.reset_shader_statuses();
                 }
             }
             rune_core::diagnostic::emit(

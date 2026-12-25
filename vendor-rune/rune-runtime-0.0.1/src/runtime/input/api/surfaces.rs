@@ -55,6 +55,11 @@ impl<S: 'static> Runtime<S> {
         core #[doc(hidden)] pub fn drag_end_sink(&self) -> crate::drag_out::DragEnds;
         core #[doc(hidden)] pub fn drag_ends_pending(&self) -> bool;
         core_mut #[doc(hidden)] pub fn set_os_drag(&mut self, supported: bool);
+        /// Whether built-in text drag-and-drop is enabled for `text_input` fields in this runtime
+        /// (default `true`; set via `App::text_drag_and_drop` or `WindowOptions::text_drag_and_drop`).
+        core pub fn text_drag_and_drop(&self) -> bool;
+        /// Enables or disables built-in text drag-and-drop for `text_input` fields in this runtime.
+        core_mut pub fn set_text_drag_and_drop(&mut self, on: bool);
         #[cfg(target_os = "macos")]
         core_mut #[doc(hidden)] pub fn set_native_help(&mut self, on: bool);
         core pub fn help_regions(&self) -> &[([f32; 4], String)];
@@ -107,6 +112,10 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         core_mut pub fn set_safe_area(&mut self, insets: [f32; 4]);
+        /// Safe-area insets in logical points, in `[top, right, bottom, left]` order, matching
+        /// [`Cx::safe_area`](crate::Cx::safe_area): the host override from
+        /// [`Self::set_safe_area`], else browser insets on the web, else `[0.0; 4]`.
+        core pub fn safe_area(&self) -> [f32; 4];
         /// Sets the bottom overlap of an on-screen software keyboard in logical points reported by
         /// [`Cx::keyboard_inset`](crate::Cx::keyboard_inset) (for example, Android
         /// `WindowInsets.Type.ime()` under `adjustNothing` or iOS `keyboardLayoutGuide`).

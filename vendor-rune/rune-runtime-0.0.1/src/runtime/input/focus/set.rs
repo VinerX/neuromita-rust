@@ -11,10 +11,10 @@ impl RuntimeCore {
         let Some(i) = self.live(path) else {
             return false;
         };
-        self.tree.nodes[i].input.is_none()
+        self.tree.node(i).input.is_none()
             && !self.commit.virtual_inputs.contains_key(path)
-            && ancestor_indices(&self.tree.nodes, Some(i)).any(|j| {
-                self.tree.nodes[j]
+            && ancestor_indices(&self.tree, Some(i)).any(|j| {
+                self.tree.node(j)
                     .handlers
                     .get()
                     .is_some_and(|h| h.modal.is_some())
@@ -29,11 +29,24 @@ impl RuntimeCore {
         self.kbd.focus_gen
     }
 
+    /// Records an incoming navigation key: `Tab` enters keyboard focus modality up front; other
+    /// navigation keys defer that flip until focus moves, a control acts, or a new popover/modal
+    /// opens in the same commit.
+    #[inline]
+    pub(crate) fn note_nav_key(&mut self, ev: &KeyEvent, ext_mod: bool) {
+        if !ext_mod && navigates(ev) && ev.key == crate::Key::Tab {
+            self.kbd.pending_nav_key = false;
+            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
+        } else {
+            self.kbd.pending_nav_key = !ext_mod && navigates(ev);
+        }
+    }
+
     /// The occupied, non-inert, non-disabled, non-modal-blocked `NativeViewId` on the currently
     /// focused node, if any.
     fn focused_native_view_id(&self) -> Option<crate::NativeViewId> {
         let i = self.focused_index()?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.inert() || n.focus.disabled || n.focus.opt_out {
             return None;
         }
@@ -50,9 +63,9 @@ impl RuntimeCore {
     }
 
     fn find_live_native_view_node(&self, view: crate::NativeViewId) -> Option<usize> {
-        (0..self.tree.nodes.len()).rev().find(|&i| {
+        crate::runtime::input::find_rev_present_safe(&self.tree, |i| {
             self.can_focus(i)
-                && self.tree.nodes[i]
+                && self.tree.node(i)
                     .native_view
                     .as_ref()
                     .is_some_and(|nv| nv.view_id() == view && nv.takes_tab_focus())
@@ -127,7 +140,7 @@ impl RuntimeCore {
                         self.kbd.native_view_focus.request_reclaim(Some(view));
                         continue;
                     };
-                    let path = self.tree.nodes[idx].path.clone();
+                    let path = self.tree.node(idx).path.clone();
                     let already = self.kbd.focus.is(&path) && !self.kbd.focus.keyboard();
                     self.kbd.native_view_focus.on_clicked_in(view);
                     if !already {
@@ -180,9 +193,10 @@ impl RuntimeCore {
         if self.has_focus() {
             return false;
         }
-        let Some(path) = (0..self.tree.nodes.len())
-            .find(|&i| self.tree.nodes[i].focus.autofocus && self.can_focus(i))
-            .map(|i| self.tree.nodes[i].path.to_string())
+        let Some(path) = self.tree
+            .walk_present()
+            .find(|&i| self.tree.node(i).focus.autofocus && self.can_focus(i))
+            .map(|i| self.tree.node(i).path.to_string())
         else {
             return false;
         };
@@ -246,6 +260,9 @@ impl RuntimeCore {
         let old_path = self.kbd.focus.owned();
         let old_link = self.edit.link_focus();
         let moved = old_path.as_deref() != path.as_deref();
+        let restored_prev_vf = (moved && self.commit.virtual_focus.is_some()).then(|| {
+            std::mem::replace(&mut self.commit.prev_virtual_focus, self.commit.virtual_focus.clone())
+        });
         let changed = self.set_focus_entry(
             app,
             path,
@@ -257,9 +274,9 @@ impl RuntimeCore {
             link_focus::LinkFocusEntry::None => {}
             link_focus::LinkFocusEntry::Enter { backward } => {
                 if let Some(i) = self.focused_index()
-                    && self.tree.nodes[i].input.is_none()
+                    && self.tree.node(i).input.is_none()
                 {
-                    self.edit.enter_links(&self.tree.nodes[i], backward);
+                    self.edit.enter_links(self.tree.node(i), backward);
                 }
             }
             link_focus::LinkFocusEntry::Index(k) => self.edit.set_link_focus(k),
@@ -269,6 +286,9 @@ impl RuntimeCore {
         } else {
             None
         };
+        if let Some(prev) = restored_prev_vf {
+            self.commit.prev_virtual_focus = prev;
+        }
         let space_cb = if (moved || self.edit.link_focus() != old_link) && self.kbd.armed_space.is_held() {
             self.disarm_space_collecting(app)
         } else {
@@ -288,6 +308,7 @@ impl RuntimeCore {
         if let Some((dirty, cb_shared, cb_tx)) = combined {
             if dirty {
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
             }
             if cb_shared {
                 app.notify_state_changed();
@@ -310,40 +331,41 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         old_path: Option<&str>,
-        old_nodes: Option<&[Node]>,
+        old_nodes: Option<(&types::OldTreeScratch, &types::CommitUndo)>,
     ) -> Option<(bool, bool, Tx)> {
         let new_path = self.kbd.focus.owned();
         let new_ref = new_path.as_deref();
         let calls: Vec<(crate::el::WindowFocusFn, bool, bool)> = {
+            let old_view = old_nodes.map(|(s, u)| self.tree.old_tree_view(s, u));
+            let old_nodes = old_view.as_ref();
             let find = |path: &str,
                         within: bool,
                         allow_old: bool|
              -> Option<(crate::el::WindowFocusFn, bool)> {
-                let pick = |nodes: &[Node], idx: usize| {
-                    let h = nodes[idx].handlers.get()?;
-                    let f = if within {
+                let handler = |n: &Node| {
+                    let h = n.handlers.get()?;
+                    if within {
                         h.on_focus_within_change.clone()
                     } else {
                         h.on_focus_change.clone()
-                    }?;
-                    Some((f, super::super::action::nodes_local_only(nodes, idx)))
+                    }
                 };
                 self.tree
                     .find_path(path, |i| {
                         allow_old || old_nodes.is_some() || !self.subtree_exiting(i)
                     })
-                    .and_then(|i| pick(&self.tree.nodes, i))
+                    .and_then(|i| handler(self.tree.node(i)).map(|f| (f, self.is_node_local_only(i))))
                     .or_else(|| {
                         allow_old
                             .then(|| {
                                 let old = old_nodes?;
-                                old.iter()
-                                    .enumerate()
-                                    .find(|(_, n)| !n.is_moved_stub() && n.path == path)
-                                    .and_then(|(i, _)| pick(old, i))
+                                let i = old.old_slot_in_undo_by_path(path)?;
+                                let n = old.old_node(i)?;
+                                handler(n).map(|f| (f, super::super::action::nodes_local_only_old(old, i)))
                             })
                             .flatten()
                     })
+                    .or_else(|| self.find_virtual_focus_handler(path, within, allow_old, old_nodes))
             };
             let mut out = Vec::new();
             if let Some(old) = old_path {
@@ -420,8 +442,13 @@ impl RuntimeCore {
         known_inputs: Option<&[usize]>,
     ) -> bool {
         let (keep_entry, sync_all) = pass.flags();
+        let had_text_drag = self.edit.text_drag.is_engaged();
         self.edit.on_input_focus_change(path.as_deref());
+        if had_text_drag && !self.edit.text_drag.is_engaged() {
+            self.finish_cancelled_text_drag();
+        }
         let moved = self.kbd.focus.path() != path.as_deref();
+        if moved || path.is_none() { self.edit.pending_period_space = None; }
         let had_empty_preedit = moved && std::mem::take(&mut self.edit.ime_empty_preedit);
         let had_composition =
             moved && (self.composing(app) || self.app_ime_composing(app) || had_empty_preedit);
@@ -604,22 +631,15 @@ impl RuntimeCore {
         };
         if let Some(inputs) = known_inputs {
             for &i in inputs {
-                visit_node(&mut self.tree.nodes[i]);
+                visit_node(self.tree.node_mut(i));
             }
-        } else if self
-            .tree
-            .input_indices
-            .is_fresh(self.tree.nodes_gen(), &self.tree.nodes)
-        {
-            let nodes = &mut self.tree.nodes;
-            let inputs = &self.tree.input_indices.inputs;
-            for &i in inputs {
-                visit_node(&mut nodes[i]);
+        } else if let Some(n_inputs) = self.tree.fresh_input_indices().map(|ii| ii.inputs.len()) {
+            for k in 0..n_inputs {
+                let i = self.tree.input_indices.inputs[k];
+                visit_node(self.tree.node_mut(i));
             }
         } else {
-            for n in &mut self.tree.nodes {
-                visit_node(n);
-            }
+            self.tree.for_each_node_mut(&mut visit_node);
         }
         drop(visit_node);
         if saw_revealed {
@@ -662,8 +682,21 @@ impl RuntimeCore {
         }) {
             match effect {
                 focus_machine::FocusEffect::Moved => {
+                    self.prune_virtual_focus_if_moved();
+                    self.track_focused_rows();
                     self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
                     self.on_focus_moved_keymap();
+                    if let Some(fi) = self.focused_index()
+                        && let Some(gi) = self.focus_group(fi)
+                        && self.tree.node(gi).focus_extra().is_some_and(|f| f.group_memory)
+                    {
+                        let gp = self.tree.node(gi).path.as_str().to_owned();
+                        let fp = self.tree.node(fi).path.as_str().to_owned();
+                        self.kbd.group_memory.insert(gp, fp);
+                        if self.kbd.group_memory.len() > 256 {
+                            self.kbd.group_memory.retain(|p, _| self.tree.index_of_path(p).is_some());
+                        }
+                    }
                     self.cancel_pending_pastes();
                     self.ime_area = None;
                     // Only ask the host to cancel/restart IME when leaving an active composition
@@ -681,11 +714,11 @@ impl RuntimeCore {
         }
         if let Some((mark, at)) = self
             .focused_index()
-            .and_then(|f| landmark_of(&self.tree.nodes, f).map(|m| (m, f)))
+            .and_then(|f| landmark_of(&self.tree, f).map(|m| (m, f)))
         {
             let (mark, at) = (
-                self.tree.nodes[mark].path.to_string(),
-                self.tree.nodes[at].path.to_string(),
+                self.tree.node(mark).path.to_string(),
+                self.tree.node(at).path.to_string(),
             );
             self.kbd.focus.remember_scope(mark, at);
         }
@@ -694,7 +727,7 @@ impl RuntimeCore {
         if moved {
             self.cancel_pending_caret();
             if let Some(fi) = self.focused_index()
-                && self.is_caret_browsing_node(&self.tree.nodes[fi])
+                && self.is_caret_browsing_node(self.tree.node(fi))
             {
                 self.enter_caret_browsing_focus(fi);
             }

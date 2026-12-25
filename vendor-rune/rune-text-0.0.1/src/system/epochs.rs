@@ -13,6 +13,14 @@ impl TextSystem {
         self.shaped_epoch
     }
 
+    /// Returns whether a lent `measure::with_text` call observed an unresolved fallback since the
+    /// last take or reset, clearing the flag.
+    #[doc(hidden)]
+    #[inline]
+    pub fn take_measured_unresolved_fallback(&mut self) -> bool {
+        std::mem::take(&mut self.font_state.measured_unresolved_fallback)
+    }
+
     fn clear_layout_shaped_caches(&mut self) {
         self.last_plain_hit = None;
         self.layouts.clear();
@@ -72,6 +80,7 @@ impl TextSystem {
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {
         self.font_state.has_unresolved_fallback = false;
+        self.font_state.fallbacks.clear_unresolved_chars();
         self.font_state.clear_primary_caches();
         self.font_state.invalidation_epoch = self.font_state.invalidation_epoch.wrapping_add(1);
         self.font_state.clear_pending_invalidation();

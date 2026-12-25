@@ -26,7 +26,9 @@ use super::monitor::{flip_window_screen_coordinates, ns_screen_for_display_id};
 use super::objc::{ENC_BOOL_0, ENC_VOID_1, add_m, impl_objc_subclass, retain_obj};
 use super::view::RuneView;
 use super::window_delegate::{AdoptedPanel, RuneWindowDelegate};
-use super::{MainThreadBound, MainThreadMarker, ffi};
+#[cfg(feature = "apple-private-apis")]
+use super::ffi;
+use super::{MainThreadBound, MainThreadMarker};
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
@@ -49,16 +51,13 @@ unsafe extern "C-unwind" fn imp_return_yes(_this: *mut AnyObject, _cmd: Sel) -> 
 }
 
 unsafe extern "C-unwind" fn imp_send_event(this: *mut AnyObject, _cmd: Sel, event: *mut NSEvent) {
-    if this.is_null() {
-        return;
-    }
+    if this.is_null() { return; }
+    #[cfg(not(feature = "apple-private-apis"))]
+    // SAFETY: `this` is a live `RuneWindow` (`NSWindow`); `event` is checked non-null before deref.
+    if unsafe { !event.is_null() && super::send_event::handle_window_ctrl_key_down(&*this.cast(), &*event) } { return; }
     // SAFETY: Forwarding `sendEvent:` to `NSWindow`'s superclass implementation.
-    unsafe {
-        let (): () = msg_send_super![this, class!(NSWindow), sendEvent: event];
-    }
-    if event.is_null() {
-        return;
-    }
+    unsafe { let (): () = msg_send_super![this, class!(NSWindow), sendEvent: event]; }
+    if event.is_null() { return; }
     // SAFETY: `this` is a live `RuneWindow` and `event` is a non-null live `NSEvent`.
     let (win, ev) = unsafe { (&*this.cast::<RuneWindow>(), &*event) };
     if ev.event_type() == NSEventType::MouseMoved
@@ -115,6 +114,60 @@ impl RuneWindow {
     }
 }
 
+/// Unbounded AppKit maximum content extent, matching `set_max_inner_size(None)`.
+pub(crate) const MAX_CONTENT_EXTENT: f64 = f32::MAX as f64;
+
+/// Converts an optional inner-size bound into logical AppKit points, replacing `None` or any
+/// non-finite / negative axis with `fallback` (`0.0` for min, [`MAX_CONTENT_EXTENT`] for max) so
+/// `clamp_initial_content_size`, `set_min_inner_size`, and `set_max_inner_size` stay consistent.
+pub(crate) fn sanitize_content_bound(
+    dimensions: Option<Size>,
+    scale: f64,
+    fallback: f64,
+) -> NSSize {
+    let axis = |v: f64| if v.is_finite() && v >= 0.0 { v } else { fallback };
+    match dimensions {
+        Some(dim) => {
+            let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+            let logical = dim.to_logical::<f64>(scale);
+            NSSize::new(axis(logical.width), axis(logical.height))
+        }
+        None => NSSize::new(fallback, fallback),
+    }
+}
+
+/// Clamps a requested initial logical content size against `min_inner_size` then
+/// `max_inner_size` (matching `RuneWindowDelegate::new`), skipping when `maximized` is set
+/// (matching `clamp_inner_size_if_restored`) or when either bound is `Size::Physical` (deferred to
+/// `RuneWindowDelegate::new` so it converts against the attached window's live
+/// `backing_scale_factor` rather than the main screen's scale).
+pub(crate) fn clamp_initial_content_size(
+    size: NSSize,
+    min_inner_size: Option<Size>,
+    max_inner_size: Option<Size>,
+    maximized: bool,
+) -> NSSize {
+    let mut w = if size.width.is_finite() { size.width.max(0.0) } else { 0.0 };
+    let mut h = if size.height.is_finite() { size.height.max(0.0) } else { 0.0 };
+    if maximized
+        || matches!(min_inner_size, Some(Size::Physical(_)))
+        || matches!(max_inner_size, Some(Size::Physical(_)))
+    {
+        return NSSize::new(w, h);
+    }
+    if min_inner_size.is_some() {
+        let min = sanitize_content_bound(min_inner_size, 1.0, 0.0);
+        w = w.max(min.width);
+        h = h.max(min.height);
+    }
+    if max_inner_size.is_some() {
+        let max = sanitize_content_bound(max_inner_size, 1.0, MAX_CONTENT_EXTENT);
+        w = w.min(max.width);
+        h = h.min(max.height);
+    }
+    NSSize::new(w, h)
+}
+
 /// Allocates and configures a new [`RuneWindow`] and its [`RuneView`] content view.
 pub(crate) fn new_ns_window(
     app_delegate: &RuneApplicationDelegate,
@@ -147,13 +200,19 @@ pub(crate) fn new_ns_window(
             Some(screen) => screen.frame(),
             None => {
                 let scale = main_screen().map_or(1.0, |s| s.backing_scale_factor());
-                let size = match attrs.inner_size {
+                let requested = match attrs.inner_size {
                     Some(s) => {
                         let logical = s.to_logical::<f64>(scale);
                         NSSize::new(logical.width, logical.height)
                     }
                     None => NSSize::new(800.0, 600.0),
                 };
+                let size = clamp_initial_content_size(
+                    requested,
+                    attrs.min_inner_size,
+                    attrs.max_inner_size,
+                    attrs.maximized,
+                );
                 let origin = match attrs.position {
                     Some(p) => {
                         let logical = p.to_logical::<f64>(scale);
@@ -436,9 +495,7 @@ impl MacOsWindow {
 
 impl WindowBackend for MacOsWindow {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return Err(HandleError::Unavailable);
-        };
+        let mtm = MainThreadMarker::new().ok_or(HandleError::Unavailable)?;
         let view = self.delegate.get(mtm).view();
         let ptr = NonNull::new(view.as_ptr().cast()).ok_or(HandleError::Unavailable)?;
         let raw = RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr));
@@ -589,7 +646,9 @@ impl WindowBackend for MacOsWindow {
         self.on_main(move |d| d.set_ime_allowed(allowed));
     }
 
-    fn set_ime_purpose(&self, _purpose: ImePurpose) {}
+    fn set_ime_purpose(&self, purpose: ImePurpose) {
+        self.on_main(move |d| d.view().ime_set_purpose(purpose));
+    }
 
     fn focus_window(&self) {
         self.on_main(RuneWindowDelegate::focus_window);
@@ -755,12 +814,17 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_blur(&self, blur: bool) {
-        let radius = if blur { 80 } else { 0 };
-        let win_num = self.window().window_number();
-        // SAFETY: Private CGS blur API on the main thread with valid `windowNumber`.
-        unsafe {
-            ffi::CGSSetWindowBackgroundBlurRadius(ffi::CGSMainConnectionID(), win_num, radius);
+        #[cfg(feature = "apple-private-apis")]
+        {
+            let radius = if blur { 80 } else { 0 };
+            let win_num = self.window().window_number();
+            // SAFETY: Private CGS blur API on the main thread with valid `windowNumber`.
+            unsafe {
+                ffi::CGSSetWindowBackgroundBlurRadius(ffi::CGSMainConnectionID(), win_num, radius);
+            }
         }
+        #[cfg(not(feature = "apple-private-apis"))]
+        let _ = blur;
     }
 
     pub(crate) fn is_visible(&self) -> Option<bool> {

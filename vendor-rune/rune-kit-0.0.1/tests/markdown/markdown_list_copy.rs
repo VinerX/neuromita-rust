@@ -408,3 +408,195 @@ fn mixed_direction_markdown_lists_place_each_item_marker_beside_its_own_text() {
     assert!(ctrl0[0] > body0[0] + body0[2] - 1.0, "Arabic task checkbox sits on right: ctrl={ctrl0:?} body={body0:?}");
     assert!(ctrl1[0] + ctrl1[2] <= body1[0] + 1.0, "English task checkbox sits on left: ctrl={ctrl1:?} body={body1:?}");
 }
+
+#[test]
+fn copy_source_slices_items_across_streaming_list_chunk_boundaries() {
+    let mut src = String::new();
+    for i in 0..40 {
+        if i == 33 {
+            src.push_str("- **Item 33**\n  - *Sub 0*\n  - `Sub 1`\n");
+        } else {
+            src.push_str(&format!("- **Item {i}**\n"));
+        }
+    }
+    let mut rt = Runtime::new(
+        src,
+        |s: &String, _| {
+            let k = Kit::neutral(true);
+            let md = Markdown::new(s.as_str())
+                .streaming(true)
+                .reveal(0.0)
+                .selectable(true)
+                .copy_source(true)
+                .build(&k)
+                .key("note");
+            col().w_full().padding(10.0).child(md)
+        },
+        (480.0, 2400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    let copy_now = |rt: &mut Runtime<String>| {
+        rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+        clip.content().map(|c| c.text().to_owned()).unwrap_or_default()
+    };
+
+    // Single whole item inside chunk c0.
+    let i30_path = elem(&rt, "note/b0/g0/c0/i30/#1/b0").path;
+    rt.update(|_, tx| tx.select_all_text(i30_path));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(copy_now(&mut rt), "- **Item 30**");
+
+    // Range spanning the c0 -> c1 chunk boundary (i30..=i32).
+    let r30 = elem(&rt, "note/b0/g0/c0/i30/#1/b0").rect;
+    let r32 = elem(&rt, "note/b0/g0/c1/i32/#1/b0").rect;
+    let from = (r30[0] + 0.5, r30[1] + r30[3] / 2.0);
+    let to = (r32[0] + r32[2] - 1.0, r32[1] + r32[3] / 2.0);
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=6 {
+        let f = step as f32 / 6.0;
+        rt.pointer_move(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(to.0, to.1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(copy_now(&mut rt), "- **Item 30**\n- **Item 31**\n- **Item 32**");
+
+    // Nested list item inside chunked item i33.
+    let sub0 = elem(&rt, "note/b0/g0/c1/i33/#1/b1/i0/#1/b0").path;
+    rt.update(|_, tx| tx.select_all_text(sub0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(copy_now(&mut rt), "  - *Sub 0*");
+}
+
+#[test]
+fn readonly_task_marker_drag_works_inside_chunked_streaming_list() {
+    let mut src = String::new();
+    for i in 0..40 {
+        src.push_str(&format!("- [ ] Task {i:02}\n"));
+    }
+    let mut rt = Runtime::new(
+        src,
+        |s: &String, _| {
+            let k = Kit::neutral(true);
+            let md = Markdown::new(s.as_str())
+                .streaming(true)
+                .reveal(0.0)
+                .selectable(true)
+                .copy_source(true)
+                .on_task(|_: &mut String, _, _, _| {})
+                .tasks_read_only()
+                .build(&k)
+                .key("note");
+            col().w_full().padding(10.0).child(md)
+        },
+        (480.0, 2400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    let ctrl = elem(&rt, "note/b0/g0/c0/i0/control").rect;
+    let body = elem(&rt, "note/b0/g0/c0/i0/#1/b0").rect;
+    let from = (ctrl[0] + ctrl[2] * 0.5, ctrl[1] + ctrl[3] * 0.5);
+    let to = (body[0] + body[2] - 1.0, body[1] + body[3] * 0.5);
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=6 {
+        let f = step as f32 / 6.0;
+        rt.pointer_move(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(to.0, to.1);
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some("- [ ] Task 00"));
+}
+
+#[test]
+fn arabic_reply_with_latin_first_headings_lists_quotes_tables_and_code_lays_out_rtl() {
+    const SRC: &str = concat!(
+        "## Bigger and Better — عنوان يبدأ بالإنجليزية\n\n",
+        "- **Bigger and Better** — لعبة قديمة تبدأ بمشبك ورق.\n\n",
+        "1. **Save Karyn** — بند مرقم يبدأ بإنجليزية.\n\n",
+        "**Potato Salad Kickstarter** — فقرة تبدأ باسم إنجليزي.\n\n",
+        "> **Forehead ad auction** — اقتباس يبدأ باسم إنجليزي.\n\n",
+        "| API | الوصف | الحالة |\n",
+        "| --- | --- | --- |\n",
+        "| /v1/chat | إرسال رسالة جديدة | نشط |\n\n",
+        "```rust\n",
+        "fn main() {}\n",
+        "```\n",
+    );
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let md = Markdown::new(SRC)
+            .code_frame(|card, c| {
+                col()
+                    .key(format!("code-{}", c.index))
+                    .w_full()
+                    .child(rune::row().w_full().justify_end().child(rune::el().key("copy").size(24.0, 24.0)))
+                    .child(card)
+            })
+            .build(&k)
+            .key("note");
+        col().w_full().padding(10.0).dir(rune::Direction::Ltr).child(md)
+    }
+    let mut rt = Runtime::new((), view, (960.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let ink_x = |rect: [f32; 4]| -> [f32; 2] {
+        rt.instances
+            .iter()
+            .filter(|i| i.params[1] == rune::render::KIND_GLYPH)
+            .filter(|i| {
+                let (x, y) = (i.rect[0] + i.rect[2] * 0.5, i.rect[1] + i.rect[3] * 0.5);
+                x >= rect[0] - 1.0 && x <= rect[0] + rect[2] + 1.0 && y >= rect[1] - 1.0 && y <= rect[1] + rect[3] + 1.0
+            })
+            .fold([f32::MAX, f32::MIN], |[l, r], i| [l.min(i.rect[0]), r.max(i.rect[0] + i.rect[2])])
+    };
+    for (label, suffix) in [("heading", "note/b0"), ("paragraph", "note/b3")] {
+        let rect = elem(&rt, suffix).rect;
+        let [left, right] = ink_x(rect);
+        assert!(left < right, "{label} must draw glyphs inside {rect:?}");
+        assert!(
+            (rect[0] + rect[2]) - right < left - rect[0],
+            "{label} must align to physical right in RTL: rect={rect:?} ink=[{left}, {right}]"
+        );
+    }
+    for (label, item_sfx, body_sfx) in [
+        ("unordered", "note/b1/i0", "note/b1/i0/#1/b0"),
+        ("ordered", "note/b2/i0", "note/b2/i0/#1/b0"),
+    ] {
+        let li = elem(&rt, item_sfx).rect;
+        let body = elem(&rt, body_sfx).rect;
+        assert!(
+            (li[0] + li[2]) > (body[0] + body[2]) + 1.0 && (body[0] - li[0]).abs() < 1.0,
+            "{label} Latin-first Arabic item marker must sit on right: li={li:?} body={body:?}"
+        );
+    }
+    let q_row = elem(&rt, "note/b4").rect;
+    let q_rule = elem(&rt, "note/b4/#0").rect;
+    let q_body = elem(&rt, "note/b4/#1/b0").rect;
+    assert!(
+        q_rule[0] >= q_body[0] + q_body[2] - 0.5 && (q_row[0] + q_row[2]) - (q_body[0] + q_body[2]) > 1.0,
+        "Latin-first Arabic blockquote rule must sit on right: row={q_row:?} rule={q_rule:?} body={q_body:?}"
+    );
+    let c0 = elem(&rt, "/th/c0").rect;
+    let c1 = elem(&rt, "/th/c1").rect;
+    assert!(c0[0] > c1[0] + c1[2] - 1.0, "RTL table places c0 to the right of c1: c0={c0:?} c1={c1:?}");
+
+    let code_box = elem(&rt, "note/b6/code-0").rect;
+    let copy_btn = elem(&rt, "/copy").rect;
+    assert!(
+        copy_btn[0] > code_box[0] + code_box[2] * 0.5,
+        "code_frame toolbar must stay on physical right inside RTL reply: frame={code_box:?} copy={copy_btn:?}"
+    );
+}

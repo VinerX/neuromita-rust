@@ -126,6 +126,7 @@ fn destroyed_default_buffer_releases_creation_staging_when_last_view_drops() {
         RequestAdapterOptions,
     };
 
+    let _pool_guard = crate::dx12::sync::pool_tests::lock_warp_pool_tests();
     let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
     let adapter = instance
         .request_adapter(&RequestAdapterOptions {
@@ -218,6 +219,6 @@ fn destroyed_default_buffer_releases_creation_staging_when_last_view_drops() {
         ),
         (0, 0, 1, 1)
     );
-    assert!(queue.sync.upload_ring.staged_buffer_destinations().is_empty());
+    assert!(queue.sync.upload_ring.try_for_each_staged_buffer_destination(|_| Err(())).is_ok());
     drop((buf1, buf2, buf3, buf4));
 }

@@ -31,6 +31,7 @@ default = [
     "syntax",
     "studio",
 ]
+extra-widgets = ["rune-kit-core/extra-widgets"]
 frame-profile = ["rune-kit-core/frame-profile"]
 markdown = ["rune-kit-core/markdown"]
 math = [
@@ -38,6 +39,7 @@ math = [
     "rune-kit-core/math",
 ]
 media-viewer = ["rune-kit-core/media-viewer"]
+menu = ["rune-kit-core/menu"]
 mermaid = [
     "markdown",
     "rune-kit-core/mermaid",
@@ -45,10 +47,12 @@ mermaid = [
 node-graph = ["rune-kit-core/node-graph"]
 number-pad = ["rune-kit-core/number-pad"]
 serde = ["rune-kit-core/serde"]
+shell-layout = ["rune-kit-core/shell-layout"]
 sortable = ["rune-kit-core/sortable"]
 studio = ["rune-kit-core/studio"]
 swipe-row = ["rune-kit-core/swipe-row"]
 syntax = ["rune-kit-core/syntax"]
+table = ["rune-kit-core/table"]
 timeline = ["rune-kit-core/timeline"]
 wheel-picker = ["rune-kit-core/wheel-picker"]
 zoom-pan = ["rune-kit-core/zoom-pan"]
@@ -66,32 +70,11 @@ name = "glyphs"
 path = "examples/glyphs.rs"
 
 [[example]]
-name = "layout_text_cost"
-path = "examples/layout_text_cost/main.rs"
-required-features = [
-    "markdown",
-    "frame-profile",
-]
-
-[[example]]
-name = "markdown_large_bench"
-path = "examples/markdown_large_bench/main.rs"
-required-features = ["markdown"]
-
-[[example]]
 name = "markdown_math"
 path = "examples/markdown_math.rs"
 required-features = [
     "markdown",
     "math",
-]
-
-[[example]]
-name = "markdown_resize"
-path = "examples/markdown_resize.rs"
-required-features = [
-    "markdown",
-    "frame-profile",
 ]
 
 [[example]]
@@ -108,14 +91,6 @@ name = "rich_editor"
 path = "examples/rich_editor.rs"
 
 [[example]]
-name = "scroll_bench"
-path = "examples/scroll_bench.rs"
-required-features = [
-    "markdown",
-    "frame-profile",
-]
-
-[[example]]
 name = "scroll_x"
 path = "examples/scroll_x.rs"
 required-features = ["markdown"]
@@ -123,10 +98,12 @@ required-features = ["markdown"]
 [[example]]
 name = "shell"
 path = "examples/shell.rs"
+required-features = ["shell-layout"]
 
 [[example]]
 name = "shortcut_recorder"
 path = "examples/shortcut_recorder.rs"
+required-features = ["extra-widgets"]
 
 [[example]]
 name = "tab_strip"
@@ -135,10 +112,12 @@ path = "examples/tab_strip.rs"
 [[example]]
 name = "table"
 path = "examples/table.rs"
+required-features = ["table"]
 
 [[example]]
 name = "tree"
 path = "examples/tree.rs"
+required-features = ["menu"]
 
 [[test]]
 name = "a11y"
@@ -182,6 +161,10 @@ required-features = ["markdown"]
 name = "runtime_markdown_renderers"
 path = "tests/runtime_markdown_renderers.rs"
 required-features = ["markdown"]
+
+[[test]]
+name = "spatial_scrollbar"
+path = "tests/spatial_scrollbar.rs"
 
 [dependencies.rune-kit-core]
 path = '..\rune-kit-core'

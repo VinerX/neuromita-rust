@@ -16,7 +16,7 @@ use crate::{
 
 use super::super::editor::EditorConfig;
 use super::super::stack::PageStack;
-use super::super::touch::{ACTION_DOWN, RawAndroidTouchTelemetry};
+use super::super::touch::{ACTION_DOWN, RawAndroidTouch, RawAndroidTouchTelemetry};
 use super::{Effect, Event, State, Surface, step};
 
 fn run(state: &mut State, event: Event) -> Vec<Effect> {
@@ -40,7 +40,7 @@ fn frame_done(animating: bool, editor: Option<EditorConfig>) -> Event {
 
 fn scroll_y_of(core: &crate::runtime::RuntimeCore, key: &str) -> f64 {
     let i = core.live_named(None, key).expect("live scroll viewport");
-    let id = core.tree.nodes[i].id;
+    let id = core.tree.node(i).id;
     core.semantic_view().scroll_state(id).map_or(0.0, |st| st.offset)
 }
 
@@ -323,13 +323,14 @@ fn stale_events_while_detached_are_ignored_and_background_wake_is_preserved() {
             keyboard_px: 200,
             scale: 2.0,
         },
-        Event::Touch {
+        Event::Touch(RawAndroidTouch {
             action: ACTION_DOWN,
             flags: 0,
             pointer_id: 1,
             x_px: 100.0,
             y_px: 200.0,
             time_ms: 42,
+            time_ns: 42_000_000,
             telemetry: RawAndroidTouchTelemetry {
                 tool_type: 1,
                 button_state: 0,
@@ -339,7 +340,7 @@ fn stale_events_while_detached_are_ignored_and_background_wake_is_preserved() {
                 touch_major_px: 0.0,
                 touch_minor_px: 0.0,
             },
-        },
+        }),
     ];
     for event in stale_events {
         assert!(run(&mut s, event).is_empty(), "stale event while detached must emit nothing");

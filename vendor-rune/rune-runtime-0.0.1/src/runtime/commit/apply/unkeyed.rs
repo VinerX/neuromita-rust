@@ -2,597 +2,640 @@
 //! layout rect jumped when their parent's unkeyed child count changed, and emits a one-time
 //! per-parent debug / `key_warnings` diagnostic when an interactive reused unkeyed sibling shifts.
 
-#[cfg(debug_assertions)]
+use std::cell::{Cell, RefCell};
+#[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
 use std::collections::BTreeSet;
-#[cfg(debug_assertions)]
-use std::sync::Mutex;
+use std::ops::{Deref, DerefMut};
 
 use super::*;
+use crate::runtime::rest::{
+    hash_usable_cap, register_thread_rest_hook, register_thread_trim_hook, shrink_clear, shrink_map,
+};
 
-#[cfg(debug_assertions)]
-static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+mod cold;
 
-#[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
-thread_local! {
-    static SCOPED_WARNED: std::cell::RefCell<Option<(BTreeSet<String>, usize)>> = const { std::cell::RefCell::new(None) };
+#[derive(Clone, Copy)]
+pub(super) struct ShiftInputs<'a> {
+    pub(super) old: types::OldTreeView<'a>,
+    pub(super) tree: &'a types::TreeState,
+    pub(super) old_geom: types::NodeGeom<'a>,
+    pub(super) new_geom: types::NodeGeom<'a>,
+    pub(super) taffy: &'a LayoutEngine,
 }
 
-#[cfg(debug_assertions)]
-fn mark_warned(parent_path: String) -> bool {
-    #[cfg(any(test, feature = "test-helpers"))]
-    if let Some(inserted) = SCOPED_WARNED.with(|slot| {
-        slot.borrow_mut().as_mut().map(|(set, count)| {
-            let inserted = set.insert(parent_path.clone());
-            if inserted {
-                *count += 1;
-            }
-            inserted
-        })
-    }) {
-        return inserted;
-    }
-    crate::sync::lock_unpoisoned(&WARNED).insert(parent_path)
+/// Epoch-guarded thread-local scratch contract shared with `scan` and `anchor::layout::deferred`.
+pub(crate) trait PooledScratch: Default + 'static {
+    fn clear(&mut self);
+    fn has_capacity(&self) -> bool;
+    /// Clears, applies steady-state capacity caps, and reports whether any capacity remains.
+    fn cap(&mut self) -> bool;
+    /// Clears, shrinks to active trim floors, and reports whether any capacity remains.
+    fn trim(&mut self) -> bool;
 }
 
-#[inline]
-fn rect_changed(a: MRect, b: MRect) -> bool {
-    const EPS: f32 = 1.0 / 64.0;
-    (a.x - b.x).abs() > EPS
-        || (a.y - b.y).abs() > EPS
-        || (a.w - b.w).abs() > EPS
-        || (a.h - b.h).abs() > EPS
+/// Thread-local single-slot scratch descriptor using `try_with` / `try_borrow_mut`,
+/// `Option::take`, rest/trim epoch tracking, and outer-`Option` drop outside any TLS borrow.
+pub(crate) struct PooledScratchPool<T: PooledScratch> {
+    pub(crate) slot: &'static rune_core::tls::LocalKey<RefCell<Option<T>>>,
+    pub(crate) epoch: &'static rune_core::tls::LocalKey<Cell<u64>>,
+    pub(crate) registered: &'static rune_core::tls::LocalKey<Cell<bool>>,
+    pub(crate) on_trim: fn(),
+    pub(crate) on_rest: fn(),
 }
 
-/// Bitmask of input-handling capabilities on a single live (non-inert) node.
-fn input_handler_mask(n: &Node) -> u32 {
-    if n.inert() {
-        return 0;
-    }
-    let mut mask = 0u32;
-    if n.input.is_some() { mask |= 1 << 0; }
-    if n.focus.enabled { mask |= 1 << 1; }
-    if let Some(h) = n.handlers.get() {
-        if h.on_press.is_some() { mask |= 1 << 2; }
-        if h.on_double_press.is_some() { mask |= 1 << 3; }
-        if h.on_secondary_press.is_some() { mask |= 1 << 4; }
-        if h.on_middle_press.is_some() { mask |= 1 << 5; }
-        if h.on_hover.is_some() { mask |= 1 << 6; }
-        if h.on_hover_change.is_some() { mask |= 1 << 7; }
-        if h.on_pointer_move.is_some() { mask |= 1 << 8; }
-        if h.pointer_lock.is_some() { mask |= 1 << 9; }
-        if h.on_drag.is_some() { mask |= 1 << 10; }
-        if h.drag_out.is_some() { mask |= 1 << 11; }
-        if h.app_drag.is_some() { mask |= 1 << 12; }
-        if h.edge_drags.is_some() { mask |= 1 << 13; }
-        if h.drop.is_some() { mask |= 1 << 14; }
-        if h.app_drop.is_some() { mask |= 1 << 15; }
-        if h.modal.is_some() { mask |= 1 << 16; }
-        if h.gestures.as_ref().is_some_and(|g| g.takes_gestures()) { mask |= 1 << 17; }
-        if h.on_a11y_action.is_some() || h.custom_a11y_actions.is_some() || h.on_magic_tap.is_some() { mask |= 1 << 18; }
-        if h.key_layer.is_some() || h.on_escape.is_some() || h.on_back_gesture.is_some() || h.menu_bar_key.is_some() || h.menu_shortcut.is_some() || h.menu_shortcut_fallback.is_some() { mask |= 1 << 19; }
-        if h.has_long_press() { mask |= 1 << 20; }
-        if h.keymap.as_deref().is_some_and(|k| k.is_active()) { mask |= 1 << 21; }
-        if h.has_modified_press() { mask |= 1 << 22; }
-        if h.system_context_menu.is_some() { mask |= 1 << 23; }
-        if h.selection_menu.is_some() { mask |= 1 << 24; }
-    }
-    mask
+impl<T: PooledScratch> Clone for PooledScratchPool<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
 }
 
-/// Whether any descendant of `root` in DFS-preorder `nodes` takes input.
-fn subtree_takes_input(nodes: &[Node], root: usize) -> bool {
-    nodes[root + 1..]
-        .iter()
-        .take_while(|n| n.parent() >= Some(root))
-        .any(|n| input_handler_mask(n) != 0)
+impl<T: PooledScratch> Copy for PooledScratchPool<T> {}
+
+/// RAII checkout guard that discards on unwind, contention, or stale epoch and parks outside TLS borrows.
+pub(crate) struct PooledScratchGuard<T: PooledScratch> {
+    scratch: T,
+    rest_epoch: Option<u64>,
+    pool: PooledScratchPool<T>,
 }
 
-#[inline]
-fn old_is_unkeyed(old: &Node, nodes: &[Node], node_index: &NodeIndex) -> bool {
-    if old.is_moved_stub() {
-        node_index
-            .get(&old.id)
-            .and_then(|&ni| nodes.get(ni))
-            .is_some_and(|n| n.key.is_none())
-    } else {
-        old.key.is_none()
+impl<T: PooledScratch> Deref for PooledScratchGuard<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T { &self.scratch }
+}
+
+impl<T: PooledScratch> DerefMut for PooledScratchGuard<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T { &mut self.scratch }
+}
+
+impl<T: PooledScratch> Drop for PooledScratchGuard<T> {
+    fn drop(&mut self) {
+        let Some(expected_epoch) = self.rest_epoch else { return };
+        if std::thread::panicking() || !self.scratch.has_capacity() { return; }
+        let stale_epoch = expected_epoch.wrapping_add(1);
+        if self.pool.epoch.try_with(Cell::get).unwrap_or(stale_epoch) != expected_epoch { return; }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if scratch.cap() {
+            self.pool.park(scratch, expected_epoch);
+        }
     }
 }
 
 #[cold]
 #[inline(never)]
-fn emit_warning(
-    parent_path: &str,
-    child_path: &str,
-    old_count: u32,
-    new_count: u32,
-    key_warnings: &mut Option<Vec<String>>,
-) {
-    let message = || {
-        format!(
-            "unkeyed sibling shift under {parent_path:?} ({old_count} -> {new_count} unkeyed \
-             children; reused {child_path:?}): inserting or removing ahead of unkeyed siblings \
-             reassigns their identity; give dynamic siblings .key(...)"
-        )
-    };
-    if let Some(out) = key_warnings.as_mut() {
-        out.push(message());
-    }
-    #[cfg(debug_assertions)]
-    if mark_warned(parent_path.to_owned()) {
-        eprintln!("rune: {} (debug builds only)", message());
-    }
+fn register_pool_hooks(on_trim: fn(), on_rest: fn()) {
+    register_thread_trim_hook(on_trim);
+    register_thread_rest_hook(on_rest);
 }
 
-/// Ordered, pairwise-disjoint interior ranges `start + 1 .. start + len` of `same_path`
-/// [`memo_reuse::ReusedSpan`]s whose subtrees are identical between `old_nodes` and `nodes`.
-/// Keeping the span root `start` unskipped preserves sibling counts and shift detection under
-/// the span's parent outside the span.
-#[doc(hidden)] pub enum SkipRanges<'a> {
-    Inline {
-        reused: &'a [memo_reuse::ReusedSpan],
-        old_len: usize,
-        new_len: usize,
-        use_old: bool,
-    },
-    Sorted(Vec<(usize, usize)>),
-}
-
-impl<'a> SkipRanges<'a> {
+impl<T: PooledScratch> PooledScratchPool<T> {
     #[inline]
-    fn active(s: &memo_reuse::ReusedSpan, old_len: usize, new_len: usize) -> bool {
-        s.same_path
-            && s.len > 1
-            && s.old_start.checked_add(s.len).is_some_and(|e| e <= old_len)
-            && s.new_start.checked_add(s.len).is_some_and(|e| e <= new_len)
+    pub(crate) fn ensure_hooks(self) {
+        if !self.registered.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+            register_pool_hooks(self.on_trim, self.on_rest);
+        }
     }
 
-    #[doc(hidden)] pub fn build(reused: &'a [memo_reuse::ReusedSpan], old_len: usize, new_len: usize, use_old: bool) -> Self {
-        let mut prev_end = 0usize;
-        let mut ordered = true;
-        for s in reused {
-            if !Self::active(s, old_len, new_len) {
+    #[inline]
+    fn take_slot(self) -> Option<T> {
+        self.slot
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut s| s.take()))
+            .ok()
+            .flatten()
+    }
+
+    #[inline]
+    fn bump_epoch(self) -> Option<u64> {
+        self.epoch
+            .try_with(|epoch| {
+                let next = epoch.get().wrapping_add(1);
+                epoch.set(next);
+                next
+            })
+            .ok()
+    }
+
+    pub(crate) fn park(self, scratch: T, expected_epoch: u64) {
+        let stale_epoch = expected_epoch.wrapping_add(1);
+        let mut incoming = Some(scratch);
+        self.slot
+            .try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && slot.is_none()
+                    && self.epoch.try_with(Cell::get).unwrap_or(stale_epoch) == expected_epoch
+                {
+                    *slot = incoming.take();
+                }
+            })
+            .ok();
+        drop(incoming);
+    }
+
+    pub(crate) fn trim(self) {
+        let epoch = self.bump_epoch();
+        let Some(mut scratch) = self.take_slot() else { return };
+        let Some(epoch) = epoch else {
+            drop(scratch);
+            return;
+        };
+        if scratch.trim() {
+            self.park(scratch, epoch);
+        }
+    }
+
+    pub(crate) fn release(self) {
+        self.bump_epoch();
+        let evicted = self.take_slot();
+        drop(evicted);
+    }
+
+    #[inline]
+    pub(crate) fn checkout(self) -> PooledScratchGuard<T> {
+        self.ensure_hooks();
+        let (mut scratch, rest_epoch) = self
+            .slot
+            .try_with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else {
+                    return (T::default(), None);
+                };
+                let scratch = slot.take().unwrap_or_default();
+                let epoch = self.epoch.try_with(Cell::get).ok();
+                (scratch, epoch)
+            })
+            .unwrap_or_else(|_| (T::default(), None));
+        scratch.clear();
+        PooledScratchGuard { scratch, rest_epoch, pool: self }
+    }
+}
+
+const UNKEYED_OLD_BY_ID_MAX_CAP: usize = 256;
+const UNKEYED_OLD_PARENT_MAX_CAP: usize = 512;
+const UNKEYED_ABS_MAX_CAP: usize = 128;
+const UNKEYED_TRIM_CAP: usize = 32;
+
+#[derive(Default)]
+pub(super) struct UnkeyedScratch {
+    pub(super) old_by_id: HashMap<NodeId, usize>,
+    pub(super) old_parent_map: HashMap<NodeId, usize>,
+    pub(super) abs_parents: Vec<usize>,
+}
+
+impl PooledScratch for UnkeyedScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.old_by_id.clear();
+        self.old_parent_map.clear();
+        self.abs_parents.clear();
+    }
+
+    #[inline]
+    fn has_capacity(&self) -> bool {
+        self.old_by_id.capacity() > 0
+            || self.old_parent_map.capacity() > 0
+            || self.abs_parents.capacity() > 0
+    }
+
+    fn cap(&mut self) -> bool {
+        self.clear();
+        let id_bound = hash_usable_cap(UNKEYED_OLD_BY_ID_MAX_CAP);
+        if self.old_by_id.capacity() > id_bound || self.abs_parents.capacity() > UNKEYED_ABS_MAX_CAP {
+            self.shrink_cold();
+        }
+        if self.old_by_id.capacity() > id_bound {
+            self.old_by_id = HashMap::default();
+        }
+        if self.abs_parents.capacity() > UNKEYED_ABS_MAX_CAP {
+            self.abs_parents = Vec::new();
+        }
+        shrink_map(&mut self.old_parent_map, UNKEYED_OLD_PARENT_MAX_CAP);
+        if self.old_parent_map.capacity() > hash_usable_cap(UNKEYED_OLD_PARENT_MAX_CAP) {
+            self.old_parent_map = HashMap::default();
+        }
+        self.has_capacity()
+    }
+
+    fn trim(&mut self) -> bool {
+        self.clear();
+        let hash_bound = hash_usable_cap(UNKEYED_TRIM_CAP);
+        shrink_map(&mut self.old_by_id, UNKEYED_TRIM_CAP);
+        if self.old_by_id.capacity() > hash_bound {
+            self.old_by_id = HashMap::default();
+        }
+        shrink_map(&mut self.old_parent_map, UNKEYED_TRIM_CAP);
+        if self.old_parent_map.capacity() > hash_bound {
+            self.old_parent_map = HashMap::default();
+        }
+        shrink_clear(&mut self.abs_parents, UNKEYED_TRIM_CAP);
+        if self.abs_parents.capacity() > UNKEYED_TRIM_CAP {
+            self.abs_parents = Vec::new();
+        }
+        self.has_capacity()
+    }
+}
+
+rune_core::tls::thread_local! {
+    static UNKEYED_SCRATCH: RefCell<Option<UnkeyedScratch>> = const { RefCell::new(None) };
+    static UNKEYED_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static UNKEYED_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn trim_unkeyed_scratch() { unkeyed_pool().trim(); }
+fn release_unkeyed_scratch() { unkeyed_pool().release(); }
+
+#[inline(always)]
+fn unkeyed_pool() -> PooledScratchPool<UnkeyedScratch> {
+    PooledScratchPool {
+        slot: &UNKEYED_SCRATCH,
+        epoch: &UNKEYED_REST_EPOCH,
+        registered: &UNKEYED_HOOKS_REGISTERED,
+        on_trim: trim_unkeyed_scratch,
+        on_rest: release_unkeyed_scratch,
+    }
+}
+
+#[inline]
+fn with_unkeyed_scratch<R>(f: impl FnOnce(&mut UnkeyedScratch) -> R) -> R {
+    let mut guard = unkeyed_pool().checkout();
+    let out = f(&mut guard);
+    drop(guard);
+    out
+}
+
+/// Whether `summary` recorded any unkeyed `Position::Absolute` node in `tree`.
+/// Runs in O(1) when `summary.unkeyed_out_of_flow` is empty (typical for in-flow trees).
+#[inline]
+#[doc(hidden)] pub fn has_unkeyed_abs(
+    summary: &scan::TreeScanSummary,
+    tree: &types::TreeState,
+    taffy: &LayoutEngine,
+) -> bool {
+    summary
+        .unkeyed_out_of_flow
+        .iter()
+        .any(|&i| tree.get_node(i).is_some_and(|n| taffy.style(n.taffy).position() == Position::Absolute))
+}
+
+#[inline]
+fn push_parents_for_slot(
+    s: usize,
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    touched: &mut Vec<usize>,
+) {
+    if let Some(p) = tree.parent_of(s)
+        && tree.is_present(p)
+    {
+        touched.push(p);
+    }
+    if let Some(op) = old.old_parent_of(s)
+        && let Some(op_n) = old.old_node(op)
+        && let Some(np) = tree.index_of_id(op_n.id).filter(|&i| tree.is_present(i))
+    {
+        touched.push(np);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fill_old_parent_map(old: &types::OldTreeView<'_>, map: &mut HashMap<NodeId, usize>) {
+    map.clear();
+    let undo = old.undo();
+    map.reserve(undo.updated_nodes.len().saturating_add(undo.removed.len()));
+    for (s, _) in &undo.updated_nodes {
+        if let Some(n) = old.old_node(*s) {
+            map.entry(n.id).or_insert(*s);
+        }
+    }
+    for (s, _, _, _, _) in &undo.removed {
+        if let Some(n) = old.old_node(*s) {
+            map.entry(n.id).or_insert(*s);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_unkeyed_shifts_core(
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    delta: &types::CommitDelta,
+    taffy: &LayoutEngine,
+    key_warnings: &mut Option<Vec<String>>,
+    touched: &mut Vec<usize>,
+    snap: &mut Vec<bool>,
+    check_warn: bool,
+    has_unkeyed_abs_hint: bool,
+    unkeyed_out_of_flow: Option<&[usize]>,
+) {
+    snap.clear();
+    if old.old_present_count() == 0
+        || tree.present_count() == 0
+        || !tree.topo_is_synced()
+        || (!check_warn && !has_unkeyed_abs_hint)
+    {
+        return;
+    }
+    if !check_warn && let Some(oof) = unkeyed_out_of_flow && oof.is_empty() {
+        return;
+    }
+    let undo = old.undo();
+    if delta.is_empty() && undo.updated_nodes.is_empty() && undo.exiting_changed.is_empty() {
+        return;
+    }
+
+    touched.clear();
+    for &s in delta
+        .inserted
+        .iter()
+        .chain(&delta.removed)
+        .chain(&delta.parked)
+        .chain(&delta.unparked)
+    {
+        push_parents_for_slot(s, old, tree, touched);
+    }
+    for s in delta
+        .updated
+        .iter()
+        .copied()
+        .chain(undo.updated_nodes.iter().map(|(s, _)| *s))
+        .chain(undo.exiting_changed.iter().map(|&(s, _)| s))
+    {
+        let was_present = old.old_is_present(s);
+        let now_present = tree.is_present(s);
+        let was_unkeyed = was_present && old.old_node(s).is_some_and(|n| n.key.is_none());
+        let now_unkeyed = now_present && tree.node(s).key.is_none();
+        if was_present != now_present
+            || was_unkeyed != now_unkeyed
+            || old.old_parent_of(s) != tree.parent_of(s)
+        {
+            push_parents_for_slot(s, old, tree, touched);
+        }
+    }
+    for &s in &delta.topo_changed {
+        if old.old_parent_of(s) != tree.parent_of(s) {
+            push_parents_for_slot(s, old, tree, touched);
+        }
+    }
+    if touched.is_empty() {
+        return;
+    }
+    if touched.len() > 1 {
+        rune_core::sort::small_sort_unstable_by(touched, |a, b| a < b);
+        touched.dedup();
+    }
+
+    let input = ShiftInputs { old: *old, tree, old_geom, new_geom, taffy };
+    let undo_entries = undo.removed.len().saturating_add(undo.updated_nodes.len());
+    with_unkeyed_scratch(|sc| {
+        let filter_abs_parents = !check_warn && unkeyed_out_of_flow.is_some();
+        if let Some(oof) = unkeyed_out_of_flow.filter(|_| !check_warn) {
+            for &i in oof {
+                if let Some(n) = tree.get_node(i)
+                    && let Some(p) = n.parent()
+                    && tree.is_present(p)
+                    && n.key.is_none()
+                    && !n.in_flow()
+                    && taffy.style(n.taffy).position() == Position::Absolute
+                {
+                    sc.abs_parents.push(p);
+                }
+            }
+            if sc.abs_parents.is_empty() {
+                return;
+            }
+            if sc.abs_parents.len() > 1 {
+                rune_core::sort::small_sort_unstable_by(&mut sc.abs_parents, |a, b| a < b);
+                sc.abs_parents.dedup();
+            }
+        }
+
+        let mut old_parent_map_ready = false;
+        for &new_p in touched.iter() {
+            if filter_abs_parents && sc.abs_parents.binary_search(&new_p).is_err() {
                 continue;
             }
-            let start = if use_old { s.old_start } else { s.new_start };
-            if start < prev_end {
-                ordered = false;
-                break;
+            let new_pid = tree.node(new_p).id;
+            let old_p = if old.old_node(new_p).is_some_and(|n| n.id == new_pid) {
+                new_p
+            } else if touched.len().saturating_mul(undo_entries) > 4096 {
+                if !old_parent_map_ready {
+                    fill_old_parent_map(old, &mut sc.old_parent_map);
+                    old_parent_map_ready = true;
+                }
+                let Some(&op) = sc.old_parent_map.get(&new_pid) else { continue };
+                op
+            } else {
+                let Some(op) = old.old_slot_by_id(new_pid, None) else { continue };
+                op
+            };
+            if !old.old_is_present(old_p) {
+                continue;
             }
-            prev_end = start + s.len;
-        }
-        if ordered {
-            return Self::Inline { reused, old_len, new_len, use_old };
-        }
-        let mut ranges: Vec<(usize, usize)> = reused
-            .iter()
-            .filter(|s| Self::active(s, old_len, new_len))
-            .map(|s| {
-                let start = if use_old { s.old_start } else { s.new_start };
-                (start + 1, start + s.len)
-            })
-            .collect();
-        rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| a.0 < b.0);
-        Self::Sorted(ranges)
-    }
-
-    #[doc(hidden)] pub fn for_each_index(&self, len: usize, mut f: impl FnMut(usize)) {
-        match self {
-            Self::Inline { reused, old_len, new_len, use_old } => {
-                let mut cur = 0usize;
-                let mut i = 0usize;
-                while i < len {
-                    while cur < reused.len() {
-                        let s = &reused[cur];
-                        if !Self::active(s, *old_len, *new_len) {
-                            cur += 1;
-                            continue;
-                        }
-                        let end = (if *use_old { s.old_start } else { s.new_start }) + s.len;
-                        if end <= i {
-                            cur += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    if let Some(s) = reused.get(cur) {
-                        let start = if *use_old { s.old_start } else { s.new_start };
-                        if i > start && i < start + s.len {
-                            i = start + s.len;
-                            continue;
-                        }
-                    }
-                    f(i);
-                    i += 1;
+            let mut oc = 0u32;
+            for c in old.old_children(old_p) {
+                if old.old_is_present(c) && old.old_node(c).is_some_and(|n| n.key.is_none()) {
+                    oc = oc.saturating_add(1);
                 }
             }
-            Self::Sorted(ranges) => {
-                let mut cur = 0usize;
-                let mut i = 0usize;
-                while i < len {
-                    while cur < ranges.len() && ranges[cur].1 <= i {
-                        cur += 1;
-                    }
-                    if let Some(&(lo, hi)) = ranges.get(cur)
-                        && i >= lo
-                        && i < hi
+            if oc == 0 {
+                continue;
+            }
+            let mut nc = 0u32;
+            let mut has_abs = filter_abs_parents;
+            for c in tree.children(new_p) {
+                if !tree.is_present(c) {
+                    continue;
+                }
+                let n = tree.node(c);
+                if n.key.is_none() {
+                    nc = nc.saturating_add(1);
+                    if !check_warn
+                        && !has_abs
+                        && !n.in_flow()
+                        && taffy.style(n.taffy).position() == Position::Absolute
                     {
-                        i = hi;
-                        continue;
+                        has_abs = true;
                     }
-                    f(i);
-                    i += 1;
                 }
             }
+            if nc == 0 || oc == nc || (!check_warn && !has_abs) {
+                continue;
+            }
+            cold::check_parent_unkeyed_shift_cold(
+                input,
+                old_p,
+                new_p,
+                oc,
+                nc,
+                check_warn,
+                &mut sc.old_by_id,
+                snap,
+                key_warnings,
+            );
         }
-    }
+    });
+    touched.clear();
 }
 
-/// Detects parents whose unkeyed child count changed since the previous commit:
-/// - Marks reused unkeyed `Position::Absolute` siblings whose layout rect jumped in `snap` so
-///   `apply` lands their `prop::FRAME` with `LayoutAnim::INSTANT` instead of sliding them across
-///   their neighbour's box (leaving in-flow flex sibling animations untouched).
-/// - In debug builds (and whenever `key_warnings` is enabled), emits a one-time warning per parent
-///   when a reused unkeyed child at unkeyed index `< min(old_unkeyed, new_unkeyed)` takes input
-///   and moved/resized or changed its role or handler-kind mask.
-///
-/// Interior nodes (`1..span.len`) of `same_path` reused memo subtrees have identical internal
-/// children and keys between `old_nodes` and `nodes` and are skipped; each span root (`0`) stays
-/// checked under its parent.
+/// Detects touched parents whose unkeyed present child count changed since the previous commit,
+/// snapping moved unkeyed `Position::Absolute` siblings in `snap` and emitting debug /
+/// `key_warnings` diagnostics when interactive unkeyed siblings shift.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn check_unkeyed_shifts_with_summary(
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    delta: &types::CommitDelta,
+    taffy: &LayoutEngine,
+    key_warnings: &mut Option<Vec<String>>,
+    touched: &mut Vec<usize>,
+    snap: &mut Vec<bool>,
+    unkeyed_out_of_flow: &[usize],
+) {
+    let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
+    check_unkeyed_shifts_core(
+        old,
+        tree,
+        old_geom,
+        new_geom,
+        delta,
+        taffy,
+        key_warnings,
+        touched,
+        snap,
+        check_warn,
+        !unkeyed_out_of_flow.is_empty(),
+        Some(unkeyed_out_of_flow),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn check_unkeyed_shifts_with_abs(
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    delta: &types::CommitDelta,
+    taffy: &LayoutEngine,
+    key_warnings: &mut Option<Vec<String>>,
+    touched: &mut Vec<usize>,
+    snap: &mut Vec<bool>,
+    has_unkeyed_abs: bool,
+) {
+    let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
+    check_unkeyed_shifts_core(
+        old,
+        tree,
+        old_geom,
+        new_geom,
+        delta,
+        taffy,
+        key_warnings,
+        touched,
+        snap,
+        check_warn,
+        has_unkeyed_abs,
+        None,
+    );
+}
+
 #[cfg(any(test, feature = "test-helpers"))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn check_unkeyed_shifts(
-    old_nodes: &[Node],
-    nodes: &[Node],
-    reused: &[memo_reuse::ReusedSpan],
-    node_index: &NodeIndex,
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    delta: &types::CommitDelta,
     taffy: &LayoutEngine,
     key_warnings: &mut Option<Vec<String>>,
-    old_unkeyed: &mut Vec<u32>,
-    new_unkeyed: &mut Vec<u32>,
     snap: &mut Vec<bool>,
 ) {
     let mut touched = Vec::new();
-    check_unkeyed_shifts_into(
-        old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
-        &mut touched, snap,
-    );
+    check_unkeyed_shifts_with_abs(old, tree, old_geom, new_geom, delta, taffy, key_warnings, &mut touched, snap, true);
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn check_unkeyed_shifts_into(
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    delta: &types::CommitDelta,
+    taffy: &LayoutEngine,
+    key_warnings: &mut Option<Vec<String>>,
+    touched: &mut Vec<usize>,
+    snap: &mut Vec<bool>,
+) {
+    check_unkeyed_shifts_with_abs(old, tree, old_geom, new_geom, delta, taffy, key_warnings, touched, snap, true);
 }
 
 /// Exercises the release-build (`!check_warn`) fast path directly under test builds.
 #[cfg(any(test, feature = "test-helpers"))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn check_unkeyed_shifts_release(
-    old_nodes: &[Node],
-    nodes: &[Node],
-    reused: &[memo_reuse::ReusedSpan],
-    node_index: &NodeIndex,
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    delta: &types::CommitDelta,
     taffy: &LayoutEngine,
-    old_unkeyed: &mut Vec<u32>,
-    new_unkeyed: &mut Vec<u32>,
     snap: &mut Vec<bool>,
 ) {
-    check_unkeyed_shifts_release_with_abs(
-        old_nodes, nodes, reused, node_index, taffy, old_unkeyed, new_unkeyed, snap, true,
-    );
+    check_unkeyed_shifts_release_with_abs(old, tree, old_geom, new_geom, delta, taffy, snap, true);
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn check_unkeyed_shifts_release_with_abs(
-    old_nodes: &[Node],
-    nodes: &[Node],
-    reused: &[memo_reuse::ReusedSpan],
-    node_index: &NodeIndex,
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    delta: &types::CommitDelta,
     taffy: &LayoutEngine,
-    old_unkeyed: &mut Vec<u32>,
-    new_unkeyed: &mut Vec<u32>,
     snap: &mut Vec<bool>,
     has_unkeyed_abs: bool,
 ) {
     let mut touched = Vec::new();
     let mut no_warnings = None;
-    check_unkeyed_shifts_inner(
-        old_nodes, nodes, reused, node_index, taffy, &mut no_warnings, old_unkeyed, new_unkeyed,
-        &mut touched, snap, false, has_unkeyed_abs,
+    check_unkeyed_shifts_core(
+        old, tree, old_geom, new_geom, delta, taffy, &mut no_warnings, &mut touched, snap, false, has_unkeyed_abs, None,
     );
 }
 
-#[derive(Default)]
-struct UnkeyedScratch {
-    old_by_id: HashMap<NodeId, usize>,
-    seen_unkeyed: HashMap<usize, u32>,
-    parent_warned: HashSet<usize>,
-    abs_candidates: Vec<usize>,
-}
-
-impl UnkeyedScratch {
-    fn reset(&mut self) {
-        self.old_by_id.clear();
-        self.seen_unkeyed.clear();
-        self.parent_warned.clear();
-        self.abs_candidates.clear();
-        if self.old_by_id.capacity() > 256 {
-            self.old_by_id.shrink_to(256);
-        }
-        if self.seen_unkeyed.capacity() > 128 {
-            self.seen_unkeyed.shrink_to(128);
-        }
-        if self.parent_warned.capacity() > 128 {
-            self.parent_warned.shrink_to(128);
-        }
-        if self.abs_candidates.capacity() > 128 {
-            self.abs_candidates.shrink_to(128);
-        }
-    }
-}
-
-thread_local! {
-    static UNKEYED_SCRATCH: std::cell::RefCell<UnkeyedScratch> =
-        std::cell::RefCell::new(UnkeyedScratch::default());
-}
-
-/// Whether `summary` recorded any unkeyed `Position::Absolute` node in `nodes`.
-/// Runs in O(1) when `summary.unkeyed_out_of_flow` is empty (typical for in-flow trees).
-#[inline]
-#[doc(hidden)] pub fn has_unkeyed_abs(
-    summary: &scan::TreeScanSummary,
-    nodes: &[Node],
-    taffy: &LayoutEngine,
-) -> bool {
-    summary
-        .unkeyed_out_of_flow
-        .iter()
-        .any(|&i| taffy.style(nodes[i].taffy).position() == Position::Absolute)
-}
-
+/// Sparse release-build entry point driven by `TreeScanSummary::unkeyed_out_of_flow`.
 #[cfg(any(test, feature = "test-helpers"))]
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn check_unkeyed_shifts_into(
-    old_nodes: &[Node],
-    nodes: &[Node],
-    reused: &[memo_reuse::ReusedSpan],
-    node_index: &NodeIndex,
+#[doc(hidden)] pub fn check_unkeyed_shifts_release_sparse(
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    delta: &types::CommitDelta,
     taffy: &LayoutEngine,
-    key_warnings: &mut Option<Vec<String>>,
-    old_unkeyed: &mut Vec<u32>,
-    new_unkeyed: &mut Vec<u32>,
-    touched: &mut Vec<usize>,
     snap: &mut Vec<bool>,
+    unkeyed_out_of_flow: &[usize],
 ) {
-    check_unkeyed_shifts_with_abs(
-        old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
-        touched, snap, true,
+    let mut touched = Vec::new();
+    let mut no_warnings = None;
+    check_unkeyed_shifts_core(
+        old,
+        tree,
+        old_geom,
+        new_geom,
+        delta,
+        taffy,
+        &mut no_warnings,
+        &mut touched,
+        snap,
+        false,
+        !unkeyed_out_of_flow.is_empty(),
+        Some(unkeyed_out_of_flow),
     );
-}
-
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn check_unkeyed_shifts_with_abs(
-    old_nodes: &[Node],
-    nodes: &[Node],
-    reused: &[memo_reuse::ReusedSpan],
-    node_index: &NodeIndex,
-    taffy: &LayoutEngine,
-    key_warnings: &mut Option<Vec<String>>,
-    old_unkeyed: &mut Vec<u32>,
-    new_unkeyed: &mut Vec<u32>,
-    touched: &mut Vec<usize>,
-    snap: &mut Vec<bool>,
-    has_unkeyed_abs: bool,
-) {
-    let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
-    check_unkeyed_shifts_inner(
-        old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
-        touched, snap, check_warn, has_unkeyed_abs,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_unkeyed_shifts_inner(
-    old_nodes: &[Node],
-    nodes: &[Node],
-    reused: &[memo_reuse::ReusedSpan],
-    node_index: &NodeIndex,
-    taffy: &LayoutEngine,
-    key_warnings: &mut Option<Vec<String>>,
-    old_unkeyed: &mut Vec<u32>,
-    new_unkeyed: &mut Vec<u32>,
-    touched: &mut Vec<usize>,
-    snap: &mut Vec<bool>,
-    check_warn: bool,
-    has_unkeyed_abs: bool,
-) {
-    snap.clear();
-    if old_nodes.is_empty() || nodes.is_empty() || (!check_warn && !has_unkeyed_abs) {
-        return;
-    }
-
-    if old_unkeyed.len() < nodes.len() {
-        old_unkeyed.resize(nodes.len(), 0);
-    }
-    if new_unkeyed.len() < nodes.len() {
-        new_unkeyed.resize(nodes.len(), 0);
-    }
-    debug_assert!(old_unkeyed[..nodes.len()].iter().all(|&c| c == 0));
-    debug_assert!(new_unkeyed[..nodes.len()].iter().all(|&c| c == 0));
-    touched.clear();
-
-    let old_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), true);
-
-    old_skip.for_each_index(old_nodes.len(), |o| {
-        let old = &old_nodes[o];
-        let Some(op) = old.parent() else { return };
-        if !old_is_unkeyed(old, nodes, node_index) {
-            return;
-        }
-        let Some(old_parent) = old_nodes.get(op) else { return };
-        if let Some(&new_p) = node_index.get(&old_parent.id)
-            && new_p < nodes.len()
-        {
-            if old_unkeyed[new_p] == 0 {
-                touched.push(new_p);
-            }
-            old_unkeyed[new_p] = old_unkeyed[new_p].saturating_add(1);
-        }
-    });
-
-    // If zero surviving parents had unkeyed children in `old_nodes`, neither debug warnings
-    // (`o > 0 && n > 0`) nor release `Position::Absolute` snaps (`old_unkeyed[p] > 0`) can fire.
-    if touched.is_empty() {
-        return;
-    }
-
-    let new_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), false);
-
-    UNKEYED_SCRATCH.with(|cell| {
-        let mut sc = cell.borrow_mut();
-        sc.abs_candidates.clear();
-
-        if check_warn {
-            new_skip.for_each_index(nodes.len(), |i| {
-                let n = &nodes[i];
-                let Some(p) = n.parent() else { return };
-                if n.key.is_none() && p < nodes.len() && old_unkeyed[p] > 0 {
-                    new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
-                }
-            });
-        } else {
-            // Release fast path: only `Position::Absolute` unkeyed children under surviving
-            // parents with `old_unkeyed[p] > 0` can snap. Guarding both the count increment and
-            // `taffy.style(n.taffy)` behind `old_unkeyed[p] > 0` skips newly mounted parents.
-            new_skip.for_each_index(nodes.len(), |i| {
-                let n = &nodes[i];
-                let Some(p) = n.parent() else { return };
-                if n.key.is_none() && p < nodes.len() && old_unkeyed[p] > 0 {
-                    new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
-                    if !n.in_flow() && taffy.style(n.taffy).position() == Position::Absolute {
-                        sc.abs_candidates.push(i);
-                    }
-                }
-            });
-        }
-
-        let need_diff = if check_warn {
-            touched.iter().any(|&p| {
-                let (o, n) = (old_unkeyed[p], new_unkeyed[p]);
-                o != n && o > 0 && n > 0
-            })
-        } else {
-            sc.abs_candidates.iter().any(|&i| {
-                nodes[i]
-                    .parent()
-                    .is_some_and(|p| old_unkeyed[p] != new_unkeyed[p])
-            })
-        };
-
-        if need_diff {
-            let UnkeyedScratch {
-                old_by_id,
-                seen_unkeyed,
-                parent_warned,
-                abs_candidates,
-            } = &mut *sc;
-            old_by_id.clear();
-            old_skip.for_each_index(old_nodes.len(), |o| {
-                let old = &old_nodes[o];
-                let Some(op) = old.parent() else { return };
-                let Some(old_parent) = old_nodes.get(op) else { return };
-                let Some(&new_p) = node_index.get(&old_parent.id).filter(|&&p| p < nodes.len()) else { return };
-                let (oc, nc) = (old_unkeyed[new_p], new_unkeyed[new_p]);
-                if oc == nc || oc == 0 || nc == 0 {
-                    return;
-                }
-                if old_is_unkeyed(old, nodes, node_index) {
-                    old_by_id.insert(old.id, o);
-                }
-            });
-
-            if !old_by_id.is_empty() {
-                if !check_warn {
-                    for &i in abs_candidates.iter() {
-                        let n = &nodes[i];
-                        let Some(p) = n.parent() else { continue };
-                        if old_unkeyed[p] == new_unkeyed[p] {
-                            continue;
-                        }
-                        let Some(&o) = old_by_id.get(&n.id) else { continue };
-                        let old = &old_nodes[o];
-                        if old
-                            .parent()
-                            .and_then(|op| old_nodes.get(op))
-                            .is_none_or(|op| op.id != nodes[p].id)
-                        {
-                            continue;
-                        }
-                        if old.local != n.local {
-                            if snap.is_empty() {
-                                snap.resize(nodes.len(), false);
-                            }
-                            snap[i] = true;
-                        }
-                    }
-                } else {
-                    seen_unkeyed.clear();
-                    parent_warned.clear();
-                    new_skip.for_each_index(nodes.len(), |i| {
-                        let n = &nodes[i];
-                        let Some(p) = n.parent() else { return };
-                        if n.key.is_some() {
-                            return;
-                        }
-                        let Some(&oc) = old_unkeyed.get(p) else { return };
-                        let nc = new_unkeyed[p];
-                        if oc == nc || oc == 0 || nc == 0 {
-                            return;
-                        }
-                        let counter = seen_unkeyed.entry(p).or_insert(0);
-                        let ord = *counter;
-                        *counter += 1;
-
-                        let Some(&o) = old_by_id.get(&n.id) else { return };
-                        let old = &old_nodes[o];
-                        if old.parent().and_then(|op| old_nodes.get(op)).is_none_or(|op| op.id != nodes[p].id) {
-                            return;
-                        }
-
-                        if taffy.style(n.taffy).position() == Position::Absolute && old.local != n.local {
-                            if snap.is_empty() {
-                                snap.resize(nodes.len(), false);
-                            }
-                            snap[i] = true;
-                        }
-
-                        if ord < oc.min(nc) && !parent_warned.contains(&p) {
-                            let new_mask = input_handler_mask(n);
-                            let (old_role, old_mask) = if old.is_moved_stub() {
-                                (n.role(), new_mask)
-                            } else {
-                                (old.role(), input_handler_mask(old))
-                            };
-                            let changed = rect_changed(old.local, n.local) || old_role != n.role() || old_mask != new_mask;
-                            if changed
-                                && (new_mask != 0
-                                    || old_mask != 0
-                                    || subtree_takes_input(nodes, i)
-                                    || (!old.is_moved_stub() && subtree_takes_input(old_nodes, o)))
-                            {
-                                parent_warned.insert(p);
-                                emit_warning(&nodes[p].path, &n.path, oc, nc, key_warnings);
-                            }
-                        }
-                    });
-                }
-            }
-        }
-
-        sc.reset();
-    });
-
-    for &p in touched.iter() {
-        old_unkeyed[p] = 0;
-        new_unkeyed[p] = 0;
-    }
-    touched.clear();
 }
 
 /// Isolates unkeyed-shift debug warn-once tracking on the current thread for the duration of a test.
@@ -602,24 +645,25 @@ fn check_unkeyed_shifts_inner(
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
 impl Drop for WarningScope {
     fn drop(&mut self) {
-        SCOPED_WARNED.with(|slot| *slot.borrow_mut() = self.0.take());
+        cold::exit_scope(self.0.take());
     }
 }
 
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
 #[doc(hidden)] pub fn scope() -> WarningScope {
-    WarningScope(SCOPED_WARNED.with(|slot| slot.borrow_mut().replace((BTreeSet::new(), 0))))
+    WarningScope(cold::enter_scope())
 }
 
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
 #[doc(hidden)] pub fn warned_at(needle: &str) -> bool {
-    if let Some(found) = SCOPED_WARNED.with(|slot| slot.borrow().as_ref().map(|(set, _)| set.iter().any(|site| site.contains(needle)))) {
-        return found;
-    }
-    crate::sync::lock_unpoisoned(&WARNED).iter().any(|site| site.contains(needle))
+    cold::warned_at(needle)
 }
 
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
 #[doc(hidden)] pub fn warn_count() -> usize {
-    SCOPED_WARNED.with(|slot| slot.borrow().as_ref().map_or(0, |(_, count)| *count))
+    cold::warn_count()
 }
+
+#[cfg(test)]
+#[path = "scratch_rest_fast_tests.rs"]
+mod scratch_rest_fast_tests;

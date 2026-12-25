@@ -52,6 +52,330 @@ impl VirtualList {
         self.append_row_keys_inner(new, commit, offset, true)
     }
 
+    /// Attempts the `O(drop_front + added + log N)` evicted-front append fast path for a 1D
+    /// `El::virtual_rows_append_only` list when the caller's `(stream_id, evicted)` cursor
+    /// advanced by `drop_front` (`drop_front < logical_item_count()`) and the list is already
+    /// fully hydrated (optional active `known`, `estimates`, or `row_no_anchor` layers still shift
+    /// linearly). When transitioning out of `PrefixBootstrap`
+    /// (`self.keys.len() < self.logical_item_count()`), the first eviction performs a one-time
+    /// `O(logical_len)` hydration of the surviving unhydrated tail (matching
+    /// [`Self::try_append_rows`]), appends default extents for the unhydrated tail before
+    /// capturing the pre-eviction viewport anchor so scroll jumps past the loaded prefix retain
+    /// their anchor (including when `drop_front >= self.keys.len()`), and every subsequent
+    /// evicting append on the hydrated list runs in `O(drop_front + added + log N)`.
+    ///
+    /// Probes shifted surviving keys (`O(1)` in release, plus mounted surviving rows in debug;
+    /// when `drop_front >= self.keys.len()`, requires at least one captured bootstrap probe in
+    /// `drop_front..logical_len`) and checks that `new_keys` (including any unhydrated
+    /// `PrefixBootstrap` slice) contains no internal duplicates and does not collide with any
+    /// existing key in `self.keys` (including evicted `0..drop_front.min(self.keys.len())`) before
+    /// calling `before_mutate` or mutating `self`. Returns `None` without modifying `self` when
+    /// any check fails so the caller falls back to full rekeying (preserving row state and reorder
+    /// anchoring on rotated/reused keys).
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn try_evict_append_rows(
+        &mut self,
+        path: &str,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
+        drop_front: usize,
+        commit: u64,
+        offset: Option<f64>,
+        has_height_callbacks: bool,
+        before_mutate: impl FnOnce(&Self),
+        mut on_dropped: impl FnMut(Option<&str>),
+    ) -> Option<Option<(RowKey, f64)>> {
+        let old_loaded = self.keys.len();
+        let logical_len = self.logical_item_count();
+        if self.grid_cols != 0 || old_loaded == 0 || drop_front == 0 || old_loaded > logical_len {
+            return None;
+        }
+        let surviving = logical_len.checked_sub(drop_front).filter(|&s| s > 0)?;
+        let new_len = rows.count;
+        if new_len < surviving {
+            return None;
+        }
+        if old_loaded < logical_len
+            && self
+                .prefix_bootstrap
+                .as_ref()
+                .and_then(|p| p.append_probes.as_ref())
+                .is_none_or(|probes| {
+                    drop_front >= old_loaded
+                        && !probes.iter().any(|(pi, _)| (drop_front..logical_len).contains(pi))
+                })
+        {
+            return None;
+        }
+        if let Some((i, expected, got)) =
+            self.mismatch_before_evict_append(rows, state, drop_front, surviving)
+        {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::virtual_rows_append_broken(
+                path,
+                self.append_source,
+                i,
+                expected.as_str(),
+                &got,
+            );
+            let _ = (path, i, expected, got);
+            return None;
+        }
+        let evicted_loaded = drop_front.min(old_loaded);
+        let surviving_loaded = old_loaded - evicted_loaded;
+        let unhydrated_old = logical_len - old_loaded;
+        let hydrated_count = surviving - surviving_loaded;
+        let appended_new = new_len - surviving;
+        let new_keys = rows.collect_keys_range(state, surviving_loaded..new_len);
+        let total_added = new_keys.len();
+        debug_assert_eq!(total_added, hydrated_count + appended_new);
+        if total_added == 1 {
+            if self.index_of(&new_keys[0]).is_some() {
+                return None;
+            }
+        } else if total_added > 1 {
+            let mut seen = HashSet::with_capacity_and_hasher(total_added, Default::default());
+            for k in &new_keys {
+                if self.index_of(k).is_some() || !seen.insert(k.as_str()) {
+                    return None;
+                }
+            }
+        }
+        before_mutate(self);
+        if unhydrated_old > 0 {
+            self.materialize_pending();
+            self.extents.append_default(unhydrated_old);
+        }
+        let (anchor, held) = match offset {
+            Some(o) => {
+                let pad = self.pad_start_f64();
+                let first_row = self.extents.first_ending_after_with_pad(pad, o);
+                let limit = o + f64::from(self.viewport);
+                let can_anchor = self.anchors_at(o);
+                let mut anchor = None;
+                let mut any_visible = false;
+                for r in first_row.max(drop_front)..logical_len {
+                    let row_start = pad + self.prefix(r);
+                    if row_start.partial_cmp(&limit) != Some(std::cmp::Ordering::Less) {
+                        break;
+                    }
+                    any_visible = true;
+                    if !can_anchor {
+                        break;
+                    }
+                    if !self.is_row_no_anchor(r) {
+                        let key = if r < old_loaded {
+                            self.keys[r].clone()
+                        } else {
+                            new_keys[(r - drop_front) - surviving_loaded].clone()
+                        };
+                        anchor = Some((key, row_start));
+                        break;
+                    }
+                }
+                (anchor, any_visible)
+            }
+            None => (None, true),
+        };
+        if evicted_loaded > crate::memo::retention::vrow::MAX_DROPPED_VIRTUAL_TAGS {
+            on_dropped(None);
+        } else {
+            for k in self.keys.iter().take(evicted_loaded) {
+                on_dropped(Some(k.as_str()));
+            }
+        }
+
+        places::assert_row_count_fits_u32(new_len);
+        let prefix_born = self.born.front().copied().unwrap_or(commit);
+        if has_height_callbacks || !self.known.is_empty() || !self.estimates.is_empty() {
+            self.materialize_pending();
+            if !self.known.is_empty() {
+                let drain_end = evicted_loaded.min(self.known.len());
+                for k in self.known.drain(..drain_end) {
+                    if k.is_some() {
+                        self.heights_cache.known_count =
+                            self.heights_cache.known_count.saturating_sub(1);
+                    }
+                }
+                if self.heights_cache.known_count == 0 {
+                    self.known = Vec::new();
+                } else {
+                    self.known.resize(new_len, OptExtent::NONE);
+                }
+            }
+            if !self.estimates.is_empty() {
+                let drain_end = evicted_loaded.min(self.estimates.len());
+                for e in self.estimates.drain(..drain_end) {
+                    if e.is_some() {
+                        self.heights_cache.estimates_count =
+                            self.heights_cache.estimates_count.saturating_sub(1);
+                    }
+                }
+                if self.heights_cache.estimates_count == 0 {
+                    self.estimates = Vec::new();
+                } else {
+                    self.estimates.resize(new_len, OptExtent::NONE);
+                }
+            }
+        }
+        self.heights_cache.clear_stamp();
+
+        for _ in 0..evicted_loaded {
+            if let Some(m) = self.measured.pop_front()
+                && m.is_some()
+            {
+                self.heights_cache.measured_count =
+                    self.heights_cache.measured_count.saturating_sub(1);
+            }
+        }
+        self.measured.resize(new_len, OptExtent::NONE);
+
+        for _ in 0..evicted_loaded {
+            self.born.pop_front();
+        }
+        self.born.reserve(total_added);
+        for _ in 0..hydrated_count {
+            self.born.push_back(prefix_born);
+        }
+        for _ in 0..appended_new {
+            self.born.push_back(commit);
+        }
+
+        if !self.row_no_anchor.is_empty() {
+            let mut removed_any = false;
+            let drain_end = evicted_loaded.min(self.row_no_anchor.len());
+            for flag in self.row_no_anchor.drain(..drain_end) {
+                removed_any |= flag;
+            }
+            self.row_no_anchor.resize(new_len, false);
+            if removed_any && !self.row_no_anchor.iter().any(|&v| v) {
+                self.row_no_anchor = Vec::new();
+            }
+        }
+
+        self.extents.splice_default(0..drop_front, 0);
+        if appended_new > 0 {
+            if self.extents.has_stale() && has_height_callbacks {
+                self.extents.append_stale(appended_new);
+            } else {
+                self.extents.append_default(appended_new);
+            }
+        }
+
+        self.places.splice_range(&mut self.keys, 0..evicted_loaded, std::iter::empty());
+        if total_added > 0 {
+            self.places.reserve(total_added);
+            self.keys.reserve(total_added);
+            for key in new_keys {
+                let index = self.keys.len();
+                self.places.insert(&self.keys, &key, index);
+                self.keys.push_back(key);
+            }
+        }
+        self.finish_reconcile_if_clean();
+        if new_len < old_loaded {
+            splice::shrink_hysteresis_deque(&mut self.keys);
+            splice::shrink_hysteresis_deque(&mut self.born);
+            splice::shrink_hysteresis_deque(&mut self.measured);
+            splice::shrink_hysteresis(&mut self.known);
+            splice::shrink_hysteresis(&mut self.estimates);
+            splice::shrink_hysteresis(&mut self.row_no_anchor);
+        }
+
+        let r_start = self.range.start.min(old_loaded).saturating_sub(drop_front).min(new_len);
+        let r_end = self.range.end.min(old_loaded).saturating_sub(drop_front).clamp(r_start, new_len);
+        self.range = r_start..r_end;
+        self.pinned_headers = self.pinned_headers.retain_map(|h| h.checked_sub(drop_front));
+        self.prefix_bootstrap = None;
+        self.keys_gen = self.keys_gen.wrapping_add(1);
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+        self.keys_fresh = true;
+        self.held = held;
+        self.clear_reported_visible();
+        #[cfg(debug_assertions)]
+        {
+            self.append_only_fast = true;
+        }
+        debug_assert_eq!(self.keys.len(), new_len);
+        debug_assert_eq!(self.extents.len(), new_len);
+        debug_assert_eq!(self.born.len(), new_len);
+        debug_assert_eq!(self.measured.len(), new_len);
+        debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
+        Some(anchor)
+    }
+
+    fn mismatch_before_evict_append(
+        &self,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
+        drop_front: usize,
+        surviving: usize,
+    ) -> Option<(usize, RowKey, String)> {
+        let loaded = self.keys.len();
+        let probes = self
+            .prefix_bootstrap
+            .as_ref()
+            .filter(|p| loaded < p.total_items)
+            .and_then(|p| p.append_probes.as_deref());
+        if let Some(probes) = probes {
+            let mut prev = if drop_front < loaded {
+                if let Some(got) = rows.key_mismatch(state, 0, self.keys[drop_front].as_str()) {
+                    return Some((0, self.keys[drop_front].clone(), got));
+                }
+                0usize
+            } else {
+                usize::MAX
+            };
+            for (probe_i, expected) in probes {
+                let Some(new_i) = probe_i.checked_sub(drop_front).filter(|&i| i < surviving) else {
+                    continue;
+                };
+                if new_i == prev { continue; }
+                prev = new_i;
+                if let Some(got) = rows.key_mismatch(state, new_i, expected.as_str()) {
+                    return Some((new_i, expected.clone(), got));
+                }
+            }
+            debug_assert_ne!(prev, usize::MAX);
+            #[cfg(debug_assertions)]
+            if drop_front < loaded {
+                let start = self.range.start.max(drop_front).min(loaded);
+                let end = self.range.end.min(loaded);
+                for old_i in start..end {
+                    let new_i = old_i - drop_front;
+                    if new_i == 0 || probes.iter().any(|(pi, _)| *pi == old_i) { continue; }
+                    if let Some(got) = rows.key_mismatch(state, new_i, self.keys[old_i].as_str()) {
+                        return Some((new_i, self.keys[old_i].clone(), got));
+                    }
+                }
+            }
+            return None;
+        }
+        let mut prev = usize::MAX;
+        for new_i in [0, surviving / 2, surviving - 1] {
+            if new_i == prev { continue; }
+            prev = new_i;
+            let expected = &self.keys[drop_front + new_i];
+            if let Some(got) = rows.key_mismatch(state, new_i, expected.as_str()) {
+                return Some((new_i, expected.clone(), got));
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let start = self.range.start.max(drop_front).min(loaded);
+            let end = self.range.end.min(loaded);
+            for old_i in start..end {
+                let new_i = old_i - drop_front;
+                if new_i == 0 || new_i == surviving / 2 || new_i == surviving - 1 { continue; }
+                let expected = &self.keys[old_i];
+                if let Some(got) = rows.key_mismatch(state, new_i, expected.as_str()) {
+                    return Some((new_i, expected.clone(), got));
+                }
+            }
+        }
+        None
+    }
+
     /// Checks whether the existing rows still match `rows` before taking the append-only fast
     /// path. Always probes the start, midpoint and end of the logical row range (at most 3 calls,
     /// O(1), using captured [`PrefixBootstrap::append_probes`] while prefix-bootstrapped); debug
@@ -126,18 +450,6 @@ impl VirtualList {
         offset: Option<f64>,
     ) -> Option<Option<(RowKey, f64)>> {
         self.append_row_keys(new.into_iter().map(RowKey::from).collect(), commit, offset)
-    }
-
-    /// Extends a Frame-0 prefix-bootstrapped list's contiguous key prefix without flagging
-    /// `append_only_fast`. Returns `None` without mutating `self` if any key duplicates.
-    #[doc(hidden)] pub fn extend_prefix_keys(
-        &mut self,
-        new: Vec<RowKey>,
-        fallback_commit: u64,
-        offset: Option<f64>,
-    ) -> Option<Option<(RowKey, f64)>> {
-        let prefix_born = self.born.front().copied().unwrap_or(fallback_commit);
-        self.append_row_keys_inner(new, prefix_born, offset, false)
     }
 
     /// Appends `new` rows after the current ones in O(`new.len()`), keeping every existing row's

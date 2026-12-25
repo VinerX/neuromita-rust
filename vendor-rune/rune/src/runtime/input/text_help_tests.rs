@@ -23,9 +23,7 @@ fn rest<S>(rt: &mut Runtime<S>, x: f32, y: f32) -> Option<(String, [f32; 4])> {
 
 fn node_by_key<S>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }
 
@@ -449,7 +447,7 @@ fn remaps_through_text_case_bidi_isolates_and_elision() {
 
     // 1. text_case
     let ci = node_by_key(&rt, "cased");
-    let cspec = rt.tree.nodes[ci].text_spec().unwrap();
+    let cspec = rt.tree.node(ci).text_spec().unwrap();
     assert_eq!(cspec.content, "i\u{307} target");
     assert_eq!(cspec.cold.helps[0].range(), 4..10);
     let cb = rt.core().text_help_boxes(ci, rt.drawn_box(ci))[0].1;
@@ -457,7 +455,7 @@ fn remaps_through_text_case_bidi_isolates_and_elision() {
 
     // 2. bidi isolate
     let ii = node_by_key(&rt, "iso");
-    let ispec = rt.tree.nodes[ii].text_spec().unwrap();
+    let ispec = rt.tree.node(ii).text_spec().unwrap();
     assert_eq!(ispec.cold.helps[0].range(), 14..17);
     let ib = rt.core().text_help_boxes(ii, rt.drawn_box(ii))[0].1;
     assert_eq!(rest(&mut rt, (ib[0] + ib[2]) * 0.5, (ib[1] + ib[3]) * 0.5).map(|(t, _)| t).as_deref(), Some("After isolate"));
@@ -518,7 +516,7 @@ fn secure_text_clears_text_help_and_invalid_inputs_stay_cold() {
         assert!(!rt.tree.has_text_help, "revealed={rev}: secure text must clear text_help");
         assert!(rt.help_regions().is_empty(), "revealed={rev}: secure text emits no native help regions");
         let i = node_by_key(&rt, "sec");
-        assert!(rt.tree.nodes[i].text_spec().unwrap().cold.helps.is_empty());
+        assert!(rt.tree.node(i).text_spec().unwrap().cold.helps.is_empty());
     }
 }
 
@@ -638,4 +636,286 @@ fn dir_by_paragraph_and_positioned_text_and_struct_sizes() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}
+
+#[test]
+fn inline_image_help_shows_tooltip_over_its_box_without_emitting_a11y_image() {
+    use crate::{InlineImage, Pixels};
+    use rune_a11y::Role;
+
+    fn view(px: &Pixels, _: &mut Cx<Pixels>) -> El {
+        let label = text("see $a$ $b$ $c$ end")
+            .key("doc")
+            .font(TextStyle::new(16.0, 400.0).lh(22.0))
+            .help("Whole line")
+            .inline_image(
+                4..7,
+                InlineImage::new(px.clone(), 20.0, 12.0, 4.0).label("alpha").help("Image title"),
+            )
+            .inline_image(8..11, InlineImage::new(px.clone(), 20.0, 12.0, 4.0).label("beta"))
+            .inline_image(12..15, InlineImage::new(px.clone(), 20.0, 12.0, 4.0).help(""));
+        el().w_full()
+            .h_full()
+            .child(el().pin(Some(10.0), Some(10.0), None, None).child(label))
+    }
+
+    let px = Pixels::new();
+    px.set(20, 16, vec![255; 20 * 16 * 4]);
+    let mut rt = Runtime::new(px, view, (420.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let i = node_by_key(&rt, "doc");
+    let e = rt.drawn_box(i);
+    let boxes = rt.core().inline_icon_boxes(i, e);
+    assert_eq!(boxes.len(), 1, "only the inline image with non-empty help gets a box: {boxes:?}");
+    let (pill_idx, b) = boxes[0];
+    assert_eq!(pill_idx, 0);
+    assert!(
+        (b[2] - b[0] - 20.0).abs() < 1.0 && (b[3] - b[1] - 16.0).abs() < 1.0,
+        "inline image box should match 20x16: {b:?}",
+    );
+
+    let (mx, my) = mid(b);
+    let (tip, tip_rect) = rest(&mut rt, mx, my).expect("inline image tooltip");
+    assert_eq!(tip, "Image title");
+    assert!(tip_rect[1] >= b[3], "tooltip {tip_rect:?} should anchor under image {b:?}");
+
+    let (fallback, _) = rest(&mut rt, e[2] - 4.0, (e[1] + e[3]) * 0.5).expect("element help");
+    assert_eq!(fallback, "Whole line");
+
+    let tree = rt.accessibility_tree();
+    assert!(
+        !tree.nodes.iter().any(|(_, n)| n.role() == Role::Image),
+        "inline images must not emit separate Role::Image accessibility nodes",
+    );
+}
+
+#[test]
+fn scrolled_single_line_pill_inline_image_tooltip_tracks_scroll_and_clips() {
+    use crate::{InlineImage, Pixels};
+
+    struct State {
+        edit: TextEdit,
+        px: Pixels,
+        scale: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let px = s.px.clone();
+        let field = text_input(&s.edit, TextStyle::new(16.0, 400.0).lh(22.0))
+            .key("field")
+            .single_line()
+            .size(120.0, 34.0)
+            .padding(6.0)
+            .on_edit(|s: &mut State| &mut s.edit)
+            .pill_inline_image(move |id| match id {
+                "emoji:a" => Some(InlineImage::new(px.clone(), 20.0, 12.0, 4.0).help("First")),
+                "emoji:b" => Some(InlineImage::new(px.clone(), 20.0, 12.0, 4.0).help("Second")),
+                _ => None,
+            });
+        el().w_full()
+            .h_full()
+            .child(el().pin(Some(60.0), Some(40.0), None, None).scale(s.scale).child(field))
+    }
+
+    let px = Pixels::new();
+    px.set(20, 16, vec![255; 20 * 16 * 4]);
+    for k in [1.0_f32, 1.5] {
+        let mut edit = TextEdit::new(" ").rich();
+        edit.insert_pill("emoji:a", ":a:");
+        edit.insert(" ");
+        edit.insert(&"x".repeat(40));
+        edit.insert(" ");
+        edit.insert_pill("emoji:b", ":b:");
+        edit.insert(" ");
+        edit.focused = true;
+        edit.set_caret(0);
+
+        let mut rt = Runtime::new(
+            State { edit, px: px.clone(), scale: k },
+            view,
+            (800.0, 240.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        let i = node_by_key(&rt, "field");
+        let e = rt.drawn_box(i);
+        let pad = 6.0 * k;
+        let boxes0 = rt.core().inline_icon_boxes(i, e);
+        assert_eq!(boxes0.len(), 1, "scale {k}: only :a: fits before scrolling: {boxes0:?}");
+        assert_eq!(boxes0[0].0, 0);
+        let a_box = boxes0[0].1;
+        let (ax, ay) = mid(a_box);
+        let (tip0, _) = rest(&mut rt, ax, ay).expect("first pill tooltip before scroll");
+        assert_eq!(tip0, "First");
+
+        rt.update(|s, _| {
+            let end = s.edit.text.len();
+            s.edit.set_caret(end);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let i = node_by_key(&rt, "field");
+        let path = rt.tree.node(i).path.clone();
+        let scroll_x = rt.core().edit.input_scroll.get(path.as_str()).copied().unwrap_or(0.0);
+        assert!(scroll_x > 100.0, "scale {k}: expected horizontal scroll, got {scroll_x}");
+
+        let e = rt.drawn_box(i);
+        let boxes1 = rt.core().inline_icon_boxes(i, e);
+        assert_eq!(boxes1.len(), 1, "scale {k}: only :b: fits after scrolling: {boxes1:?}");
+        assert_eq!(boxes1[0].0, 1);
+        let b_box = boxes1[0].1;
+        assert!(
+            b_box[0] >= e[0] + pad - 0.1
+                && b_box[2] <= e[2] - pad + 0.1
+                && b_box[1] >= e[1] - 0.1
+                && b_box[3] <= e[3] + 0.1,
+            "scale {k}: b_box {b_box:?} must stay clipped inside {e:?}",
+        );
+
+        let partial = [e[0], e[1], b_box[0] + 5.0 + pad, e[3]];
+        let p_boxes = rt.core().inline_icon_boxes(i, partial);
+        assert_eq!(p_boxes.len(), 1, "scale {k}: partial box retained: {p_boxes:?}");
+        assert!((p_boxes[0].1[2] - (b_box[0] + 5.0)).abs() < 0.1, "scale {k}: {p_boxes:?}");
+
+        let (bx, by) = mid(b_box);
+        let (tip1, tip1_rect) = rest(&mut rt, bx, by).expect("second pill tooltip after scroll");
+        assert_eq!(tip1, "Second");
+        assert!(tip1_rect[1] >= b_box[3], "scale {k}: tip {tip1_rect:?} below {b_box:?}");
+        assert!(rest(&mut rt, ax, ay).is_none(), "scale {k}: scrolled-off :a: must not show tooltip");
+        assert!(
+            rest(&mut rt, bx + scroll_x * k, by).is_none(),
+            "scale {k}: unscrolled :b: position outside field must not show tooltip",
+        );
+    }
+}
+
+#[test]
+fn multi_pill_and_elided_inline_icon_boxes_and_replaced_pill_at_parity() {
+    use crate::{InlineImage, Pixels};
+
+    struct State {
+        edit: TextEdit,
+        px: Pixels,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let px_in = s.px.clone();
+        let multi = text_input(&s.edit, TextStyle::new(16.0, 400.0).lh(22.0))
+            .key("multi")
+            .size(420.0, 220.0)
+            .on_edit(|s: &mut State| &mut s.edit)
+            .pill_inline_image(move |id| {
+                if let Some(tag) = id.strip_prefix("img:") {
+                    Some(InlineImage::new(px_in.clone(), 18.0, 12.0, 2.0).help(format!("tip-{tag}")))
+                } else if id.starts_with("raw:") {
+                    Some(InlineImage::new(px_in.clone(), 18.0, 12.0, 2.0))
+                } else {
+                    None
+                }
+            });
+
+        // 14 inline images (> INLINE_DRAWN_PILLS = 12) with mixed helped/unhelped entries so
+        // middle truncation exercises the heap fallback while keeping first and last visible.
+        let mut body = String::new();
+        let mut ranges = Vec::new();
+        for idx in 0..14 {
+            if idx > 0 {
+                body.push(' ');
+            }
+            if idx > 0 && idx < 13 {
+                body.push_str(&format!("middle_pad_{idx:02} "));
+            }
+            let start = body.len();
+            body.push_str(&format!("${idx:02}$"));
+            ranges.push(start..body.len());
+        }
+        let mut elided = text(body)
+            .key("elided")
+            .font(TextStyle::new(16.0, 400.0).lh(22.0))
+            .truncate_middle();
+        for (idx, range) in ranges.into_iter().enumerate() {
+            let mut img = InlineImage::new(s.px.clone(), 16.0, 12.0, 2.0);
+            if idx == 0 || idx == 13 || idx % 2 == 0 {
+                img = img.help(format!("tip-{idx}"));
+            }
+            elided = elided.inline_image(range, img);
+        }
+
+        col()
+            .w_full()
+            .h_full()
+            .gap(12.0)
+            .child(el().pin(Some(10.0), Some(10.0), None, None).child(multi))
+            .child(el().pin(Some(10.0), Some(250.0), None, None).child(col().w(160.0).child(elided)))
+    }
+
+    let px = Pixels::new();
+    px.set(18, 14, vec![255; 18 * 14 * 4]);
+    let mut edit = TextEdit::new("").rich();
+    for para in 0..4 {
+        if para > 0 {
+            edit.insert("\n");
+        }
+        for slot in 0..3 {
+            let idx = para * 3 + slot;
+            edit.insert("p ");
+            if slot == 0 {
+                edit.insert_pill(&format!("img:{idx}"), ":i:");
+            } else if slot == 1 {
+                edit.insert_pill(&format!("raw:{idx}"), ":r:");
+            } else {
+                edit.insert_pill(&format!("tag:{idx}"), "@t");
+            }
+            edit.insert(" ");
+        }
+    }
+
+    let mut rt = Runtime::new(State { edit, px }, view, (520.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let mi = node_by_key(&rt, "multi");
+    let Some(mspec) = rt.tree.node(mi).text_spec() else { panic!("missing multi text_spec") };
+    assert_eq!(mspec.cold.pills.len(), 12);
+    let Some(mlaid) = rt.tree.node(mi).text_layout() else { panic!("missing multi text_layout") };
+    let piece_count = mlaid.view().pieces().count();
+    let has_sliced = mlaid.view().pieces().any(|p| !p.is_whole());
+    assert!(piece_count == 4 && has_sliced, "expected 4 sliced pieces, got {piece_count}");
+
+    let me = rt.drawn_box(mi);
+    let mboxes = rt.core().inline_icon_boxes(mi, me);
+    let got_ids: Vec<usize> = mboxes.iter().map(|&(k, _)| k).collect();
+    assert_eq!(got_ids, vec![0, 3, 6, 9]);
+    for &(k, b) in &mboxes {
+        let (mx, my) = mid(b);
+        assert_eq!(rt.core().replaced_pill_at(mi, mx, my, 0.0), Some(k), "pill {k} hit");
+    }
+    assert_eq!(rt.core().replaced_pill_at(mi, me[2] - 2.0, me[3] - 2.0, 0.0), None);
+
+    let ei = node_by_key(&rt, "elided");
+    let Some(elision) = rt.tree.node(ei).elided else { panic!("expected elided layout") };
+    let Some(espec) = rt.tree.node(ei).text_spec() else { panic!("missing elided text_spec") };
+    assert_eq!(espec.cold.pills.len(), 14);
+    let want_ids: Vec<usize> = espec
+        .cold
+        .pills
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            elision.pill_range(p.start as usize, p.end as usize).is_some()
+                && p.bare.as_deref().is_some_and(|b| b.help.is_some())
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    assert!(want_ids.contains(&0) && want_ids.contains(&13), "want outer pills visible: {want_ids:?}");
+    assert!(want_ids.len() < 8, "expected middle pills elided: {want_ids:?}");
+
+    let ee = rt.drawn_box(ei);
+    let eboxes = rt.core().inline_icon_boxes(ei, ee);
+    let got_elided: Vec<usize> = eboxes.iter().map(|&(k, _)| k).collect();
+    assert_eq!(got_elided, want_ids);
+    for &(k, b) in &eboxes {
+        let (mx, my) = mid(b);
+        assert_eq!(rt.core().replaced_pill_at(ei, mx, my, 0.0), Some(k), "elided pill {k} hit");
+    }
 }

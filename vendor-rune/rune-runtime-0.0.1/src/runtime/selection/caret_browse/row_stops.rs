@@ -11,7 +11,15 @@
 
 use crate::runtime::selectable::phase;
 use crate::runtime::selectable::virtual_selection::EndRef;
+use crate::runtime::types::TreeState;
 use crate::runtime::{AppDriver, RuntimeCore, Tx, focus_machine};
+
+#[inline]
+fn path_inside_tree(tree: &TreeState, j: usize, i: usize) -> bool {
+    let (Some(nj), Some(ni)) = (tree.get_node(j), tree.get_node(i)) else { return false };
+    let (p, root) = (nj.path.as_str(), ni.path.as_str());
+    p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
+}
 
 /// Active Tab-order scoping captured as paths so `filtered_tab_order` can be recomputed safely
 /// after a synchronous virtual-scroll commit shifts node indices.
@@ -36,13 +44,13 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn caret_row_stops_host_of(&self, i: usize) -> Option<usize> {
         let mut cur = Some(i);
         while let Some(idx) = cur {
-            if self.is_caret_row_stops_host(&self.tree.nodes[idx])
+            if self.is_caret_row_stops_host(self.tree.node(idx))
                 && self.can_focus(idx)
                 && !self.node_disabled(idx)
             {
                 return Some(idx);
             }
-            cur = self.tree.nodes[idx].parent();
+            cur = self.tree.node(idx).parent();
         }
         None
     }
@@ -52,12 +60,12 @@ impl RuntimeCore {
     fn top_level_virtual_lists(&self, host: usize) -> Vec<(usize, String)> {
         let lists = self.host_virtual_lists(host);
         let mut out: Vec<(usize, String)> = Vec::with_capacity(lists.len());
-        let mut skip_end: Option<usize> = None;
+        let mut last_outer: Option<usize> = None;
         for (ln, lp) in lists {
-            if skip_end.is_some_and(|end| ln <= end) {
+            if last_outer.is_some_and(|outer| self.tree.contains_descendant(outer, ln)) {
                 continue;
             }
-            skip_end = Some(self.tree.subtree_end(ln));
+            last_outer = Some(ln);
             out.push((ln, lp));
         }
         out
@@ -71,16 +79,14 @@ impl RuntimeCore {
     ///   either `host` or a wrapper strictly containing one of `host`'s top-level virtual lists
     ///   (so headers/footers beside a virtual list inside a shared scroll column stay separate).
     #[doc(hidden)] pub fn caret_row_owner(&self, host: usize, node: usize) -> Option<usize> {
-        let host_end = self.tree.subtree_end(host);
-        if node <= host || node > host_end {
+        if node == host || !self.tree.contains_descendant(host, node) {
             return None;
         }
         let lists = self.top_level_virtual_lists(host);
         for &(ln, _) in &lists {
-            let lend = self.tree.subtree_end(ln);
-            if node > ln && node <= lend {
+            if node != ln && self.tree.contains_descendant(ln, node) {
                 let mut cur = node;
-                while let Some(p) = self.tree.nodes[cur].parent() {
+                while let Some(p) = self.tree.parent_of(cur) {
                     if p == ln {
                         return Some(cur);
                     }
@@ -90,12 +96,11 @@ impl RuntimeCore {
             }
         }
         let mut cur = node;
-        while let Some(p) = self.tree.nodes[cur].parent() {
+        while let Some(p) = self.tree.parent_of(cur) {
             if p == host {
                 return Some(cur);
             }
-            let p_end = self.tree.subtree_end(p);
-            if lists.iter().any(|&(ln, _)| ln > p && ln <= p_end) {
+            if lists.iter().any(|&(ln, _)| ln != p && self.tree.contains_descendant(p, ln)) {
                 return Some(cur);
             }
             cur = p;
@@ -122,12 +127,11 @@ impl RuntimeCore {
     fn row_pos_of_node(&self, host: usize, node: usize) -> Option<RowPos> {
         let lists = self.top_level_virtual_lists(host);
         for (ln, lp) in lists {
-            let lend = self.tree.subtree_end(ln);
-            if node > ln && node <= lend {
+            if node != ln && self.tree.contains_descendant(ln, node) {
                 let mut cur = node;
-                while let Some(p) = self.tree.nodes[cur].parent() {
+                while let Some(p) = self.tree.parent_of(cur) {
                     if p == ln {
-                        let key = self.tree.nodes[cur].key.as_deref()?;
+                        let key = self.tree.node(cur).key.as_deref()?;
                         let idx = self.commit.virtuals.get(&lp)?.index_of(key)?;
                         return Some(RowPos::Virtual { list_path: lp, row_index: idx });
                     }
@@ -141,15 +145,13 @@ impl RuntimeCore {
 
     /// First live selectable text belonging to `host` inside mounted row `row_node`.
     fn first_row_text(&self, host: usize, row_node: usize) -> Option<usize> {
-        let row_end = self.tree.subtree_end(row_node);
-        (row_node..=row_end).find(|&j| self.caret_browsing_contains(host, j))
+        self.tree.walk_preorder(row_node).find(|&j| self.caret_browsing_contains(host, j))
     }
 
     /// Focusable controls from filtered Tab `order` inside mounted row `row_node`, preserving
     /// `order`'s sequence.
     fn row_controls(&self, row_node: usize, order: &[usize]) -> Vec<usize> {
-        let row_end = self.tree.subtree_end(row_node);
-        order.iter().copied().filter(|&j| j >= row_node && j <= row_end).collect()
+        order.iter().copied().filter(|&j| self.tree.contains_descendant(row_node, j)).collect()
     }
 
     /// Collapses any active non-empty selection inside `host` to its trailing edge (`!back`) or
@@ -178,7 +180,7 @@ impl RuntimeCore {
         if has_sel {
             match chosen {
                 EndRef::Mounted(mi) => {
-                    let path = self.tree.nodes[mi].path.clone();
+                    let path = self.tree.node(mi).path.clone();
                     let content = self.content_of(mi).to_owned();
                     let b = content.floor_char_boundary(chosen_byte.min(content.len()));
                     self.select_step(phase::Event::Select(phase::Selection::new(
@@ -205,7 +207,7 @@ impl RuntimeCore {
         first_text: usize,
         ring: bool,
     ) {
-        let host_path = self.tree.nodes[host].path.clone();
+        let host_path = self.tree.node(host).path.clone();
         if self.kbd.focus.path() != Some(host_path.as_str()) {
             self.set_focus(app, Some(host_path.to_string()), ring);
         } else if ring {
@@ -264,16 +266,16 @@ impl RuntimeCore {
         let host_allowed = |cand: usize| {
             (!clamped
                 || clamp_scope.is_some_and(|s| {
-                    cand != s && crate::runtime::input::focus::node_in_subtree(&self.tree.nodes, cand, s)
+                    cand != s && self.tree.contains_descendant(s, cand)
                 }))
                 && ctx.layer_scope_path.as_deref().is_none_or(|lp| {
                     self.live(lp)
-                        .is_some_and(|l| crate::runtime::input::focus::path_inside(&self.tree.nodes, cand, l))
+                        .is_some_and(|l| path_inside_tree(&self.tree, cand, l))
                 })
         };
         // If nested inside an outer `caret_row_stops` host that stays within the active scope/layer,
         // continue stepping inside the outer one from `host`'s own position as an inner control.
-        if let Some(outer) = self.tree.nodes[host]
+        if let Some(outer) = self.tree.node(host)
             .parent()
             .and_then(|p| self.caret_row_stops_host_of(p))
             .filter(|&o| host_allowed(o))
@@ -283,13 +285,16 @@ impl RuntimeCore {
         let exit_at_boundary = !clamped && self.tab_ctx_exits_host(ctx);
         let no_wrap = clamped || exit_at_boundary;
         let order = self.filtered_tab_order(ctx);
-        let host_end = self.tree.subtree_end(host);
-        let outside = |&j: &usize| !(j >= host && j <= host_end);
-        let host_key = crate::runtime::input::focus::tab_sort_key(&self.tree.nodes, host);
+        let outside = |&j: &usize| !self.tree.contains_descendant(host, j);
         let host_pos = order
             .iter()
             .position(|&j| j == host)
-            .unwrap_or_else(|| order.iter().position(|&j| crate::runtime::input::focus::tab_sort_key(&self.tree.nodes, j) > host_key).unwrap_or(order.len()));
+            .unwrap_or_else(|| {
+                order
+                    .iter()
+                    .position(|&j| crate::runtime::input::focus::cmp_tab_order(&self.tree, j, host) == std::cmp::Ordering::Greater)
+                    .unwrap_or(order.len())
+            });
         let picked = if back {
             if no_wrap {
                 order[..host_pos].iter().rev().copied().find(outside)
@@ -361,7 +366,7 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> crate::runtime::input::focus::FocusKeyOutcome {
         use crate::runtime::input::focus::FocusKeyOutcome;
-        let host_path = self.tree.nodes[host].path.clone();
+        let host_path = self.tree.node(host).path.clone();
         // Collapse any lingering non-empty selection inside `host` before moving.
         self.collapse_selection_for_tab(host, back);
         let order = self.filtered_tab_order(ctx);
@@ -374,18 +379,17 @@ impl RuntimeCore {
             Some(p) if back => p.checked_sub(1).map(|k| controls[k]),
             Some(p) => controls.get(p + 1).copied(),
             None => {
-                let key = crate::runtime::input::focus::tab_sort_key(&self.tree.nodes, ctrl);
                 if back {
                     controls
                         .iter()
                         .rev()
                         .copied()
-                        .find(|&j| crate::runtime::input::focus::tab_sort_key(&self.tree.nodes, j) < key)
+                        .find(|&j| crate::runtime::input::focus::cmp_tab_order(&self.tree, j, ctrl) == std::cmp::Ordering::Less)
                 } else {
                     controls
                         .iter()
                         .copied()
-                        .find(|&j| crate::runtime::input::focus::tab_sort_key(&self.tree.nodes, j) > key)
+                        .find(|&j| crate::runtime::input::focus::cmp_tab_order(&self.tree, j, ctrl) == std::cmp::Ordering::Greater)
                 }
             }
         };
@@ -418,7 +422,7 @@ impl RuntimeCore {
         ctx: &TabFilterCtx,
         tx: &mut Tx,
     ) {
-        let host_path = self.tree.nodes[host].path.clone();
+        let host_path = self.tree.node(host).path.clone();
         if !self.scan_caret_rows(app, &host_path, None, true, back, ctx, tx) {
             if let Some(h) = self.live(&host_path) {
                 self.focus_and_reveal_ring(app, h, ctx.ring, tx);
@@ -440,19 +444,19 @@ impl RuntimeCore {
         let Some(host) = self.caret_row_stops_host_of(focused) else { return FocusKeyOutcome::Ignored };
         if let Some(lp) = ctx.layer_scope_path.as_deref()
             && self.live(lp).is_none_or(|layer| {
-                !crate::runtime::input::focus::path_inside(&self.tree.nodes, host, layer)
+                !path_inside_tree(&self.tree, host, layer)
             })
         {
             return FocusKeyOutcome::Ignored;
         }
         if let Some(sp) = ctx.clamp_scope_path.as_deref()
             && self.clamp_scope_node(sp).is_none_or(|scope| {
-                host == scope || !crate::runtime::input::focus::node_in_subtree(&self.tree.nodes, host, scope)
+                host == scope || !self.tree.contains_descendant(scope, host)
             })
         {
             return FocusKeyOutcome::Ignored;
         }
-        let host_path = self.tree.nodes[host].path.clone();
+        let host_path = self.tree.node(host).path.clone();
 
         if focused != host {
             return self.step_from_inner_control(app, host, focused, back, ctx, tx);

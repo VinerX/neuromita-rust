@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -101,8 +103,7 @@ fn two_windows_sharing_cloned_shape_builder_both_paint_shared_update() {
     let sb_a = rt_a
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -110,8 +111,7 @@ fn two_windows_sharing_cloned_shape_builder_both_paint_shared_update() {
     let sb_b = rt_b
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -130,13 +130,13 @@ fn two_windows_sharing_cloned_shape_builder_both_paint_shared_update() {
 
     assert!(!rt_a.frame(1.0 / 60.0));
     assert_eq!(rt_a.core().tree.build_gen, a_build0);
-    assert_eq!(rt_a.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt_a.core().paint.fast.or_init().active_shape_splices, 1);
     assert!(!rt_a.core().has_dirty_active_shape());
 
     assert!(rt_b.core().has_dirty_active_shape(), "Window B must still see shared shape dirty");
     assert!(!rt_b.frame(1.0 / 60.0));
     assert_eq!(rt_b.core().tree.build_gen, b_build0);
-    assert_eq!(rt_b.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt_b.core().paint.fast.or_init().active_shape_splices, 1);
     assert_eq!(rt_b.core().cache_counts().paint_misses, 2, "Window B must splice both shared and b-only");
     assert!(!rt_b.core().has_dirty_active_shape());
     assert_bit_identical(&rt_b, &make_fresh_b(shared1, b1.clone()), "Window B after Window A painted shared+private");
@@ -146,7 +146,7 @@ fn two_windows_sharing_cloned_shape_builder_both_paint_shared_update() {
     assert!(shared_ls.set(shared2.clone()));
 
     assert!(!rt_a.frame(1.0 / 60.0));
-    assert_eq!(rt_a.core().paint.fast.active_shape_splices, 2);
+    assert_eq!(rt_a.core().paint.fast.or_init().active_shape_splices, 2);
     assert!(!rt_a.core().has_dirty_active_shape());
 
     assert!(rt_b.core().has_dirty_active_shape(), "Window B must still see shared-only update dirty");
@@ -154,7 +154,7 @@ fn two_windows_sharing_cloned_shape_builder_both_paint_shared_update() {
         assert!(!r.frame(1.0 / 60.0));
     });
     assert_eq!(rt_b.core().tree.build_gen, b_build0);
-    assert_eq!(rt_b.core().paint.fast.active_shape_splices, 2);
+    assert_eq!(rt_b.core().paint.fast.or_init().active_shape_splices, 2);
     assert_eq!(rt_b.core().cache_counts().paint_misses, 1);
     assert!(!rt_b.core().has_dirty_active_shape());
     assert_bit_identical(&rt_b, &make_fresh_b(shared2, b1), "Window B after Window A painted shared-only");
@@ -227,8 +227,7 @@ fn two_windows_sharing_cloned_shape_builder_non_recording_pass_still_repaints_wi
     let sb_a = rt_a
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -236,8 +235,7 @@ fn two_windows_sharing_cloned_shape_builder_non_recording_pass_still_repaints_wi
     let sb_b = rt_b
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -252,17 +250,16 @@ fn two_windows_sharing_cloned_shape_builder_non_recording_pass_still_repaints_wi
     });
     assert!(rt_b.frame(1.0 / 120.0), "launched flight starts animating");
     assert!(!rt_b.core().motion.flying.is_empty(), "flight must be airborne");
-    assert!(!rt_b.core().paint.keep.is_recording(), "flying frame must be non-recording");
+    assert!(!rt_b.core().paint.keep.or_init().is_recording(), "flying frame must be non-recording");
     let (shared_id_b, shared_epoch_b) = rt_b
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .map(|n| (n.id, n.epoch))
         .expect("Window B shared node");
     assert!(
-        !rt_b.core().paint.fast.has_shape_slot(shared_id_b),
+        !rt_b.core().paint.fast.or_init().has_shape_slot(shared_id_b),
         "non-recording pass must leave Window B's splice slot absent",
     );
 
@@ -293,7 +290,7 @@ fn two_windows_sharing_cloned_shape_builder_non_recording_pass_still_repaints_wi
     //    `painted_revs` entry are absent, paint Window A first, and confirm Window B treats the
     //    missing entry as dirty (`None != Some(rev)`) rather than falling back to ShapeBuilder.
     rt_b.core_mut().release_hidden();
-    assert!(!rt_b.core().paint.fast.has_shape_slot(shared_id_b));
+    assert!(!rt_b.core().paint.fast.or_init().has_shape_slot(shared_id_b));
     assert_eq!(rt_b.core().shape_painted_rev(shared_id_b, shared_epoch_b), None);
 
     let shared2 = fixed_bars(2, 3, 120.0, 24.0, BAR_A, Shape::new());
@@ -332,7 +329,7 @@ fn fill_diagram_active_update_fails_closed_without_mutating_outline_store() {
     assert!(ls.set(Shape::new().rect([8.0, 8.0, 24.0, 24.0], BAR_A)));
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(rt.core().tree.build_gen, b0);
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
     assert!(!rt.core().text.atlas.outlines.has_records());
     assert_eq!(rt.core().text.atlas.outlines.diagram_texels_used(), 0);
     assert!(rt.core().text.atlas.outlines.diagram_cache().is_empty());
@@ -351,7 +348,7 @@ fn fill_diagram_active_update_fails_closed_without_mutating_outline_store() {
     // Frame falls back to full build(), renders analytic outline, and matches a fresh window bit-for-bit.
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(rt.core().tree.build_gen, b0 + 1);
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
     assert!(rt.core().text.atlas.outlines.has_records());
 
     let mut fresh = Runtime::new(DiagSt { ls: LiveShape::new(diag_shape) }, diag_view, (80.0, 80.0), Env::new(true, 1.0));
@@ -427,8 +424,7 @@ fn two_cloned_nodes_sharing_shape_builder_in_one_window_survive_mid_paint_bump()
     let (id1, epoch1, sb1) = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("clone-1"))
         .map(|n| {
             let sb = Rc::clone(
@@ -444,8 +440,7 @@ fn two_cloned_nodes_sharing_shape_builder_in_one_window_survive_mid_paint_bump()
     let (id2, epoch2, sb2) = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("clone-2"))
         .map(|n| {
             let sb = Rc::clone(
@@ -497,7 +492,7 @@ fn two_cloned_nodes_sharing_shape_builder_in_one_window_survive_mid_paint_bump()
     assert!(shared_ls.set(rev3.clone()));
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(rt.core().tree.build_gen, build_before_splice);
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
     assert_eq!(rt.core().cache_counts().paint_misses, 2, "both cloned nodes must splice to rev 3");
     assert_eq!(rt.core().shape_painted_rev(id1, epoch1), Some(3));
     assert_eq!(rt.core().shape_painted_rev(id2, epoch2), Some(3));
@@ -552,8 +547,7 @@ fn passive_hold_with_missing_local_painted_rev_does_not_inherit_other_window_rev
     let sb_a = rt_a
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared-passive"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -561,8 +555,7 @@ fn passive_hold_with_missing_local_painted_rev_does_not_inherit_other_window_rev
     let (id_b, epoch_b, sb_b) = rt_b
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared-passive"))
         .map(|n| {
             let sb = n
@@ -590,7 +583,7 @@ fn passive_hold_with_missing_local_painted_rev_does_not_inherit_other_window_rev
     RuntimeCore::with_passive_shape_mode_in(&mut rt_b, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
         assert!(!r.frame(1.0 / 60.0));
     });
-    let epoch_b = rt_b.core().tree.nodes.iter().find(|n| n.id == id_b).expect("rebuilt Window B passive node").epoch;
+    let epoch_b = rt_b.core().tree.iter_nodes().find(|n| n.id == id_b).expect("rebuilt Window B passive node").epoch;
     assert_eq!(
         rt_b.core().shape_painted_rev(id_b, epoch_b),
         None,

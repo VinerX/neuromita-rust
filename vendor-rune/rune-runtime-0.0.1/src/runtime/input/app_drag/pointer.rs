@@ -1,5 +1,7 @@
 //! Pointer input for arming, moving, releasing, and cancelling an in-app drag.
 
+use crate::runtime::types::NodePath;
+
 use super::global::ActiveAppDrag;
 
 use super::{
@@ -9,7 +11,7 @@ use super::{
 
 impl RuntimeCore {
     /// Arms a pending in-app drag on primary press-down over an `app_drag` source element.
-    #[doc(hidden)] pub fn arm_app_drag(&mut self, path: String, origin: (f32, f32), threshold: f32) {
+    #[doc(hidden)] pub fn arm_app_drag(&mut self, path: NodePath, origin: (f32, f32), threshold: f32) {
         let armed_rect = self.live_index(&path).and_then(|i| self.source_drag_rect(i));
         self.pointer.app_drag.preview.note_armed_rect(armed_rect);
         let effects = step_app_drag(
@@ -52,7 +54,7 @@ impl RuntimeCore {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
-        let Some(spec) = self.tree.nodes[i].handlers.app_drag.as_deref().cloned() else {
+        let Some(spec) = self.tree.node(i).handlers.app_drag.as_deref().cloned() else {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
@@ -165,7 +167,7 @@ impl RuntimeCore {
                 outside,
                 screen,
                 source_window: active.source_window,
-                source_path: active.source_path,
+                source_path: NodePath::from(active.source_path),
             })));
             return true;
         }

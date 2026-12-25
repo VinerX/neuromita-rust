@@ -155,6 +155,8 @@ impl RuntimeCore {
         merge(&mut self.frame.pending, one);
         let dirty_changed = changed && !live_only && !retained_only;
         self.commit.dirty |= dirty_changed;
+        if dirty_changed { self.commit.note_state_mutated(); }
+        else if changed && !live_only { self.commit.note_retained_state_mutated(); }
         if (dirty_changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }
@@ -316,16 +318,22 @@ impl RuntimeCore {
         if !open_urls.is_empty() { self.open_urls(open_urls); }
         let history_urls = tx.take_cold(|cold| &mut cold.history_urls);
         if !history_urls.is_empty() { self.apply_history_urls(history_urls); }
+        let history_backs = tx.take_cold(|cold| &mut cold.history_backs);
+        if history_backs > 0 { self.apply_history_backs(history_backs); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
         if !open_paths.is_empty() { self.open_paths(open_paths); }
         let open_with_paths = tx.take_cold(|cold| &mut cold.open_with_paths);
         if !open_with_paths.is_empty() { self.open_paths_with(open_with_paths); }
+        let trash_paths = tx.take_cold(|cold| &mut cold.trash_paths);
+        if !trash_paths.is_empty() { self.trash_paths(trash_paths); }
+        let quick_look_paths = tx.take_cold(|cold| &mut cold.quick_look_paths);
+        if !quick_look_paths.is_empty() { self.quick_look_paths(quick_look_paths); }
         let look_ups = tx.take_cold(|cold| &mut cold.look_ups);
         if !look_ups.is_empty() { self.queue_look_ups(look_ups); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
         if !url_schemes.is_empty() { self.host.handle_url_scheme_requests(url_schemes); }
         if tx.take_cold(|cold| &mut cold.register_remote_notifications) {
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
             if self.host.open_urls_natively {
                 crate::runtime::host_hooks::ios_register_remote_notifications();
             }
@@ -334,6 +342,9 @@ impl RuntimeCore {
         if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
         if let Some((order, key)) = tx.take_cold(|cold| &mut cold.focus_window) {
             self.host.queue_focus_window(order, key);
+        }
+        if let Some((order, req)) = tx.take_cold(|cold| &mut cold.app_hide) {
+            self.host.latch_app_hide(order, req);
         }
         if tx.take_cold(|cold| &mut cold.clear_secret) {
             if self.copy_request.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy_request = None; }
@@ -465,8 +476,10 @@ impl RuntimeCore {
         for request in tx.take_cold(|cold| &mut cold.user_presence).into_iter().filter_map(|call| call.take()) {
             self.request_user_presence(request);
         }
-        for request in tx.take_cold(|cold| &mut cold.frame_captures) {
-            self.host.frame_captures.enqueue(request);
+        if cfg!(feature = "hot") || crate::el::used::frame_capture_used() {
+            for request in tx.take_cold(|cold| &mut cold.frame_captures) {
+                self.host.frame_captures.enqueue(request);
+            }
         }
         for request in tx.take_cold(|cold| &mut cold.after_presented) {
             self.host.after_presented.enqueue(request);
@@ -516,6 +529,7 @@ impl RuntimeCore {
             self.handoff_active_app_drag_with_item(item);
         }
         if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
+        for key in tx.take_cold(|cold| &mut cold.recover_panic_at) { self.recover_panic_boundary(&key); }
         if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
         if tx.take_cold(|cold| &mut cold.drag_window) {
             self.host.titlebar.action = Some(crate::TitlebarAction::Drag);
@@ -552,7 +566,7 @@ impl RuntimeCore {
         }
         let announcements = tx.take_cold(|cold| &mut cold.announcements);
         if !announcements.is_empty() {
-            let a11y_active = self.host.a11y().is_some();
+            let a11y_active = self.host.a11y_slot().is_some() || cfg!(target_arch = "wasm32");
             for (text, how) in announcements {
                 self.host.announcement.say(text, how, a11y_active);
             }
@@ -589,6 +603,9 @@ impl RuntimeCore {
 
     /// Attaches or replaces the scene's motion-lint trace writer.
     pub fn set_trace(&mut self, trace: Option<rune_motion::MotionTrace>) {
+        if trace.is_some() {
+            self.ensure_all_implicit_mounted();
+        }
         self.scene.set_trace(trace);
     }
 
@@ -600,13 +617,36 @@ impl RuntimeCore {
     /// Refreshes the focus snapshot fields on `tx` together so [`Tx::focused`],
     /// [`Tx::focused_path`], [`Tx::text_focused`], and [`Tx::focus_within`] stay consistent.
     #[doc(hidden)] pub fn refresh_tx_focus(&self, tx: &mut Tx) {
+        let Some(path) = self.kbd.focus.path() else {
+            tx.focused = None;
+            tx.text_focused = false;
+            tx.focused_path = None;
+            tx.focused_link = None;
+            clear_tx_focus_cache(self.host.companion.runtime_id());
+            self.attach_tx_keymap_snapshot(tx);
+            return;
+        };
         let focused_at = self.focused_index();
-        tx.focused = self.focused_key_at(focused_at).map(String::into_boxed_str);
-        tx.text_focused = self.text_focused();
-        tx.focused_path = self.kbd.focus.owned().map(String::into_boxed_str);
-        tx.focused_link = focused_at
-            .and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i]))
-            .map(String::into_boxed_str);
+        let link = focused_at.and_then(|i| {
+            let k = self.edit.link_focus()?;
+            self.tree.node(i).text_spec()?.cold.links.get(k).map(|l| l.id.as_str())
+        });
+        let decoded;
+        let key = if let Some(id) = link {
+            id
+        } else if let Some(k) = focused_at.and_then(|i| self.tree.node(i).key.as_deref()) {
+            k
+        } else {
+            let last = path.rsplit('/').next().unwrap_or(path);
+            decoded = element_path::decode_key_segment(last);
+            decoded.as_deref().unwrap_or(last)
+        };
+        let (focused, focused_path, focused_link) =
+            cached_tx_focus(self.host.companion.runtime_id(), path, key, link);
+        tx.focused = Some(focused);
+        tx.text_focused = self.text_focused_at(focused_at, path);
+        tx.focused_path = Some(focused_path);
+        tx.focused_link = focused_link;
         self.attach_tx_keymap_snapshot(tx);
     }
 
@@ -615,7 +655,7 @@ impl RuntimeCore {
         let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, key_platform: Some(self.kbd.key_platform), selection,
             input_time: crate::input::time::current(), frame_id: self.frame.active_frame_id(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, double_click_interval: self.double_click_interval, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             hover: self.hover_snapshot(),
-            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
+            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), system_screen_reader: self.host.system_screen_reader, window_hidden: !self.live_visible(), open_urls_natively: self.host.open_urls_natively, window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         self.refresh_tx_focus(&mut tx);
         if let Some(virtual_selection) = virtual_selection {
             tx.cold_mut().virtual_selection = Some(virtual_selection);
@@ -647,7 +687,114 @@ impl RuntimeCore {
 
     /// Drops this runtime's cached subtrees whose memo id starts with `prefix`, then invalidates.
     #[doc(hidden)] pub fn invalidate_memos_by_prefix(&mut self, prefix: &str) {
-        self.commit.evict_memo_prefix(prefix);
+        self.commit.evict_memo_prefix(prefix, &mut self.tree, &mut self.scene);
         self.invalidate();
     }
+}
+
+struct TxFocusSlot { runtime_id: u64, path: Option<std::rc::Rc<str>>, focused: Option<std::rc::Rc<str>>, link: Option<std::rc::Rc<str>> }
+impl TxFocusSlot { const EMPTY: Self = Self { runtime_id: 0, path: None, focused: None, link: None }; }
+struct TxFocusCache { slots: [TxFocusSlot; 4], next: usize }
+
+rune_core::tls::thread_local! {
+    static TX_FOCUS_CACHE: std::cell::RefCell<TxFocusCache> = const {
+        std::cell::RefCell::new(TxFocusCache { slots: [TxFocusSlot::EMPTY; 4], next: 0 })
+    };
+    static HAS_TX_FOCUS_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TX_FOCUS_REST_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn clear_all_tx_focus_cache() {
+    HAS_TX_FOCUS_CACHE.try_with(|flag| flag.set(false)).ok();
+    TX_FOCUS_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.slots = [TxFocusSlot::EMPTY; 4];
+            cache.next = 0;
+        }
+    }).ok();
+}
+
+fn clear_tx_focus_cache(runtime_id: u64) {
+    if !HAS_TX_FOCUS_CACHE.get() {
+        return;
+    }
+    TX_FOCUS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut any = false;
+        for slot in &mut cache.slots {
+            if slot.path.is_some() && slot.runtime_id == runtime_id {
+                *slot = TxFocusSlot::EMPTY;
+            } else if slot.path.is_some() {
+                any = true;
+            }
+        }
+        if !any {
+            HAS_TX_FOCUS_CACHE.set(false);
+        }
+    });
+}
+
+fn cached_tx_focus(
+    runtime_id: u64,
+    path: &str,
+    key: &str,
+    link: Option<&str>,
+) -> (std::rc::Rc<str>, std::rc::Rc<str>, Option<std::rc::Rc<str>>) {
+    use std::rc::Rc;
+    if !TX_FOCUS_REST_REGISTERED.replace(true) {
+        crate::runtime::rest::register_thread_rest_hook(clear_all_tx_focus_cache);
+    }
+    TX_FOCUS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut hit_idx = None;
+        let mut free_idx = None;
+        for (idx, slot) in cache.slots.iter().enumerate() {
+            if slot.path.is_some() {
+                if slot.runtime_id == runtime_id {
+                    hit_idx = Some(idx);
+                    break;
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+        let idx = hit_idx.or(free_idx).unwrap_or_else(|| {
+            let i = cache.next & 3;
+            cache.next = (i + 1) & 3;
+            i
+        });
+        let slot = &mut cache.slots[idx];
+        if let (Some(prev_path), Some(prev_focused)) = (&slot.path, &slot.focused)
+            && prev_path.as_ref() == path
+            && prev_focused.as_ref() == key
+            && slot.link.as_deref() == link
+        {
+            return (Rc::clone(prev_focused), Rc::clone(prev_path), slot.link.clone());
+        }
+        let path_rc = match slot.path.as_ref() {
+            Some(prev) if prev.as_ref() == path => Rc::clone(prev),
+            _ => Rc::from(path),
+        };
+        let link_rc = link.map(|id| match slot.link.as_ref() {
+            Some(prev) if prev.as_ref() == id => Rc::clone(prev),
+            _ if id == path => Rc::clone(&path_rc),
+            _ => Rc::from(id),
+        });
+        let focused_rc = if let Some(l) = link_rc.as_ref() {
+            Rc::clone(l)
+        } else if key == path {
+            Rc::clone(&path_rc)
+        } else {
+            match slot.focused.as_ref() {
+                Some(prev) if prev.as_ref() == key => Rc::clone(prev),
+                _ => Rc::from(key),
+            }
+        };
+        slot.runtime_id = runtime_id;
+        slot.path = Some(Rc::clone(&path_rc));
+        slot.focused = Some(Rc::clone(&focused_rc));
+        slot.link = link_rc.clone();
+        HAS_TX_FOCUS_CACHE.set(true);
+        (focused_rc, path_rc, link_rc)
+    })
 }

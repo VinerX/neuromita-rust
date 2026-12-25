@@ -28,11 +28,14 @@ rune-gpu = { opt-level = 2 }
 rune-layout = { opt-level = 2 }
 rune-paint = { opt-level = 2 }
 rune-present = { opt-level = 2 }
-rune-render = { opt-level = 2 }
+rune-render-core = { opt-level = 2 }
+rune-render-fx = { opt-level = 2 }
 rune-runtime = { opt-level = 2 }
+rune-runtime-paint = { opt-level = 2 }
 rune-shape = { opt-level = 2 }
 rune-text = { opt-level = 2 }
 rune-text-fonts = { opt-level = 2 }
+rune-text-raster = { opt-level = 2 }
 rune-text-types = { opt-level = 2 }
 rune-vector = { opt-level = 2 }
 
@@ -83,9 +86,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 earshot = "1.2.2"
 cpal = "0.17"
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "235496cf56d034f35b70ad5f64c49f50462deba6", optional = true, features = ["tooling", "native-file-dialog"] }
-rune-core = { git = "https://github.com/anomalyco/rune", rev = "235496cf56d034f35b70ad5f64c49f50462deba6", optional = true }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "235496cf56d034f35b70ad5f64c49f50462deba6", optional = true, features = ["markdown"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true, features = ["tooling", "native-file-dialog"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true, features = ["markdown"] }
 
 [build-dependencies]
 find-msvc-tools = "0.1.15"

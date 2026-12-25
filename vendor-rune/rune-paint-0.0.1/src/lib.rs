@@ -7,8 +7,8 @@
 
 // Deny `unsafe_code` at the crate root; every pure submodule carries `#![forbid(unsafe_code)]`.
 // The sole `#[allow(unsafe_code)]` sites in this crate are the field-sum-verified `Pod`/`Zeroable`
-// implementations on `Globals` and `Instance` in `instance.rs` and on `BackdropCompositeUniform`
-// below.
+// implementations on `Globals` and `Instance` in `instance.rs`, `SpatialNode` in `spatial.rs`
+// (via `impl_pod_zeroable!`), and `BackdropCompositeUniform` below.
 #![deny(unsafe_code)]
 
 pub mod atlas;
@@ -25,6 +25,7 @@ pub mod needs_gpu;
 mod place;
 pub mod shader_consts;
 pub mod shader_spec;
+mod spatial;
 pub mod subtree_capture;
 
 pub use atlas::{
@@ -67,12 +68,18 @@ pub use instance::{
     STOP_FADE_BIAS, effect_mark, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
     unpack_fade, unpack_u64_f32, word,
 };
-pub use layer::{ClipCurve, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma};
+pub use layer::{ClipCurve, LayerFilter, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma, layer_mip_level_count};
 pub use place::Points;
 pub use rune_core::{Blend, BlendMode, Color};
 pub use shader_spec::{
     ELEMENT_SHADER_PRELUDE_WGSL, MAX_MASK_STOPS, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES,
     MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
+};
+pub use spatial::{
+    MAX_SPATIAL_NODES, SPATIAL_FLAG_EXEMPT_FADE, SPATIAL_FLAG_FRAC_CLIP, SPATIAL_FLAG_FRAC_OFFSET,
+    SPATIAL_FLAG_HAS_FADE, SPATIAL_FLAG_HAS_OPACITY, SPATIAL_FLAG_HAS_ROUND_CLIP,
+    SPATIAL_PARAMS_MASK, SPATIAL_PARAMS_TAG, SPATIAL_TABLE_BYTES, SpatialNode, pack_kind_spatial,
+    unpack_kind_spatial, unpack_spatial_id,
 };
 pub use subtree_capture::{
     CACHE_TILE_SIZE, ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM, LCD_MEAN_EPSILON,
@@ -81,6 +88,11 @@ pub use subtree_capture::{
     TilePlacement, UNIT_SPAN_EPS, all_visible_tiles_resident, can_tile_cache_bounds, corner_extent,
     is_promotable_unit_image, is_scissor_clip, is_unit_aligned_image, pack_tile_coord,
     premul_to_straight_rgba, straight_alpha, tiled_cache_resident,
+};
+#[doc(hidden)]
+pub use subtree_capture::{
+    CaptureTile, MAX_CAPTURE_TILES, MAX_SUBTREE_CAPTURE_BYTES, TILE_GRID_HAS_TEST_FIELDS,
+    blit_capture_tile, checked_capture_bytes, plan_capture_tiles, try_alloc_capture_rgba,
 };
 
 const _: () = {

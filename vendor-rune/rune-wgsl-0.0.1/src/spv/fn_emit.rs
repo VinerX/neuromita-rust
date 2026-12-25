@@ -31,7 +31,7 @@ pub(super) struct BodySnapshot {
     vars_len: usize,
     body_len: usize,
     cur_label: u32,
-    const_memo: HashMap<String, Val>,
+    const_memo_mark: usize,
 }
 
 #[derive(Clone)]
@@ -55,11 +55,13 @@ pub(super) enum OutputSink {
 }
 
 pub(super) struct FnCtx<'a, 'b> {
+    pub(super) has_f16: bool,
     pub(super) b: &'a mut SpvBuilder<'b>,
     pub(super) cur_fn: &'a FnDecl,
     pub(super) vars: Vec<u32>,
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
+    scope: flow::ScopeLogs,
     pub(super) param_ptr_roots: HashSet<u32>,
     pub(super) const_visiting: HashSet<String>,
     pub(super) const_memo: HashMap<String, Val>,
@@ -73,14 +75,14 @@ pub(super) struct FnCtx<'a, 'b> {
 
 pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), WgslError> {
     let ret_ty = match &f.return_ty {
-        Some(t) => resolve_ast_type(b.module, t)?,
+        Some(t) => b.resolve_type(t)?,
         None => Type::Void,
     };
     let mut param_tys = Vec::with_capacity(f.params.len());
     let mut spv_param_tys = Vec::with_capacity(f.params.len());
     let mut param_flags = Vec::with_capacity(f.params.len());
     for p in &f.params {
-        let pt = resolve_ast_type(b.module, &p.ty)?;
+        let pt = b.resolve_type(&p.ty)?;
         let (arrayed, ms) = (is_ast_depth_array_2d(b.module, &p.ty), is_ast_ms_2d(b.module, &p.ty));
         let spt = if is_handle_type(&pt) {
             SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, arrayed, ms)?))
@@ -99,14 +101,14 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     let fn_id = b.alloc_id();
     b.helper_fns.insert(f.name.clone(), (fn_id, ret_ty.clone(), param_tys.clone()));
 
-    let mut header = Vec::new();
-    push_inst(&mut header, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
+    b.functions.reserve(7 + f.params.len() * 3);
+    push_inst(&mut b.functions, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
     let mut locals = HashMap::new();
     let mut param_ptr_roots = HashSet::new();
     for ((p, (arrayed, ms)), (pt, spt)) in f.params.iter().zip(param_flags).zip(param_tys.into_iter().zip(spv_param_tys)) {
         let pt_id = b.intern_type(spt)?;
         let pid = b.alloc_id();
-        push_inst(&mut header, OP_FUNCTION_PARAMETER, &[pt_id, pid]);
+        push_inst(&mut b.functions, OP_FUNCTION_PARAMETER, &[pt_id, pid]);
         let slot = if is_handle_type(&pt) {
             LocalSlot::HandlePtr { ptr_id: pid, ty: pt, arrayed, ms }
         } else if let Type::Ptr { space, inner, .. } = pt {
@@ -118,14 +120,16 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         locals.insert(p.name.clone(), slot);
     }
     let entry_label = b.alloc_id();
-    push_inst(&mut header, OP_LABEL, &[entry_label]);
+    push_inst(&mut b.functions, OP_LABEL, &[entry_label]);
 
     let mut ctx = FnCtx {
+        has_f16: b.has_f16,
         b,
         cur_fn: f,
         vars: Vec::new(),
         body: Vec::new(),
         locals,
+        scope: flow::ScopeLogs::default(),
         param_ptr_roots,
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
@@ -140,7 +144,6 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     if !ctx.terminated {
         ctx.emit_unreachable_return()?;
     }
-    ctx.b.functions.extend_from_slice(&header);
     ctx.b.functions.extend_from_slice(&ctx.vars);
     ctx.b.functions.extend_from_slice(&ctx.body);
     push_inst(&mut ctx.b.functions, OP_FUNCTION_END, &[]);
@@ -165,7 +168,7 @@ pub(crate) fn emit_entry_point(
 
     // Entry point inputs -> Input storage-class variables
     for (idx, p) in f.params.iter().enumerate() {
-        let pt = resolve_ast_type(b.module, &p.ty)?;
+        let pt = b.resolve_type(&p.ty)?;
         if let Type::Struct(sn) = &pt {
             let sl = b
                 .module
@@ -197,9 +200,7 @@ pub(crate) fn emit_entry_point(
             }
             let st_id = b.intern_type(SpvType::Struct { name: sn.clone(), mode: StructLayoutMode::Plain })?;
             let composed = b.alloc_id();
-            let mut w = vec![st_id, composed];
-            w.extend_from_slice(&field_vals);
-            push_inst(&mut preload, OP_COMPOSITE_CONSTRUCT, &w);
+            push_inst_parts(&mut preload, OP_COMPOSITE_CONSTRUCT, &[st_id, composed], &field_vals);
             locals.insert(p.name.clone(), LocalSlot::Value(Val { id: composed, ty: pt }));
         } else {
             let io = ep_info.as_ref().and_then(|e| e.inputs.get(idx));
@@ -231,7 +232,7 @@ pub(crate) fn emit_entry_point(
 
     // Entry point outputs -> Output storage-class variables
     let ret_ty = match &f.return_ty {
-        Some(t) => resolve_ast_type(b.module, t)?,
+        Some(t) => b.resolve_type(t)?,
         None => Type::Void,
     };
     let mut writes_frag_depth = false;
@@ -284,10 +285,7 @@ pub(crate) fn emit_entry_point(
         WgslStage::Fragment => 4u32,
         WgslStage::Compute => 5u32,
     };
-    let mut ep_words = vec![exec_model, fn_id];
-    ep_words.extend_from_slice(&encode_str(&f.name));
-    ep_words.extend_from_slice(&interface_vars);
-    push_inst(&mut b.entry_points, OP_ENTRY_POINT, &ep_words);
+    push_inst_str(&mut b.entry_points, OP_ENTRY_POINT, &[exec_model, fn_id], &f.name, &interface_vars);
     match stage {
         WgslStage::Fragment => {
             push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_id, 7]); // OriginUpperLeft
@@ -303,16 +301,15 @@ pub(crate) fn emit_entry_point(
     }
 
     let entry_label = b.alloc_id();
-    let mut header = Vec::new();
-    push_inst(&mut header, OP_FUNCTION, &[void_id, fn_id, 0, fn_ty_id]);
-    push_inst(&mut header, OP_LABEL, &[entry_label]);
 
     let mut ctx = FnCtx {
+        has_f16: b.has_f16,
         b,
         cur_fn: f,
         vars: Vec::new(),
         body: preload,
         locals,
+        scope: flow::ScopeLogs::default(),
         param_ptr_roots: HashSet::new(),
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
@@ -330,7 +327,9 @@ pub(crate) fn emit_entry_point(
     if !ctx.terminated {
         push_inst(&mut ctx.body, OP_RETURN, &[]);
     }
-    ctx.b.functions.extend_from_slice(&header);
+    ctx.b.functions.reserve(8 + ctx.vars.len() + ctx.body.len());
+    push_inst(&mut ctx.b.functions, OP_FUNCTION, &[void_id, fn_id, 0, fn_ty_id]);
+    push_inst(&mut ctx.b.functions, OP_LABEL, &[entry_label]);
     ctx.b.functions.extend_from_slice(&ctx.vars);
     ctx.b.functions.extend_from_slice(&ctx.body);
     push_inst(&mut ctx.b.functions, OP_FUNCTION_END, &[]);
@@ -385,14 +384,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     fn emit_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), WgslError> {
         match stmt {
-            Stmt::Block(s) => {
-                let saved = self.locals.clone();
-                let res = self.emit_block(s);
-                self.locals = saved;
-                res
-            }
+            Stmt::Block(s) => self.emit_scoped_block(s),
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
-                let hint = ty.as_ref().map(|t| resolve_ast_type(self.b.module, t)).transpose()?;
+                let hint = ty.as_ref().map(|t| self.b.resolve_type(t)).transpose()?;
                 let is_const = matches!(stmt, Stmt::Const { .. });
                 let cval = (is_const && matches!(hint, None | Some(Type::Scalar(Scalar::I32) | Type::Vec(2, Scalar::I32)))).then(|| self.eval_local_const(init)).transpose()?.flatten();
                 let ival = if is_const
@@ -414,13 +408,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return Err(WgslError::msg(format!("SPIR-V: pointer binding '{name}' requires a pointer initializer")));
                 } else {
                     let v = self.emit_expr(init, hint.as_ref())?;
+                    let v = self.coerce_native_f16(v, hint.as_ref())?;
                     if is_const { LocalSlot::Const { val: v, cval, ival } } else { LocalSlot::Value(v) }
                 };
-                self.locals.insert(name.clone(), slot);
+                self.bind_local(name, slot);
                 Ok(())
             }
             Stmt::Var { name, ty, init, .. } => {
-                let declared = ty.as_ref().map(|t| resolve_ast_type(self.b.module, t)).transpose()?;
+                let declared = ty.as_ref().map(|t| self.b.resolve_type(t)).transpose()?;
                 let init_val = match init {
                     Some(e) => Some(self.emit_expr(e, declared.as_ref())?),
                     None => None,
@@ -437,7 +432,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     None => self.zero_value(&var_ty)?.id,
                 };
                 push_inst(&mut self.body, OP_STORE, &[ptr_id, init_id]);
-                self.locals.insert(name.clone(), LocalSlot::Var { ptr_id, ty: var_ty });
+                self.bind_local(name, LocalSlot::Var { ptr_id, ty: var_ty });
                 Ok(())
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
@@ -573,14 +568,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 (Some('u'), _) | (None, Some(Type::Scalar(Scalar::U32))) => {
                     Ok(Val { id: self.b.intern_const_u32(*v as u32)?, ty: Type::Scalar(Scalar::U32) })
                 }
-                (None, Some(Type::Scalar(Scalar::F32))) => {
-                    Ok(Val { id: self.b.intern_const_f32(*v as f32)?, ty: Type::Scalar(Scalar::F32) })
-                }
+                (None, Some(Type::Scalar(Scalar::F32))) => Ok(Val { id: self.b.intern_const_f32(*v as f32)?, ty: Type::Scalar(Scalar::F32) }),
+                (None, Some(Type::Scalar(Scalar::F16))) if self.b.native_f16() => Ok(Val { id: self.b.intern_const_f16(*v as f64)?, ty: Type::Scalar(Scalar::F16) }),
                 _ => Ok(Val { id: self.b.intern_const_i32(*v as i32)?, ty: Type::Scalar(Scalar::I32) }),
             },
-            Expr::Lit(Literal::Float(v, _)) => {
-                Ok(Val { id: self.b.intern_const_f32(*v as f32)?, ty: Type::Scalar(Scalar::F32) })
-            }
+            Expr::Lit(Literal::Float(v, suffix)) if self.b.is_f16_float_lit(*suffix, hint) => Ok(Val { id: self.b.intern_const_f16(*v)?, ty: Type::Scalar(Scalar::F16) }),
+            Expr::Lit(Literal::Float(v, _)) => Ok(Val { id: self.b.intern_const_f32(*v as f32)?, ty: Type::Scalar(Scalar::F32) }),
             Expr::Ident(name) => {
                 if self.const_visiting.is_empty()
                     && let Some(slot) = self.locals.get(name).cloned()
@@ -606,8 +599,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, g.var_id]);
                         return Ok(Val { id, ty: g.ty });
                     }
-                    if g.storage_class == SC_UNIFORM && g.wrapped_block && let Type::Mat(c, 2, _) = g.ty {
-                        return self.load_split_uniform_mat(g.var_id, 0, c);
+                    if g.storage_class == SC_UNIFORM && g.wrapped_block && let Type::Mat(c, r, s) = g.ty && matrix::is_split_uniform_mat(r, s) {
+                        return self.load_split_uniform_mat(g.var_id, 0, c, r, s);
                     }
                     let (ptr_id, ty) = if g.wrapped_block {
                         let zero = self.b.intern_const_u32(0)?;
@@ -627,6 +620,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             Type::Scalar(Scalar::Bool) => Ok(Val { id: self.b.intern_const_bool(v != 0.0)?, ty: ty.clone() }),
                             Type::Scalar(Scalar::U32) => Ok(Val { id: self.b.intern_const_u32(v as u32)?, ty: ty.clone() }),
                             Type::Scalar(Scalar::I32) => Ok(Val { id: self.b.intern_const_i32(v as i32)?, ty: ty.clone() }),
+                            Type::Scalar(Scalar::F16) if self.b.native_f16() => Ok(Val { id: self.b.intern_const_f16(v)?, ty: ty.clone() }),
                             _ => Ok(Val { id: self.b.intern_const_f32(v as f32)?, ty: Type::Scalar(Scalar::F32) }),
                         };
                     }
@@ -652,8 +646,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         }
                         crate::check::ConstValue::U32(v) => Ok(Val { id: self.b.intern_const_u32(v)?, ty: Type::Scalar(Scalar::U32) }),
                         crate::check::ConstValue::I32(v) => Ok(Val { id: self.b.intern_const_i32(v)?, ty: Type::Scalar(Scalar::I32) }),
+                        // `check::eval` already rounded `f16` constants directly from `f64` and widened losslessly to `f32`.
+                        crate::check::ConstValue::F32(v) if self.b.native_f16() && self.b.is_const_or_override_f16(name) => Ok(Val { id: self.b.intern_const_f16(f64::from(v))?, ty: Type::Scalar(Scalar::F16) }),
                         crate::check::ConstValue::F32(v) => Ok(Val { id: self.b.intern_const_f32(v)?, ty: Type::Scalar(Scalar::F32) }),
+                        crate::check::ConstValue::AbstractInt(v) if self.b.is_f16_const_target(name, hint) => Ok(Val { id: self.b.intern_const_f16(v as f64)?, ty: Type::Scalar(Scalar::F16) }),
                         crate::check::ConstValue::AbstractInt(v) => Ok(Val { id: self.b.intern_const_i32(v as i32)?, ty: Type::Scalar(Scalar::I32) }),
+                        crate::check::ConstValue::AbstractFloat(v) if self.b.is_f16_const_target(name, hint) => Ok(Val { id: self.b.intern_const_f16(v)?, ty: Type::Scalar(Scalar::F16) }),
                         crate::check::ConstValue::AbstractFloat(v) => Ok(Val { id: self.b.intern_const_f32(v as f32)?, ty: Type::Scalar(Scalar::F32) }),
                     };
                 }
@@ -672,9 +670,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Err(WgslError::msg("SPIR-V: unexpected address-of expression"))
             }
             Expr::Unary { op, expr } => {
+                if *op == UnOp::Neg && let Expr::Lit(Literal::Float(v, suffix)) = expr.as_ref() && self.b.is_f16_float_lit(*suffix, hint) {
+                    return Ok(Val { id: self.b.intern_const_f16(-*v)?, ty: Type::Scalar(Scalar::F16) });
+                }
                 let v = self.emit_expr(expr, hint)?;
-                if *op == UnOp::Neg && let Type::Mat(c, r, _) = v.ty {
-                    return self.emit_matrix_negate(v.id, c, r);
+                if *op == UnOp::Neg && let Type::Mat(c, r, s) = v.ty {
+                    return self.emit_matrix_negate(v.id, c, r, s);
                 }
                 let ty_id = self.b.intern_type(self.b.spv_type_for(&v.ty, false)?)?;
                 let id = self.b.alloc_id();
@@ -714,7 +715,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 let bv = self.emit_value_or_deref(base)?;
                 if let Type::Struct(sn) = &bv.ty {
-                    let sl = self.b.module.struct_layout(sn).cloned()
+                    let module = self.b.module;
+                    let sl = module.struct_layout(sn)
                         .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
                     let (idx, fl) = sl.fields.iter().enumerate()
                         .find(|(_, f)| f.name == *field)
@@ -725,29 +727,30 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return Ok(Val { id, ty: fl.ty.clone() });
                 }
                 if let Type::Vec(_, s) = bv.ty {
-                    let indices: Vec<u32> = field
-                        .bytes()
-                        .map(|c| match c {
-                            b'x' | b'r' => Ok(0u32),
-                            b'y' | b'g' => Ok(1u32),
-                            b'z' | b'b' => Ok(2u32),
-                            b'w' | b'a' => Ok(3u32),
-                            _ => Err(WgslError::msg(format!("invalid swizzle '{field}'"))),
-                        })
-                        .collect::<Result<_, _>>()?;
-                    if indices.len() == 1 {
+                    let len = field.len();
+                    if !(1..=4).contains(&len) { return Err(WgslError::msg(format!("invalid swizzle '{field}'"))); }
+                    let mut w = [0u32; 8];
+                    for (slot, c) in w[4..4 + len].iter_mut().zip(field.bytes()) {
+                        *slot = match c {
+                            b'x' | b'r' => 0,
+                            b'y' | b'g' => 1,
+                            b'z' | b'b' => 2,
+                            b'w' | b'a' => 3,
+                            _ => return Err(WgslError::msg(format!("invalid swizzle '{field}'"))),
+                        };
+                    }
+                    if len == 1 {
                         let st = Type::Scalar(s);
                         let st_id = self.b.intern_type(self.b.spv_type_for(&st, false)?)?;
                         let id = self.b.alloc_id();
-                        push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[st_id, id, bv.id, indices[0]]);
+                        push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[st_id, id, bv.id, w[4]]);
                         return Ok(Val { id, ty: st });
                     }
-                    let vt = Type::Vec(indices.len() as u8, s);
+                    let vt = Type::Vec(len as u8, s);
                     let vt_id = self.b.intern_type(self.b.spv_type_for(&vt, false)?)?;
                     let id = self.b.alloc_id();
-                    let mut w = vec![vt_id, id, bv.id, bv.id];
-                    w.extend_from_slice(&indices);
-                    push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &w);
+                    w[..4].copy_from_slice(&[vt_id, id, bv.id, bv.id]);
+                    push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &w[..4 + len]);
                     return Ok(Val { id, ty: vt });
                 }
                 Err(WgslError::msg(format!("SPIR-V: cannot access '.{field}' on {:?}", bv.ty)))

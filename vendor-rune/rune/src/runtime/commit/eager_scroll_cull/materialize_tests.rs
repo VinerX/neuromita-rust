@@ -39,6 +39,7 @@ fn expected_band(count: usize, y0: f32, y1: f32) -> (usize, usize) {
 
 #[test]
 fn four_pass_1000_row_scroll_roundtrip_zero_reshapes_and_bit_exact_paint() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let count = 1_000usize;
     let vp = (960.0_f32, 600.0_f32);
     let (mut culled, mut reference) = paired_runtimes(make_list_state(count), vp);
@@ -401,17 +402,14 @@ fn superseded_reveal_releases_previously_revealed_offscreen_row_on_jump() {
 #[test]
 fn stale_epoch_node_layout_is_not_parked_on_commit_deferral() {
     let (mut culled, _reference) = paired_runtimes(make_list_state(200), (960.0, 340.0));
-    let (r10_start, r10_end, epoch0, orig_sans, orig_mono) = {
+    let (r10_start, epoch0, orig_sans, orig_mono) = {
         let core = culled.core();
         let s = core
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("row-10"))
+            .find_slot(|n| n.key.as_deref() == Some("row-10"))
             .unwrap();
-        let e = super::subtree_end(&core.tree.nodes, s);
         let (sans, mono) = core.text.families();
-        (s, e, core.text.text_epoch(), sans.to_owned(), mono.to_owned())
+        (s, core.text.text_epoch(), sans.to_owned(), mono.to_owned())
     };
     assert_eq!(node_by_key(&culled, "title-10").text_epoch(), epoch0);
     assert!(node_by_key(&culled, "title-10").text_layout().is_some());
@@ -428,12 +426,13 @@ fn stale_epoch_node_layout_is_not_parked_on_commit_deferral() {
 
     {
         let core = culled.core_mut();
+        let lm = core.tree.split_layout_mut();
         super::defer_offscreen_row(
             &mut core.commit.layout,
-            &mut core.tree.nodes,
+            lm.nodes,
+            lm.topo,
             &mut core.text,
             r10_start,
-            r10_end,
         );
     }
     let title10 = node_by_key(&culled, "title-10");
@@ -443,7 +442,7 @@ fn stale_epoch_node_layout_is_not_parked_on_commit_deferral() {
     // reusing the stale-epoch layout from `CulledShapeCache`.
     #[cfg(feature = "text-full")]
     let shaped_before = culled.core().text.shaped;
-    assert!(culled.core_mut().ensure_row_materialized(r10_start, r10_end));
+    assert!(culled.core_mut().ensure_row_materialized(r10_start));
     #[cfg(feature = "text-full")]
     assert!(
         culled.core().text.shaped >= shaped_before + 2,
@@ -527,20 +526,20 @@ fn reveal_redirected_within_overscan_releases_old_reveal_and_splits_offscreen_ru
     );
 
     let (idx_290, idx_300) = {
-        let nodes = &culled.core().tree.nodes;
-        let find = |k: &str| nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+        let tree = &culled.core().tree;
+        let find = |k: &str| tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap();
         let (i290, i299, i300, i301) = (find("row-290"), find("row-299"), find("row-300"), find("row-301"));
         let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
         assert_eq!(e.revealed_rows, vec![300]);
-        // `unpinned_offscreen_run_at` must exclude the revealed row at both start and interior.
-        assert_eq!(e.unpinned_offscreen_run_at(nodes, i300), None);
+        // `unpinned_offscreen_run_at_tree` must exclude the revealed row at both start and interior.
+        assert_eq!(e.unpinned_offscreen_run_at_tree(tree, i300), None);
         let before = e
-            .unpinned_offscreen_run_at(nodes, i290)
+            .unpinned_offscreen_run_at_tree(tree, i290)
             .expect("deferred run starting before revealed row 300");
-        assert_eq!(before, (i290, super::subtree_end(nodes, i299)));
+        assert_eq!(before, (i290, tree.subtree_skip_next(i299).unwrap_or(tree.live_len())));
         assert!(before.1 <= i300);
         let after = e
-            .unpinned_offscreen_run_at(nodes, i301)
+            .unpinned_offscreen_run_at_tree(tree, i301)
             .expect("deferred run starting after revealed row 300");
         assert_eq!(after.0, i301);
         (i290, i300)
@@ -570,12 +569,347 @@ fn reveal_redirected_within_overscan_releases_old_reveal_and_splits_offscreen_ru
         title300.deferred_offscreen() && title300.text_layout().is_none(),
         "row 300 must be released when redirected to row 5 inside existing overscan",
     );
-    let nodes = &culled.core().tree.nodes;
+    let tree = &culled.core().tree;
     let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
     assert!(e.revealed_rows.is_empty());
     assert_eq!((e.active_start, e.active_end), (prev_start, prev_end));
     let merged = e
-        .unpinned_offscreen_run_at(nodes, idx_290)
+        .unpinned_offscreen_run_at_tree(tree, idx_290)
         .expect("offscreen run must merge past released row 300");
     assert!(merged.1 > idx_300);
+}
+
+fn count_materialized_titles<S: 'static>(rt: &Runtime<S>, scope: Option<&str>) -> usize {
+    rt.core()
+        .tree
+        .iter_nodes()
+        .filter(|n| {
+            n.key.as_deref().is_some_and(|k| k.starts_with("title-"))
+                && scope.is_none_or(|s| n.path.as_str().split('/').any(|seg| seg == s))
+                && (!n.deferred_offscreen() || n.text_layout().is_some())
+        })
+        .count()
+}
+
+fn assert_title_deferred<S: 'static>(rt: &Runtime<S>, key: &str) {
+    let n = node_by_key(rt, key);
+    assert!(n.deferred_offscreen() && n.text_layout().is_none(), "{key} must stay deferred");
+}
+
+fn assert_title_materialized<S: 'static>(rt: &Runtime<S>, key: &str) {
+    let n = node_by_key(rt, key);
+    assert!(!n.deferred_offscreen() && n.text_layout().is_some(), "{key} must be materialized");
+}
+
+fn node_in_scope<'a, S: 'static>(
+    rt: &'a Runtime<S>,
+    scope: &str,
+    key: &str,
+) -> &'a crate::runtime::types::Node {
+    rt.core()
+        .tree
+        .iter_nodes()
+        .find(|n| {
+            n.key.as_deref() == Some(key) && n.path.as_str().split('/').any(|seg| seg == scope)
+        })
+        .unwrap_or_else(|| panic!("missing node {key:?} in scope {scope:?}"))
+}
+
+#[test]
+fn scroll_requests_keep_eager_cull_active_for_instant_missing_glide_and_bottom() {
+    let (mut culled, mut reference) = paired_runtimes(make_list_state(1_000), (960.0, 340.0));
+    let vp_path = node_by_key(&culled, "vp").path.as_str().to_owned();
+
+    // 1. Instant center reveal to far row 500: target + window materialize, offset matches ref.
+    for rt in [&mut culled, &mut reference] {
+        rt.update(|s, tx| {
+            s.tick += 1;
+            tx.scroll_center_in_instant("vp", "row-500");
+        });
+        rt.frame(DT);
+    }
+    let y_culled = culled.scroll_offset_f64("vp").expect("culled offset").1;
+    let y_ref = reference.scroll_offset_f64("vp").expect("ref offset").1;
+    assert!((y_culled - y_ref).abs() <= 0.5, "row-500 offset mismatch: {y_culled} vs {y_ref}");
+    assert!(!culled.core().commit.eager_scroll_cull.is_empty());
+    assert_title_materialized(&culled, "title-500");
+    assert_title_deferred(&culled, "title-10");
+    assert_title_deferred(&culled, "title-950");
+    assert!(count_materialized_titles(&culled, None) < 120);
+
+    // 2. Missing target key keeps offset unchanged and leaves eager scroll cull intact.
+    culled.update(|s, tx| {
+        s.tick += 1;
+        tx.scroll_center_in_instant("vp", "r9999");
+    });
+    culled.frame(DT);
+    assert_eq!(culled.scroll_offset_f64("vp").expect("culled offset").1, y_culled);
+    assert!(!culled.core().commit.eager_scroll_cull.is_empty());
+    assert_title_deferred(&culled, "title-10");
+    assert_title_deferred(&culled, "title-950");
+    assert!(count_materialized_titles(&culled, None) < 120);
+
+    // 3. Animated reveal to row 320 keeps `owns(&vp_path)` true across a mid-glide commit:
+    //    only row 320 is pinned, and `static_pinned` stays clean once the glide settles.
+    culled.update_if(|_, tx| {
+        tx.scroll_center_in("vp", "row-320");
+        false
+    });
+    culled.frame(DT);
+    assert!(culled.core().scroll.requests.owns(&vp_path));
+    culled.update(|s, _| s.tick += 1);
+    culled.frame(DT);
+    assert!(!culled.core().commit.eager_scroll_cull.is_empty());
+    assert!(culled.core().commit.eager_scroll_cull.viewports()[0].pinned_children.contains(&320));
+    assert_title_materialized(&culled, "title-320");
+    assert!(count_materialized_titles(&culled, None) < 120);
+    for _ in 0..360 {
+        if !culled.frame(DT) {
+            break;
+        }
+    }
+    culled.update(|s, _| s.tick += 1);
+    culled.frame(DT);
+    assert!(!culled.core().scroll.requests.owns(&vp_path));
+    assert!(culled.core().commit.eager_scroll_cull.viewports()[0].pinned_children.is_empty());
+
+    // 4. Instant scroll to bottom: reaches max offset, materializes tail, keeps head deferred.
+    for rt in [&mut culled, &mut reference] {
+        rt.update(|s, tx| {
+            s.tick += 1;
+            tx.scroll_to_bottom_instant("vp");
+        });
+        rt.frame(DT);
+    }
+    let y_bot = culled.scroll_offset_f64("vp").expect("culled bottom").1;
+    let y_bot_ref = reference.scroll_offset_f64("vp").expect("ref bottom").1;
+    let y_max = culled.scroll_max_f64("vp").expect("culled max").1;
+    assert!((y_bot - y_bot_ref).abs() <= 0.5 && (y_bot - y_max).abs() <= 0.5);
+    assert!(!culled.core().commit.eager_scroll_cull.is_empty());
+    assert_title_materialized(&culled, "title-999");
+    assert_title_deferred(&culled, "title-10");
+    assert_title_deferred(&culled, "title-500");
+    assert!(count_materialized_titles(&culled, None) < 120);
+}
+
+#[test]
+fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
+    use crate::{Color, Cx, El, Env, ScrollSpec, TextStyle, col, row, text};
+
+    #[derive(Clone)]
+    struct AnchorState { ids: Vec<usize>, tick: u64 }
+
+    fn view(s: &AnchorState, _: &mut Cx<AnchorState>) -> El {
+        let style = TextStyle::new(13.0, 400.0);
+        let bg = Color { r: 0.06, g: 0.07, b: 0.09, a: 1.0 };
+        let rows = s.ids.iter().map(|&id| {
+            row().key(format!("row-{id}")).w_full().h(ROW_H).fill(bg).child(
+                text(format!("Row {id:04} tick {}", s.tick))
+                    .key(format!("title-{id}"))
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+        });
+        col().w_full().h_full().fill(bg).child(
+            col().key("vp").w_full().grow(1.0).min_h(0.0).scroll_anchor()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(col().key("rows").w_full().children(rows)),
+        )
+    }
+
+    let vp = (960.0_f32, 340.0_f32);
+    let init = AnchorState { ids: (200..800).collect(), tick: 0 };
+    let mut culled = Runtime::new(init.clone(), view, vp, Env::new(true, 1.0));
+    let mut reference = Runtime::new(init, view, vp, Env::new(true, 1.0));
+    culled.set_paint_keep_strict(true);
+    reference.core_mut().commit.eager_scroll_cull.disable_for_test = true;
+    for rt in [&mut culled, &mut reference] {
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_y("vp", 20.0 * ROW_H));
+        rt.frame(DT);
+    }
+
+    let y0 = culled.scroll_offset_f64("vp").expect("culled y0").1;
+
+    // 1. Explicit `keep_on_screen` on nested child `title-220` while prepending 100 rows pushes
+    //    `row-220` past the old overscan band: anchor + visible neighbors materialize same-frame.
+    for rt in [&mut culled, &mut reference] {
+        rt.update(|s, tx| {
+            tx.instant();
+            tx.keep_on_screen("title-220");
+            s.ids.splice(0..0, 100..200);
+            s.tick += 1;
+        });
+        rt.frame(DT);
+    }
+    let y1 = culled.scroll_offset_f64("vp").expect("culled y1").1;
+    let y1_ref = reference.scroll_offset_f64("vp").expect("ref y1").1;
+    let expected_y1 = y0 + 100.0 * f64::from(ROW_H);
+    assert!((y1 - expected_y1).abs() <= 0.5, "keep_on_screen shift mismatch: {y1} vs {expected_y1}");
+    assert!((y1 - y1_ref).abs() <= 0.5, "keep_on_screen offset mismatch: {y1} vs {y1_ref}");
+    assert!(!culled.core().commit.eager_scroll_cull.is_empty());
+    assert_title_materialized(&culled, "title-220");
+    assert_title_materialized(&culled, "title-225");
+    assert_title_deferred(&culled, "title-110");
+    assert_title_deferred(&culled, "title-750");
+    assert!(count_materialized_titles(&culled, None) < 120);
+
+    // Let `ModeEvent::Step` drain `hand.direct` -> `hand.scrolling` set by `follow_keeps`'s
+    // `keep_moved()` (mirrors `tests/integration/scroll_anchor.rs`) so `anchor_holds()` re-arms.
+    for rt in [&mut culled, &mut reference] {
+        for _ in 0..4 {
+            rt.frame(DT);
+        }
+        let core = rt.core();
+        let vp_idx = core.tree.find_slot(|n| n.key.as_deref() == Some("vp")).expect("vp");
+        assert!(core.scroll.anchor_holds_tree(&core.tree, vp_idx));
+    }
+
+    // 2. `scroll_anchor` with primary `row-220` removed + 100 rows prepended: fallback `row-221`
+    //    holds position, visible neighbors materialize, and cull stays active.
+    for rt in [&mut culled, &mut reference] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.ids.retain(|&id| id != 220);
+            s.ids.splice(0..0, 0..100);
+            s.tick += 1;
+        });
+        rt.frame(DT);
+    }
+    let y2 = culled.scroll_offset_f64("vp").expect("culled y2").1;
+    let y2_ref = reference.scroll_offset_f64("vp").expect("ref y2").1;
+    let expected_y2 = y1 + 99.0 * f64::from(ROW_H);
+    assert!((y2 - expected_y2).abs() <= 0.5, "scroll_anchor shift mismatch: {y2} vs {expected_y2}");
+    assert!((y2 - y2_ref).abs() <= 0.5, "scroll_anchor fallback mismatch: {y2} vs {y2_ref}");
+    assert!(!culled.core().commit.eager_scroll_cull.is_empty());
+    assert_title_materialized(&culled, "title-221");
+    assert_title_materialized(&culled, "title-225");
+    assert_title_deferred(&culled, "title-10");
+    assert!(count_materialized_titles(&culled, None) < 120);
+
+    // 3. `scroll_to_bottom_instant` while `scroll_anchor` captures a pre-commit `Keep` (from the
+    //    middle and when already at bottom) keeps eager scroll cull enabled.
+    for _ in 0..2 {
+        for _ in 0..4 {
+            culled.frame(DT);
+        }
+        let core = culled.core();
+        let vp_idx = core.tree.find_slot(|n| n.key.as_deref() == Some("vp")).expect("vp");
+        assert!(core.scroll.anchor_holds_tree(&core.tree, vp_idx));
+        culled.update(|s, tx| {
+            s.tick += 1;
+            tx.scroll_to_bottom_instant("vp");
+        });
+        culled.frame(DT);
+        assert!(!culled.core().commit.eager_scroll_cull.is_empty());
+        assert_title_materialized(&culled, "title-799");
+        assert_title_deferred(&culled, "title-10");
+        assert!(count_materialized_titles(&culled, None) < 120);
+    }
+}
+
+#[test]
+fn scoped_reveal_and_request_pin_merging_stay_isolated() {
+    use super::cache::{RowSpan, merge_scroll_request_pins};
+    use super::eligibility::row_matches_reveal;
+    use crate::runtime::scroll::requests::Requests;
+    use crate::runtime::scroll::reveal::{GlideRevealState, ScrollReveal};
+    use crate::runtime::scroll::sticky::keeps::{Hold, Keep, KeepCandidate, Reveal};
+    use crate::{Color, Cx, El, Env, ScrollSpec, TextStyle, col, row, text};
+
+    #[derive(Clone, Default)]
+    struct DualState { tick: u64 }
+
+    fn pane(scope: &str, vp_key: &str, tick: u64) -> El {
+        let style = TextStyle::new(13.0, 400.0);
+        let bg = Color { r: 0.06, g: 0.07, b: 0.09, a: 1.0 };
+        let rows = (0..400usize).map(|i| {
+            row().key(format!("row-{i}")).w_full().h(ROW_H).fill(bg).child(
+                text(format!("{scope} {i:03} t{tick}")).key(format!("title-{i}")).font(style).color(Color::WHITE),
+            )
+        });
+        col().key(scope).grow(1.0).h_full().min_h(0.0).child(
+            col().key(vp_key).w_full().grow(1.0).min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(col().key("rows").w_full().children(rows)),
+        )
+    }
+
+    fn view(s: &DualState, _: &mut Cx<DualState>) -> El {
+        row().w_full().h_full().child(pane("scope-a", "vp-a", s.tick)).child(pane("scope-b", "vp-b", s.tick))
+    }
+
+    let mut rt = Runtime::new(DualState::default(), view, (960.0, 340.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit.eager_scroll_cull.viewports().len(), 2);
+
+    rt.update(|s, tx| {
+        s.tick += 1;
+        tx.scroll_center_in_instant("scope-b", "row-300");
+    });
+    rt.frame(DT);
+    assert_eq!(rt.scroll_offset_f64("vp-a").expect("vp-a").1, 0.0);
+    assert!(rt.scroll_offset_f64("vp-b").expect("vp-b").1 > 9_000.0);
+    assert!(node_in_scope(&rt, "scope-a", "title-300").deferred_offscreen());
+    let b300 = node_in_scope(&rt, "scope-b", "title-300");
+    assert!(!b300.deferred_offscreen() && b300.text_layout().is_some());
+    assert!(node_in_scope(&rt, "scope-b", "title-10").deferred_offscreen());
+    assert!(count_materialized_titles(&rt, Some("scope-b")) < 120);
+
+    // Direct pin-merging: Keep (nested path, hold, fallbacks, row 0), Reveal (viewport + scope),
+    // GlideRevealState, sorting, and deduplication against pre-existing pins.
+    let (vp_a_path, vp_a_id, list_idx, rows, p0, p150_title, p180, p210) = {
+        let tree = &rt.core().tree;
+        let vp_node = node_in_scope(&rt, "scope-a", "vp-a");
+        let vp_id = vp_node.id;
+        let vp_path = vp_node.path.as_str().to_owned();
+        let entry = rt.core().commit.eager_scroll_cull.viewports().iter()
+            .find(|v| v.vp_id == vp_id).expect("vp-a cull entry");
+        let list_idx = entry.list_idx();
+        let rows: Vec<_> = tree
+            .children(list_idx)
+            .map(|cur| RowSpan { row_slot: cur as u32 })
+            .collect();
+        let path_a = |k| node_in_scope(&rt, "scope-a", k).path.as_str().to_owned();
+        (vp_path, vp_id, list_idx, rows, path_a("row-0"), path_a("title-150"), path_a("row-180"), path_a("row-210"))
+    };
+    let mut reqs = Requests::default();
+    reqs.keeps.push(Keep {
+        path: p150_title.into(),
+        viewport: vp_a_path.as_str().into(),
+        was: 0.0,
+        virtual_row: None,
+        hold: Some(Hold { path: p180.into(), inset: 0.0, just_finished_give: false, just_finished_shut_frames: 0 }),
+        fallbacks: vec![
+            KeepCandidate { path: p210.into(), was: 34.0, virtual_row: None },
+            KeepCandidate { path: p0.into(), was: 0.0, virtual_row: None },
+            KeepCandidate { path: format!("{vp_a_path}/rows/row-9999").into(), was: 0.0, virtual_row: None },
+        ],
+        explicit: true,
+    });
+    let mk_rev = |scope: Option<&str>, key: &str, vp: &str| Reveal {
+        scope: scope.map(str::to_owned), key: key.into(), highlight: None,
+        viewport: vp.into(), center: true, detach: false, at_end: false,
+    };
+    reqs.reveals.push(mk_rev(Some("scope-a"), "row-260", &vp_a_path));
+    reqs.reveals.push(mk_rev(Some("scope-b"), "row-270", &vp_a_path));
+    reqs.reveals.push(mk_rev(None, "row-280", "scope-b/vp-b"));
+    reqs.glide_reveal = GlideRevealState::Approaching {
+        id: vp_a_id, viewport: vp_a_path.clone(),
+        reveal: ScrollReveal::center(Some("scope-a".into()), "row-320".into(), true),
+        detached: false, estimated_end: 0.0, passes_left: 4, launch_frame: None,
+    };
+    let tree = &rt.core().tree;
+    assert!(row_matches_reveal(tree, rows[260].row_slot as usize, Some("scope-a"), "row-260", None));
+    assert!(!row_matches_reveal(tree, rows[260].row_slot as usize, Some("scope-b"), "row-260", None));
+    // Do not pre-pin 150 so the nested `Keep.path` match (`title-150`) is genuinely exercised.
+    let mut pinned = vec![200];
+    merge_scroll_request_pins(tree, list_idx, &rows, &vp_a_path, &reqs, &mut pinned);
+    assert_eq!(pinned, vec![150, 180, 200, 210, 260, 320]);
+    // Verify deduplication separately (idempotent re-merge and pre-existing duplicate targets).
+    merge_scroll_request_pins(tree, list_idx, &rows, &vp_a_path, &reqs, &mut pinned);
+    assert_eq!(pinned, vec![150, 180, 200, 210, 260, 320]);
+    let mut dup_pinned = vec![150, 200, 260];
+    merge_scroll_request_pins(tree, list_idx, &rows, &vp_a_path, &reqs, &mut dup_pinned);
+    assert_eq!(dup_pinned, vec![150, 180, 200, 210, 260, 320]);
 }

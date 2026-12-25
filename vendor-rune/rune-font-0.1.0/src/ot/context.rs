@@ -1,19 +1,48 @@
 use crate::be::{GlyphId, slice_at, tail_at, u16_at};
+use crate::ot::buffer::{ContextChars, LazyContext};
 use crate::ot::gdef::Gdef;
 use crate::ot::layout::{GlyphInfo, LookupHeader, class_def, coverage_index, next_glyph};
 
 /// Maximum number of matched input glyphs tracked for a single contextual rule (matches HarfBuzz).
 pub(crate) const MAX_CONTEXT_LENGTH: usize = 64;
 
-/// Read-only glyphs immediately before and after the active shaping buffer (in logical order).
+/// Read-only handle to lazily decoded glyphs/chars immediately before and after the active run.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct OuterContext<'a> {
-    pub pre: &'a [GlyphId],
-    pub post: &'a [GlyphId],
-}
+pub(crate) struct OuterContext<'a>(Option<&'a LazyContext<'a>>);
 
 impl OuterContext<'_> {
-    pub const EMPTY: Self = Self { pre: &[], post: &[] };
+    pub const EMPTY: Self = Self(None);
+}
+
+impl<'a> OuterContext<'a> {
+    #[inline]
+    pub const fn new(ctx: &'a LazyContext<'a>) -> Self {
+        Self(Some(ctx))
+    }
+
+    #[inline]
+    pub fn pre(self) -> &'a [GlyphId] {
+        match self.0 {
+            Some(ctx) => ctx.pre_gids(),
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub fn post(self) -> &'a [GlyphId] {
+        match self.0 {
+            Some(ctx) => ctx.post_gids(),
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub fn chars(self) -> ContextChars {
+        match self.0 {
+            Some(ctx) => ctx.chars(),
+            None => ContextChars::EMPTY,
+        }
+    }
 }
 
 /// Per-glyph filter applied to the matched input sequence of contextual lookups.
@@ -231,11 +260,13 @@ pub(crate) fn match_context_budgeted<'a>(
                 return None;
             }
             let cov_offs = slice_at(sub, 6, glyph_count.checked_mul(2)?)?;
+            coverage_index(cov_at(sub, cov_offs, 0)?, glyphs.get(pos)?.gid)?;
             let records = slice_at(sub, 6 + glyph_count * 2, rec_count.checked_mul(4)?)?;
             let mut positions = [0u32; MAX_CONTEXT_LENGTH];
-            let last = match_cov_forward(
+            positions[0] = pos as u32;
+            let last = match_cov_forward_tail(
                 sub, cov_offs, glyphs, pos, limit, filter, gdef, header,
-                &mut positions[..glyph_count],
+                &mut positions[1..glyph_count],
             )?;
             Some(ContextMatch {
                 records,
@@ -318,6 +349,7 @@ pub(crate) fn match_chain_context_budgeted<'a>(
                 return None;
             }
             let in_offs = slice_at(sub, in_pos + 2, in_count.checked_mul(2)?)?;
+            coverage_index(cov_at(sub, in_offs, 0)?, glyphs.get(pos)?.gid)?;
             let look_pos = in_pos + 2 + in_count * 2;
             let look_count = u16_at(sub, look_pos)? as usize;
             if look_count > MAX_CONTEXT_LENGTH {
@@ -329,8 +361,9 @@ pub(crate) fn match_chain_context_budgeted<'a>(
             let records = slice_at(sub, rec_pos + 2, rec_count.checked_mul(4)?)?;
 
             let mut positions = [0u32; MAX_CONTEXT_LENGTH];
-            let last = match_cov_forward(
-                sub, in_offs, glyphs, pos, limit, filter, gdef, header, &mut positions[..in_count],
+            positions[0] = pos as u32;
+            let last = match_cov_forward_tail(
+                sub, in_offs, glyphs, pos, limit, filter, gdef, header, &mut positions[1..in_count],
             )?;
             if !match_cov_backward(sub, back_offs, back_count, glyphs, outer, pos, gdef, header) {
                 return None;
@@ -532,7 +565,7 @@ fn match_vals_backward(
 ) -> bool {
     let mut cur = BackCursor::Buf(pos);
     for i in 0..count {
-        let Some((next, gid)) = prev_gid(ctx.glyphs, ctx.outer.pre, cur, ctx.gdef, ctx.header) else {
+        let Some((next, gid)) = prev_gid(ctx.glyphs, ctx.outer, cur, ctx.gdef, ctx.header) else {
             return false;
         };
         let Some(expected) = u16_at(seq, i * 2) else {
@@ -556,7 +589,7 @@ fn match_vals_lookahead(
     let mut cur = FwdCursor::Buf(last);
     for i in 0..count {
         let Some((next, gid)) =
-            next_lookahead_gid(ctx.glyphs, ctx.outer.post, cur, ctx.gdef, ctx.header)
+            next_lookahead_gid(ctx.glyphs, ctx.outer, cur, ctx.gdef, ctx.header)
         else {
             return false;
         };
@@ -571,7 +604,8 @@ fn match_vals_lookahead(
     true
 }
 
-fn match_cov_forward(
+/// Matches coverage offsets `1..=out_pos.len()` after `start` (the caller already verified slot 0).
+fn match_cov_forward_tail(
     parent: &[u8],
     cov_offs: &[u8],
     glyphs: &[GlyphInfo],
@@ -583,14 +617,12 @@ fn match_cov_forward(
     out_pos: &mut [u32],
 ) -> Option<usize> {
     let mut cur = start;
-    for (i, slot) in out_pos.iter_mut().enumerate() {
-        if i > 0 {
-            cur = next_glyph(glyphs, cur, limit, gdef, header)?;
-        }
+    for (offset, slot) in out_pos.iter_mut().enumerate() {
+        cur = next_glyph(glyphs, cur, limit, gdef, header)?;
         if !filter.matches(glyphs[cur]) {
             return None;
         }
-        coverage_index(cov_at(parent, cov_offs, i)?, glyphs[cur].gid)?;
+        coverage_index(cov_at(parent, cov_offs, offset + 1)?, glyphs[cur].gid)?;
         *slot = u32::try_from(cur).ok()?;
     }
     Some(cur)
@@ -608,7 +640,7 @@ pub(crate) fn match_cov_backward(
 ) -> bool {
     let mut cur = BackCursor::Buf(pos);
     for i in 0..count {
-        let Some((next, gid)) = prev_gid(glyphs, outer.pre, cur, gdef, header) else {
+        let Some((next, gid)) = prev_gid(glyphs, outer, cur, gdef, header) else {
             return false;
         };
         let Some(cov) = cov_at(parent, cov_offs, i) else {
@@ -634,7 +666,7 @@ pub(crate) fn match_cov_lookahead(
 ) -> bool {
     let mut cur = FwdCursor::Buf(last);
     for i in 0..count {
-        let Some((next, gid)) = next_lookahead_gid(glyphs, outer.post, cur, gdef, header) else {
+        let Some((next, gid)) = next_lookahead_gid(glyphs, outer, cur, gdef, header) else {
             return false;
         };
         let Some(cov) = cov_at(parent, cov_offs, i) else {
@@ -656,12 +688,12 @@ enum BackCursor {
 
 fn prev_gid(
     glyphs: &[GlyphInfo],
-    pre: &[GlyphId],
+    outer: OuterContext<'_>,
     cursor: BackCursor,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<(BackCursor, GlyphId)> {
-    let mut j = match cursor {
+    let (pre, mut j) = match cursor {
         BackCursor::Buf(mut i) => {
             while i > 0 {
                 i -= 1;
@@ -669,9 +701,10 @@ fn prev_gid(
                     return Some((BackCursor::Buf(i), glyphs[i].gid));
                 }
             }
-            pre.len()
+            let pre = outer.pre();
+            (pre, pre.len())
         }
-        BackCursor::Pre(j) => j,
+        BackCursor::Pre(j) => (outer.pre(), j),
     };
     while j > 0 {
         j -= 1;
@@ -690,12 +723,12 @@ enum FwdCursor {
 
 fn next_lookahead_gid(
     glyphs: &[GlyphInfo],
-    post: &[GlyphId],
+    outer: OuterContext<'_>,
     cursor: FwdCursor,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<(FwdCursor, GlyphId)> {
-    let mut j = match cursor {
+    let (post, mut j) = match cursor {
         FwdCursor::Buf(mut i) => {
             i = i.checked_add(1)?;
             while i < glyphs.len() {
@@ -704,9 +737,9 @@ fn next_lookahead_gid(
                 }
                 i += 1;
             }
-            0
+            (outer.post(), 0)
         }
-        FwdCursor::Post(j) => j,
+        FwdCursor::Post(j) => (outer.post(), j),
     };
     while j < post.len() {
         let cur = j;
@@ -719,7 +752,7 @@ fn next_lookahead_gid(
 }
 
 #[inline]
-fn cov_at<'a>(parent: &'a [u8], offs: &[u8], i: usize) -> Option<&'a [u8]> {
+pub(super) fn cov_at<'a>(parent: &'a [u8], offs: &[u8], i: usize) -> Option<&'a [u8]> {
     let off = u16_at(offs, i * 2)? as usize;
     if off == 0 { None } else { tail_at(parent, off) }
 }

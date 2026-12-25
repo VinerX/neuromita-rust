@@ -1,5 +1,6 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::*;
-use crate::render::KIND_GLYPH;
 use crate::{Color, TextStyle, text};
 
 /// A text shimmer: a clipped window slides across a dim label while the bright copy inside it
@@ -65,7 +66,7 @@ fn lit_offsets(rt: &Runtime<Shimmer>) -> Vec<f32> {
     let srgb = rt.srgb_blend();
     let glyphs = |c: Color| {
         let want = if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) };
-        rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
+        rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
             .map(|i| i.rect).collect::<Vec<_>>()
     };
     let (dim, lit) = (glyphs(DIM), glyphs(LIT));
@@ -150,7 +151,7 @@ fn a_shimmer_that_stops_and_starts_again_keeps_its_bright_copy_on_the_label() {
 }
 
 fn loop_offsets(rt: &Runtime<Shimmer>) -> Option<(f32, f32)> {
-    let find = |key: &str| rt.tree.nodes.iter().find(|n| n.path.ends_with(key)).map(|n| n.id);
+    let find = |key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.ends_with(key)).map(|n| n.id);
     let (s, l) = (find("/sheen")?, find("/lit")?);
     let off = |id| rt.scene.get(id, prop::OFFSET).map_or(0.0, |v| v.x);
     Some((off(s), off(l)))
@@ -267,7 +268,7 @@ fn window(rt: &mut Runtime<Shimmer>, secs: f64, events: &mut Vec<(f64, Ev)>, wor
         rt.invalidate();
         rt.frame_split(step.catch_up, step.dt);
         // A copy mounted mid-pass waits at its start for the next pass, while the window runs.
-        let waiting = |key: &str| rt.tree.nodes.iter().find(|n| n.path.ends_with(key)).and_then(|n| rt.motion.loop_track(n.id))
+        let waiting = |key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.ends_with(key)).and_then(|n| rt.motion.loop_track(n.id))
             .is_some_and(|l| l.pending_start(rt.t).is_some());
         if waiting("/sheen") != waiting("/lit") { continue; }
         if let Some((a, b)) = loop_offsets(rt) && (a + b).abs() > worst.0.abs() { worst.0 = a + b; }
@@ -485,7 +486,7 @@ fn counter_sliding_shimmer_preserves_ancestor_offset_snap_and_binade_alignment()
             let want = if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) };
             rt.instances
                 .iter()
-                .filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
+                .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
                 .map(|i| i.rect)
                 .collect::<Vec<_>>()
         };
@@ -595,10 +596,10 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
     for step in 0..=20 {
         let dt = if step == 0 { 0.0 } else { 0.05 };
         assert!(rt.frame(dt), "step {step}: clipped shimmer must remain active across entire sweep");
-        let find = |key: &str| rt.tree.nodes.iter().position(|n| n.path.ends_with(key)).unwrap();
+        let find = |key: &str| rt.tree.find_slot(|n| n.path.ends_with(key)).unwrap();
         let (label, sheen, lit) = (find("/label"), find("/sheen"), find("/lit"));
         assert_eq!(
-            paint::state::PaintState::slide_counter_parent(&rt.tree.nodes, &rt.motion, lit),
+            paint::state::PaintState::slide_counter_parent_in(&rt.tree, &rt.motion, lit),
             Some(sheen),
             "step {step}: lit must resolve sheen as its counter-slide parent",
         );
@@ -607,11 +608,11 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         };
         let outer_clip = rt.paint.inh_paint_clip_of(&rt.paint.inh_scratch[label]);
-        let sheen_vis = paint::build::pose::loop_visible(
-            &rt.tree.nodes, &rt.scene, sheen, None, rect_px(sheen), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
+        let sheen_vis = paint::build::pose::loop_visible_in(
+            &rt.tree, &rt.scene, sheen, None, rect_px(sheen), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
         );
-        let lit_vis = paint::build::pose::loop_visible(
-            &rt.tree.nodes, &rt.scene, lit, Some(sheen), rect_px(lit), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
+        let lit_vis = paint::build::pose::loop_visible_in(
+            &rt.tree, &rt.scene, lit, Some(sheen), rect_px(lit), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
         );
         assert!(sheen_vis, "step {step}: sheen must stay loop-visible across sweep bounds");
         assert_eq!(lit_vis, sheen_vis, "step {step}: lit loop_vis must match sheen across sweep bounds");

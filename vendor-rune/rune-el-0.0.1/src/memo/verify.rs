@@ -16,15 +16,24 @@ mod diff;
 #[cfg(debug_assertions)]
 use std::cell::{Cell, RefCell};
 #[cfg(debug_assertions)]
+use std::rc::Rc;
+#[cfg(debug_assertions)]
 use std::sync::OnceLock;
 
 #[cfg(debug_assertions)]
 use crate::El;
 
 #[cfg(debug_assertions)]
+use super::cached::{
+    SCOPE_TAG_DIGEST, SCOPE_TAG_NAMED, ScopeFrame, current_owner_path, current_scope_hash,
+    current_virtual_row, write_scope_prefix,
+};
+#[cfg(debug_assertions)]
+use super::key::DigestKey;
+#[cfg(debug_assertions)]
 use super::region::Verification;
 #[cfg(debug_assertions)]
-use super::{Built, SCOPES};
+use super::{Built, BuiltRc, SCOPES, hash_of, provided};
 
 /// How debug builds verify [`memo`](super::memo) cache hits for stale reuse.
 ///
@@ -81,9 +90,168 @@ impl MemoVerifyMode {
 }
 
 #[cfg(debug_assertions)]
-thread_local! {
+struct VerifyProbe {
+    path: Vec<ScopeFrame>,
+    pure_counts: rune_core::HashMap<(u64, u64, u64, u64), u32>,
+    seen: rune_core::HashSet<Rc<str>>,
+    scratch: String,
+}
+
+#[cfg(debug_assertions)]
+rune_core::tls::thread_local! {
     static VERIFY_OVERRIDE: Cell<Option<MemoVerifyMode>> = const { Cell::new(None) };
+    static REGION_VERIFY_OVERRIDE: Cell<Option<MemoVerifyMode>> = const { Cell::new(None) };
     static STALE_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static VERIFY_PROBE: RefCell<Option<VerifyProbe>> = const { RefCell::new(None) };
+}
+
+/// Whether a debug verification probe is currently active on this thread.
+#[cfg(all(debug_assertions, any(test, feature = "test-helpers")))]
+#[doc(hidden)] pub fn has_verify_probe() -> bool {
+    VERIFY_PROBE.with_borrow(Option::is_some)
+}
+
+#[cfg(debug_assertions)]
+#[must_use]
+pub(super) struct ProbeGuard {
+    prev: Option<VerifyProbe>,
+}
+
+#[cfg(debug_assertions)]
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        VERIFY_PROBE.with_borrow_mut(|slot| *slot = self.prev.take());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[must_use]
+pub(super) struct FrameGuard;
+
+#[cfg(debug_assertions)]
+impl Drop for FrameGuard {
+    fn drop(&mut self) {
+        VERIFY_PROBE.with_borrow_mut(|slot| {
+            if let Some(probe) = slot.as_mut() {
+                probe.path.pop();
+            }
+        });
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) enum NamedStep {
+    Plain,
+    Reuse(BuiltRc, Option<Rc<str>>),
+    Run(FrameGuard),
+}
+
+#[cfg(debug_assertions)]
+fn named_frame(full_id: Rc<str>, vrow: u64, retained: u64) -> ScopeFrame {
+    ScopeFrame::Named {
+        scope_hash: hash_of(&(SCOPE_TAG_NAMED, full_id.as_ref())).max(1),
+        id: full_id,
+        virtual_row: vrow,
+        retained_region: retained,
+    }
+}
+
+/// Starts tracking nested memo/cached paths for an active verification probe without mutating
+/// `Scope::path` or `MemoCache`.
+#[cfg(debug_assertions)]
+pub(super) fn enter_probe(name: &str) -> ProbeGuard {
+    let next = SCOPES.with_borrow(|scopes| {
+        let s = scopes.last().filter(|s| s.verifying)?;
+        let mut path = s.path.clone();
+        let mut scratch = String::new();
+        let vrow = current_virtual_row();
+        let full_id: Rc<str> =
+            if write_scope_prefix(&mut scratch, &mut path, s.retained_region, vrow, name.len()) {
+                scratch.push_str(name);
+                scratch.as_str().into()
+            } else {
+                Rc::from(name)
+            };
+        path.push(named_frame(full_id, vrow, s.retained_region));
+        Some(VerifyProbe {
+            path,
+            pure_counts: rune_core::HashMap::default(),
+            seen: rune_core::HashSet::default(),
+            scratch,
+        })
+    });
+    let prev = VERIFY_PROBE.with_borrow_mut(|slot| std::mem::replace(slot, next));
+    ProbeGuard { prev }
+}
+
+/// Resolves a named `memo` / `memo_unverified` / `region` invoked during a verification probe.
+/// Unverified hits return their cached snapshot read-only without re-running `build`; verified
+/// memos and misses push a temporary path frame so deeper `memo_unverified` children resolve.
+#[cfg(debug_assertions)]
+pub(super) fn named_step(name: &str, raw_version: u64, verify: bool) -> NamedStep {
+    SCOPES.with_borrow(|scopes| {
+        let Some(s) = scopes.last().filter(|s| s.verifying) else {
+            return NamedStep::Plain;
+        };
+        VERIFY_PROBE.with_borrow_mut(|slot| {
+            let Some(probe) = slot.as_mut() else {
+                return NamedStep::Plain;
+            };
+            let vrow = current_virtual_row();
+            let prefixed = write_scope_prefix(
+                &mut probe.scratch,
+                &mut probe.path,
+                s.retained_region,
+                vrow,
+                name.len(),
+            );
+            let full_id: Rc<str> = if prefixed {
+                probe.scratch.push_str(name);
+                probe.scratch.as_str().into()
+            } else {
+                Rc::from(name)
+            };
+            if probe.seen.insert(full_id.clone())
+                && !verify
+                && let Some(e) = s.cache.entries.get(full_id.as_ref())
+                && e.version == hash_of(&(raw_version, s.env))
+                && provided::ids_eq(&e.cold.provided, &s.provided)
+                && e.reads.get().is_none_or(|r| r.holds_sync(Some(&s.seen)))
+            {
+                return NamedStep::Reuse(e.built.clone(), e.key.clone());
+            }
+            probe.path.push(named_frame(full_id, vrow, s.retained_region));
+            NamedStep::Run(FrameGuard)
+        })
+    })
+}
+
+/// Pushes a probe-local `cached()` digest frame without touching `MemoCache::pure_counts`.
+#[cfg(debug_assertions)]
+pub(super) fn push_digest_frame(h1: u64, h2: u64) -> Option<FrameGuard> {
+    SCOPES.with_borrow(|scopes| {
+        let s = scopes.last().filter(|s| s.verifying)?;
+        VERIFY_PROBE.with_borrow_mut(|slot| {
+            let probe = slot.as_mut()?;
+            let vrow = current_virtual_row();
+            let scope = current_scope_hash(&probe.path, s.retained_region);
+            let occ = *probe
+                .pure_counts
+                .entry((scope, vrow, h1, h2))
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+            let dk = DigestKey { scope, virtual_row: vrow, h1, h2, occ };
+            let owner_path = current_owner_path(&probe.path);
+            probe.path.push(ScopeFrame::Digest {
+                key: dk,
+                scope_hash: hash_of(&(SCOPE_TAG_DIGEST, dk)).max(1),
+                retained_region: s.retained_region,
+                owner_path,
+                prefix: None,
+            });
+            Some(FrameGuard)
+        })
+    })
 }
 
 /// Overrides this thread's debug [`memo`](super::memo) stale-reuse verification mode.
@@ -201,6 +369,86 @@ fn env_mode() -> MemoVerifyMode {
     })
 }
 
+#[cfg(debug_assertions)]
+fn region_env_mode() -> MemoVerifyMode {
+    static MODE: OnceLock<MemoVerifyMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = crate::env::var("RUNE_VERIFY_REGION")
+            .or_else(|| crate::env::var("RUNE_VERIFY_MEMO"))
+            .or_else(|| crate::env::var("RUNE_MEMO_AUDIT"));
+        raw.as_deref().map_or(MemoVerifyMode::Off, parse_env_mode)
+    })
+}
+
+/// RAII guard returned by [`guard_region_verify`] that restores the previous thread-local
+/// `region` / `RetainedRegion` debug verification override on drop. No-op in release builds.
+#[doc(hidden)]
+pub struct RegionVerifyGuard {
+    #[cfg(debug_assertions)]
+    prev: Option<MemoVerifyMode>,
+}
+
+#[cfg(debug_assertions)]
+impl Drop for RegionVerifyGuard {
+    fn drop(&mut self) {
+        REGION_VERIFY_OVERRIDE.set(self.prev);
+    }
+}
+
+/// Overrides debug `region` / `RetainedRegion` verification on the current thread until the
+/// returned guard is dropped, leaving `memo` / `cached` verification untouched. Safe for parallel
+/// tests (thread-local, no process env mutation) and a no-op in release builds.
+#[doc(hidden)]
+pub fn guard_region_verify(mode: MemoVerifyMode) -> RegionVerifyGuard {
+    #[cfg(debug_assertions)]
+    {
+        let prev = REGION_VERIFY_OVERRIDE.replace(Some(mode));
+        RegionVerifyGuard { prev }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = mode;
+        RegionVerifyGuard {}
+    }
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+fn active_region_mode(scope_mode: Option<MemoVerifyMode>) -> MemoVerifyMode {
+    scope_mode
+        .or_else(|| REGION_VERIFY_OVERRIDE.get())
+        .or_else(|| VERIFY_OVERRIDE.get())
+        .unwrap_or_else(region_env_mode)
+}
+
+/// Whether debug stale-region verification (and [`RetainedRegion`](super::RetainedRegion) debug
+/// `print_el` snapshot capture) is enabled for the active memo scope or thread, without advancing
+/// the hit-sampling counter.
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn region_verify_enabled() -> bool {
+    SCOPES.with_borrow(|scopes| {
+        let scope_mode = scopes.last().and_then(|s| s.cache.verify_mode);
+        active_region_mode(scope_mode).sample_every().is_some()
+    })
+}
+
+/// Decides whether the current [`region`](super::region) cache hit should run its debug rebuild
+/// and `print_el` check, advancing the cache's sample counter when verification is enabled.
+/// Returns `Some(strict)` when the hit should be verified, or `None` to skip immediately with
+/// zero extra work (always `None` while already inside a [`Verification`] probe).
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn should_verify_region_hit() -> Option<bool> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut().filter(|s| !s.verifying)?;
+        let (every, strict) = active_region_mode(s.cache.verify_mode).sample_every()?;
+        let hit = s.cache.verify_hits;
+        s.cache.verify_hits = hit.wrapping_add(1);
+        (hit % u64::from(every) == 0).then_some(strict)
+    })
+}
+
 /// Evaluates `build` in an isolated verification probe and compares the rebuilt tree against
 /// `reused`, reporting any semantic mismatch.
 #[cfg(debug_assertions)]
@@ -211,10 +459,12 @@ fn env_mode() -> MemoVerifyMode {
     built: &Built,
     key: &str,
     strict: bool,
+    site: &std::panic::Location<'_>,
     build: &mut dyn FnMut() -> El,
 ) {
     let fresh = {
         let _verify = Verification::enter();
+        let _probe = enter_probe(key);
         build().key(key)
     };
     let memo_id = built
@@ -222,24 +472,33 @@ fn env_mode() -> MemoVerifyMode {
         .as_ref()
         .map_or(key, |(id, _)| id.as_ref());
     if let Some(d) = diff::diff_el(reused, &fresh) {
-        record_stale_reuse(memo_id, &d, strict);
+        record_stale_reuse(memo_id, diff::is_secure_el(reused, &fresh), &d, strict, site);
     }
 }
 
 #[cfg(debug_assertions)]
 #[cold]
 #[inline(never)]
-fn record_stale_reuse(memo_id: &str, diff: &diff::MemoDiff, strict: bool) {
-    let head = format!("rune: stale memo {memo_id:?} reused at {} ({}", diff.path, diff.kind);
+fn record_stale_reuse(
+    memo_id: &str,
+    secure: bool,
+    diff: &diff::MemoDiff,
+    strict: bool,
+    site: &std::panic::Location<'_>,
+) {
+    let display_id = if secure { "[redacted]".to_owned() } else { format!("{memo_id:?}") };
+    let head = format!("rune: stale memo {display_id} reused at {} ({}", diff.path, diff.kind);
     let detail = match &diff.detail {
         Some(d) => format!("{}: {d}", diff.kind),
         None => diff.kind.to_owned(),
     };
     let message = format!(
-        "rune: stale memo {memo_id:?} reused at {} ({detail}): version matched while rebuilt \
-         subtree differed. Include every input the closure reads in version \
+        "rune: stale memo {display_id} reused at {} ({detail}) [{}:{}]: version matched while \
+         rebuilt subtree differed. Include every input the closure reads in version \
          (set RUNE_VERIFY_MEMO=panic to panic).",
         diff.path,
+        site.file(),
+        site.line(),
     );
     let mut is_new_for_scope = true;
     SCOPES.with_borrow_mut(|scopes| {

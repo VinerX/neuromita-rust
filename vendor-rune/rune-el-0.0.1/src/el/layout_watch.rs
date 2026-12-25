@@ -345,6 +345,12 @@ impl El {
     }
 
     #[inline(never)]
+    fn set_on_scroll_offset_tx_inner(mut self, f: crate::el::ScrollOffsetTxFn) -> Self {
+        self.handlers.on_scroll_offset_tx = Some(f);
+        self
+    }
+
+    #[inline(never)]
     fn chain_scroll_offset_inner(mut self, next: crate::el::ScrollOffsetFn) -> Self {
         let h = &mut *self.handlers;
         h.on_scroll_offset = Some(match h.on_scroll_offset.take() {
@@ -365,10 +371,10 @@ impl El {
     /// [`El::on_layout_tx`]). Never per animation frame: the rect is where layout puts the
     /// element, not where its spring is on the way there. Each report is a state change, so the
     /// view runs again, unless the handler says [`Tx::live_only`] (see [`El::on_layout_tx`]).
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
         self.set_on_layout_inner(
-            Rc::new(move |s, r, _| f(downcast::<S>(s), r)),
+            super::handlers::zst_cache::cached_on_layout::<S, _>(f),
             false,
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
@@ -389,10 +395,10 @@ impl El {
     /// })
     /// # ;
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_layout_inner(
-            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            super::handlers::zst_cache::cached_on_layout_tx::<S, _>(f),
             false,
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
@@ -404,10 +410,10 @@ impl El {
     /// When no layout handler is installed yet, behaves identically to [`El::on_layout_tx`] with
     /// zero extra `Rc` indirection. When a handler is already installed, runs the previously
     /// installed handler first and `f` second, reborrowing state across both layers.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn chain_on_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.chain_on_layout_inner(
-            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            super::handlers::zst_cache::cached_chain_layout_tx::<S, _>(f),
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
         )
@@ -433,10 +439,10 @@ impl El {
     ///         tx.live_only();
     ///     });
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_layout_any(self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_layout_inner(
-            Rc::new(move |_, r, tx| f(r, tx)),
+            super::handlers::zst_cache::cached_on_layout_any(f),
             false,
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
@@ -448,10 +454,10 @@ impl El {
     /// Use this when sub-half-point resizes can cross a discrete layout boundary, such as soft-wrap
     /// width driving a line-number gutter. Call [`Tx::live_only`] when the observed dimension did
     /// not change so unrelated moves or scrolls trigger no commit.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_layout_any_exact(self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_layout_inner(
-            Rc::new(move |_, r, tx| f(r, tx)),
+            super::handlers::zst_cache::cached_on_layout_any_exact(f),
             true,
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
@@ -469,7 +475,7 @@ impl El {
     /// [`Runtime`](crate::Runtime) can move the window with
     /// [`Runtime::set_window_origin`](crate::Runtime::set_window_origin).
     pub fn on_screen_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
-        self.set_on_screen_layout_inner(Rc::new(move |s, r, _| f(downcast::<S>(s), r)))
+        self.set_on_screen_layout_inner(super::handlers::zst_cache::cached_on_screen_layout::<S, _>(f))
     }
     /// [`El::on_layout`] as drawn: `[x, y, w, h]` in window points where this frame put the
     /// element, after scrolling and its ancestors' [`El::live_offset`], [`El::live_scale`],
@@ -484,10 +490,10 @@ impl El {
     /// something follows (a selection a toolbar floats over), not every node on a canvas: each
     /// report is a state change, so the view runs again, unless the handler says
     /// [`Tx::live_only`] (see [`El::on_drawn_layout_tx`]).
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_drawn_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
         self.set_on_drawn_layout_inner(
-            Rc::new(move |s, r, _| f(downcast::<S>(s), r)),
+            super::handlers::zst_cache::cached_on_drawn_layout::<S, _>(f),
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
         )
@@ -508,10 +514,10 @@ impl El {
     /// })
     /// # ;
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_drawn_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_drawn_layout_inner(
-            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            super::handlers::zst_cache::cached_drawn_layout_tx::<S, _>(f),
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
         )
@@ -523,10 +529,10 @@ impl El {
     /// [`El::on_drawn_layout_tx`] with zero extra `Rc` indirection. When a handler is already
     /// installed, runs the previously installed handler first and `f` second, reborrowing state
     /// across both layers.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn chain_on_drawn_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.chain_on_drawn_layout_inner(
-            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            super::handlers::zst_cache::cached_chain_drawn_layout_tx::<S, _>(f),
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
         )
@@ -540,7 +546,7 @@ impl El {
     /// screen, so the first report is the first time it shows. Use it to play a demo when the
     /// reader reaches it, or to stop a loop nobody can see.
     pub fn on_visible<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.set_on_visible_inner(Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx)))
+        self.set_on_visible_inner(super::handlers::zst_cache::cached_on_visible::<S, _>(f))
     }
     /// [`El::on_visible`] for a component that doesn't read the app's state, so it works in any
     /// app.
@@ -562,7 +568,7 @@ impl El {
     ///     });
     /// ```
     pub fn on_visible_any(self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.set_on_visible_inner(Rc::new(move |_, on, tx| f(on, tx)))
+        self.set_on_visible_inner(super::handlers::zst_cache::cached_on_visible_any(f))
     }
     /// Configurable `IntersectionObserver` callback supporting an optional ancestor scroll/clip
     /// container root (key, key path, or full element path), positive or negative per-side
@@ -631,7 +637,7 @@ impl El {
     /// }
     /// ```
     pub fn on_mount<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_on_mount_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.set_on_mount_inner(super::handlers::zst_cache::cached_on_mount::<S, _>(f))
     }
     /// Called once when this element logically unmounts from the live tree—either removed or
     /// entering an exit transition—in the same frame before drawing, so state changes it makes
@@ -660,7 +666,7 @@ impl El {
     /// }
     /// ```
     pub fn on_unmount<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_on_unmount_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.set_on_unmount_inner(super::handlers::zst_cache::cached_on_unmount::<S, _>(f))
     }
     /// Writes where each frame draws this element into `rect`: `[x, y, w, h]` in window points,
     /// the rect [`El::on_drawn_layout`] reports, on every frame it moves, through a scroll, a
@@ -684,6 +690,20 @@ impl El {
     /// ```
     pub fn drawn_rect_into(mut self, rect: &crate::Live<[f32; 4]>) -> Self {
         self.handlers.drawn_rect = Some(rect.clone());
+        self.handlers.drawn_layout_width = None;
+        self
+    }
+    /// Like [`Self::drawn_rect_into`], also writing the element's pre-scale local layout width
+    /// (in layout points) into `layout_width` on every painted frame with no handler or view commit,
+    /// so callers can compute the element's own transform scale (`drawn_w / layout_w`).
+    #[doc(hidden)]
+    pub fn drawn_rect_and_layout_width_into(
+        mut self,
+        rect: &crate::Live<[f32; 4]>,
+        layout_width: &crate::Live<f32>,
+    ) -> Self {
+        self.handlers.drawn_rect = Some(rect.clone());
+        self.handlers.drawn_layout_width = Some(layout_width.clone());
         self
     }
     /// Writes the trailing visual caret rect `[x, y, w, h]` in window points of the last
@@ -728,6 +748,33 @@ impl El {
     /// installed observer first and `f` second.
     pub fn chain_scroll_offset(self, f: impl Fn(ScrollPos) + 'static) -> Self {
         self.chain_scroll_offset_inner(Rc::new(f))
+    }
+
+    /// Stateful counterpart to [`El::on_scroll_offset`]: called with `&mut S`, the viewport's
+    /// [`ScrollPos`], and a [`Tx`] once after initial layout and whenever scroll offset, range,
+    /// viewport/drawn size, or writing direction changes.
+    ///
+    /// Coexists with [`El::on_scroll_offset`] on the same viewport and runs in the stateful
+    /// scroll-report phase. State mutations commit unless the handler calls [`Tx::live_only`]
+    /// (which skips view commits while keeping [`Live`](crate::Live) and transaction requests).
+    pub fn on_scroll_offset_state<S: 'static>(
+        self,
+        f: impl Fn(&mut S, ScrollPos, &mut Tx) + 'static,
+    ) -> Self {
+        self.set_on_scroll_offset_tx_inner(Rc::new(move |s, pos, tx| f(downcast::<S>(s), pos, tx)))
+    }
+
+    /// Like [`El::on_scroll_offset_state`], delivering the active state via [`StateAccess`] so
+    /// non-generic component builders can observe scroll offsets without naming `S`.
+    ///
+    /// Call [`Tx::live_only`] when updating only [`Live`](crate::Live) values or bookkeeping.
+    pub fn on_scroll_offset_handler(
+        self,
+        f: impl Fn(StateAccess<'_>, ScrollPos, &mut Tx) + 'static,
+    ) -> Self {
+        self.set_on_scroll_offset_tx_inner(Rc::new(move |s, pos, tx| {
+            f(StateAccess::new(s), pos, tx)
+        }))
     }
 }
 

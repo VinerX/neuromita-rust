@@ -6,7 +6,7 @@
 //! (`.live_scale(&z)`) align to the sub-pixel with zero view rebuilds.
 
 use super::*;
-use crate::runtime::paint_content::LeafBox;
+use crate::runtime::paint::state::LeafBox;
 use crate::text::PositionedText;
 
 /// Affine scale + translation mapping [`PositionedText`] source coordinates onto a target
@@ -85,6 +85,7 @@ impl RuntimeCore {
     /// `El::highlight_texts`, active link paints (`LinkPaint`), `Cx::mark_texts`, active selection
     /// highlights (merged per line without `extend_run` column bridging), and collapsed
     /// `caret_browsing` carets.
+    #[inline]
     #[doc(hidden)] pub fn paint_positioned_text(
         &mut self,
         i: usize,
@@ -94,11 +95,38 @@ impl RuntimeCore {
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
     ) {
+        self.paint_positioned_text_with(i, b, text_color, link_fx, sel_ranges, mark_ranges, selectable::range_in);
+    }
+
+    /// Like [`Self::paint_positioned_text`], using `O(log S)` lookup on a type-checked sorted slice.
+    #[inline]
+    #[doc(hidden)] pub fn paint_positioned_text_sorted(
+        &mut self,
+        i: usize,
+        b: &LeafBox,
+        text_color: Option<Color>,
+        link_fx: Option<&links::LinkFx>,
+        sel_ranges: selectable::SortedSelectionRanges<'_>,
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
+        self.paint_positioned_text_with(i, b, text_color, link_fx, sel_ranges.as_slice(), mark_ranges, selectable::range_in_sorted);
+    }
+
+    fn paint_positioned_text_with(
+        &mut self,
+        i: usize,
+        b: &LeafBox,
+        text_color: Option<Color>,
+        link_fx: Option<&links::LinkFx>,
+        sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+        range_in: fn(&[(usize, usize, usize)], usize) -> Option<(usize, usize)>,
+    ) {
         let collapsed = sel_ranges.is_empty().then(|| self.caret_browse_collapsed_on(i)).flatten();
         let focused = self.caret_window_focused();
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend();
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else { return };
         let Some(pt) = spec.positioned() else { return };
         let (zk, zr) = match b.cover {
@@ -107,14 +135,14 @@ impl RuntimeCore {
                 [
                     b.r[0] + c[0] * s,
                     b.r[1] + c[1] * s,
-                    b.r[0] + (c[0] + n.local.w * k) * s,
-                    b.r[1] + (c[1] + n.local.h * k) * s,
+                    b.r[0] + (c[0] + self.node_w(n) * k) * s,
+                    b.r[1] + (c[1] + self.node_h(n) * k) * s,
                 ],
             ),
             None => (b.sc, b.r),
         };
         let tk = if b.cover.is_some() { 1.0 } else { b.sc };
-        let tf = PositionedTransform::from_device_box(self.tree.tables.node_inset(n), pt, zr, zk, s);
+        let tf = PositionedTransform::from_device_box(self.node_inset(n), pt, zr, zk, s);
         if tf.sx <= 1e-6 || tf.sy <= 1e-6 {
             return;
         }
@@ -124,23 +152,23 @@ impl RuntimeCore {
             let fill = premul(h.bg, b.o, srgb);
             if h.is_caret() {
                 if let Some([cx_s, cy_s, _, ch_s]) = pt.caret(h.start as usize) {
-                    let style = crate::runtime::paint::helpers::highlight_caret_style(h);
-                    let caret_w = crate::runtime::paint::helpers::caret_width_px(Some(style), tk, s);
-                    let half = crate::runtime::paint::helpers::caret_center_offset_px(Some(style), caret_w);
+                    let style = crate::runtime::paint::state::highlight_caret_style(h);
+                    let caret_w = crate::runtime::paint::state::caret_width_px(Some(style), tk, s);
+                    let half = crate::runtime::paint::state::caret_center_offset_px(Some(style), caret_w);
                     let local_x = if half > 0.0 { (cx_s * tf.sx - half).max(0.0) } else { cx_s * tf.sx };
                     let cx = tf.ox + local_x;
                     let caret_x = if (tk - 1.0).abs() <= 1e-5 {
-                        let gx = if b.gliding { crate::runtime::paint::pixel_snap::text_glide(b.r[0]) } else { 0.0 };
+                        let gx = if b.gliding { crate::runtime::paint::state::pixel_snap::text_glide(b.r[0]) } else { 0.0 };
                         (cx - gx).round() + gx
                     } else {
                         cx
                     };
                     let cy = tf.oy + cy_s * tf.sy;
                     let ch = (ch_s * tf.sy).max(1.0);
-                    let (caret_y, caret_h) = crate::runtime::paint::helpers::caret_vertical_span(cy, ch, tk, s, Some(style));
+                    let (caret_y, caret_h) = crate::runtime::paint::state::caret_vertical_span(cy, ch, tk, s, Some(style));
                     let caret_rect = [caret_x, caret_y, caret_w, caret_h];
                     if super::visibility::rect_in_clip(caret_rect, b.clip) && fill[3] > 0.0 {
-                        let radius = crate::runtime::paint::helpers::caret_radius_px(caret_rect, tk, s, Some(style));
+                        let radius = crate::runtime::paint::state::caret_radius_px(caret_rect, tk, s, Some(style));
                         self.instances.push(rect_inst(caret_rect, fill, radius, b.clip, b.fade));
                     }
                 }
@@ -218,7 +246,7 @@ impl RuntimeCore {
             }
         }
 
-        if let Some((a, end)) = selectable::range_in(sel_ranges, i) {
+        if let Some((a, end)) = range_in(sel_ranges, i) {
             let (highlight, _) = spec.cold.selection_style.map_or((spec.cold.selection, None), |st| st.pick(focused));
             let fill = premul(highlight, b.o, srgb);
             let radius = 2.0 * s * tk;
@@ -236,19 +264,19 @@ impl RuntimeCore {
             && let Some([cx_s, cy_s, _, ch_s]) = pt.caret(byte)
         {
             let style = spec.cold.caret_style;
-            let caret_w = crate::runtime::paint::helpers::caret_width_px(style, tk, s);
-            let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
+            let caret_w = crate::runtime::paint::state::caret_width_px(style, tk, s);
+            let half = crate::runtime::paint::state::caret_center_offset_px(style, caret_w);
             let local_x = if half > 0.0 { (cx_s * tf.sx - half).max(0.0) } else { cx_s * tf.sx };
             let cx = tf.ox + local_x;
             let caret_x = if (tk - 1.0).abs() <= 1e-5 {
-                let gx = if b.gliding { crate::runtime::paint::pixel_snap::text_glide(b.r[0]) } else { 0.0 };
+                let gx = if b.gliding { crate::runtime::paint::state::pixel_snap::text_glide(b.r[0]) } else { 0.0 };
                 (cx - gx).round() + gx
             } else {
                 cx
             };
             let cy = tf.oy + cy_s * tf.sy;
             let ch = (ch_s * tf.sy).max(1.0);
-            let (caret_y, caret_h) = crate::runtime::paint::helpers::caret_vertical_span(cy, ch, tk, s, style);
+            let (caret_y, caret_h) = crate::runtime::paint::state::caret_vertical_span(cy, ch, tk, s, style);
             let caret_rect = [caret_x, caret_y, caret_w, caret_h];
             if super::visibility::rect_in_clip(caret_rect, b.clip) {
                 let caret_color = spec.cold.caret.unwrap_or_else(|| text_color.unwrap_or(spec.color));
@@ -256,7 +284,7 @@ impl RuntimeCore {
                 let allow_blink = !spec.flags.has(crate::el::TextFlags::NO_CARET_BLINK);
                 let blink_alpha = self.caret_blink_alpha(target, allow_blink, style.and_then(|st| st.pulse));
                 if blink_alpha > 0.0 {
-                    let radius = crate::runtime::paint::helpers::caret_radius_px(caret_rect, tk, s, style);
+                    let radius = crate::runtime::paint::state::caret_radius_px(caret_rect, tk, s, style);
                     self.instances.push(rect_inst(
                         caret_rect,
                         premul(caret_color, b.o * blink_alpha, srgb),

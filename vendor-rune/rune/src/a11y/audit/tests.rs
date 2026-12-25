@@ -58,6 +58,7 @@ fn rule_slug_round_trip_and_default_options() {
         (A11yAuditRule::LabelInNameMismatch, "label-in-name-mismatch"),
         (A11yAuditRule::DuplicateSiblingName, "duplicate-sibling-name"),
         (A11yAuditRule::LowTextContrast, "low-text-contrast"),
+        (A11yAuditRule::DanglingControls, "dangling-controls"),
     ];
     let defaults = A11yAuditOptions::new();
     let all = A11yAuditOptions::all();
@@ -66,7 +67,7 @@ fn rule_slug_round_trip_and_default_options() {
         assert_eq!(rule.to_string(), slug);
         assert_eq!(A11yAuditRule::parse(slug), Some(rule));
         assert!(all.is_enabled(rule));
-        if rule == A11yAuditRule::LowTextContrast {
+        if matches!(rule, A11yAuditRule::LowTextContrast | A11yAuditRule::DanglingControls) {
             assert!(!defaults.is_enabled(rule));
         } else {
             assert!(defaults.is_enabled(rule));
@@ -168,6 +169,21 @@ fn focus_role_mismatch_flags_proxy_and_non_focusable_controls_only() {
 }
 
 #[test]
+fn application_role_passes_audit_focusable_and_non_focusable() {
+    fn view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.web_focus();
+        col().w_full().gap(8.0)
+            .child(el().key("app-map").role("application").label("Map").focusable(true).size(200.0, 200.0))
+            .child(el().key("app-static").role("application").size(200.0, 200.0))
+    }
+
+    let rt = run_frame(view);
+    let issues = rt.a11y_audit_with(&A11yAuditOptions::all());
+    assert!(issues.iter().all(|i| i.rule != A11yAuditRule::FocusRoleMismatch), "got: {issues:#?}");
+    assert!(issues.is_empty(), "got: {issues:#?}");
+}
+
+#[test]
 fn small_target_catches_unkeyed_on_press_and_respects_threshold() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().w_full().gap(8.0)
@@ -238,7 +254,7 @@ fn label_in_name_mismatch_flags_divergent_label_and_skips_icon_glyph() {
                     .on_press(|_: &mut ()| {})
                     .child(text("Save")),
             )
-            // Visible text appears in label, but not at the start (WCAG 2.5.3).
+            // Visible text appears in label after a prefix (valid WCAG 2.5.3 containment).
             .child(
                 row().key("mid-label")
                     .role("button")
@@ -269,9 +285,9 @@ fn label_in_name_mismatch_flags_divergent_label_and_skips_icon_glyph() {
 
     let rt = run_frame(view);
     let issues = rt.a11y_audit();
-    assert_eq!(issues.len(), 2, "got: {issues:#?}");
+    assert_eq!(issues.len(), 1, "got: {issues:#?}");
     assert!(find_issue(&issues, Some("bad-label"), A11yAuditRule::LabelInNameMismatch).is_some());
-    assert!(find_issue(&issues, Some("mid-label"), A11yAuditRule::LabelInNameMismatch).is_some());
+    assert!(find_issue(&issues, Some("mid-label"), A11yAuditRule::LabelInNameMismatch).is_none());
     assert!(find_issue(&issues, Some("close-tab"), A11yAuditRule::LabelInNameMismatch).is_none());
 
     let disabled =
@@ -587,6 +603,361 @@ fn strict_redaction_never_leaks_secure_child_image_label_into_public_ancestor_de
             !issue.detail.contains("SECRET_CHILD_TOKEN")
                 && !issue.detail.contains("SECRET_SIBLING_NAME"),
             "secure child label leaked into public ancestor issue detail: {issue:#?}"
+        );
+    }
+}
+
+#[test]
+fn dangling_controls_is_opt_in_and_reports_unmounted_disclosure_targets() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().gap(8.0)
+            .child(
+                el().key("disc-missing")
+                    .role("button")
+                    .label("Collapsed section")
+                    .expanded(false)
+                    .controls("missing-panel")
+                    .size(48.0, 48.0)
+                    .on_press(|_: &mut ()| {}),
+            )
+            .child(
+                el().key("disc-ok")
+                    .role("button")
+                    .label("Open section")
+                    .expanded(true)
+                    .controls("ok-panel")
+                    .size(48.0, 48.0)
+                    .on_press(|_: &mut ()| {}),
+            )
+            .child(el().key("ok-panel").role("group").label("Panel").size(48.0, 48.0))
+    }
+
+    let rt = run_frame(view);
+    assert!(
+        find_issue(&rt.a11y_audit(), Some("disc-missing"), A11yAuditRule::DanglingControls).is_none(),
+        "DanglingControls must remain opt-in so collapsed disclosures stay clean by default"
+    );
+
+    let opts = A11yAuditOptions::new().with_dangling_controls(true);
+    let issues = rt.a11y_audit_with(&opts);
+    let hit = find_issue(&issues, Some("disc-missing"), A11yAuditRule::DanglingControls)
+        .expect("expected DanglingControls on collapsed disclosure");
+    assert!(hit.detail.contains("missing-panel") && hit.detail.contains("collapsed"), "{hit:?}");
+    assert!(
+        find_issue(&issues, Some("disc-ok"), A11yAuditRule::DanglingControls).is_none(),
+        "mounted controls target must not fire"
+    );
+    assert!(
+        find_issue(
+            &rt.a11y_audit_with(&A11yAuditOptions::all().with_dangling_controls(false)),
+            Some("disc-missing"),
+            A11yAuditRule::DanglingControls,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn label_in_name_mismatch_skips_values_and_checks_word_containment() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().gap(4.0)
+            // Value-bearing controls: visible child text is the current value, not the label.
+            .child(
+                row().key("combo-val")
+                    .role("combobox")
+                    .label("Project")
+                    .focusable(true)
+                    .size(160.0, 32.0)
+                    .child(text("Bridge")),
+            )
+            .child(
+                row().key("spin-val")
+                    .role("spinbutton")
+                    .label("Year")
+                    .focusable(true)
+                    .size(80.0, 32.0)
+                    .child(text("2026")),
+            )
+            // File-picker button carrying its filename in `a11y_value`.
+            .child(
+                row().key("file-ok")
+                    .role("button")
+                    .label("Attachment")
+                    .a11y_value("bridge.pdf")
+                    .size(160.0, 32.0)
+                    .on_press(|_: &mut ()| {})
+                    .child(text("bridge.pdf")),
+            )
+            // Non-value visible word ("Upload") remains and must appear in the label.
+            .child(
+                row().key("file-missing-word")
+                    .role("button")
+                    .label("Attachment")
+                    .a11y_value("bridge.pdf")
+                    .size(180.0, 32.0)
+                    .on_press(|_: &mut ()| {})
+                    .child(text("Upload bridge.pdf")),
+            )
+            // Reordered words and trailing note / ellipsis punctuation match by word containment.
+            .child(
+                row().key("badge-ok")
+                    .role("button")
+                    .label("Tasks, 3 new")
+                    .size(120.0, 32.0)
+                    .on_press(|_: &mut ()| {})
+                    .child(text("3 Tasks")),
+            )
+            .child(
+                row().key("docs-ok")
+                    .role("link")
+                    .label("Docs (opens outside the app)")
+                    .size(120.0, 32.0)
+                    .focusable(true)
+                    .on_press(|_: &mut ()| {})
+                    .child(text("Docs…")),
+            )
+            // Whole-word match only ("cat" must not match "catalog"; "3" must not match "33").
+            .child(
+                row().key("partial-word")
+                    .role("button")
+                    .label("catalog")
+                    .size(100.0, 32.0)
+                    .on_press(|_: &mut ()| {})
+                    .child(text("cat")),
+            )
+            .child(
+                row().key("partial-digit")
+                    .role("button")
+                    .label("Tasks, 33 new")
+                    .size(100.0, 32.0)
+                    .on_press(|_: &mut ()| {})
+                    .child(text("3 Tasks")),
+            )
+            // Missing word ("draft" absent from "Save") and repeated-word multiplicity.
+            .child(
+                row().key("missing-word")
+                    .role("button")
+                    .label("Save")
+                    .size(100.0, 32.0)
+                    .on_press(|_: &mut ()| {})
+                    .child(text("Save draft")),
+            )
+            .child(
+                row().key("dup-word")
+                    .role("button")
+                    .label("Save")
+                    .size(100.0, 32.0)
+                    .on_press(|_: &mut ()| {})
+                    .child(text("Save save")),
+            )
+            // Value-bearing control with explicit visible `labelled_by`: matching passes, mismatch fails.
+            .child(text("Project").key("project-lbl"))
+            .child(
+                row().key("combo-ok-lbl")
+                    .role("combobox")
+                    .label("Project (required)")
+                    .labelled_by("project-lbl")
+                    .focusable(true)
+                    .size(160.0, 32.0)
+                    .child(text("Bridge")),
+            )
+            .child(
+                row().key("combo-bad-lbl")
+                    .role("combobox")
+                    .label("Workspace")
+                    .labelled_by("project-lbl")
+                    .focusable(true)
+                    .size(160.0, 32.0)
+                    .child(text("Bridge")),
+            )
+            // `labelled_by` compares visible text ("Project"), not the target's `.label()` override.
+            .child(el().key("override-lbl").label("Workspace").child(text("Project")))
+            .child(
+                row().key("combo-override-lbl")
+                    .role("combobox")
+                    .label("Workspace")
+                    .labelled_by("override-lbl")
+                    .focusable(true)
+                    .size(160.0, 32.0)
+                    .child(text("Bridge")),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 640.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let issues = rt.a11y_audit();
+    let expected = [
+        "file-missing-word",
+        "partial-word",
+        "partial-digit",
+        "missing-word",
+        "dup-word",
+        "combo-bad-lbl",
+        "combo-override-lbl",
+    ];
+    assert_eq!(issues.len(), expected.len(), "got: {issues:#?}");
+    for k in expected {
+        assert!(
+            find_issue(&issues, Some(k), A11yAuditRule::LabelInNameMismatch).is_some(),
+            "expected LabelInNameMismatch on {k}, got: {issues:#?}"
+        );
+    }
+    for k in ["combo-val", "spin-val", "file-ok", "badge-ok", "docs-ok", "combo-ok-lbl"] {
+        assert!(
+            find_issue(&issues, Some(k), A11yAuditRule::LabelInNameMismatch).is_none(),
+            "unexpected LabelInNameMismatch on {k}, got: {issues:#?}"
+        );
+    }
+}
+
+#[test]
+fn small_target_expands_for_textbox_wrapper_and_hit_box_only() {
+    #[derive(Default)]
+    struct State {
+        ok: TextEdit,
+        short: TextEdit,
+        with_btn: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().gap(8.0)
+            // 300x36 textbox wrapper expands inner 280x18 text_input -> passes SmallTarget.
+            .child(
+                row().role("textbox")
+                    .size(300.0, 36.0)
+                    .center_y()
+                    .child(
+                        text_input(&s.ok, crate::tok::type_::BODY)
+                            .key("ti-ok")
+                            .single_line()
+                            .label("Title")
+                            .size(280.0, 18.0)
+                            .on_edit(|s: &mut State| &mut s.ok),
+                    ),
+            )
+            // 300x20 textbox wrapper stays under 24 pt height -> still fails SmallTarget.
+            .child(
+                row().role("textbox")
+                    .size(300.0, 20.0)
+                    .center_y()
+                    .child(
+                        text_input(&s.short, crate::tok::type_::BODY)
+                            .key("ti-short")
+                            .single_line()
+                            .label("Short")
+                            .size(280.0, 18.0)
+                            .on_edit(|s: &mut State| &mut s.short),
+                    ),
+            )
+            // 16x16 trailing button inside 300x36 textbox wrapper keeps its own target size.
+            .child(
+                row().role("textbox")
+                    .size(300.0, 36.0)
+                    .center_y()
+                    .child(
+                        text_input(&s.with_btn, crate::tok::type_::BODY)
+                            .key("ti-with-btn")
+                            .single_line()
+                            .label("Search")
+                            .size(260.0, 18.0)
+                            .on_edit(|s: &mut State| &mut s.with_btn),
+                    )
+                    .child(
+                        el().key("ti-clear")
+                            .role("button")
+                            .label("Clear")
+                            .size(16.0, 16.0)
+                            .on_press(|_: &mut State| {}),
+                    ),
+            )
+            // 120x36 a11y_hit_box expands 22x18 spinbutton without its own press handler;
+            // 16x16 button with its own on_press inside a11y_hit_box is not expanded.
+            .child(
+                row().role("group")
+                    .size(120.0, 36.0)
+                    .center_y()
+                    .a11y_hit_box()
+                    .child(
+                        row().key("seg-ok")
+                            .role("spinbutton")
+                            .label("Year")
+                            .focusable(true)
+                            .size(22.0, 18.0)
+                            .child(text("2026")),
+                    )
+                    .child(
+                        el().key("seg-picker")
+                            .role("button")
+                            .label("Choose date")
+                            .size(16.0, 16.0)
+                            .on_press(|_: &mut State| {}),
+                    ),
+            )
+            // 120x20 a11y_hit_box stops expansion even inside a larger outer hit box.
+            .child(
+                col().size(200.0, 48.0).a11y_hit_box().child(
+                    row().role("group")
+                        .size(120.0, 20.0)
+                        .center_y()
+                        .a11y_hit_box()
+                        .child(
+                            row().key("seg-short")
+                                .role("spinbutton")
+                                .label("Month")
+                                .focusable(true)
+                                .size(22.0, 18.0)
+                                .child(text("12")),
+                        ),
+                ),
+            )
+            // 22x26 spinbutton inside 120x20 a11y_hit_box must not combine axes into 120x26.
+            .child(
+                row().role("group")
+                    .size(120.0, 20.0)
+                    .center_y()
+                    .a11y_hit_box()
+                    .child(
+                        row().key("seg-tall-in-short")
+                            .role("spinbutton")
+                            .label("Day")
+                            .focusable(true)
+                            .size(22.0, 26.0)
+                            .child(text("20")),
+                    ),
+            )
+            // 16x16 standalone button inside 400x400 col is not expanded.
+            .child(
+                col().size(400.0, 400.0).child(
+                    el().key("standalone-tiny")
+                        .role("button")
+                        .label("Tiny")
+                        .size(16.0, 16.0)
+                        .on_press(|_: &mut State| {}),
+                ),
+            )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (420.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let issues = rt.a11y_audit();
+    let expected = [
+        "ti-short",
+        "ti-clear",
+        "seg-picker",
+        "seg-short",
+        "seg-tall-in-short",
+        "standalone-tiny",
+    ];
+    assert_eq!(issues.len(), expected.len(), "got: {issues:#?}");
+    for k in expected {
+        assert!(
+            find_issue(&issues, Some(k), A11yAuditRule::SmallTarget).is_some(),
+            "expected SmallTarget on {k}, got: {issues:#?}"
+        );
+    }
+    for k in ["ti-ok", "ti-with-btn", "seg-ok"] {
+        assert!(
+            find_issue(&issues, Some(k), A11yAuditRule::SmallTarget).is_none(),
+            "unexpected SmallTarget on {k}, got: {issues:#?}"
         );
     }
 }

@@ -10,16 +10,14 @@ use crate::{
 
 fn node_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node key {key:?}"))
 }
 
 fn display_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize) -> [f32; 4] {
     let core = rt.core();
     let i = node_by_key(rt, key);
-    let n = &core.tree.nodes[i];
+    let n = core.tree.node(i);
     let input = n.input.as_deref().expect("input spec");
     let z = core.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
     let scroll_x = if input.single_line {
@@ -30,7 +28,7 @@ fn display_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize)
     let spec = n.text_spec().expect("text spec");
     let flow = n.text_layout().expect("text layout").view();
     let s = core.env.scale;
-    let [ox, oy] = links::origin(core.tree.tables.node_inset(n), spec, flow, core.drawn_box(i), s, z);
+    let [ox, oy] = links::origin(core.node_inset(n), spec, flow, core.drawn_box(i), s, z);
     let px = s / z.max(1e-4);
     let (bb, _) = flow
         .range_boxes(start, end, true)
@@ -650,7 +648,7 @@ fn on_input_press_touch_scrolled_secure_transforms_utf8_rtl_and_gates() {
 
     // 1. Single-line scrolled field: offset + glyph_offset follow scroll_x and scroll stays untouched.
     let si = node_by_key(&rt, "scrolled");
-    let spath = rt.tree.nodes[si].path.clone();
+    let spath = rt.tree.node(si).path.clone();
     let scroll_x = rt.edit.input_scroll.get(spath.as_str()).copied().unwrap_or(0.0);
     assert!(scroll_x > 50.0, "expected focused single-line field to scroll, got {scroll_x}");
     let (stx, sty) = mid(display_box(&rt, "scrolled", target_start, target_start + 6));

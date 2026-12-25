@@ -7,6 +7,7 @@ use std::ops::Range;
 use rune::{Color, Span, TextHighlight};
 
 use super::marks::clamp_char_range;
+use crate::syntax::Highlight;
 use crate::tokens::legible::{legible, opaque_over};
 
 /// Surface and contrast parameters for layering syntax runs over a diff line and optional
@@ -58,12 +59,166 @@ fn clear_cuts_scratch() {
         .ok();
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CUTS_SCRATCH: RefCell<Vec<u32>> = {
         rune::register_thread_rest_hook(clear_cuts_scratch);
         rune::register_thread_trim_hook(clear_cuts_scratch);
         RefCell::new(Vec::new())
     };
+
+    static CODE_SPANS_SCRATCH: RefCell<CodeSpansScratch> = {
+        rune::register_thread_rest_hook(clear_code_spans_scratch);
+        rune::register_thread_trim_hook(clear_code_spans_scratch);
+        RefCell::new(CodeSpansScratch::new())
+    };
+
+    static TABBED_SHIFTS_SCRATCH: RefCell<Vec<Shift>> = {
+        rune::register_thread_rest_hook(clear_tabbed_shifts_scratch);
+        rune::register_thread_trim_hook(clear_tabbed_shifts_scratch);
+        RefCell::new(Vec::new())
+    };
+}
+
+/// Maximum capacity (in entries) retained by each buffer of [`CodeSpansScratch`] between diff
+/// code cells so a giant minified line cannot pin idle heap slack.
+const CODE_SPANS_SCRATCH_MAX_CAP: usize = 512;
+
+/// Reusable per-cell buffers for [`super::rows::code_spans`], kept separate from
+/// [`CUTS_SCRATCH`] so `layer` can borrow `CUTS_SCRATCH` without conflicting with these slices.
+pub(super) struct CodeSpansScratch {
+    pub(super) highlights: Vec<Highlight>,
+    pub(super) syntax: Vec<(Range<usize>, Color)>,
+    pub(super) words: Vec<Range<usize>>,
+}
+
+#[inline]
+fn reset_scratch_vec<T>(buf: &mut Vec<T>) {
+    buf.clear();
+    if buf.capacity() > CODE_SPANS_SCRATCH_MAX_CAP {
+        buf.shrink_to(CODE_SPANS_SCRATCH_MAX_CAP);
+    }
+}
+
+#[inline]
+fn release_scratch_vec<T>(buf: &mut Vec<T>) {
+    buf.clear();
+    buf.shrink_to_fit();
+}
+
+impl CodeSpansScratch {
+    const fn new() -> Self {
+        Self { highlights: Vec::new(), syntax: Vec::new(), words: Vec::new() }
+    }
+
+    fn finish(&mut self) {
+        reset_scratch_vec(&mut self.highlights);
+        reset_scratch_vec(&mut self.syntax);
+        reset_scratch_vec(&mut self.words);
+    }
+
+    fn release(&mut self) {
+        release_scratch_vec(&mut self.highlights);
+        release_scratch_vec(&mut self.syntax);
+        release_scratch_vec(&mut self.words);
+    }
+}
+
+struct CodeSpansScratchGuard<'a>(&'a mut CodeSpansScratch);
+
+impl CodeSpansScratchGuard<'_> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut CodeSpansScratch {
+        self.0
+    }
+}
+
+impl Drop for CodeSpansScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+fn clear_code_spans_scratch() {
+    CODE_SPANS_SCRATCH
+        .try_with(|c| {
+            if let Ok(mut buf) = c.try_borrow_mut() {
+                buf.release();
+            }
+        })
+        .ok();
+}
+
+/// Runs `f` with the thread-local [`CodeSpansScratch`], falling back to a fresh local instance
+/// when re-entered (for example from a custom highlight provider or highlighter callback) or
+/// during thread teardown. Always clears and shrinks each buffer back to
+/// [`CODE_SPANS_SCRATCH_MAX_CAP`] on exit.
+pub(super) fn with_code_spans_scratch<R>(f: impl FnOnce(&mut CodeSpansScratch) -> R) -> R {
+    let mut slot = Some(f);
+    let result = CODE_SPANS_SCRATCH.try_with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let f = slot.take().expect("closure runs once");
+        let mut scratch = CodeSpansScratchGuard(&mut guard);
+        Some(f(scratch.get_mut()))
+    });
+    match result {
+        Ok(Some(out)) => out,
+        _ => {
+            let mut local = CodeSpansScratch::new();
+            let f = slot.expect("closure runs once");
+            f(&mut local)
+        }
+    }
+}
+
+/// Maximum capacity (in [`Shift`] entries) retained by [`TABBED_SHIFTS_SCRATCH`] between
+/// [`tabbed`] calls so a giant line cannot pin idle heap slack.
+const TABBED_SHIFTS_SCRATCH_MAX_CAP: usize = 512;
+
+struct TabbedShiftsScratchGuard<'a>(&'a mut Vec<Shift>);
+
+impl Drop for TabbedShiftsScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() > TABBED_SHIFTS_SCRATCH_MAX_CAP {
+            self.0.shrink_to(TABBED_SHIFTS_SCRATCH_MAX_CAP);
+        }
+    }
+}
+
+fn clear_tabbed_shifts_scratch() {
+    TABBED_SHIFTS_SCRATCH
+        .try_with(|c| {
+            if let Ok(mut buf) = c.try_borrow_mut() {
+                release_scratch_vec(&mut buf);
+            }
+        })
+        .ok();
+}
+
+/// Runs `f` with the thread-local [`TABBED_SHIFTS_SCRATCH`] buffer, falling back to a fresh
+/// local `Vec` when re-entered or during thread teardown. Always clears and shrinks the
+/// retained buffer back to [`TABBED_SHIFTS_SCRATCH_MAX_CAP`] on exit, including unwinds.
+fn with_tabbed_shifts_scratch<R>(f: impl FnOnce(&mut Vec<Shift>) -> R) -> R {
+    let mut slot = Some(f);
+    let result = TABBED_SHIFTS_SCRATCH.try_with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let f = slot.take().expect("closure runs once");
+        guard.clear();
+        let scratch = TabbedShiftsScratchGuard(&mut guard);
+        Some(f(scratch.0))
+    });
+    match result {
+        Ok(Some(out)) => out,
+        _ => {
+            let mut local = Vec::new();
+            let f = slot.expect("closure runs once");
+            f(&mut local)
+        }
+    }
 }
 
 /// Spans for a line from its syntax colours and the byte ranges given `surface.word_fill` (word
@@ -116,7 +271,7 @@ pub(super) fn layer(
                 }
             }
         }
-        cuts.sort_unstable();
+        rune_core::sort::sort_u32(cuts);
         cuts.dedup();
         let mut out: Vec<Span> = Vec::new();
         let (mut si, mut wi) = (0usize, 0usize);
@@ -204,69 +359,70 @@ pub(super) fn tabbed(
         };
         return (Cow::Borrowed(code), spans, mapped, Vec::new());
     }
-    let mut shown = String::with_capacity(code.len() + 8);
-    let mut shifts: Vec<Shift> = Vec::new();
-    let mut pads = Vec::new();
-    let mut col = 0;
-    let mut chars = code.char_indices().peekable();
-    while let Some((i, ch)) = chars.next() {
-        shown.push(ch);
-        col += 1;
-        let start = shown.len();
-        let mut is_tab = false;
-        if ch == '\t' {
-            let pad = 3 - (col - 1) % 4;
-            shown.extend(std::iter::repeat_n(' ', pad));
-            col += pad;
-            is_tab = true;
-        } else if wrap && matches!(ch, '.' | '(' | '[' | '/') && chars.peek().is_some_and(|(_, c)| !c.is_whitespace()) {
-            shown.push('\u{200B}');
+    with_tabbed_shifts_scratch(|shifts| {
+        let mut shown = String::with_capacity(code.len() + 8);
+        let mut pads = Vec::new();
+        let mut col = 0;
+        let mut chars = code.char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            shown.push(ch);
+            col += 1;
+            let start = shown.len();
+            let mut is_tab = false;
+            if ch == '\t' {
+                let pad = 3 - (col - 1) % 4;
+                shown.extend(std::iter::repeat_n(' ', pad));
+                col += pad;
+                is_tab = true;
+            } else if wrap && matches!(ch, '.' | '(' | '[' | '/') && chars.peek().is_some_and(|(_, c)| !c.is_whitespace()) {
+                shown.push('\u{200B}');
+            }
+            if shown.len() > start {
+                pads.push(start..shown.len());
+                let prev_total = shifts.last().map_or(0, |s| s.total);
+                shifts.push(Shift {
+                    raw_after: i + ch.len_utf8(),
+                    prev_total,
+                    total: prev_total + shown.len() - start,
+                    include_at_end: is_tab,
+                });
+            }
         }
-        if shown.len() > start {
-            pads.push(start..shown.len());
-            let prev_total = shifts.last().map_or(0, |s| s.total);
-            shifts.push(Shift {
-                raw_after: i + ch.len_utf8(),
-                prev_total,
-                total: prev_total + shown.len() - start,
-                include_at_end: is_tab,
-            });
+        let shift_start = |b: usize| match shifts.partition_point(|s| s.raw_after <= b) {
+            0 => b,
+            n => b + shifts[n - 1].total,
+        };
+        let shift_end = |b: usize| match shifts.partition_point(|s| s.raw_after <= b) {
+            0 => b,
+            n => {
+                let s = shifts[n - 1];
+                let added = if s.raw_after == b && !s.include_at_end { s.prev_total } else { s.total };
+                b + added
+            }
+        };
+        if !shifts.is_empty() {
+            for sp in &mut spans {
+                (sp.start, sp.end) = (shift_start(sp.start as usize) as u32, shift_start(sp.end as usize) as u32);
+            }
         }
-    }
-    let shift_start = |b: usize| match shifts.partition_point(|s| s.raw_after <= b) {
-        0 => b,
-        n => b + shifts[n - 1].total,
-    };
-    let shift_end = |b: usize| match shifts.partition_point(|s| s.raw_after <= b) {
-        0 => b,
-        n => {
-            let s = shifts[n - 1];
-            let added = if s.raw_after == b && !s.include_at_end { s.prev_total } else { s.total };
-            b + added
-        }
-    };
-    if !shifts.is_empty() {
-        for sp in &mut spans {
-            (sp.start, sp.end) = (shift_start(sp.start as usize) as u32, shift_start(sp.end as usize) as u32);
-        }
-    }
-    let mapped = if highlights.is_empty() {
-        Vec::new()
-    } else if shifts.is_empty() {
-        highlights
-            .into_iter()
-            .filter_map(|h| clamp_char_range(code, h.range()).map(|r| h.with_range(r)))
-            .collect()
-    } else {
-        highlights
-            .into_iter()
-            .filter_map(|h| {
-                let r = clamp_char_range(code, h.range())?;
-                Some(h.with_range(shift_start(r.start)..shift_end(r.end)))
-            })
-            .collect()
-    };
-    (Cow::Owned(shown), spans, mapped, pads)
+        let mapped = if highlights.is_empty() {
+            Vec::new()
+        } else if shifts.is_empty() {
+            highlights
+                .into_iter()
+                .filter_map(|h| clamp_char_range(code, h.range()).map(|r| h.with_range(r)))
+                .collect()
+        } else {
+            highlights
+                .into_iter()
+                .filter_map(|h| {
+                    let r = clamp_char_range(code, h.range())?;
+                    Some(h.with_range(shift_start(r.start)..shift_end(r.end)))
+                })
+                .collect()
+        };
+        (Cow::Owned(shown), spans, mapped, pads)
+    })
 }
 
 /// Maps a UTF-8 byte offset in the display string produced by [`tabbed`] back to the
@@ -314,3 +470,7 @@ pub(super) fn raw_byte_from_tabbed(code: &str, shown_byte: usize, wrap: bool) ->
 #[cfg(test)]
 #[path = "spans_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "spans_scratch_tests.rs"]
+mod scratch_tests;

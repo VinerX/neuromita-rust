@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -27,8 +29,8 @@ fn bits(boxes: &[[f32; 4]]) -> Vec<[u32; 4]> {
 
 fn assert_cached_parity<S: 'static>(rt: &Runtime<S>, label: &str) {
     let core = rt.core();
-    let expected = core.field_selection_boxes_uncached(&core.tree.nodes);
-    let actual = core.field_selection_boxes_in(&core.tree.nodes);
+    let expected = core.field_selection_boxes_uncached_tree();
+    let actual = core.field_selection_boxes_in_tree();
     match (&expected, &actual) {
         (None, None) => {}
         (Some((ep, eb)), Some((ap, ab))) => {
@@ -42,7 +44,7 @@ fn assert_cached_parity<S: 'static>(rt: &Runtime<S>, label: &str) {
 fn assert_seen_parity<S: 'static>(rt: &Runtime<S>, seen: &[[f32; 4]], key: &str, label: &str) {
     assert_cached_parity(rt, label);
     let core = rt.core();
-    let expected = core.field_selection_boxes_uncached(&core.tree.nodes);
+    let expected = core.field_selection_boxes_uncached_tree();
     assert_eq!(bits(seen), bits(field_selection_of(&expected, key)), "{label}: 0-ULP mismatch");
 }
 
@@ -62,7 +64,7 @@ fn has_cache<S: 'static>(rt: &Runtime<S>) -> bool {
 }
 
 fn paragraph_layout_id<S: 'static>(rt: &Runtime<S>, key: &str) -> std::num::NonZeroU64 {
-    let node = rt.core().tree.nodes.iter().find(|n| n.named(key)).expect("named node");
+    let node = rt.core().tree.iter_nodes().find(|n| n.named(key)).expect("named node");
     match node.text_layout() {
         Some(TextLayout::Paragraphs(p)) => p.id(),
         _ => panic!("expected ParagraphLayout for {key:?}"),
@@ -70,7 +72,7 @@ fn paragraph_layout_id<S: 'static>(rt: &Runtime<S>, key: &str) -> std::num::NonZ
 }
 
 fn single_layout_rc<S: 'static>(rt: &Runtime<S>, key: &str) -> Rc<BrokenParagraph> {
-    let node = rt.core().tree.nodes.iter().find(|n| n.named(key)).expect("named node");
+    let node = rt.core().tree.iter_nodes().find(|n| n.named(key)).expect("named node");
     match node.text_layout() {
         Some(TextLayout::Single(l)) => Rc::clone(l),
         _ => panic!("expected Single layout for {key:?}"),
@@ -89,7 +91,7 @@ fn init_without_bg_fill<S: 'static>(rt: &mut Runtime<S>) {
     rt.commit(&Tx::default());
     let _ = rt.core_mut().scene.frame();
     let _ = rt.core_mut().step_scroll(0.0);
-    rt.core_mut().paint.keep.off_once = true;
+    rt.core_mut().paint.keep.or_insert().off_once = true;
     rt.build();
 }
 
@@ -354,8 +356,8 @@ fn deferred_paragraph_fill_stays_in_place_and_invalidates_cache() {
 
     let (id_before, id_after) = {
         let core = rt.core_mut();
-        let idx = core.tree.nodes.iter().position(|n| n.named("editor")).expect("editor node");
-        let mut pl = match core.tree.nodes[idx].take_text_layout() {
+        let idx = core.tree.find_slot(|n| n.named("editor")).expect("editor node");
+        let mut pl = match core.tree.node_mut(idx).take_text_layout() {
             Some(TextLayout::Paragraphs(p)) => p,
             _ => panic!("expected ParagraphLayout"),
         };
@@ -366,7 +368,7 @@ fn deferred_paragraph_fill_stays_in_place_and_invalidates_cache() {
         assert_eq!(Rc::as_ptr(&pl), ptr_before, "cache must not hold Rc/Weak blocking in-place fill");
         assert!(!pl.waiting());
         let id_after = pl.id();
-        core.tree.nodes[idx].set_text_layout(Some(TextLayout::Paragraphs(pl)));
+        core.tree.node_mut(idx).set_text_layout(Some(TextLayout::Paragraphs(pl)));
         (id_before, id_after)
     };
     assert!(id_after > id_before, "fill_paragraphs_in_place must advance ParagraphLayout::id()");
@@ -599,7 +601,7 @@ fn multi_caret_conceal_replace_bidi_preedit_focus_menu_secure_and_custom_measure
     );
     crt.frame(0.0);
     let _ = crt.frame(1.0 / 60.0);
-    let is_custom = crt.core().tree.nodes.iter().find(|n| n.named("custom"))
+    let is_custom = crt.core().tree.iter_nodes().find(|n| n.named("custom"))
         .and_then(|n| n.text_layout()).is_some_and(|l| matches!(l, TextLayout::Custom(_)));
     assert!(is_custom && !has_cache(&crt));
     assert_seen_parity(&crt, &crt.state.seen.borrow(), "custom", "custom measurer");

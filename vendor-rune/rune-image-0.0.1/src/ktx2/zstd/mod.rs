@@ -15,16 +15,112 @@ const MAX_BLOCK_SIZE: usize = 128 * 1024;
 const MAX_WINDOW_SIZE: usize = 128 * 1024 * 1024;
 
 struct FrameState {
-    huff: Option<HuffTable>,
-    ll: Option<FseTable>,
-    of: Option<FseTable>,
-    ml: Option<FseTable>,
+    huff: HuffTable,
+    ll: FseTable,
+    of: FseTable,
+    ml: FseTable,
     rep: [usize; 3],
 }
 
 impl FrameState {
-    fn new() -> Self {
-        Self { huff: None, ll: None, of: None, ml: None, rep: [1, 4, 8] }
+    const fn new() -> Self {
+        Self {
+            huff: HuffTable::new(),
+            ll: FseTable::new(),
+            of: FseTable::new(),
+            ml: FseTable::new(),
+            rep: [1, 4, 8],
+        }
+    }
+
+    fn reset_frame(&mut self) {
+        self.huff.clear();
+        self.ll.clear();
+        self.of.clear();
+        self.ml.clear();
+        self.rep = [1, 4, 8];
+    }
+}
+
+/// Append-only output destination shared between `decompress_into` (writing straight into a
+/// caller-owned slice) and the test-only `decompress` helper (lazily growing `Vec<u8>`). Callers
+/// enforce `written() + count <= max_output` before every write.
+trait OutputSink {
+    fn written(&self) -> usize;
+    fn slice_from(&self, start: usize) -> &[u8];
+    fn reserve_hint(&mut self, _additional: usize) {}
+    fn push_slice(&mut self, src: &[u8]);
+    fn push_repeat(&mut self, byte: u8, count: usize);
+    fn copy_match(&mut self, start: usize, len: usize);
+}
+
+struct SliceOut<'a> {
+    buf: &'a mut [u8],
+    written: usize,
+}
+
+impl OutputSink for SliceOut<'_> {
+    #[inline]
+    fn written(&self) -> usize {
+        self.written
+    }
+
+    #[inline]
+    fn slice_from(&self, start: usize) -> &[u8] {
+        &self.buf[start..self.written]
+    }
+
+    #[inline]
+    fn push_slice(&mut self, src: &[u8]) {
+        let end = self.written + src.len();
+        self.buf[self.written..end].copy_from_slice(src);
+        self.written = end;
+    }
+
+    #[inline]
+    fn push_repeat(&mut self, byte: u8, count: usize) {
+        let end = self.written + count;
+        self.buf[self.written..end].fill(byte);
+        self.written = end;
+    }
+
+    #[inline]
+    fn copy_match(&mut self, start: usize, len: usize) {
+        self.buf.copy_within(start..start + len, self.written);
+        self.written += len;
+    }
+}
+
+#[cfg(all(test, feature = "png"))]
+impl OutputSink for Vec<u8> {
+    #[inline]
+    fn written(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn slice_from(&self, start: usize) -> &[u8] {
+        &self[start..]
+    }
+
+    #[inline]
+    fn reserve_hint(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+
+    #[inline]
+    fn push_slice(&mut self, src: &[u8]) {
+        self.extend_from_slice(src);
+    }
+
+    #[inline]
+    fn push_repeat(&mut self, byte: u8, count: usize) {
+        self.resize(self.len() + count, byte);
+    }
+
+    #[inline]
+    fn copy_match(&mut self, start: usize, len: usize) {
+        self.extend_from_within(start..start + len);
     }
 }
 
@@ -90,40 +186,19 @@ fn decode_literals(
     }
     let payload = block.get(hdr_len..hdr_len + comp).ok_or_else(|| err("truncated compressed literals"))?;
     let stream_start = if lit_type == 2 {
-        let (table, used) = HuffTable::read(payload)?;
-        state.huff = Some(table);
-        used
+        state.huff.read_into(payload)?
     } else {
-        if state.huff.is_none() {
+        if state.huff.is_empty() {
             return Err(err("treeless literals without previous Huffman table"));
         }
         0
     };
-    let table = state.huff.as_ref().unwrap();
     let streams = payload.get(stream_start..).ok_or_else(|| err("missing Huffman streams"))?;
     literals.reserve(regen);
     if single_stream {
-        table.decode_stream(streams, literals, regen)?;
+        state.huff.decode_stream(streams, literals, regen)?;
     } else {
-        if streams.len() < 6 {
-            return Err(err("truncated 4-stream jump table"));
-        }
-        let s1 = u16::from_le_bytes([streams[0], streams[1]]) as usize;
-        let s2 = u16::from_le_bytes([streams[2], streams[3]]) as usize;
-        let s3 = u16::from_le_bytes([streams[4], streams[5]]) as usize;
-        let p0 = 6usize;
-        let p1 = p0.checked_add(s1).ok_or_else(|| err("jump table overflow"))?;
-        let p2 = p1.checked_add(s2).ok_or_else(|| err("jump table overflow"))?;
-        let p3 = p2.checked_add(s3).ok_or_else(|| err("jump table overflow"))?;
-        if p3 > streams.len() {
-            return Err(err("4-stream jump table out of bounds"));
-        }
-        let chunk = regen.div_ceil(4);
-        let last = regen.checked_sub(chunk * 3).ok_or_else(|| err("invalid 4-stream literal length"))?;
-        table.decode_stream(&streams[p0..p1], literals, chunk)?;
-        table.decode_stream(&streams[p1..p2], literals, chunk)?;
-        table.decode_stream(&streams[p2..p3], literals, chunk)?;
-        table.decode_stream(&streams[p3..], literals, last)?;
+        state.huff.decode_four_streams(streams, literals, regen)?;
     }
     Ok(hdr_len + comp)
 }
@@ -131,7 +206,7 @@ fn decode_literals(
 fn load_seq_table(
     mode: u8,
     input: &[u8],
-    prev: &mut Option<FseTable>,
+    prev: &mut FseTable,
     predef: &[i16],
     predef_log: u8,
     max_sym: usize,
@@ -139,7 +214,7 @@ fn load_seq_table(
 ) -> Result<usize, ImageError> {
     match mode {
         0 => {
-            *prev = Some(FseTable::from_probs(predef, predef_log)?);
+            prev.from_probs_into(predef, predef_log)?;
             Ok(0)
         }
         1 => {
@@ -147,16 +222,12 @@ fn load_seq_table(
             if sym as usize > max_sym {
                 return Err(err("RLE sequence symbol out of range"));
             }
-            *prev = Some(FseTable::rle(sym));
+            prev.set_rle(sym);
             Ok(1)
         }
-        2 => {
-            let (table, used) = FseTable::read(input, max_sym, max_log)?;
-            *prev = Some(table);
-            Ok(used)
-        }
+        2 => prev.read_into(input, max_sym, max_log),
         _ => {
-            if prev.is_none() {
+            if prev.is_empty() {
                 return Err(err("repeat sequence table without previous table"));
             }
             Ok(0)
@@ -164,14 +235,14 @@ fn load_seq_table(
     }
 }
 
-fn decode_sequences(
+fn decode_sequences<O: OutputSink>(
     section: &[u8],
     literals: &[u8],
     state: &mut FrameState,
     frame_start: usize,
     window_size: usize,
     max_output: usize,
-    out: &mut Vec<u8>,
+    out: &mut O,
 ) -> Result<(), ImageError> {
     let &b0 = section.first().ok_or_else(|| err("missing sequences section"))?;
     let (num_seq, mut pos) = if b0 == 0 {
@@ -186,10 +257,10 @@ fn decode_sequences(
         (b[0] as usize + ((b[1] as usize) << 8) + 0x7F00, 3)
     };
     if num_seq == 0 {
-        if out.len().saturating_add(literals.len()) > max_output {
+        if out.written().saturating_add(literals.len()) > max_output {
             return Err(err("decompressed output exceeds limit"));
         }
-        out.extend_from_slice(literals);
+        out.push_slice(literals);
         return Ok(());
     }
     let &modes = section.get(pos).ok_or_else(|| err("missing sequence compression modes"))?;
@@ -203,9 +274,9 @@ fn decode_sequences(
     pos += load_seq_table(ll_mode, &section[pos..], &mut state.ll, &PREDEF_LL, 6, 35, 9)?;
     pos += load_seq_table(of_mode, &section[pos..], &mut state.of, &PREDEF_OF, 5, 31, 8)?;
     pos += load_seq_table(ml_mode, &section[pos..], &mut state.ml, &PREDEF_ML, 6, 52, 9)?;
-    let ll_tbl = state.ll.as_ref().unwrap();
-    let of_tbl = state.of.as_ref().unwrap();
-    let ml_tbl = state.ml.as_ref().unwrap();
+    let ll_tbl = &state.ll;
+    let of_tbl = &state.of;
+    let ml_tbl = &state.ml;
 
     let mut br = RevBitReader::new(section.get(pos..).ok_or_else(|| err("missing sequence bitstream"))?)?;
     let mut ll_s = br.read_bits(ll_tbl.accuracy_log)? as usize;
@@ -258,45 +329,74 @@ fn decode_sequences(
         let lit_slice = literals.get(lit_pos..lit_end).ok_or_else(|| err("literals exhausted"))?;
         lit_pos = lit_end;
         let next_len = out
-            .len()
+            .written()
             .checked_add(lit_len)
             .and_then(|v| v.checked_add(match_len))
             .ok_or_else(|| err("output size overflow"))?;
         if next_len > max_output {
             return Err(err("decompressed output exceeds limit"));
         }
-        out.extend_from_slice(lit_slice);
-        if offset == 0 || offset > out.len() - frame_start || offset > window_size {
+        out.push_slice(lit_slice);
+        if offset == 0 || offset > out.written() - frame_start || offset > window_size {
             return Err(err("match offset out of window"));
         }
-        let match_start = out.len() - offset;
+        let match_start = out.written() - offset;
         if offset >= match_len {
-            out.extend_from_within(match_start..match_start + match_len);
+            out.copy_match(match_start, match_len);
+        } else if offset == 1 {
+            let byte = out.slice_from(match_start)[0];
+            out.push_repeat(byte, match_len);
         } else {
-            out.reserve(match_len);
-            for k in 0..match_len {
-                let b = out[match_start + k];
-                out.push(b);
+            // Overlapping match (`1 < offset < match_len`): exponential doubling (`O(log len)`).
+            out.reserve_hint(match_len);
+            let mut avail = offset;
+            let mut remaining = match_len;
+            while remaining > avail {
+                out.copy_match(match_start, avail);
+                remaining -= avail;
+                avail <<= 1;
             }
+            out.copy_match(match_start, remaining);
         }
     }
-    if br.remaining() != 0 {
+    if !br.is_empty() {
         return Err(err("trailing bits in sequence bitstream"));
     }
     let rem = &literals[lit_pos..];
-    if out.len().saturating_add(rem.len()) > max_output {
+    if out.written().saturating_add(rem.len()) > max_output {
         return Err(err("decompressed output exceeds limit"));
     }
-    out.extend_from_slice(rem);
+    out.push_slice(rem);
     Ok(())
 }
 
 /// Decompresses one or more concatenated RFC 8878 Zstandard frames (skipping skippable frames)
+/// directly into `dst`, using `dst[..written]` as the LZ77 back-reference window and returning
+/// the number of bytes written (`<= dst.len()`).
+pub(super) fn decompress_into(input: &[u8], dst: &mut [u8]) -> Result<usize, ImageError> {
+    let max_output = dst.len();
+    let mut out = SliceOut { buf: dst, written: 0 };
+    decompress_impl(input, max_output, &mut out)?;
+    Ok(out.written)
+}
+
+/// Decompresses one or more concatenated RFC 8878 Zstandard frames (skipping skippable frames)
 /// with an upper bound `max_output` bytes.
-pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, ImageError> {
-    let mut pos = 0usize;
+#[cfg(all(test, feature = "png"))]
+pub(super) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, ImageError> {
     let mut out = Vec::new();
+    decompress_impl(input, max_output, &mut out)?;
+    Ok(out)
+}
+
+fn decompress_impl<O: OutputSink>(
+    input: &[u8],
+    max_output: usize,
+    out: &mut O,
+) -> Result<(), ImageError> {
+    let mut pos = 0usize;
     let mut literals = Vec::new();
+    let mut state = FrameState::new();
     let mut saw_frame = false;
 
     while pos < input.len() {
@@ -374,18 +474,18 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
             }
         };
         if let Some(expected) = fcs {
-            if out.len().saturating_add(expected) > max_output {
+            if out.written().saturating_add(expected) > max_output {
                 return Err(err("declared frame content size exceeds limit"));
             }
-            out.reserve(expected.min(64 * 1024));
+            out.reserve_hint(expected.min(64 * 1024));
             if single_segment {
                 window_size = expected.max(1);
             }
         } else if window_size == 0 {
             window_size = max_output.max(1024);
         }
-        let frame_start = out.len();
-        let mut state = FrameState::new();
+        let frame_start = out.written();
+        state.reset_frame();
         loop {
             let bh_bytes = input.get(pos..pos + 3).ok_or_else(|| err("truncated block header"))?;
             pos += 3;
@@ -401,26 +501,26 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
                 0 => {
                     let src = input.get(pos..pos + block_size).ok_or_else(|| err("truncated raw block"))?;
                     pos += block_size;
-                    if out.len().saturating_add(block_size) > max_output {
+                    if out.written().saturating_add(block_size) > max_output {
                         return Err(err("decompressed output exceeds limit"));
                     }
-                    out.extend_from_slice(src);
+                    out.push_slice(src);
                 }
                 1 => {
                     let &byte = input.get(pos).ok_or_else(|| err("truncated RLE block"))?;
                     pos += 1;
-                    if out.len().saturating_add(block_size) > max_output {
+                    if out.written().saturating_add(block_size) > max_output {
                         return Err(err("decompressed output exceeds limit"));
                     }
-                    out.resize(out.len() + block_size, byte);
+                    out.push_repeat(byte, block_size);
                 }
                 2 => {
                     let block = input.get(pos..pos + block_size).ok_or_else(|| err("truncated compressed block"))?;
                     pos += block_size;
                     let lit_used = decode_literals(block, max_blk, &mut state, &mut literals)?;
                     let seq_section = block.get(lit_used..).ok_or_else(|| err("missing sequences section"))?;
-                    let block_max_output = max_output.min(out.len().saturating_add(max_blk));
-                    decode_sequences(seq_section, &literals, &mut state, frame_start, window_size, block_max_output, &mut out)?;
+                    let block_max_output = max_output.min(out.written().saturating_add(max_blk));
+                    decode_sequences(seq_section, &literals, &mut state, frame_start, window_size, block_max_output, out)?;
                 }
                 _ => return Err(err("reserved block type")),
             }
@@ -429,7 +529,7 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
             }
         }
         if let Some(expected) = fcs
-            && out.len() - frame_start != expected
+            && out.written() - frame_start != expected
         {
             return Err(err("decompressed frame size mismatch"));
         }
@@ -437,7 +537,7 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
             let cs = input.get(pos..pos + 4).ok_or_else(|| err("truncated content checksum"))?;
             pos += 4;
             let want = u32::from_le_bytes(cs.try_into().unwrap());
-            let got = (xxhash64(&out[frame_start..], 0) & 0xFFFF_FFFF) as u32;
+            let got = (xxhash64(out.slice_from(frame_start), 0) & 0xFFFF_FFFF) as u32;
             if got != want {
                 return Err(err("content checksum mismatch"));
             }
@@ -446,7 +546,7 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
     if !saw_frame {
         return Err(err("empty zstd stream"));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Standard XXH64 (seed 0) for verifying RFC 8878 content checksums.

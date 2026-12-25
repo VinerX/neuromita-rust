@@ -1,34 +1,30 @@
 //! Runtime initialization, host notifications, and shared-window requests for a page.
 
-use super::{PageShellAction, PendingPage, StackEnv, TypedPage};
+use super::{PageShellAction, StackEnv, TypedPage};
 use crate::ColorScheme;
-use crate::app::shared_runtime::{HostRuntime, shared_runtime_for_spec};
-use crate::app::{WindowRequests, runtime_for_configured};
+use crate::app::WindowRequests;
 use crate::el::Shell;
 #[cfg(target_os = "android")]
 use crate::frame::clock::FrameClock;
 #[cfg(target_os = "android")]
-use crate::platform::android::surface::AndroidSurface;
+use crate::platform::android::surface::{AndroidSurface, ChoreographerTarget};
 #[cfg(target_os = "android")]
 use crate::platform::embed::EmbedFrame;
 use crate::runtime::{Env, Waker};
 
-#[inline]
-fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
-    match scheme {
-        ColorScheme::System => system_dark,
-        ColorScheme::Dark => true,
-        ColorScheme::Light => false,
-    }
-}
-
-impl<S: 'static> Drop for TypedPage<S> {
+impl Drop for TypedPage {
     fn drop(&mut self) {
+        #[cfg(target_os = "android")]
+        if !std::thread::panicking()
+            && let Some(t) = self.gpu_telemetry.as_deref_mut()
+        {
+            t.flush_discarded_touch_presents();
+        }
         self.notify_released();
     }
 }
 
-impl<S: 'static> TypedPage<S> {
+impl TypedPage {
     fn notify_released(&mut self) {
         if self.announced {
             self.announced = false;
@@ -49,17 +45,7 @@ impl<S: 'static> TypedPage<S> {
     }
 
     pub(in super::super) fn has_back_gesture_handler_inner(&self) -> bool {
-        if let Some(rt) = &self.rt {
-            return rt.core().has_back_gesture_handler(rt.has_on_back_gesture());
-        }
-        match &self.pending {
-            Some(
-                PendingPage::Owned { runtime_config, .. }
-                | PendingPage::PrimaryShared { runtime_config, .. },
-            ) => runtime_config.on_back_gesture.is_some(),
-            Some(PendingPage::SharedSecondary { spec, .. }) => spec.on_back_gesture.is_some(),
-            None => false,
-        }
+        self.state.has_back_gesture_handler()
     }
 
     pub(in super::super) fn connect_shared_inner(&mut self, wake: Waker) {
@@ -69,27 +55,11 @@ impl<S: 'static> TypedPage<S> {
             self.frame_capture.connect(wake.clone());
         }
         self.shared_waker = wake.clone();
-        if let Some(rt) = &mut self.rt {
-            rt.update_peer_waker(wake.clone());
-        }
-        self.shared.connect(wake);
+        self.state.connect_shared(wake);
     }
 
     pub(in super::super) fn save_state_inner(&mut self) -> crate::app::saved_state::SaveOutcome {
-        if let Some(rt) = &mut self.rt {
-            let hooks = &mut self.saved_state;
-            return rt.with_scoped_state_ref(|s| hooks.save(s));
-        }
-        match &self.pending {
-            Some(PendingPage::Owned { state, .. }) => self.saved_state.save(state),
-            Some(PendingPage::PrimaryShared { shared_state, .. }) => {
-                let state = shared_state.borrow();
-                self.saved_state.save(&state)
-            }
-            Some(PendingPage::SharedSecondary { .. }) | None => {
-                crate::app::saved_state::SaveOutcome::Empty
-            }
-        }
+        self.state.save_state()
     }
 
     pub(in super::super) fn apply_saved_state_inner(&mut self, bytes: &[u8]) -> bool {
@@ -99,110 +69,53 @@ impl<S: 'static> TypedPage<S> {
         {
             return false;
         }
-        if let Some(pending) = &mut self.pending {
-            let applied = match pending {
-                PendingPage::Owned { state, .. } => self.saved_state.restore(state, bytes),
-                PendingPage::PrimaryShared { shared_state, .. } => {
-                    let mut state = shared_state.borrow_mut();
-                    self.saved_state.restore(&mut state, bytes)
-                }
-                PendingPage::SharedSecondary { .. } => false,
-            };
-            if applied {
-                let discarded = self.saved_state.take_initial();
-                drop(discarded);
-                self.saved_state_delivered = true;
-            }
-            return applied;
+        let applied = self.state.restore_state(bytes);
+        if applied {
+            self.saved_state_delivered = true;
         }
-        if let Some(rt) = &mut self.rt {
-            if !self.saved_state.has_restore() {
-                return false;
-            }
-            let hooks = &mut self.saved_state;
-            let mut applied = false;
-            rt.update(|state, _| {
-                applied = hooks.restore(state, bytes);
-            });
-            if applied {
-                let discarded = self.saved_state.take_initial();
-                drop(discarded);
-                self.saved_state_delivered = true;
-            }
-            return applied;
-        }
-        false
+        applied
     }
 
     pub(in super::super) fn deliver_initial_saved_state_inner(&mut self) -> bool {
         if self.saved_state_delivered {
             return false;
         }
-        let Some(bytes) = self.saved_state.take_initial() else {
+        let Some(bytes) = self.state.take_initial_saved_state() else {
             return false;
         };
         self.apply_saved_state_inner(&bytes)
     }
 
     pub(in super::super) fn clear_staged_initial_saved_state_inner(&mut self) {
-        self.saved_state.clear_staged_initial();
+        self.state.clear_staged_initial_saved_state();
     }
 
     pub(in super::super) fn ensure_runtime_inner(&mut self, env: StackEnv, wake: &Waker) {
-        if self.rt.is_some() {
+        if self.state.is_started() {
             return;
         }
         if !self.saved_state_delivered {
             let _ = self.deliver_initial_saved_state_inner();
         }
-        let Some(pending) = self.pending.take() else {
+        if !self.state.has_pending() {
+            return;
+        }
+        let _startup = self.observability.scope_stages(None);
+        let dark = self
+            .color_scheme
+            .effective_dark(env.app_color_scheme, env.dark);
+        if !self.state.start_runtime(
+            env.viewport,
+            Env::new(dark, env.scale),
+            wake.clone(),
+            self.shared_defaults.as_ref(),
+        ) {
+            return;
+        }
+        let has_compositor = self.state.has_compositor();
+        let Some(core) = self.state.core_mut() else {
             return;
         };
-        let _startup = self.observability.scope_stages(None);
-        let dark = effective_dark(self.color_scheme, env.dark);
-        let mut rt = match pending {
-            PendingPage::Owned {
-                spec,
-                state,
-                runtime_config,
-            } => HostRuntime::Owned(runtime_for_configured(
-                &spec,
-                state,
-                env.viewport,
-                Env::new(dark, env.scale),
-                wake.clone(),
-                Some(runtime_config),
-            )),
-            PendingPage::PrimaryShared {
-                spec,
-                shared_state,
-                runtime_config,
-            } => {
-                let state = Box::new(shared_state.take_state_for_init());
-                let owned = runtime_for_configured(
-                    &spec,
-                    state,
-                    env.viewport,
-                    Env::new(dark, env.scale),
-                    wake.clone(),
-                    Some(runtime_config),
-                );
-                let defaults = self.shared_defaults.clone().unwrap_or_default();
-                HostRuntime::from_owned_with_shared(owned, shared_state, wake.clone(), defaults)
-            }
-            PendingPage::SharedSecondary { spec, shared_state } => {
-                HostRuntime::Shared(shared_runtime_for_spec(
-                    &spec,
-                    shared_state,
-                    env.viewport,
-                    Env::new(dark, env.scale),
-                    wake.clone(),
-                    None,
-                    true,
-                ))
-            }
-        };
-        let core = rt.core_mut();
         core.set_window_key(Some(&self.key));
         core.transparent = self.transparent;
         core.host.set_color_scheme(self.color_scheme);
@@ -216,6 +129,10 @@ impl<S: 'static> TypedPage<S> {
             core.host.file_dialogs = true;
             core.host.user_presence_host = true;
             core.host.text_menus = true;
+        }
+        #[cfg(any(target_os = "android", test))]
+        {
+            core.host.share_sheets = true;
         }
         let now = crate::time::now();
         core.wall_start = Some(now);
@@ -237,11 +154,11 @@ impl<S: 'static> TypedPage<S> {
         if let Some(cycle) = env.hour_cycle {
             core.sync_os_hour_cycle(cycle);
         }
-        if self.compositor.is_some() {
+        if has_compositor {
             core.track_marks = true;
         } core.host.inhibit_shortcuts = self.inhibit_shortcuts; if self.inhibit_shortcuts { let _ = core.sync_shortcuts_inhibit_status(crate::ShortcutsInhibitStatus::Unsupported); }
         if let Some(status) = env.network_status {
-            rt.with_driver(&mut |core, app| {
+            self.state.with_driver(&mut |core, app| {
                 _ = core.set_network_status(app, status);
             });
         }
@@ -249,13 +166,13 @@ impl<S: 'static> TypedPage<S> {
         {
             self.clock = Some(FrameClock::new(now));
         }
-        self.rt = Some(rt);
     }
 
     pub(in super::super) fn sync_env_inner(&mut self, env: StackEnv) {
-        let dark = effective_dark(self.color_scheme, env.dark);
-        if let Some(rt) = &mut self.rt {
-            let core = rt.core_mut();
+        let dark = self
+            .color_scheme
+            .effective_dark(env.app_color_scheme, env.dark);
+        if let Some(core) = self.state.core_mut() {
             #[cfg(target_os = "android")]
             if core.env.scale.to_bits() != env.scale.to_bits() {
                 self.damage.reset();
@@ -282,7 +199,7 @@ impl<S: 'static> TypedPage<S> {
                 core.sync_os_hour_cycle(cycle);
             }
             if let Some(status) = env.network_status {
-                rt.with_driver(&mut |core, app| {
+                self.state.with_driver(&mut |core, app| {
                     _ = core.set_network_status(app, status);
                 });
             }
@@ -290,34 +207,27 @@ impl<S: 'static> TypedPage<S> {
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
     }
 
+    pub(in super::super) fn color_scheme_inner(&self) -> ColorScheme {
+        self.color_scheme
+    }
+
+    pub(in super::super) fn take_tx_color_scheme_inner(&mut self) -> Option<ColorScheme> {
+        self.state.core_mut().and_then(|core| core.host.window_color_scheme.take())
+    }
+
     pub(in super::super) fn set_color_scheme_inner(&mut self, scheme: ColorScheme, system_dark: bool) {
         self.color_scheme = scheme;
-        let dark = effective_dark(scheme, system_dark);
-        if let Some(rt) = &mut self.rt {
-            rt.core_mut().host.set_color_scheme(scheme);
-            rt.core_mut().set_system_dark(dark);
+        let dark = scheme.is_dark(system_dark);
+        if let Some(core) = self.state.core_mut() {
+            let _ = core.host.window_color_scheme.take();
+            core.host.set_color_scheme(scheme);
+            core.set_system_dark(dark);
         }
     }
 
     #[cfg(target_os = "android")]
     pub(in super::super) fn srgb_blend_inner(&self) -> bool {
-        self.rt.as_ref().map_or_else(
-            || match self.pending.as_ref() {
-                Some(
-                    PendingPage::Owned { runtime_config, .. }
-                    | PendingPage::PrimaryShared { runtime_config, .. },
-                ) => runtime_config.srgb_blend,
-                Some(PendingPage::SharedSecondary { spec, shared_state }) => spec
-                    .srgb_blend
-                    .unwrap_or_else(|| {
-                        shared_state
-                            .defaults_clone::<crate::app::shared_runtime::SharedWindowDefaults>()
-                            .srgb_blend
-                    }),
-                None => true,
-            },
-            |rt| rt.core().srgb_blend(),
-        )
+        self.state.srgb_blend()
     }
 
     pub(in super::super) fn announce_created_inner(&mut self) {
@@ -349,8 +259,7 @@ impl<S: 'static> TypedPage<S> {
         self.damage.reset();
         if let Some(renderer) = &mut self.renderer {
             renderer.release_damage_retained();
-            if let Some(rt) = &mut self.rt {
-                let core = rt.core_mut();
+            if let Some(core) = self.state.core_mut() {
                 renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
                 let _ = renderer.give_back(
                     false,
@@ -373,18 +282,19 @@ impl<S: 'static> TypedPage<S> {
     ) {
         let visible = active && host_visible;
         let focused = active && host_focused;
-        #[cfg(target_os = "android")]
         if !visible {
+            self.clear_unlatched_touch();
+            #[cfg(target_os = "android")]
             self.release_hidden_damage();
         }
-        self.shared.set_visible(visible);
+        self.state.set_shared_visible(visible);
         if active {
             self.ensure_runtime_inner(env.clone(), wake);
             self.sync_env_inner(env);
             let mut focus_changed = None;
-            if let Some(rt) = &mut self.rt {
+            if self.state.is_started() {
                 let page_focused = &mut self.focused;
-                rt.with_driver(&mut |core, app| {
+                self.state.with_driver(&mut |core, app| {
                     core.set_live_visible(app, visible);
                     if focused != *page_focused {
                         *page_focused = focused;
@@ -392,11 +302,13 @@ impl<S: 'static> TypedPage<S> {
                         core.window_focus(app, focused);
                     }
                 });
-                #[cfg(target_os = "android")]
-                {
-                    rt.core_mut().edit.ime_reset = true;
+                if let Some(core) = self.state.core_mut() {
+                    #[cfg(target_os = "android")]
+                    {
+                        core.edit.ime_reset = true;
+                    }
+                    core.invalidate();
                 }
-                rt.core_mut().invalidate();
             }
             if let Some(f) = focus_changed {
                 self.observability.report_focus(f);
@@ -404,11 +316,13 @@ impl<S: 'static> TypedPage<S> {
         } else {
             self.handle.set_non_winit_scale(None);
             let mut lost_focus = false;
-            if let Some(rt) = &mut self.rt {
+            if self.state.is_started() {
                 #[cfg(target_os = "android")]
-                rt.core_mut().finish_composition();
+                if let Some(core) = self.state.core_mut() {
+                    core.finish_composition();
+                }
                 let page_focused = &mut self.focused;
-                rt.with_driver(&mut |core, app| {
+                self.state.with_driver(&mut |core, app| {
                     if *page_focused {
                         *page_focused = false;
                         lost_focus = true;
@@ -426,89 +340,84 @@ impl<S: 'static> TypedPage<S> {
     }
 
     pub(in super::super) fn set_host_visible_inner(&mut self, visible: bool) {
-        #[cfg(target_os = "android")]
         if !visible {
+            self.clear_unlatched_touch();
+            #[cfg(target_os = "android")]
             self.release_background_resources();
         }
-        self.shared.set_visible(visible);
-        if let Some(rt) = &mut self.rt {
-            rt.with_driver(&mut |core, app| {
-                core.set_live_visible(app, visible);
-            });
-        }
+        self.state.set_shared_visible(visible);
+        self.state.with_driver(&mut |core, app| {
+            core.set_live_visible(app, visible);
+        });
     }
 
     pub(in super::super) fn set_host_focused_inner(&mut self, focused: bool) {
-        if self.focused == focused {
+        if self.focused == focused || !self.state.is_started() {
             return;
         }
-        if let Some(rt) = &mut self.rt {
-            self.focused = focused;
-            self.observability.report_focus(focused);
-            rt.with_driver(&mut |core, app| {
-                core.window_focus(app, focused);
-            });
-        }
+        self.focused = focused;
+        self.observability.report_focus(focused);
+        self.state.with_driver(&mut |core, app| {
+            core.window_focus(app, focused);
+        });
     }
 
     pub(in super::super) fn mark_closed_inner(&mut self) {
+        self.clear_unlatched_touch();
+        #[cfg(target_os = "android")]
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+            t.flush_discarded_touch_presents();
+        }
         #[cfg(target_os = "android")]
         self.release_hidden_damage();
         self.notify_released();
         self.ready_notified = false;
         self.handle.set_ready(false);
         self.handle.set_non_winit_scale(None);
-        self.shared.set_visible(false);
+        self.state.set_shared_visible(false);
         let mut lost_focus = false;
-        if let Some(rt) = &mut self.rt {
-            let page_focused = &mut self.focused;
-            rt.with_driver(&mut |core, app| {
-                if *page_focused {
-                    *page_focused = false;
-                    lost_focus = true;
-                    core.window_focus(app, false);
-                }
-                core.set_live_visible(app, false);
-            });
-        }
+        let page_focused = &mut self.focused;
+        self.state.with_driver(&mut |core, app| {
+            if *page_focused {
+                *page_focused = false;
+                lost_focus = true;
+                core.window_focus(app, false);
+            }
+            core.set_live_visible(app, false);
+        });
         if lost_focus {
             self.observability.report_focus(false);
         }
     }
 
     pub(in super::super) fn drain_shared_inner(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests {
-        if self.rt.is_none() && !self.shared.has_updates() {
-            return self.shared.core.take_window();
+        if !self.state.is_started() && !self.state.has_shared_updates() {
+            return self.state.take_shared_window_requests();
         }
         self.ensure_runtime_inner(env, wake);
-        let Some(rt) = &mut self.rt else {
-            return self.shared.core.take_window();
-        };
+        if !self.state.is_started() {
+            return self.state.take_shared_window_requests();
+        }
         #[cfg(target_os = "android")]
-        let _ = self.clipboard.receive_core(rt.core_mut());
-        let mut updated = false;
-        let mut batch = self.shared.drain_window_with_share(rt, self.on_share.as_ref(), |changed| updated |= changed);
-        batch.woken |= updated;
-        rt.sync_shared_revision();
+        if let Some(core) = self.state.core_mut() {
+            let _ = self.clipboard.receive_core(core);
+        }
+        let batch = self.state.drain_shared();
         #[cfg(target_os = "android")]
-        self.clipboard.flush_core(rt.core_mut());
+        if let Some(core) = self.state.core_mut() {
+            self.clipboard.flush_core(core);
+        }
         batch
     }
 
     pub(in super::super) fn has_pending_shared_windows_inner(&self) -> bool {
-        self.rt
-            .as_ref()
-            .is_some_and(|rt| !rt.core().host.pending_shared_windows.is_empty())
-            || self.shared.has_shared_windows()
+        self.state.has_pending_shared_windows()
     }
 
     pub(in super::super) fn take_pending_shared_windows_inner(&mut self) -> Vec<crate::AnyWindowSpec> {
-        let Some(rt) = &mut self.rt else {
-            return Vec::new();
-        };
-        let from_handle = self.shared.take_shared_windows();
         let waker = self.shared_waker.clone();
-        rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle)
+        self.state
+            .take_pending_shared_windows(waker, self.shared_defaults.as_ref())
     }
 
     pub(in super::super) fn trim_memory_inner(
@@ -516,12 +425,30 @@ impl<S: 'static> TypedPage<S> {
         #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
         action: crate::platform::android::memory::TrimMemoryAction,
     ) -> bool {
-        let Some(rt) = &mut self.rt else {
+        if self.state.core().is_none() {
+            return false;
+        }
+        let trim = match action {
+            crate::platform::android::memory::TrimMemoryAction::Soft => {
+                crate::compose::CacheTrim::Active
+            }
+            crate::platform::android::memory::TrimMemoryAction::Rest => {
+                crate::compose::CacheTrim::Rest { all: false }
+            }
+            crate::platform::android::memory::TrimMemoryAction::UiHidden => {
+                crate::compose::CacheTrim::Rest { all: true }
+            }
+            crate::platform::android::memory::TrimMemoryAction::Pressure => {
+                crate::compose::CacheTrim::MemoryWarning { all: true }
+            }
+        };
+        #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+        let comp_dropped = self.state.trim_compositor_caches(trim);
+        let Some(core) = self.state.core_mut() else {
             return false;
         };
         let all = action.release_all();
         {
-            let core = rt.core_mut();
             match action {
                 crate::platform::android::memory::TrimMemoryAction::Soft => {
                     core.trim_unused();
@@ -529,6 +456,12 @@ impl<S: 'static> TypedPage<S> {
                     if let Some(renderer) = &mut self.renderer {
                         renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
                         renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
+                        if comp_dropped
+                            && let Some(gpu) = gpu
+                            && !gpu.is_lost()
+                        {
+                            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
+                        }
                     }
                 }
                 crate::platform::android::memory::TrimMemoryAction::Rest
@@ -557,7 +490,7 @@ impl<S: 'static> TypedPage<S> {
                                 rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
                             }
                             renderer.trim_uploads();
-                        } else if released_damage
+                        } else if (released_damage || comp_dropped)
                             && let Some(gpu) = gpu
                             && !gpu.is_lost()
                         {
@@ -569,57 +502,54 @@ impl<S: 'static> TypedPage<S> {
                 }
             }
         }
-        let mut stale = false;
-        let mut invoked_hook = false;
-        if action.invoke_on_rest()
-            && let Some(on_rest) = self.on_rest
-        {
-            invoked_hook = true;
-            stale |= rt.update_if(on_rest);
-        }
-        if action.invoke_memory_warning()
-            && let Some(on_memory_warning) = self.on_memory_warning
-        {
-            invoked_hook = true;
-            stale |= rt.update_if(on_memory_warning);
-        }
+        let (invoked_hook, stale) = self
+            .state
+            .run_trim_hooks(action.invoke_on_rest(), action.invoke_memory_warning());
+        let Some(core) = self.state.core_mut() else {
+            return stale;
+        };
         if invoked_hook {
             #[cfg(target_os = "android")]
-            self.clipboard.flush_core(rt.core_mut());
+            self.clipboard.flush_core(core);
             #[cfg(not(target_os = "android"))]
-            crate::clipboard::flush_memory(rt.core_mut());
+            crate::clipboard::flush_memory(core);
         }
-        stale || rt.core().stale()
+        stale || core.stale()
     }
 
     pub(in super::super) fn run_on_quit_inner(&mut self, env: StackEnv, wake: &Waker) {
-        let Some(f) = self.on_quit.take() else {
+        if !self.state.has_on_quit() {
             return;
-        };
+        }
         self.ensure_runtime_inner(env, wake);
-        if let Some(rt) = &mut self.rt {
-            rt.update(f);
+        if self.state.take_and_run_on_quit()
+            && let Some(core) = self.state.core_mut()
+        {
             #[cfg(target_os = "android")]
-            self.clipboard.flush_core(rt.core_mut());
+            self.clipboard.flush_core(core);
             #[cfg(not(target_os = "android"))]
-            crate::clipboard::flush_memory(rt.core_mut());
+            crate::clipboard::flush_memory(core);
         }
     }
 
     #[cfg(target_os = "android")]
+    pub(in super::super) fn notify_network_path_change_inner(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            core.notify_network_path_change_with_driver(app);
+        });
+    }
+
+    #[cfg(target_os = "android")]
     pub(in super::super) fn notify_clock_change_inner(&mut self, kind: crate::ClockChangeKind) {
-        if let Some(rt) = &mut self.rt {
-            rt.with_driver(&mut |core, app| {
-                core.notify_clock_change_with_driver(app, kind);
-            });
-        }
+        self.state.with_driver(&mut |core, app| {
+            core.notify_clock_change_with_driver(app, kind);
+        });
     }
 
     pub(in super::super) fn take_shell_action_inner(&mut self) -> PageShellAction {
-        self.sync_tx_inhibit_shortcuts_inner(); let Some(rt) = &mut self.rt else {
+        self.sync_tx_inhibit_shortcuts_inner(); let Some(core) = self.state.core_mut() else {
             return PageShellAction::None;
         };
-        let core = rt.core_mut();
         let shell = core.shell_request.take();
         let user_close = std::mem::take(&mut core.host.user_close_request);
         match shell {
@@ -631,19 +561,17 @@ impl<S: 'static> TypedPage<S> {
 
     #[cfg(target_os = "android")]
     pub(in super::super) fn drop_renderer_inner(&mut self) {
-        if let Some(c) = self.compositor.as_mut() {
-            c.release_gpu();
-        }
+        self.state.release_compositor_gpu();
         self.renderer = None;
         self.damage.reset();
         self.renderer_generation = 0;
         self.renderer_gpu_generation = 0;
         if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+            t.flush_discarded_touch_presents();
             t.invalidate_gpu_meta();
             t.clear_pending();
         }
-        if let Some(rt) = self.rt.as_mut() {
-            let core = rt.core_mut();
+        if let Some(core) = self.state.core_mut() {
             core.invalidate_text_atlas();
             core.images.invalidate();
             core.set_gpu_adapter_info(None);
@@ -657,16 +585,17 @@ impl<S: 'static> TypedPage<S> {
         surface: &mut AndroidSurface,
         env: StackEnv,
         wake: &Waker,
-        target: Option<crate::time::Instant>,
+        target: ChoreographerTarget,
         refresh_hz: Option<f64>,
     ) -> Result<EmbedFrame, String> {
         self.ensure_runtime_inner(env, wake);
-        let Some(rt) = &mut self.rt else {
+        let Some(srgb_blend) = self.state.core().map(crate::runtime::RuntimeCore::srgb_blend) else {
             return Ok(EmbedFrame::default());
         };
-        let effective_transparent =
-            surface.sync_transparent(self.transparent, rt.core().srgb_blend());
-        rt.core_mut().transparent = effective_transparent;
+        let effective_transparent = surface.sync_transparent(self.transparent, srgb_blend);
+        if let Some(core) = self.state.core_mut() {
+            core.transparent = effective_transparent;
+        }
         let clock = self
             .clock
             .get_or_insert_with(|| FrameClock::new(crate::time::now()));
@@ -674,18 +603,20 @@ impl<S: 'static> TypedPage<S> {
         let gpu_generation = surface.gpu_generation();
         if self.renderer.is_none() || self.renderer_gpu_generation != gpu_generation {
             if self.renderer.is_some() {
-                if let Some(c) = self.compositor.as_mut() {
-                    c.release_gpu();
-                }
+                self.state.release_compositor_gpu();
                 self.renderer = None;
-                let core = rt.core_mut();
-                core.invalidate_text_atlas();
-                core.images.invalidate();
-                core.set_gpu_adapter_info(None);
-                let _ = core.reset_shader_statuses();
+                if let Some(core) = self.state.core_mut() {
+                    core.invalidate_text_atlas();
+                    core.images.invalidate();
+                    core.set_gpu_adapter_info(None);
+                    let _ = core.reset_shader_statuses();
+                }
             }
+            let Some(core) = self.state.core_mut() else {
+                return Ok(EmbedFrame::default());
+            };
             let renderer = surface.new_renderer(
-                rt.core_mut(),
+                core,
                 self.prewarm_effects,
                 self.prewarm_effects_explicit,
                 &self.prewarm_shaders,
@@ -695,50 +626,47 @@ impl<S: 'static> TypedPage<S> {
             self.renderer_generation = generation;
             self.renderer_gpu_generation = gpu_generation;
             if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+                t.flush_discarded_touch_presents();
                 t.invalidate_gpu_meta();
                 t.clear_pending();
             }
         } else if self.renderer_generation != generation {
-            if let Some(renderer) = &mut self.renderer {
-                surface.sync_renderer(renderer, rt.core_mut());
+            if let (Some(renderer), Some(core)) = (&mut self.renderer, self.state.core_mut()) {
+                surface.sync_renderer(renderer, core);
             }
             self.damage.reset();
             self.renderer_generation = generation;
             if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+                t.flush_discarded_touch_presents();
                 t.invalidate_gpu_meta();
             }
         }
-        _ = self.clipboard.receive_core(rt.core_mut());
-        _ = self.frame_capture.receive_core(rt.core_mut());
+        if let Some(core) = self.state.core_mut() {
+            _ = self.clipboard.receive_core(core);
+            _ = self.frame_capture.receive_core(core);
+        }
         let renderer = self.renderer.as_mut().expect("renderer initialized above");
         let damage = &mut self.damage;
-        let capture_sink = self.frame_capture.sink();
-        let compositor = &mut self.compositor;
+        let mut capture_sink = Some(self.frame_capture.sink());
         let frame_reports = &mut self.frame_reports;
         let observability = &self.observability;
-        let on_frame_drawn = &mut self.on_frame_drawn;
-        let gpu_telemetry = &mut self.gpu_telemetry;
-        let outcome = rt.with_runtime_mut(|rt| {
-            surface.draw_page(
-                renderer,
-                damage,
-                clock,
-                compositor,
-                rt,
-                target,
-                refresh_hz,
-                capture_sink,
-                frame_reports,
-                observability,
-                on_frame_drawn,
-                gpu_telemetry,
-            )
+        let (gpu_telemetry, touch_latency) = (&mut self.gpu_telemetry, &mut self.touch_latency);
+        let mut outcome = EmbedFrame::default();
+        self.state.with_draw_target(&mut |page| {
+            if let Some(sink) = capture_sink.take() {
+                outcome = surface.draw_page(
+                    renderer, damage, clock, page, target, refresh_hz, sink, frame_reports,
+                    observability, gpu_telemetry, touch_latency,
+                );
+            }
         });
-        surface.apply_prewarm_shaders(renderer, rt.core_mut(), Some(&mut self.prewarm_shaders));
-        if renderer.prewarm_shaders() != self.prewarm_shaders.as_slice() {
-            self.prewarm_shaders = renderer.prewarm_shaders().to_vec();
+        if let Some(core) = self.state.core_mut() {
+            surface.apply_prewarm_shaders(renderer, core, Some(&mut self.prewarm_shaders));
+            if renderer.prewarm_shaders() != self.prewarm_shaders.as_slice() {
+                self.prewarm_shaders = renderer.prewarm_shaders().to_vec();
+            }
+            self.clipboard.flush_core(core);
         }
-        self.clipboard.flush_core(rt.core_mut());
         if outcome.drew {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -747,19 +675,55 @@ impl<S: 'static> TypedPage<S> {
         Ok(outcome)
     }
 
+    #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+    pub(in super::super) fn draw_cpu_inner(
+        &mut self,
+        surface: &mut crate::platform::android::surface::cpu::CpuSurface,
+        env: StackEnv,
+        wake: &Waker,
+        target: ChoreographerTarget,
+        refresh_hz: Option<f64>,
+    ) -> Result<EmbedFrame, String> {
+        self.ensure_runtime_inner(env, wake);
+        if !self.state.is_started() {
+            return Ok(EmbedFrame::default());
+        }
+        if let Some(core) = self.state.core_mut() {
+            _ = self.clipboard.receive_core(core);
+            _ = self.frame_capture.receive_core(core);
+        }
+        let clock = self.clock.get_or_insert_with(|| FrameClock::new(crate::time::now()));
+        let transparent = self.transparent;
+        let mut capture_sink = Some(self.frame_capture.sink());
+        let (frame_reports, observability, touch_latency) = (&mut self.frame_reports, &self.observability, &mut self.touch_latency);
+        let mut outcome = Ok(EmbedFrame::default());
+        self.state.with_draw_target(&mut |page| {
+            if let Some(sink) = capture_sink.take() {
+                outcome = surface.draw_page(clock, page, transparent, target, refresh_hz, sink, frame_reports, observability, touch_latency);
+            }
+        });
+        if let Some(core) = self.state.core_mut() {
+            self.clipboard.flush_core(core);
+        }
+        if let Ok(ref frame) = outcome && frame.drew {
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+            self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.notify_ready_after_draw();
+        }
+        outcome
+    }
+
     #[cfg(target_os = "android")]
     pub(in super::super) fn receive_frame_captures_inner(&mut self) -> bool {
-        self.rt
-            .as_mut()
-            .is_some_and(|rt| self.frame_capture.receive_core(rt.core_mut()))
+        self.state
+            .core_mut()
+            .is_some_and(|core| self.frame_capture.receive_core(core))
     }
 
     pub(in super::super) fn cancel_frame_captures_inner(&mut self, error: crate::CaptureError) {
-        if let Some(rt) = &mut self.rt {
-            rt.with_driver(&mut |core, app| {
-                core.cancel_frame_captures(app, error.clone());
-            });
-        }
+        self.state.with_driver(&mut |core, app| {
+            core.cancel_frame_captures(app, error.clone());
+        });
     }
 
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
@@ -770,12 +734,14 @@ impl<S: 'static> TypedPage<S> {
         f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver),
     ) {
         self.ensure_runtime_inner(env, wake);
-        if let Some(rt) = &mut self.rt {
-            rt.with_driver(f);
-            #[cfg(target_os = "android")]
-            self.clipboard.flush_core(rt.core_mut());
-            #[cfg(not(target_os = "android"))]
-            crate::clipboard::flush_memory(rt.core_mut());
+        if self.state.is_started() {
+            self.state.with_driver(f);
+            if let Some(core) = self.state.core_mut() {
+                #[cfg(target_os = "android")]
+                self.clipboard.flush_core(core);
+                #[cfg(not(target_os = "android"))]
+                crate::clipboard::flush_memory(core);
+            }
         }
     }
 
@@ -789,33 +755,29 @@ impl<S: 'static> TypedPage<S> {
         refresh_hz: Option<f64>,
     ) -> bool {
         self.ensure_runtime_inner(env, wake);
-        let Some(rt) = &mut self.rt else { return false };
+        if !self.state.is_started() { return false; }
         let mut frame_scope = self.observability.enter_frame(&mut self.frame_reports);
         let saved_attempt = frame_scope.saved_attempt();
         self.frame_reports.set_refresh(refresh_hz);
         self.frame_reports.latch_input();
+        crate::platform::android::surface::telemetry::latch_touch_latency(&mut self.touch_latency, &self.frame_reports);
         let started = crate::time::now();
         let mut animating = false;
         {
             let _runtime = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
-            rt.with_driver(&mut |core, app| { animating = core.frame(app, dt); });
+            self.state.with_driver(&mut |core, app| { animating = core.frame(app, dt); });
         }
         let update_ms = started.elapsed().as_secs_f64() * 1000.0;
         let encoded = self.frame_reports.stamp();
         let present_returned = self.frame_reports.stamp();
         frame_scope.end();
-        self.frame_reports.set_cache_counts(rt.core().cache_counts());
-        let _seq = self.frame_reports.drawn_with_present(
-            encoded,
-            present_returned,
-            target,
-            started,
-            update_ms,
-            false,
-        );
-        if let Some(hook) = self.on_frame_drawn.as_mut() {
-            rt.with_runtime_mut(|rt| hook(rt));
+        if let Some(core) = self.state.core() {
+            self.frame_reports.set_cache_counts(core.cache_counts());
         }
+        let sync_touch = crate::platform::android::surface::telemetry::deliver_touch_drawn_unavailable(&mut self.touch_latency, &self.frame_reports, encoded);
+        let _seq = self.frame_reports.drawn_with_present(encoded, present_returned, target, started, update_ms, false);
+        crate::platform::android::surface::telemetry::deliver_sync_touch_present(&self.frame_reports, sync_touch);
+        self.state.run_on_frame_drawn();
         self.frame_reports.end_attempt(saved_attempt);
         self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.notify_ready_after_draw();

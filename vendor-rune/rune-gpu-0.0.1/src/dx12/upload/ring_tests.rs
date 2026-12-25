@@ -660,3 +660,241 @@ fn pending_map_on_submit_fails_cleanly_when_device_drops_without_submit() {
     assert_eq!(buf.map_state(), BufferMapState::Unmapped);
     drop((buf, instance));
 }
+
+#[test]
+fn upload_ring_has_staged_tracks_buffer_texture_and_flush() {
+    use crate::dx12::Dx12Instance;
+    use crate::types::{
+        BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, RequestAdapterOptions,
+        TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_upload_ring_has_staged"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let ring = &device.sync.upload_ring;
+    assert!(!ring.has_staged());
+
+    let dst = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .expect("create default buffer");
+    queue.write_buffer(&dst, 0, &[]).expect("empty buffer write");
+    assert!(!ring.has_staged());
+
+    queue.write_buffer(&dst, 0, &[1, 2, 3, 4]).expect("stage buffer write");
+    assert!(ring.has_staged());
+    queue.submit([]).expect("flush staged buffer write");
+    assert!(!ring.has_staged());
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("create texture");
+    queue
+        .write_texture(
+            &tex,
+            0,
+            Origin3d::ZERO,
+            &[0xAA; 64],
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+            Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        )
+        .expect("stage texture write");
+    assert!(ring.has_staged());
+    queue.submit([]).expect("flush staged texture write");
+    assert!(!ring.has_staged());
+}
+
+#[test]
+fn staged_upload_guard_recycles_and_caps_copies_capacity() {
+    use super::ring::STAGED_COPIES_RETAIN_CAP;
+    use super::UploadRing;
+
+    let ring = UploadRing::new();
+    assert_eq!(ring.staged_buf_for_test().0, 0);
+    assert_eq!(ring.drop_empty_guard_with_capacity_for_test(0), 0);
+
+    let cap = ring.drop_empty_guard_with_capacity_for_test(16);
+    assert!(cap >= 16 && cap <= STAGED_COPIES_RETAIN_CAP);
+    let ptr = ring.staged_buf_for_test().1;
+
+    // A smaller recycled vector must not displace a larger retained buffer.
+    assert_eq!(ring.drop_empty_guard_with_capacity_for_test(4), cap);
+    assert_eq!(ring.staged_buf_for_test().1, ptr);
+
+    // An oversized burst vector is shrunk to the retain cap before recycling.
+    let capped = ring.drop_empty_guard_with_capacity_for_test(STAGED_COPIES_RETAIN_CAP * 4);
+    assert!(capped >= cap && capped <= STAGED_COPIES_RETAIN_CAP);
+}
+
+#[test]
+fn upload_ring_batches_copy_dest_barriers_and_reuses_staged_vec() {
+    use crate::dx12::Dx12Instance;
+    use crate::types::{
+        BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, RequestAdapterOptions,
+        TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    };
+    use crate::win_com::d3d12::D3D12_RESOURCE_STATE_COPY_DEST;
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_upload_ring_batched_barriers"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let ring = &device.sync.upload_ring;
+    let mk_buf = || {
+        device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size: 64,
+                usage: BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create default buffer")
+    };
+    let (buf_a, buf_b, buf_c) = (mk_buf(), mk_buf(), mk_buf());
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("create texture");
+    let layout = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) };
+    let ext = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+
+    // 6 staged copies across 4 unique destinations (buf_a and tex repeated) -> 1 ResourceBarrier
+    // call with 4 deduplicated transitions.
+    queue.write_buffer(&buf_a, 0, &[1, 2, 3, 4]).expect("a1");
+    queue.write_buffer(&buf_b, 0, &[5, 6, 7, 8]).expect("b");
+    queue.write_buffer(&buf_a, 4, &[9, 10, 11, 12]).expect("a2");
+    queue.write_buffer(&buf_c, 0, &[13, 14, 15, 16]).expect("c");
+    queue.write_texture(&tex, 0, Origin3d::ZERO, &[0xAA; 64], layout, ext).expect("t1");
+    queue.write_texture(&tex, 0, Origin3d::ZERO, &[0xBB; 64], layout, ext).expect("t2");
+    let (cap1, ptr1) = ring.staged_buf_for_test();
+    assert!(cap1 >= 6);
+
+    queue.submit([]).expect("flush batch 1");
+    assert_eq!(ring.last_barrier_batch_for_test(), (1, 4));
+    assert_eq!(ring.staged_buf_for_test(), (cap1, ptr1));
+    assert_eq!(buf_a.committed_state(), D3D12_RESOURCE_STATE_COPY_DEST);
+    assert_eq!(tex.committed_subresource_state(0), D3D12_RESOURCE_STATE_COPY_DEST);
+
+    // Re-writing already-COPY_DEST destinations reuses the exact staged Vec and emits 0 barriers.
+    queue.write_buffer(&buf_a, 0, &[0; 4]).expect("a3");
+    queue.write_texture(&tex, 0, Origin3d::ZERO, &[0xCC; 64], layout, ext).expect("t3");
+    assert_eq!(ring.staged_buf_for_test(), (cap1, ptr1));
+    queue.submit([]).expect("flush batch 2");
+    assert_eq!(ring.last_barrier_batch_for_test(), (0, 0));
+    assert_eq!(ring.staged_buf_for_test(), (cap1, ptr1));
+}
+
+#[test]
+fn upload_ring_trim_keeps_one_warm_slab_and_preserves_in_flight() {
+    use super::UploadRing;
+    use super::ring::{MAX_RECYCLED_SLABS, TRIM_RETAIN_SLABS, UPLOAD_SLAB_SIZE};
+    use crate::dx12::Dx12Instance;
+    use crate::types::{DeviceDescriptor, InstanceFlags, RequestAdapterOptions};
+
+    assert_eq!(UPLOAD_SLAB_SIZE, 2 * 1024 * 1024);
+    assert_eq!(MAX_RECYCLED_SLABS, 2);
+    assert_eq!(TRIM_RETAIN_SLABS, 1);
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, _queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_upload_ring_trim"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let ring = UploadRing::new();
+    let raw = &device.raw;
+
+    ring.trim();
+    assert_eq!(ring.stats().recycled_slabs, 0);
+
+    // Seal 4 pooled slabs; retiring 1..=3 caps recycled slabs at 2 while serial 4 stays in flight.
+    for serial in 1..=4u64 {
+        drop(ring.alloc_upload_slice(raw, 64, 16).expect("alloc pooled slab"));
+        ring.seal_active_serial(serial);
+    }
+    ring.retire_up_to(3);
+    let s = ring.stats();
+    assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (0, 1, MAX_RECYCLED_SLABS));
+
+    // trim() keeps 1 warm slab, never drops the in-flight slab, and is idempotent.
+    ring.trim();
+    let s = ring.stats();
+    assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (0, 1, TRIM_RETAIN_SLABS));
+    ring.trim();
+    assert_eq!(ring.stats().recycled_slabs, TRIM_RETAIN_SLABS);
+
+    // Retiring serial 4 refills recycled to 2; an oversized transient slice stays active (does not
+    // consume a recycled slab), survives trim(), and drops immediately when retired.
+    ring.retire_up_to(4);
+    let pinned = ring
+        .alloc_upload_slice(raw, UPLOAD_SLAB_SIZE / 2 + 256, 256)
+        .expect("alloc oversized transient slab");
+    assert_eq!((ring.stats().active_slabs, ring.stats().recycled_slabs), (1, MAX_RECYCLED_SLABS));
+    ring.trim();
+    let s = ring.stats();
+    assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (1, 0, TRIM_RETAIN_SLABS));
+    drop(pinned);
+    ring.seal_active_serial(5);
+    ring.retire_up_to(5);
+    let s = ring.stats();
+    assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (0, 0, TRIM_RETAIN_SLABS));
+
+    // An allocation at exact `UPLOAD_SLAB_SIZE / 2` (1 MiB) stays pooled on a grown slab (leaving
+    // the smaller 256 KiB warm slab untouched); retiring pools it and `trim()` drops it back to 1.
+    let half = ring.alloc_upload_slice(raw, UPLOAD_SLAB_SIZE / 2, 256).expect("alloc half-slab");
+    assert_eq!((ring.stats().active_slabs, ring.stats().recycled_slabs), (1, TRIM_RETAIN_SLABS));
+    drop(half);
+    ring.seal_active_serial(6);
+    ring.retire_up_to(6);
+    assert_eq!(ring.stats().recycled_slabs, MAX_RECYCLED_SLABS);
+    ring.trim();
+    assert_eq!(ring.stats().recycled_slabs, TRIM_RETAIN_SLABS);
+}

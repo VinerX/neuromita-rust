@@ -92,46 +92,39 @@ impl Landed {
     }
 }
 
-/// Collects ids from `old_nodes` that carry `MotionIntent::CUT` (own or inherited from an
-/// ancestor in `old_nodes` or a surviving parent in `nodes[..present_len]`).
+/// Collects removed ids from `removed` that carry `MotionIntent::CUT` (own or inherited from
+/// a pre-commit ancestor in `old` or a surviving present ancestor in `tree`).
 #[doc(hidden)] pub fn collect_cut_declared(
-    old_nodes: &[Node],
-    old_ids: &[NodeId],
-    nodes: &[Node],
-    present_len: usize,
-    node_index: &NodeIndex,
+    old: &types::OldTreeView<'_>,
+    removed: &[usize],
+    tree: &types::TreeState,
 ) -> HashSet<NodeId> {
     let mut out = HashSet::default();
-    let any = old_nodes.iter().any(|n| {
-        !n.is_moved_stub() && n.vis.cold.get().is_some_and(|c| c.motion_intent.contains(MotionIntent::CUT))
-    }) || nodes[..present_len]
-        .iter()
-        .any(|n| n.vis.cold.get().is_some_and(|c| c.motion_intent.contains(MotionIntent::CUT)));
+    if removed.is_empty() {
+        return out;
+    }
+    let has_cut = |n: &Node| {
+        n.vis.cold.get().is_some_and(|c| c.motion_intent.contains(MotionIntent::CUT))
+    };
+    let any = removed.iter().any(|&s| old.old_node(s).is_some_and(has_cut))
+        || tree.iter_present_nodes().any(has_cut);
     if !any {
         return out;
     }
-    for o in old_nodes {
-        if o.is_moved_stub() {
-            continue;
-        }
-        let own = o.vis.motion_intent.contains(MotionIntent::CUT);
-        let parent_id = o.parent().and_then(|p| old_ids.get(p).copied());
-        if own || parent_id.is_some_and(|pid| out.contains(&pid)) {
-            out.insert(o.id);
-        } else if let Some(&pi) = parent_id.and_then(|pid| node_index.get(&pid)).filter(|&&i| i < present_len) {
-            let mut cur = Some(pi);
-            let mut steps = 0usize;
-            while let Some(k) = cur {
-                if nodes[k].vis.motion_intent.contains(MotionIntent::CUT) {
-                    out.insert(o.id);
-                    break;
-                }
-                steps += 1;
-                if steps >= present_len {
-                    break;
-                }
-                cur = nodes[k].parent();
+    for &s in removed {
+        let Some(o) = old.old_node(s) else { continue };
+        let mut cur = Some(s);
+        let mut steps = 0usize;
+        let limit = old.saved_slot_len().saturating_add(1);
+        while let Some(k) = cur {
+            if steps >= limit { break; }
+            steps += 1;
+            let Some(on) = old.old_node(k) else { break };
+            if has_cut(on) || (tree.is_present(k) && tree.node(k).id == on.id && has_cut(tree.node(k))) {
+                out.insert(o.id);
+                break;
             }
+            cur = on.parent();
         }
     }
     out
@@ -141,7 +134,7 @@ impl RuntimeCore {
     /// Records `POSITION` and/or `SIZE` when `apply` lands a present node's frame at once
     /// because of `El::instant_changes` or being out of sight.
     #[doc(hidden)] pub fn note_landed_frame(&mut self, id: NodeId, scene_rect: MRect, frame_anim: LayoutAnim) {
-        let Some(prev) = self.scene.get(id, prop::FRAME) else { return };
+        let Some(prev) = self.scene_get(id, prop::FRAME) else { return };
         let mut bits = 0u32;
         if (frame_anim.x == Anim::INSTANT && (prev.x - scene_rect.x).abs() > 1e-4)
             || (frame_anim.y == Anim::INSTANT && (prev.y - scene_rect.y).abs() > 1e-4)
@@ -169,7 +162,7 @@ impl RuntimeCore {
         let mut bits = 0u32;
         let radius_cut = (node.instant_changes() && !riding && !joins) || out_of_sight;
         if radius_cut
-            && self.scene.get(id, prop::RADIUS).is_some_and(|prev| {
+            && self.scene_get(id, prop::RADIUS).is_some_and(|prev| {
                 prev.0.iter().zip(node.vis.radii()).any(|(a, b)| (a - b).abs() > 1e-4)
             })
         {
@@ -178,7 +171,7 @@ impl RuntimeCore {
         let opacity_cut = ((node.instant_changes() && !riding) || out_of_sight)
             && !node.live.iter().any(|b| b.property == crate::live::Property::Opacity);
         if opacity_cut
-            && self.scene.get(id, prop::OPACITY).is_some_and(|prev| (prev - node.vis.opacity).abs() > 1e-4)
+            && self.scene_get(id, prop::OPACITY).is_some_and(|prev| (prev - node.vis.opacity).abs() > 1e-4)
         {
             bits |= Intent::OPACITY;
         }
@@ -202,30 +195,30 @@ impl RuntimeCore {
         {
             let lift = sequence_rest.map_or([0.0; 2], |(t, _)| t);
             let to = [node.vis.offset[0] + lift[0], node.vis.offset[1] + lift[1]];
-            let prev = self.scene.get(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            let prev = self.scene_get(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
             if (prev.x - to[0]).abs() > 1e-4 || (prev.y - to[1]).abs() > 1e-4 {
                 bits |= Intent::POSITION;
             }
         }
-        let prev_scale = self.scene.get(id, P_SCALE).unwrap_or(1.0);
+        let prev_scale = self.scene_get(id, P_SCALE).unwrap_or(1.0);
         if (prev_scale - node.static_scale).abs() > 1e-4 {
             bits |= Intent::POSITION | Intent::SIZE;
         }
         if !sequence_playing && !node.live.iter().any(|b| b.property == crate::live::Property::Rotation) {
             let turn = node.vis.rotate + sequence_rest.map_or(0.0, |(_, r)| r);
-            let prev_rot = self.scene.get(id, prop::ROTATION).unwrap_or(0.0);
+            let prev_rot = self.scene_get(id, prop::ROTATION).unwrap_or(0.0);
             if (prev_rot - turn).abs() > 1e-4 {
                 bits |= Intent::POSITION | Intent::SIZE;
             }
         }
         if !node.live.iter().any(|b| b.property == crate::live::Property::RotateY) {
-            let prev_ry = self.scene.get(id, P_ROTATE_Y).unwrap_or(0.0);
+            let prev_ry = self.scene_get(id, P_ROTATE_Y).unwrap_or(0.0);
             if (prev_ry - node.vis.rotate_y).abs() > 1e-4 {
                 bits |= Intent::POSITION | Intent::SIZE;
             }
         }
         if !node.live.iter().any(|b| b.property == crate::live::Property::RotateX) {
-            let prev_rx = self.scene.get(id, P_ROTATE_X).unwrap_or(0.0);
+            let prev_rx = self.scene_get(id, P_ROTATE_X).unwrap_or(0.0);
             if (prev_rx - node.vis.rotate_x).abs() > 1e-4 {
                 bits |= Intent::POSITION | Intent::SIZE;
             }
@@ -240,7 +233,7 @@ impl RuntimeCore {
         }
         let len = old.len();
         for (i, n) in old.iter().enumerate() {
-            if self.scene.contains(n.id) {
+            if self.scene_contains(n.id) {
                 continue;
             }
             let mut cur = Some(i);
@@ -264,25 +257,24 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn trace_cut_intents(&self) -> HashMap<&str, u32> {
         let has_landed = !self.motion.landed.nodes.is_empty();
-        let has_declared = self.tree.nodes.iter().any(|n| {
+        let has_declared = self.tree.walk_nodes().any(|(_, n)| {
             n.vis.cold.get().is_some_and(|c| declared_cuts(c.motion_intent) != 0)
         });
         let mut out: HashMap<&str, u32> = HashMap::default();
         if !has_landed && !has_declared {
             return out;
         }
-        let nodes = &self.tree.nodes;
-        let len = nodes.len();
-        for (i, n) in nodes.iter().enumerate() {
+        let len = self.tree.live_len();
+        for (i, n) in self.tree.walk_nodes() {
             let mut bits = self.motion.landed.of(n.id);
             if has_declared {
                 bits |= declared_cuts(n.vis.motion_intent);
             }
-            let entering = has_landed && matches!(self.scene.phase(n.id), Some(PresencePhase::Entering));
+            let entering = has_landed && matches!(self.scene_phase_at(i, n.id), Some(PresencePhase::Entering));
             let mut p = n.parent();
             let mut steps = 0usize;
             while let Some(pi) = p {
-                let anc = &nodes[pi];
+                let anc = self.tree.node(pi);
                 if has_declared {
                     bits |= declared_cuts(anc.vis.motion_intent);
                 }
@@ -300,15 +292,15 @@ impl RuntimeCore {
                 p = anc.parent();
             }
             if has_landed && n.above.is_some() {
-                let mut cur = step_up(nodes, i);
+                let mut cur = anchor::step_up_tree(&self.tree, i);
                 let mut asteps = 0usize;
                 while let Some(ai) = cur {
-                    bits |= self.motion.landed.of(nodes[ai].id) & Intent::POSITION;
+                    bits |= self.motion.landed.of(self.tree.node(ai).id) & Intent::POSITION;
                     asteps += 1;
                     if asteps >= len {
                         break;
                     }
-                    cur = step_up(nodes, ai);
+                    cur = anchor::step_up_tree(&self.tree, ai);
                 }
             }
             if bits != 0 {

@@ -92,6 +92,37 @@ pub struct EditA11yHooks {
     pub a11y_input_focus_hash: fn(SemanticView<'_>, &crate::runtime::types::Node) -> u64,
 }
 
+fn noop_input_drawn_text(_: &InputSpec) -> Cow<'_, str> {
+    Cow::Borrowed("")
+}
+
+/// No-op defaults for [`EditA11yHooks`], used by lean `wasm32` builds that omit native
+/// AccessKit-style text-field indexing while keeping browser-mirror `SetValue` actions active.
+#[doc(hidden)]
+pub const DEFAULT_EDIT_A11Y: EditA11yHooks = EditA11yHooks {
+    a11y_edit_set_value: |_, _, _, _, _| false,
+    a11y_edit_replace: |_, _, _, _, _| false,
+    a11y_edit_select: |_, _, _, _, _, _| false,
+    a11y_field_display_misspelled: |_, _, _| Vec::new(),
+    a11y_field_display_misspelled_in_bands: |_, _, _, _| Vec::new(),
+    a11y_split_lines_for_spelling: |_, lines, _, _| lines,
+    a11y_split_lines_for_spelling_with: |_, lines, _, _, _| lines,
+    a11y_field_select_bytes: |_, anchor, focus| (anchor, focus),
+    a11y_hash_input_node_print: |_, _, _, _, _, _, _, _| {},
+    a11y_hash_input_text: |_, _| {},
+    a11y_field_selection: |_, _, _, _| None,
+    a11y_field_display_selection: |_, _| None,
+    a11y_input_drawn_text: noop_input_drawn_text,
+    a11y_input_drawn_len: |_, _| None,
+    a11y_input_props: |_, _, _, _| {},
+    a11y_uses_long_field: |_, _| false,
+    a11y_long_field_lines_box_print: |_, _, _| 0,
+    a11y_long_field_build_lines_box: |_, _, _| Vec::new(),
+    a11y_hash_input_line_cache: |_, _, _, _| {},
+    a11y_focused_input_hash: |_| 0,
+    a11y_input_focus_hash: |_, _| 0,
+};
+
 #[cfg(feature = "text-edit")]
 static EDIT_A11Y_HOOK: OnceLock<EditA11yHooks> = OnceLock::new();
 #[cfg(feature = "text-edit")]
@@ -129,45 +160,37 @@ pub(super) fn ensure_edit_a11y() {
     if EDIT_A11Y_HOOK.get().is_some() {
         return;
     }
-    if let Some(boot) = EDIT_A11Y_BOOTSTRAP.get() {
-        boot();
+    if EDIT_A11Y_BOOTSTRAP.get().is_none() {
+        crate::runtime::host_hooks::ensure_el_hooks();
         if EDIT_A11Y_HOOK.get().is_some() {
             return;
         }
     }
-    // Temporary default bootstrap until `rune-runtime-a11y` is extracted into its own crate.
-    register_edit_a11y(EditA11yHooks {
-        a11y_edit_set_value: crate::a11y::actions::edit_set_value,
-        a11y_edit_replace: crate::a11y::actions::edit_replace,
-        a11y_edit_select: crate::a11y::actions::edit_select,
-        a11y_field_display_misspelled: crate::a11y::text::field_display_misspelled,
-        a11y_field_display_misspelled_in_bands:
-            crate::a11y::text::field_display_misspelled_in_bands,
-        a11y_split_lines_for_spelling: crate::a11y::text::split_lines_for_spelling,
-        a11y_split_lines_for_spelling_with: crate::a11y::text::split_lines_for_spelling_with,
-        a11y_field_select_bytes: crate::a11y::actions::field_select_bytes_impl,
-        a11y_hash_input_node_print: crate::a11y::node::hash_input_node_print_impl,
-        a11y_hash_input_text: crate::a11y::node::hash_input_text_impl,
-        a11y_field_selection: crate::a11y::text::field_selection_impl,
-        a11y_field_display_selection: crate::a11y::text::field_display_selection_impl,
-        a11y_input_drawn_text: crate::a11y::text::input_drawn_text_impl,
-        a11y_input_drawn_len: crate::a11y::text::input_drawn_len_impl,
-        a11y_input_props: crate::a11y::text::input_props_impl,
-        a11y_uses_long_field: crate::a11y::text::uses_long_field_impl,
-        a11y_long_field_lines_box_print: crate::a11y::text::lines_box_print_impl,
-        a11y_long_field_build_lines_box: crate::a11y::text::build_lines_box_impl,
-        a11y_hash_input_line_cache: crate::a11y::text::hash_input_line_cache_impl,
-        a11y_focused_input_hash: crate::a11y::tree::focused_input_hash_impl,
-        a11y_input_focus_hash: crate::a11y::tree::input_focus_hash_impl,
-    });
+    if let Some(boot) = EDIT_A11Y_BOOTSTRAP.get() {
+        boot();
+    }
 }
 
-#[inline(always)]
+#[cfg(feature = "text-edit")]
+#[cold]
+#[inline(never)]
+fn edit_a11y_cold() -> Option<&'static EditA11yHooks> {
+    ensure_edit_a11y();
+    EDIT_A11Y_HOOK.get()
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn edit_a11y() -> Option<&'static EditA11yHooks> {
     #[cfg(feature = "text-edit")]
     {
+        // Guard strictly behind `edit()?` first so Thin LTO strips the companion lookup when no
+        // editable widget is used; once active, retry a missing companion slot without poisoning
+        // it and preserve `None` if still unset.
         edit()?;
-        EDIT_A11Y_HOOK.get()
+        if let Some(h) = EDIT_A11Y_HOOK.get() {
+            return Some(h);
+        }
+        edit_a11y_cold()
     }
     #[cfg(not(feature = "text-edit"))]
     {

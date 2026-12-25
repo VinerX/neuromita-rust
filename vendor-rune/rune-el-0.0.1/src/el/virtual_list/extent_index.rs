@@ -21,9 +21,9 @@ use gens::{
     raw_extent_and_gen,
 };
 use tree::{
-    DEFAULT_SENTINEL, Node, Root, Run, Summary, build_tree_coalesced, checked_count_add,
+    DEFAULT_SENTINEL, MAX_LEAF, Node, Root, Run, Summary, build_tree_coalesced, checked_count_add,
     extend_first_if_same, extend_last_if_same, join_opt, normalize_extent, push_coalesced,
-    root_from_coalesced, root_from_opt_node, set_run_in_node, split_tree,
+    root_from_coalesced, root_from_coalesced_vec, root_from_opt_node, set_run_in_node, split_tree,
 };
 
 /// Chunked order-statistic B-tree indexing variable row extents in wide `f64` precision.
@@ -88,7 +88,7 @@ impl RowExtentIndex {
             gap: normalize_extent(gap),
             generation: 0,
             mutation_gen: 0,
-            root: root_from_coalesced(runs, 0),
+            root: root_from_coalesced_vec(runs, 0),
         }
     }
 
@@ -121,6 +121,13 @@ impl RowExtentIndex {
     #[inline]
     #[doc(hidden)] pub fn advance_extents_gen_from(&mut self, prev: u64) {
         self.mutation_gen = prev.wrapping_add(1);
+    }
+
+    /// Restores [`Self::extents_gen`] after a delta rollback reverts every extent mutation back to
+    /// its pre-pass state, keeping retained paint generation checks valid.
+    #[inline]
+    pub(crate) fn set_mutation_gen(&mut self, mutation_gen: u64) {
+        self.mutation_gen = mutation_gen;
     }
 
     /// Whether any row in the index belongs to an older generation than [`Self::generation`] (`O(1)`).
@@ -221,7 +228,6 @@ impl RowExtentIndex {
     }
 
     /// Fallback extent applied to every default (unmeasured) row, in logical points.
-    #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn default_extent(&self) -> f64 { self.default_extent }
 
@@ -240,7 +246,6 @@ impl RowExtentIndex {
     }
 
     /// Inter-row gap between adjacent rows, in logical points.
-    #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn gap(&self) -> f64 { self.gap }
 
@@ -370,21 +375,23 @@ impl RowExtentIndex {
                     run.extent = target_raw;
                     *run_gen = target_gen;
                 } else {
-                    let mut runs = Vec::with_capacity(3);
-                    if index > 0 {
+                    let (has_left, has_right) = (index > 0, index + 1 < orig.count);
+                    let cap = usize::from(has_left) + 1 + usize::from(has_right);
+                    let mut runs = Vec::with_capacity(cap);
+                    if has_left {
                         runs.push(Run { count: index, extent: orig.extent });
                     }
                     runs.push(Run { count: 1, extent: target_raw });
-                    if index + 1 < orig.count {
+                    if has_right {
                         runs.push(Run { count: orig.count - index - 1, extent: orig.extent });
                     }
                     let leaf = if orig_gen == target_gen {
                         Node::leaf_uniform(runs, target_gen)
                     } else {
                         let mut gens = Vec::with_capacity(runs.len());
-                        if index > 0 { gens.push(orig_gen); }
+                        if has_left { gens.push(orig_gen); }
                         gens.push(target_gen);
-                        if index + 1 < orig.count { gens.push(orig_gen); }
+                        if has_right { gens.push(orig_gen); }
                         Node::leaf_with_gens(runs, LeafGens::Mixed(gens))
                     };
                     self.root = Root::Tree(Box::new(leaf));
@@ -423,7 +430,15 @@ impl RowExtentIndex {
         for ext in replacement {
             push_coalesced(&mut runs, Run::from_opt(1, ext));
         }
-        self.splice_coalesced_with_gen(range, runs, self.generation);
+        if range.start == 0 && range.end == self.len() {
+            if range.end == 0 && runs.is_empty() {
+                return;
+            }
+            self.mutation_gen = self.mutation_gen.wrapping_add(1);
+            self.root = root_from_coalesced_vec(runs, self.generation);
+            return;
+        }
+        self.splice_coalesced_with_gen(range, &runs, self.generation);
     }
 
     /// Replaces `range` with `replacement` extents in `O(log N + K)` using B-tree split and join.
@@ -434,7 +449,8 @@ impl RowExtentIndex {
 
     /// Replaces `range` with `insert_count` default-height rows as a single compressed run in `O(log N)`.
     #[doc(hidden)] pub fn splice_default(&mut self, range: Range<usize>, insert_count: usize) {
-        let runs = if insert_count == 0 { Vec::new() } else { vec![Run::default_run(insert_count)] };
+        let run = [Run::default_run(insert_count)];
+        let runs: &[Run] = if insert_count == 0 { &[] } else { &run };
         self.splice_coalesced_with_gen(range, runs, self.generation);
     }
 
@@ -449,7 +465,7 @@ impl RowExtentIndex {
     #[doc(hidden)] pub fn append_default(&mut self, count: usize) {
         if count == 0 { return; }
         let end = self.len();
-        self.splice_coalesced_with_gen(end..end, vec![Run::default_run(count)], self.generation);
+        self.splice_coalesced_with_gen(end..end, &[Run::default_run(count)], self.generation);
     }
 
     /// Appends `count` default-height rows tagged as stale (`generation - 1`) while lazy
@@ -458,7 +474,7 @@ impl RowExtentIndex {
         if count == 0 { return; }
         let end = self.len();
         let stale_gen = self.generation.saturating_sub(1);
-        self.splice_coalesced_with_gen(end..end, vec![Run::default_run(count)], stale_gen);
+        self.splice_coalesced_with_gen(end..end, &[Run::default_run(count)], stale_gen);
     }
 
     /// Prepends `extents` at index `0` in `O(log N + K)`.
@@ -471,10 +487,18 @@ impl RowExtentIndex {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn prepend_default(&mut self, count: usize) {
         if count == 0 { return; }
-        self.splice_coalesced_with_gen(0..0, vec![Run::default_run(count)], self.generation);
+        self.splice_coalesced_with_gen(0..0, &[Run::default_run(count)], self.generation);
     }
 
-    fn splice_coalesced_with_gen(&mut self, range: Range<usize>, new_runs: Vec<Run>, target_gen: u32) {
+    /// Prepends `count` default-height rows tagged as stale (`generation - 1`) while lazy
+    /// reconciliation is pending so the newly prepended rows are reconciled before use.
+    #[doc(hidden)] pub fn prepend_stale(&mut self, count: usize) {
+        if count == 0 { return; }
+        let stale_gen = self.generation.saturating_sub(1);
+        self.splice_coalesced_with_gen(0..0, &[Run::default_run(count)], stale_gen);
+    }
+
+    fn splice_coalesced_with_gen(&mut self, range: Range<usize>, new_runs: &[Run], target_gen: u32) {
         let len = self.len();
         assert!(
             range.start <= range.end && range.end <= len,
@@ -499,19 +523,70 @@ impl RowExtentIndex {
         match old {
             Root::Empty => self.root = root_from_coalesced(new_runs, target_gen),
             Root::Single(orig, orig_gen) => {
-                if orig_gen == target_gen {
-                    let mut combined = Vec::with_capacity(new_runs.len() + 2);
+                if orig_gen == target_gen && new_runs.len() <= INLINE_SINGLE_SPLICE_RUNS {
+                    let mut buf = [Run::default_run(0); INLINE_SINGLE_SPLICE_RUNS + 2];
+                    let mut buf_len = 0usize;
+                    if start > 0 {
+                        push_coalesced_buf(
+                            &mut buf,
+                            &mut buf_len,
+                            Run { count: start, extent: orig.extent },
+                        );
+                    }
+                    for &r in new_runs {
+                        push_coalesced_buf(&mut buf, &mut buf_len, r);
+                    }
+                    if end < orig.count {
+                        push_coalesced_buf(
+                            &mut buf,
+                            &mut buf_len,
+                            Run { count: orig.count - end, extent: orig.extent },
+                        );
+                    }
+                    self.root = root_from_coalesced(&buf[..buf_len], target_gen);
+                } else if orig_gen == target_gen {
+                    let cap = new_runs.len() + usize::from(start > 0) + usize::from(end < orig.count);
+                    let mut combined = Vec::with_capacity(cap);
                     if start > 0 { push_coalesced(&mut combined, Run { count: start, extent: orig.extent }); }
-                    for r in new_runs { push_coalesced(&mut combined, r); }
+                    for &r in new_runs { push_coalesced(&mut combined, r); }
                     if end < orig.count {
                         push_coalesced(&mut combined, Run { count: orig.count - end, extent: orig.extent });
                     }
-                    self.root = root_from_coalesced(combined, target_gen);
+                    self.root = root_from_coalesced_vec(combined, target_gen);
+                } else if new_runs.is_empty() {
+                    let rem = orig.count - (end - start);
+                    self.root = if rem == 0 {
+                        Root::Empty
+                    } else {
+                        Root::Single(Run { count: rem, extent: orig.extent }, orig_gen)
+                    };
                 } else {
-                    let left = (start > 0).then(|| Node::leaf_uniform(vec![Run { count: start, extent: orig.extent }], orig_gen));
-                    let mid = build_tree_coalesced(&new_runs, target_gen);
-                    let right = (end < orig.count).then(|| Node::leaf_uniform(vec![Run { count: orig.count - end, extent: orig.extent }], orig_gen));
-                    self.root = root_from_opt_node(join_opt(join_opt(left, mid), right));
+                    let has_left = start > 0;
+                    let has_right = end < orig.count;
+                    let total = new_runs.len() + usize::from(has_left) + usize::from(has_right);
+                    if total <= MAX_LEAF {
+                        let mut runs = Vec::with_capacity(total);
+                        let mut gens = Vec::with_capacity(total);
+                        if has_left {
+                            runs.push(Run { count: start, extent: orig.extent });
+                            gens.push(orig_gen);
+                        }
+                        runs.extend_from_slice(new_runs);
+                        gens.resize(runs.len(), target_gen);
+                        if has_right {
+                            runs.push(Run { count: orig.count - end, extent: orig.extent });
+                            gens.push(orig_gen);
+                        }
+                        self.root = root_from_opt_node(Some(Node::leaf_with_gens(
+                            runs,
+                            LeafGens::Mixed(gens),
+                        )));
+                    } else {
+                        let left = has_left.then(|| Node::leaf_uniform(vec![Run { count: start, extent: orig.extent }], orig_gen));
+                        let mid = build_tree_coalesced(new_runs, target_gen);
+                        let right = has_right.then(|| Node::leaf_uniform(vec![Run { count: orig.count - end, extent: orig.extent }], orig_gen));
+                        self.root = root_from_opt_node(join_opt(join_opt(left, mid), right));
+                    }
                 }
             }
             Root::Tree(boxed) => {
@@ -573,6 +648,21 @@ impl RowExtentIndex {
     }
 }
 
+const INLINE_SINGLE_SPLICE_RUNS: usize = 16;
+
+#[inline]
+fn push_coalesced_buf(buf: &mut [Run], len: &mut usize, run: Run) {
+    if run.count == 0 {
+        return;
+    }
+    if *len > 0 && buf[*len - 1].same_extent(run) {
+        buf[*len - 1].count = checked_count_add(buf[*len - 1].count, run.count);
+    } else {
+        buf[*len] = run;
+        *len += 1;
+    }
+}
+
 /// Zero-allocation builder for uniform sequences; allocates a coalesced `Vec<Run>` only once an
 /// explicit row extent is pushed.
 #[doc(hidden)] pub struct ExtentBuilder {
@@ -605,6 +695,17 @@ impl ExtentBuilder {
         }
         push_coalesced(&mut self.runs, Run::from_opt(1, extent));
         self.len = checked_count_add(self.len, 1);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn push_default_run(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if !self.runs.is_empty() {
+            push_coalesced(&mut self.runs, Run::default_run(count));
+        }
+        self.len = checked_count_add(self.len, count);
     }
 
     #[inline]

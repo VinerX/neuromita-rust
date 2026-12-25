@@ -9,8 +9,7 @@ use crate::{OverlayTarget, TextEdit, TextStyle, text, text_input};
 
 fn node_by_key<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }
@@ -20,7 +19,7 @@ fn size_invariants_hold_with_lang() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     }
     assert!(std::mem::size_of::<crate::el::TextCold>() <= 96);
     assert!(std::mem::size_of::<Tx>() <= 400);

@@ -23,10 +23,11 @@ pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
 use core::ffi::c_void;
 use core::fmt;
 use core::future::{Ready, ready};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use rune_alloc::SmallBuf;
 use rune_objc::Retained;
 use rune_objc::metal::{MTLDevice, MTLPixelFormat, MTLTexture};
 
@@ -60,6 +61,7 @@ pub use command::{
     RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
     RenderPassTimestampWrites, RenderPipelineDescriptor, VertexState,
 };
+use resources::MetalMapState;
 pub use resources::{
     BindGroup, BindGroupLayout, Buffer, BufferSlice, BufferView, BufferViewMut, ComputePipeline,
     ExternalTexture, PipelineCache, PipelineLayout, QuerySet, QueueWriteBufferView,
@@ -132,7 +134,9 @@ impl Instance {
                 incompatible_surface_backends: Backends::empty(),
             }));
         }
-        let Some(dev) = super::preferred(super::devices(), options.power_preference) else {
+        let devices = super::devices();
+        let defer_intel_macos = devices.len() > 1 && super::defer_intel_macos();
+        let Some(dev) = super::preferred(devices, options.power_preference, defer_intel_macos) else {
             return ready(Err(RequestAdapterError::NotFound {
                 active_backends: Backends::METAL,
                 requested_backends: Backends::METAL,
@@ -263,15 +267,93 @@ impl Adapter {
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
         match super::device::new(self.0.device.clone(), self.0.caps, self.0.features, desc) {
-            Ok((dev, queue)) => ready(Ok((Device(Arc::new(dev)), Queue(Arc::new(queue))))),
+            Ok((dev, queue)) => {
+                ready(Ok((Device(Arc::new(dev), Arc::default()), Queue(Arc::new(queue)))))
+            }
             Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),
         }
     }
 }
 
+const EXPORTS_SCRATCH_POOL_CAP: usize = 8;
+const USED_BUFFERS_RETAIN_CAP: usize = 256;
+
+fn clear_and_cap_used_buffers(used: &mut Vec<Arc<MetalMapState>>) {
+    used.clear();
+    if used.capacity() > USED_BUFFERS_RETAIN_CAP {
+        used.shrink_to(USED_BUFFERS_RETAIN_CAP);
+    }
+}
+
+fn empty_layouts() -> Arc<[Option<BindGroupLayout>]> {
+    static EMPTY: OnceLock<Arc<[Option<BindGroupLayout>]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+/// Shared per-encoder pass lock and tracked-buffer scratch, pooled per [`Device`].
+#[derive(Default)]
+pub(super) struct ExportsEncoderScratch {
+    pub(super) active_pass: AtomicBool,
+    pub(super) used_buffers: Mutex<Vec<Arc<MetalMapState>>>,
+}
+
+/// Bounded LIFO pool of exclusively owned [`ExportsEncoderScratch`] allocations (strict leaf lock).
+#[derive(Default)]
+pub(super) struct ExportsScratchPool {
+    items: Mutex<Vec<Arc<ExportsEncoderScratch>>>,
+    mipmap_cache: crate::mipmap::DeviceMipmapCache,
+}
+
+impl ExportsScratchPool {
+    #[inline]
+    pub(super) fn acquire(&self) -> Arc<ExportsEncoderScratch> {
+        let pooled = self.items.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        pooled.unwrap_or_default()
+    }
+
+    /// Clears `used` and any retained `scratch.used_buffers` outside every mutex, then returns
+    /// `scratch` to the pool only when exclusively owned (no live `forget_lifetime()` pass).
+    pub(super) fn release(&self, mut scratch: Arc<ExportsEncoderScratch>, mut used: Vec<Arc<MetalMapState>>) {
+        clear_and_cap_used_buffers(&mut used);
+        let Some(inner) = Arc::get_mut(&mut scratch) else {
+            return;
+        };
+        inner.active_pass.store(false, Ordering::Release);
+        {
+            let slot = inner.used_buffers.get_mut().unwrap_or_else(|e| e.into_inner());
+            clear_and_cap_used_buffers(slot);
+            if used.capacity() > slot.capacity() {
+                core::mem::swap(slot, &mut used);
+            }
+        }
+        inner.used_buffers.clear_poison();
+        drop(used);
+        let overflow = {
+            let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            if items.len() < EXPORTS_SCRATCH_POOL_CAP {
+                items.push(scratch);
+                None
+            } else {
+                Some(scratch)
+            }
+        };
+        drop(overflow);
+    }
+
+    /// Called only from `Device::destroy()`; marks `mipmap_cache` destroyed.
+    pub(super) fn clear(&self) {
+        let drained = core::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(drained);
+        self.mipmap_cache.destroy();
+    }
+}
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[inline] pub(crate) fn sampler_is_valid(sampler: &resources::Sampler) -> bool { sampler.raw.raw.raw.is_some() }
+
 /// Zero-vtable concrete Apple Metal logical device.
 #[derive(Clone)]
-pub struct Device(pub(super) Arc<MetalDevice>);
+pub struct Device(pub(super) Arc<MetalDevice>, Arc<ExportsScratchPool>);
 
 impl fmt::Debug for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -291,6 +373,9 @@ impl core::hash::Hash for Device {
 
 impl Device {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.shared.key }
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    #[inline] pub(crate) fn mipmap_cache(&self) -> &crate::mipmap::DeviceMipmapCache { &self.1.mipmap_cache }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn error_hub(&self) -> Arc<crate::error_hub::ErrorHub> { Arc::clone(&self.0.shared.error_hub) }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.shared.is_lost() || self.0.shared.error_hub.is_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 {
         self.0.shared.error_gen.load(Ordering::Acquire).saturating_add(self.0.shared.error_hub.error_gen())
@@ -384,6 +469,7 @@ impl Device {
 
     pub fn destroy(&self) {
         self.0.shared.error_hub.destroy();
+        self.1.clear();
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
@@ -496,7 +582,7 @@ impl Device {
 
     #[must_use]
     pub fn create_sampler(&self, desc: &SamplerDescriptor<Label<'_>>) -> Sampler {
-        Sampler { raw: Arc::new(MetalSampler::new(&self.0.shared, desc)) }
+        Sampler { raw: MetalSampler::new(&self.0.shared, desc) }
     }
 
     #[must_use]
@@ -511,17 +597,17 @@ impl Device {
 
     #[must_use]
     pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
-        let groups: Vec<Option<&RawBindGroupLayout>> = desc
+        let groups: SmallBuf<Option<&RawBindGroupLayout>, 4> = desc
             .bind_group_layouts
             .iter()
             .map(|slot| slot.map(|l| &*l.raw))
             .collect();
-        let saved_layouts: Vec<Option<BindGroupLayout>> = desc
-            .bind_group_layouts
-            .iter()
-            .map(|slot| slot.cloned())
-            .collect();
-        match RawPipelineLayout::try_from_groups(&groups, desc.immediate_size) {
+        let saved_layouts: Arc<[Option<BindGroupLayout>]> = if desc.bind_group_layouts.is_empty() {
+            empty_layouts()
+        } else {
+            desc.bind_group_layouts.iter().map(|slot| slot.cloned()).collect()
+        };
+        match groups.with_slice(|gs| RawPipelineLayout::try_from_groups(gs, desc.immediate_size)) {
             Ok(pl) => PipelineLayout { raw: Some(Arc::new(pl)), layouts: saved_layouts },
             Err(msg) => {
                 self.0.shared.error_hub.report_validation(msg);
@@ -537,18 +623,14 @@ impl Device {
 
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
-        let raw = pipeline_direct::create_render_pipeline_direct(&self.0.shared, desc);
-        let layouts = desc.layout.map(|pl| pl.layouts.clone()).unwrap_or_default();
-        RenderPipeline::new(raw.0.raw.clone(), layouts)
+        let layouts = desc.layout.map_or_else(empty_layouts, |pl| Arc::clone(&pl.layouts));
+        pipeline_direct::create_render_pipeline_direct(&self.0.shared, desc, layouts)
     }
 
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
-        let mut pipe = pipeline_direct::create_compute_pipeline_direct(&self.0.shared, desc);
-        if let Some(pl) = desc.layout {
-            pipe.layouts = pl.layouts.clone();
-        }
-        pipe
+        let layouts = desc.layout.map_or_else(empty_layouts, |pl| Arc::clone(&pl.layouts));
+        pipeline_direct::create_compute_pipeline_direct(&self.0.shared, desc, layouts)
     }
 
     /// # Safety
@@ -604,7 +686,11 @@ impl Device {
 
     #[must_use]
     pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
-        CommandEncoder::new(self.0.shared.clone(), MetalEncoder::new(self.0.shared.clone(), desc.label))
+        CommandEncoder::new(
+            self.0.shared.clone(),
+            MetalEncoder::new(self.0.shared.clone(), desc.label),
+            Arc::clone(&self.1),
+        )
     }
 
     /// # Safety
@@ -615,6 +701,8 @@ impl Device {
     pub unsafe fn stop_graphics_debugger_capture(&self) {}
 }
 
+#[cfg(test)]
+mod bind_group_tests;
 #[cfg(test)]
 mod tests;
 

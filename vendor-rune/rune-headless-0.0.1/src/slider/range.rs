@@ -188,7 +188,13 @@ impl RangeSliderSpec {
             f64::from(current)
         };
         let target = base + f64::from(delta) * self.kbd_step;
-        self.snap_in(target, bound_min, bound_max)
+        let next = self.snap_in(target, bound_min, bound_max);
+        let clamped_base = (base.clamp(bound_min, bound_max) as f32).clamp(min, max);
+        if (delta > 0 && next < clamped_base) || (delta < 0 && next > clamped_base) {
+            clamped_base
+        } else {
+            next
+        }
     }
 
     /// Resolves `Home` (`to_max = false`) or `End` (`to_max = true`) for `handle`.
@@ -218,6 +224,7 @@ fn handle_drag(
     b: RangeSliderSpec,
     handle: RangeHandle,
     rail_rect: &Live<[f32; 4]>,
+    rail_layout_w: &Live<f32>,
     live_low: &Cell<f32>,
     live_high: &Cell<f32>,
     s: StateAccess<'_>,
@@ -226,14 +233,18 @@ fn handle_drag(
     on_change: Option<&RangeSliderChangeHandler>,
     on_cancel: Option<&TxHandler>,
 ) {
+    if b.span64() <= 0.0 {
+        return;
+    }
     let rtl = d.direction() == Direction::Rtl;
-    let [rx, _, rw, rh] = rail_rect.get();
-    let (rail_w, start_lx, cur_lx) = if rw > 0.0 && rw.is_finite() {
-        let scale = if d.h > 0.0 && rh > 0.0 && rh.is_finite() {
-            rh / d.h
-        } else {
-            1.0
-        };
+    let [rx, _, rw, _] = rail_rect.get();
+    let (rail_w, start_lx, cur_lx) = if rx.is_finite() && rw > 0.0 && rw.is_finite() {
+        // `drawn_rect` (`rx`, `rw`), `d.window_point()`, and `d.dx` are all in logical window
+        // points (already divided by display DPI). Dividing `rw` by the rail's own pre-scale
+        // local layout width recovers any ancestor `El::scale` without depending on handle height.
+        let lw = rail_layout_w.get();
+        let raw_scale = if lw > 0.0 && lw.is_finite() { rw / lw } else { 1.0 };
+        let scale = if raw_scale > 0.0 && raw_scale.is_finite() { raw_scale } else { 1.0 };
         let rail_w = (rw / scale).max(b.knob);
         let wx = d.window_point()[0];
         let start_phys = (wx - d.dx - rx) / scale;
@@ -445,16 +456,18 @@ impl RangeSlider {
 
         let has_handlers = self.on_change.is_some() || self.on_cancel.is_some();
         let rail_rect = (!disabled && has_handlers).then(|| Live::new([0.0_f32; 4]));
+        let rail_layout_w = (!disabled && has_handlers).then(|| Live::new(0.0_f32));
 
-        if let Some(rect) = rail_rect.as_ref() {
+        if let (Some(rect), Some(layout_w)) = (rail_rect.as_ref(), rail_layout_w.as_ref()) {
             let live_low = Rc::new(Cell::new(b.low));
             let live_high = Rc::new(Cell::new(b.high));
             let (change, cancel) = (self.on_change, self.on_cancel);
             let attach = |mut h_el: El, handle: RangeHandle| -> El {
-                let (change_drag, cancel_drag, rect_drag, lo_drag, hi_drag) = (
+                let (change_drag, cancel_drag, rect_drag, lw_drag, lo_drag, hi_drag) = (
                     change.clone(),
                     cancel.clone(),
                     rect.clone(),
+                    layout_w.clone(),
                     Rc::clone(&live_low),
                     Rc::clone(&live_high),
                 );
@@ -463,6 +476,7 @@ impl RangeSlider {
                         b,
                         handle,
                         &rect_drag,
+                        &lw_drag,
                         &lo_drag,
                         &hi_drag,
                         s,
@@ -483,19 +497,28 @@ impl RangeSlider {
                     h_el = wire_slider_actions(
                         h_el,
                         move |s, delta, tx| {
-                            let next = b.step_by(handle, lo_s.get(), hi_s.get(), delta);
-                            set_live(&lo_s, &hi_s, next);
-                            f_step(s, handle, next, true, tx);
+                            let (lo, hi) = (lo_s.get(), hi_s.get());
+                            let next = b.step_by(handle, lo, hi, delta);
+                            if b.span64() > 0.0 && next != handle.pick(lo, hi) {
+                                set_live(&lo_s, &hi_s, next);
+                                f_step(s, handle, next, true, tx);
+                            }
                         },
                         move |s, to_max, tx| {
-                            let next = b.limit_for(handle, lo_l.get(), hi_l.get(), to_max);
-                            set_live(&lo_l, &hi_l, next);
-                            f_lim(s, handle, next, true, tx);
+                            let (lo, hi) = (lo_l.get(), hi_l.get());
+                            let next = b.limit_for(handle, lo, hi, to_max);
+                            if b.span64() > 0.0 && next != handle.pick(lo, hi) {
+                                set_live(&lo_l, &hi_l, next);
+                                f_lim(s, handle, next, true, tx);
+                            }
                         },
                         move |s, target, tx| {
-                            let next = b.value_from_a11y(handle, lo_v.get(), hi_v.get(), target);
-                            set_live(&lo_v, &hi_v, next);
-                            f_set(s, handle, next, true, tx);
+                            let (lo, hi) = (lo_v.get(), hi_v.get());
+                            let next = b.value_from_a11y(handle, lo, hi, target);
+                            if b.span64() > 0.0 && next != handle.pick(lo, hi) {
+                                set_live(&lo_v, &hi_v, next);
+                                f_set(s, handle, next, true, tx);
+                            }
                         },
                     );
                 }
@@ -510,8 +533,8 @@ impl RangeSlider {
             group = group.key(self.key);
         }
         group = group.role("group").disabled(disabled);
-        if let Some(rect) = &rail_rect {
-            group = group.drawn_rect_into(rect);
+        if let (Some(rect), Some(layout_w)) = (&rail_rect, &rail_layout_w) {
+            group = group.drawn_rect_and_layout_width_into(rect, layout_w);
         }
         if let Some(l) = self.label {
             group = group.label(l);

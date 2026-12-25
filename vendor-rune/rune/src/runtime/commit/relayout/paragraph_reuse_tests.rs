@@ -1,11 +1,12 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::super::memo_reuse::{ReusedSpan, restore_moved_nodes};
 use super::super::text_layout::FIT_SLACK;
 use crate::runtime::types::Node;
 use crate::text::{Alignment, ParagraphLayout, TextHighlight, TextLayout, TextSystem};
-use crate::{Align, Color, Cx, El, Env, Runtime, TextStyle, col, el, row, text};
+use crate::{Align, Color, Cx, El, Env, Runtime, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input};
 
 const INTER: &[u8] = include_bytes!("../../../../assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../assets/IBMPlexMono-Regular.ttf");
@@ -22,8 +23,7 @@ fn test_text_system() -> TextSystem {
 fn node_of<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
@@ -146,41 +146,6 @@ fn height_only_and_fixed_width_relayout_preserves_by_line_epoch_and_paint_keep()
         assert!(copy_rt.paint_keep_last_kept() > 0, "width={w}: fixed pane must keep-copy");
     }
 
-    // 3. restore_moved_nodes preserves ParagraphLayout on !same_box for non-secure nodes,
-    //    while clearing Single layouts and secure nodes.
-    fn rollback_view(_: &(), _: &mut Cx<()>) -> El {
-        col().w(240.0).children([
-            text("line one\nline two").key("para").font(mono_style()).w_full().wrap().by_line(),
-            text("plain single").key("plain").w_full(),
-            text("secret token").key("sec").secure(),
-        ])
-    }
-    let mut rb = Runtime::with_text((), rollback_view, (240.0, 200.0), env, test_text_system());
-    rb.frame(0.0);
-    let saved_pl = paragraphs_of(&rb, "para").clone();
-    let mut old_nodes = rb.core().tree.nodes.clone();
-    let idx_of = |key: &str| old_nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
-    let (pi, si, xi) = (idx_of("para"), idx_of("plain"), idx_of("sec"));
-    let mut moved_p = Node::take_moved(&mut old_nodes[pi]);
-    let mut moved_s = Node::take_moved(&mut old_nodes[si]);
-    let mut moved_x = Node::take_moved(&mut old_nodes[xi]);
-    moved_p.local.w += 40.0;
-    moved_s.local.w += 40.0;
-    moved_x.local.w += 40.0;
-    moved_x.set_text_layout(Some(TextLayout::Paragraphs(saved_pl.clone())));
-    let mut new_nodes = vec![moved_p, moved_s, moved_x];
-    let spans = [
-        ReusedSpan { new_start: 0, old_start: pi, len: 1, same_path: true, moved: true },
-        ReusedSpan { new_start: 1, old_start: si, len: 1, same_path: true, moved: true },
-        ReusedSpan { new_start: 2, old_start: xi, len: 1, same_path: true, moved: true },
-    ];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &spans, &mut Default::default());
-    assert!(matches!(
-        old_nodes[pi].text_layout(),
-        Some(TextLayout::Paragraphs(p)) if p.id() == saved_pl.id()
-    ));
-    assert!(old_nodes[si].text_layout().is_none());
-    assert!(old_nodes[xi].text_layout().is_none());
 }
 
 #[test]
@@ -360,4 +325,102 @@ fn resize_rebuild_reading_window_width_preserves_unchanged_chrome_epochs() {
     assert_ne!(node_of(&rt, "sidebar").epoch(), sidebar_e0);
     assert_ne!(node_of(&rt, "nav-title").epoch(), title_e0);
     assert_ne!(node_of(&rt, "nav-code").epoch(), code_e0);
+}
+
+#[test]
+fn relayout_has_inputs_guard_and_all_moved_spans_parity() {
+    struct S {
+        with_input: bool,
+        edit: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("root").w_full().h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .scroll(ScrollSpec::default())
+                .child(col().key("list").w_full().children((0..64).map(|i| {
+                    if s.with_input && i == 6 {
+                        row().key(format!("r{i}")).w_full().h(32.0).child(
+                            text_input(&s.edit, TextStyle::new(13.0, 400.0))
+                                .key("field")
+                                .grow(1.0)
+                                .h(24.0)
+                                .single_line()
+                                .on_edit(|st: &mut S| &mut st.edit),
+                        )
+                    } else {
+                        row()
+                            .key(format!("r{i}"))
+                            .w_full()
+                            .h(32.0)
+                            .child(text(format!("row-{i:02}")))
+                            .child(text("meta"))
+                    }
+                }))),
+        )
+    }
+
+    let make = || {
+        Runtime::new(
+            S { with_input: false, edit: TextEdit::new("hello") },
+            view,
+            (600.0, 240.0),
+            Env::new(true, 1.0),
+        )
+    };
+    let mut culled = make();
+    let mut unculled = make();
+    unculled.core_mut().commit.eager_scroll_cull.disable_for_test = true;
+    culled.set_paint_keep_strict(true);
+    culled.frame(0.0);
+    unculled.frame(0.0);
+    assert!(culled.core().commit.apply_scratch.prev_summary.flags.inputs.is_empty());
+
+    for (w, invalidate) in [(760.0f32, false), (520.0, false), (680.0, true)] {
+        if invalidate {
+            culled.core_mut().commit.apply_scratch.prev_summary.invalidate();
+        }
+        culled.set_viewport((w, 240.0), 1.0);
+        unculled.set_viewport((w, 240.0), 1.0);
+        culled.frame(DT);
+        unculled.frame(DT);
+        assert_eq!(culled.stats.layout_commit_kind, Some("relayout"));
+        assert_eq!(culled.paint_keep_mismatches(), 0);
+        let r50_c = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("r50")).unwrap();
+        let r50_u = unculled.core().tree.find_slot(|n| n.key.as_deref() == Some("r50")).unwrap();
+        assert_eq!(culled.node_local(r50_c), unculled.node_local(r50_u));
+        assert_eq!(culled.node_target(r50_c), unculled.node_target(r50_u));
+    }
+
+    // Adding a text input sets `has_inputs == true` (and fails closed when `prev_summary` is invalid).
+    // Use `tx.instant()` so row 6's replaced text nodes unmount immediately instead of lingering as
+    // exiting nodes (`live_count != present_count()`), which forces `Rebuild` on the next resize.
+    culled.update(|s, tx| { s.with_input = true; tx.instant(); });
+    unculled.update(|s, tx| { s.with_input = true; tx.instant(); });
+    culled.frame(DT);
+    unculled.frame(DT);
+    assert!(!culled.core().commit.apply_scratch.prev_summary.flags.inputs.is_empty());
+    assert_eq!(culled.core().commit.layout.live_count(), culled.core().tree.live_len());
+    let field_c = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+    let field_u = unculled.core().tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+    let w0 = culled.node_local(field_c).w;
+    for (w, invalidate) in [(780.0f32, false), (620.0, true)] {
+        if invalidate {
+            culled.core_mut().commit.apply_scratch.prev_summary.invalidate();
+        }
+        culled.set_viewport((w, 240.0), 1.0);
+        unculled.set_viewport((w, 240.0), 1.0);
+        culled.frame(DT);
+        unculled.frame(DT);
+        assert_eq!(culled.stats.layout_commit_kind, Some("relayout"));
+        assert_eq!(culled.paint_keep_mismatches(), 0);
+        let f = node_of(&culled, "field");
+        assert!(f.input.is_some() && f.text_layout().is_some());
+        if !invalidate {
+            assert!(culled.node_local(field_c).w > w0);
+        }
+        assert_eq!(culled.node_local(field_c), unculled.node_local(field_u));
+    }
 }

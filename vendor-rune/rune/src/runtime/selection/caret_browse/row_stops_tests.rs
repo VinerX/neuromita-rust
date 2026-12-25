@@ -1,6 +1,8 @@
 //! Headless runtime tests for opt-in per-message/row `Tab` / `Shift+Tab` caret stops inside a
 //! `selection_group(true).caret_browsing(true).caret_row_stops(true)` host (`#4292`).
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::collections::HashSet;
 
 use rune_a11y::Role;
@@ -33,13 +35,13 @@ fn find_elem<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<ElementInfo> {
 
 fn caret_target_key_and_byte<S: 'static>(rt: &Runtime<S>) -> Option<(String, usize)> {
     let core = rt.core();
-    let (fi, byte, _) = core.caret_browse_focus_in(&core.tree.nodes)?;
-    let key = core.tree.nodes[fi].key.as_deref().unwrap_or(core.tree.nodes[fi].path.as_str()).to_owned();
+    let (fi, byte, _) = core.caret_browse_focus_in_tree()?;
+    let key = core.tree.node(fi).key.as_deref().unwrap_or(core.tree.node(fi).path.as_str()).to_owned();
     Some((key, byte))
 }
 
 fn vrange<S: 'static>(rt: &Runtime<S>, list_key: &str) -> std::ops::Range<usize> {
-    let path = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(list_key)).unwrap().path.clone();
+    let path = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(list_key)).unwrap().path.clone();
     rt.core().commit.virtuals[path.as_str()].range.clone()
 }
 

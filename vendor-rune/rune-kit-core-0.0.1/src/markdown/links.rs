@@ -37,7 +37,7 @@ fn fn_meta<F: 'static>(_: &F) -> (std::any::TypeId, bool) {
     (std::any::TypeId::of::<F>(), std::mem::size_of::<F>() != 0)
 }
 
-fn wire_memoable(wire: Option<&LinkWire>, key: Option<u64>) -> bool {
+pub(super) fn wire_memoable(wire: Option<&LinkWire>, key: Option<u64>) -> bool {
     match wire {
         None => true,
         Some(w) => !w.captures || key.is_some(),
@@ -389,8 +389,8 @@ impl Renderer<'_> {
                     code_ranges.push((a, b));
                 }
             }
-            code_ranges.sort_unstable();
-            out.links.sort_unstable_by_key(|l| (l.0, l.1));
+            rune_core::sort::small_sort_unstable_by(&mut code_ranges, |a, b| a < b);
+            rune_core::sort::small_sort_unstable_by(&mut out.links, |a, b| (a.0, a.1) < (b.0, b.1));
             let mut k = 0;
             for sp in &mut out.spans {
                 if matches!(sp.2, Style::Link) && k < out.links.len() {

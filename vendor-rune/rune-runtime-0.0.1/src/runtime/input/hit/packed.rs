@@ -1,9 +1,13 @@
 //! Packed 24-byte hit entries for L1-resident branchless upright hit testing, plus the lazy
 //! screen-space [`PickGrid`] accelerating [`RuntimeCore::element_at`] / `elements_at`.
+use std::cell::Ref;
 use std::ops::ControlFlow;
+
+use rune_paint::SpatialNode;
 
 use super::grid::{GRID_THRESHOLD, SpatialGrid, find_rev_query};
 use super::*;
+use crate::runtime::paint::spatial::SpatialTree;
 
 /// `!node.inert()` at bake time (combined with dynamic `exiting` / `modal_scope` fast checks).
 #[doc(hidden)] pub const HIT_LIVE_ALLOWED: u16 = 1 << 0;
@@ -30,8 +34,9 @@ use super::*;
 #[doc(hidden)] pub const HIT_UNIT_AXIS_ALIGNED: u16 = 1 << 10;
 /// `HitEntry::rect` reconstructs `paint.drawn[node_idx]` bit-for-bit as `[x0, y0, x1 - x0, y1 - y0]`.
 #[doc(hidden)] pub const HIT_RECT_IS_DRAWN: u16 = 1 << 11;
-/// Node lies in `0..present_len` and the tree is proven to hold no `El::data` payloads.
+/// Node is present and the tree is proven to hold no `El::data` payloads.
 #[doc(hidden)] pub const HIT_NO_EL_DATA: u16 = 1 << 12;
+#[doc(hidden)] pub const HIT_HAS_SPATIAL: u16 = 1 << 13;
 
 /// Resolved pick hit returned by packed interactive and `PickGrid` queries for `RuntimeCore::picked_fast`.
 #[derive(Clone, Copy)]
@@ -196,6 +201,14 @@ impl PackedHits {
 
 const _: () = assert!(std::mem::size_of::<PickEntry>() == 24);
 
+/// Bit-exact `(offset, clip, exact_offset_pt, fade_parent)` snapshot for one active `SpatialNode`.
+type SpatialNodeBits = ([u32; 2], [u32; 4], [u32; 2], u32);
+
+#[inline(always)]
+fn spatial_node_bits(spatial: &SpatialTree, sid: usize, sn: &SpatialNode) -> SpatialNodeBits {
+    (sn.offset.map(f32::to_bits), sn.clip.map(f32::to_bits), spatial.exact_offset_pt(sid as u16).map(f32::to_bits), sn.meta & 0xFF00)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)] pub struct PickGridStamp {
     nodes_gen: u64,
@@ -210,6 +223,9 @@ const _: () = assert!(std::mem::size_of::<PickEntry>() == 24);
     order_ptr: *const (),
     has_hover_scale: bool,
     has_group_scale: bool,
+    spatial_nodes_len: usize,
+    spatial_sid_len: usize,
+    spatial_nodes_ptr: *const (),
 }
 
 /// Lazy screen-space spatial index over drawn nodes with pre-clipped bounding rects, avoiding
@@ -221,6 +237,9 @@ const _: () = assert!(std::mem::size_of::<PickEntry>() == 24);
     /// Live `(node_idx, P_HOVER_SCALE bits, P_GROUP_SCALE bits)` snapshot for nodes carrying
     /// hover/group scale so live scale changes between paint and query always refresh `PickGrid`.
     scale_snapshot: Vec<(u32, u32, u32)>,
+    /// Active `SpatialTree` transform/clip snapshot (`0 B` heap when inactive) so scroll or
+    /// clip-chain changes between paint and query always refresh `PickGrid`.
+    spatial_snapshot: Vec<SpatialNodeBits>,
     grid: SpatialGrid,
     has_any_data: bool,
     data_nodes_gen: u64,
@@ -236,33 +255,28 @@ impl PickGrid {
     }
 
     #[inline]
-    fn is_fresh(&self, stamp: PickGridStamp, nodes: &[Node], scene: &Scene) -> bool {
-        if self.stamp != Some(stamp) {
+    fn is_fresh(&self, stamp: PickGridStamp, tree: &types::TreeState, scene: &Scene, spatial: &SpatialTree) -> bool {
+        if self.stamp != Some(stamp) { return false; }
+        let sp_nodes = spatial.nodes();
+        if self.spatial_snapshot.len() != sp_nodes.len()
+            || !self.spatial_snapshot.iter().zip(sp_nodes).enumerate().all(|(sid, (&snap, sn))| snap == spatial_node_bits(spatial, sid, sn))
+        {
             return false;
         }
         self.scale_snapshot.iter().all(|&(idx, hb, gb)| {
-            let Some(n) = nodes.get(idx as usize) else {
-                return false;
-            };
-            let h = scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits();
-            let g = scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits();
-            h == hb && g == gb
+            let Some(n) = tree.get_node(idx as usize) else { return false; };
+            scene_access::get_custom(scene, n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits() == hb
+                && scene_access::get_custom(scene, n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits() == gb
         })
     }
 
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
         std::mem::size_of::<Self>()
-            .saturating_add(
-                self.entries
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PickEntry>()),
-            )
-            .saturating_add(
-                self.scale_snapshot
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u32, u32, u32)>()),
-            )
+            .saturating_add(vb(&self.entries))
+            .saturating_add(vb(&self.scale_snapshot))
+            .saturating_add(vb(&self.spatial_snapshot))
             .saturating_add(self.grid.retained_bytes())
     }
 }
@@ -274,7 +288,7 @@ impl RuntimeCore {
     /// applies only over its actual links (`link_at`).
     #[inline]
     #[doc(hidden)] pub fn is_link_only_primary_text(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         n.input.is_none()
             && n.role() != "textbox"
             && !n.has_primary_handler()
@@ -290,7 +304,7 @@ impl RuntimeCore {
     /// Bakes `(node_idx, flags, turn_plus_one)` for node `i` while `self.tree.nodes[i]` is hot.
     #[inline]
     #[doc(hidden)] pub fn bake_hit_entry_meta(&self, i: usize) -> (u32, u16, u16) {
-        let Some(n) = self.tree.nodes.get(i) else {
+        let Some(n) = self.tree.get_node(i) else {
             return (u32::MAX, 0, 0);
         };
         let Ok(node_idx) = u32::try_from(i) else {
@@ -343,9 +357,10 @@ impl RuntimeCore {
         {
             flags |= HIT_UNIT_AXIS_ALIGNED;
         }
-        if i < self.commit.memo.present_len && self.knows_no_el_data() {
+        if self.tree.is_present(i) && self.knows_no_el_data() {
             flags |= HIT_NO_EL_DATA;
         }
+        if self.paint.spatial.cur_sid_of(i) != 0 { flags |= HIT_HAS_SPATIAL; }
         (node_idx, flags, turn_plus_one)
     }
 
@@ -385,9 +400,9 @@ impl RuntimeCore {
             let (meta, drawn) = if last_id == Some(id) {
                 (last_meta, last_drawn)
             } else {
-                let (m, d) = self.tree.node_index.get(&id).map_or(
+                let (m, d) = self.tree.slot_of_id(id).map_or(
                     ((u32::MAX, 0, 0), None),
-                    |&i| (self.bake_hit_entry_meta(i), self.paint.drawn.get(i).copied()),
+                    |i| (self.bake_hit_entry_meta(i), self.paint.drawn.get(i).copied()),
                 );
                 last_id = Some(id);
                 last_meta = m;
@@ -424,7 +439,7 @@ impl RuntimeCore {
         &self,
         x: f32,
         y: f32,
-        mut f: impl FnMut(HitEntry) -> Option<T>,
+        mut f: impl FnMut(HitEntry, f32, f32) -> Option<T>,
     ) -> Option<T> {
         let len = self.hit.hits.len();
         if len == 0 {
@@ -442,9 +457,10 @@ impl RuntimeCore {
             }
         };
         let entries = packed_borrow.entries.as_slice();
+        if !self.hit.spatial_runs.is_empty() && self.paint.spatial.is_active() { return self.find_packed_hit_spatial_at(entries, x, y, f); }
         if !self.should_use_grid(len, x, y) {
             for &entry in entries.iter().rev() {
-                if let Some(out) = f(entry) {
+                if let Some(out) = f(entry, x, y) {
                     return Some(out);
                 }
             }
@@ -464,13 +480,13 @@ impl RuntimeCore {
         let Some(query) = grid_borrow.as_deref().and_then(|g| g.hits.query_fast(x, y)) else {
             drop(grid_borrow);
             for &entry in entries.iter().rev() {
-                if let Some(out) = f(entry) {
+                if let Some(out) = f(entry, x, y) {
                     return Some(out);
                 }
             }
             return None;
         };
-        find_rev_query(query, |idx| f(entries[idx]))
+        find_rev_query(query, |idx| f(entries[idx], x, y))
     }
 
     /// Fast packed interactive hit lookup for `Pick::interactive(true)` (`!drop_targets`,
@@ -487,10 +503,10 @@ impl RuntimeCore {
         let drawn_len = self.paint.drawn.len();
         let check_exit = !self.scene.exiting().is_empty();
         let check_modal = self.kbd.modal_scope.is_some();
-        self.find_packed_hit_at(x, y, |e| {
+        self.find_packed_hit_at(x, y, |e, qx, qy| {
             if (e.flags & HIT_LIVE_ALLOWED) == 0
                 || e.node_idx == u32::MAX
-                || !self.hit_entry_contains(e, x, y)
+                || !self.hit_entry_contains(e, qx, qy)
             {
                 return None;
             }
@@ -498,7 +514,7 @@ impl RuntimeCore {
             if i >= drawn_len
                 || (check_exit && self.subtree_exiting(i))
                 || (check_modal && !self.kbd.modal_member(i))
-                || scope.is_some_and(|sc| !self.tree.is_descendant(i, sc))
+                || scope.is_some_and(|sc| !self.tree.contains_descendant(sc, i))
             {
                 return None;
             }
@@ -526,9 +542,9 @@ impl RuntimeCore {
         &self,
         x: f32,
         y: f32,
-        mut f: impl FnMut(HitEntry) -> ControlFlow<()>,
+        mut f: impl FnMut(HitEntry, f32, f32) -> ControlFlow<()>,
     ) {
-        let _ = self.find_packed_hit_at(x, y, |e| match f(e) {
+        let _ = self.find_packed_hit_at(x, y, |e, qx, qy| match f(e, qx, qy) {
             ControlFlow::Continue(()) => None,
             ControlFlow::Break(()) => Some(()),
         });
@@ -536,9 +552,9 @@ impl RuntimeCore {
 
     #[inline]
     fn pick_grid_stamp(&self, order: &[u32]) -> Option<PickGridStamp> {
-        let n = self.tree.nodes.len();
+        let n = self.tree.slot_cap();
+        let sp_nodes = self.paint.spatial.nodes();
         (self.tree.built
-            && !self.paint.has_active_retained_layers()
             && self.paint.drawn.len() == n
             && self.paint.inh_scratch.len() == n
             && (self.paint.drawn_scale.is_empty() || self.paint.drawn_scale.len() == n))
@@ -555,81 +571,75 @@ impl RuntimeCore {
                 order_ptr: order.as_ptr().cast(),
                 has_hover_scale: self.tree.has_hover_scale,
                 has_group_scale: self.tree.has_group_scale,
+                spatial_nodes_len: sp_nodes.len(),
+                spatial_sid_len: if sp_nodes.is_empty() { 0 } else { self.paint.spatial.cur_node_sid.len() },
+                spatial_nodes_ptr: sp_nodes.as_ptr().cast(),
             })
     }
 
     #[cold]
     #[inline(never)]
     fn rebuild_pick_grid(&self, stamp: PickGridStamp, order: &[u32]) {
-        let n = self.tree.nodes.len();
-        let count = if order.is_empty() { n } else { order.len() };
+        let count = if order.is_empty() { self.tree.live_len() } else { order.len() };
         let has_any_data = if self.knows_no_el_data() {
-            let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-            self.tree.nodes[present_len..]
-                .iter()
-                .any(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()))
+            self.tree.exiting_slots()
+                .any(|i| self.tree.node(i).cold.get().is_some_and(|c| !c.data.is_empty()))
         } else {
             self.tree
-                .nodes
-                .iter()
-                .any(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()))
+                .find_slot(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()))
+                .is_some()
         };
         let mut slot = self.hit.pick_grid.borrow_mut();
         let pg = slot.get_or_insert_with(|| Box::new(PickGrid::default()));
         pg.scale_snapshot.clear();
         if stamp.has_hover_scale || stamp.has_group_scale {
-            for (idx, node) in self.tree.nodes.iter().enumerate() {
+            for (idx, node) in self.tree.walk_nodes() {
                 if let Some(vc) = node.vis.cold.get()
                     && (vc.hover_scale.is_some() || vc.group_scale.is_some())
                     && let Ok(i32_idx) = u32::try_from(idx)
                 {
-                    let hb = self.scene.get(node.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits();
-                    let gb = self.scene.get(node.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits();
+                    let hb = self.scene_get_at(idx, node.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits();
+                    let gb = self.scene_get_at(idx, node.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits();
                     pg.scale_snapshot.push((i32_idx, hb, gb));
                 }
             }
         }
+        let sp_nodes = self.paint.spatial.nodes();
+        let spatial_active = !sp_nodes.is_empty();
+        pg.spatial_snapshot.clear();
+        if spatial_active {
+            pg.spatial_snapshot.extend(
+                sp_nodes.iter().enumerate().map(|(sid, sn)| spatial_node_bits(&self.paint.spatial, sid, sn)),
+            );
+        }
         pg.entries.clear();
         pg.entries.reserve(count.min(256));
-        for k in 0..count {
-            let i = if order.is_empty() { k } else { order[k] as usize };
-            let Some(h) = self.paint.inh_scratch.get(i) else {
-                continue;
-            };
-            let Some((rect, exact)) = self.node_conservative_screen_rect(i) else {
-                continue;
-            };
-            let Ok(node_idx) = u32::try_from(i) else {
-                continue;
-            };
+        let mut push_entry = |i: usize| {
+            let Some(h) = self.paint.inh_scratch.get(i) else { return };
+            let Some((rect, exact)) = self.node_conservative_screen_rect(i) else { return };
+            let Ok(node_idx) = u32::try_from(i) else { return };
             let mut flags = 0u32;
-            if h.opacity > 0.0 {
-                flags |= PICK_OPAQUE;
-            }
-            if exact {
-                flags |= PICK_EXACT;
-            }
-            if !has_any_data {
-                flags |= PICK_NO_EL_DATA;
-            }
+            if h.opacity > 0.0 { flags |= PICK_OPAQUE; }
+            if exact { flags |= PICK_EXACT; }
+            if !has_any_data { flags |= PICK_NO_EL_DATA; }
             let unit_aligned = self.paint.inh_mod_of(h).turn == 0
                 && self.paint.drawn_scale.get(i).copied().unwrap_or(1.0) == 1.0;
             if unit_aligned {
                 flags |= PICK_UNIT_AXIS_ALIGNED;
-                if self
-                    .paint
-                    .drawn
-                    .get(i)
-                    .is_some_and(|&d| rect_matches_drawn_bits(rect, d))
-                {
+                // Keep `drawn_rect` unset under active `SpatialTree` so `picked_fast` reads
+                // content-local `paint.drawn[i]` and applies `spatial_offset_xywh` once.
+                if !spatial_active && self.paint.drawn.get(i).is_some_and(|&d| rect_matches_drawn_bits(rect, d)) {
                     flags |= PICK_RECT_IS_DRAWN;
                 }
             }
-            pg.entries.push(PickEntry {
-                rect,
-                node_idx,
-                flags,
-            });
+            pg.entries.push(PickEntry { rect, node_idx, flags });
+        };
+        if !order.is_empty() {
+            for &k in order { push_entry(k as usize); }
+        } else if self.tree.fresh_input_indices().is_some() {
+            for i in self.tree.walk_present().chain(self.tree.exiting_slots()) { push_entry(i); }
+        } else {
+            for (i, _) in self.tree.walk_nodes() { push_entry(i); }
         }
         let (vw, vh) = self.viewport;
         if pg.entries.len() >= GRID_THRESHOLD {
@@ -649,6 +659,17 @@ impl RuntimeCore {
         }
     }
 
+    #[inline]
+    fn ensure_pick_grid(&self, stamp: PickGridStamp, order: &[u32]) -> Ref<'_, Option<Box<PickGrid>>> {
+        let b = self.hit.pick_grid.borrow();
+        if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree, &self.scene, &self.paint.spatial)) {
+            return b;
+        }
+        drop(b);
+        self.rebuild_pick_grid(stamp, order);
+        self.hit.pick_grid.borrow()
+    }
+
     /// Queries the lazy screen-space [`PickGrid`] for `element_at` (`!interactive && !drop_targets`).
     /// Returns `Some(result)` when handled by the grid, or `None` when falling back to linear scan.
     #[doc(hidden)] pub fn pick_top_in_grid(
@@ -659,25 +680,11 @@ impl RuntimeCore {
         scope: Option<usize>,
     ) -> Option<Option<PackedPick>> {
         let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() {
-            self.tree.nodes.len()
-        } else {
-            order.len()
-        };
-        if !self.should_use_grid(count, x, y) {
+        let count = if order.is_empty() { self.tree.live_len() } else { order.len() };
+        if (self.paint.spatial.is_active() && !self.paint.turn_scratch.is_empty()) || !self.should_use_grid(count, x, y) {
             return None;
         }
-        let stamp = self.pick_grid_stamp(order)?;
-        let borrow = {
-            let b = self.hit.pick_grid.borrow();
-            if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree.nodes, &self.scene)) {
-                b
-            } else {
-                drop(b);
-                self.rebuild_pick_grid(stamp, order);
-                self.hit.pick_grid.borrow()
-            }
-        };
+        let borrow = self.ensure_pick_grid(self.pick_grid_stamp(order)?, order);
         let pg = borrow.as_deref()?;
         let check_exit = !self.scene.exiting().is_empty();
         let check = |e: PickEntry| -> Option<PackedPick> {
@@ -685,7 +692,7 @@ impl RuntimeCore {
                 return None;
             }
             let i = e.node_idx as usize;
-            if scope.is_some_and(|sc| !self.tree.is_descendant(i, sc)) {
+            if scope.is_some_and(|sc| !self.tree.contains_descendant(sc, i)) {
                 return None;
             }
             if check_exit && self.subtree_exiting(i) {
@@ -732,27 +739,12 @@ impl RuntimeCore {
         out: &mut Vec<usize>,
     ) -> bool {
         let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() {
-            self.tree.nodes.len()
-        } else {
-            order.len()
-        };
-        if !self.should_use_grid(count, x, y) {
+        let count = if order.is_empty() { self.tree.live_len() } else { order.len() };
+        if (self.paint.spatial.is_active() && !self.paint.turn_scratch.is_empty()) || !self.should_use_grid(count, x, y) {
             return false;
         }
-        let Some(stamp) = self.pick_grid_stamp(order) else {
-            return false;
-        };
-        let borrow = {
-            let b = self.hit.pick_grid.borrow();
-            if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree.nodes, &self.scene)) {
-                b
-            } else {
-                drop(b);
-                self.rebuild_pick_grid(stamp, order);
-                self.hit.pick_grid.borrow()
-            }
-        };
+        let Some(stamp) = self.pick_grid_stamp(order) else { return false; };
+        let borrow = self.ensure_pick_grid(stamp, order);
         let Some(pg) = borrow.as_deref() else {
             return false;
         };
@@ -762,7 +754,7 @@ impl RuntimeCore {
                 return;
             }
             let i = e.node_idx as usize;
-            if scope.is_some_and(|sc| !self.tree.is_descendant(i, sc)) {
+            if scope.is_some_and(|sc| !self.tree.contains_descendant(sc, i)) {
                 return;
             }
             if check_exit && self.subtree_exiting(i) {

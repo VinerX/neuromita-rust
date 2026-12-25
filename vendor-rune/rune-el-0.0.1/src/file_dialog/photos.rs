@@ -10,7 +10,12 @@
 //! - **iOS**: presents `PHPickerViewController` (`PhotosUI`) without requiring photo library
 //!   authorization, copying each picked `NSItemProvider` file representation on a background queue
 //!   into a scoped temporary file deleted when the last [`FileHandle`] clone and open reader drop.
-//! - **Desktop (Windows, macOS, Linux), web, Android, overlays, and default embedded views**:
+//! - **Android**: presents the system photo picker (`MediaStore.ACTION_PICK_IMAGES`) on API 33+
+//!   and Android 11–12 with R extension version 2+ (requesting ordered multi-select on API 35+ /
+//!   R extension 9+), falling back to `Intent.ACTION_OPEN_DOCUMENT` on older devices or when
+//!   unavailable. Picked `content://` URIs are returned as read-only [`FileHandle`]s in pick order
+//!   backed by detached `ContentResolver` file descriptors without copying.
+//! - **Desktop (Windows, macOS, Linux), web, overlays, and default embedded views**:
 //!   answer [`PhotoPickerError::Unsupported`].
 //! - **Headless runs and tests**: keep the request open in `--tree` (`fileDialog.kind == "photos"`)
 //!   until resolved via script events or `Runtime::resolve_file_dialog*`.
@@ -21,6 +26,7 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 use crate::Tx;
+use crate::states::StateAccess;
 
 use super::{
     AnswerFn, Call, DialogAnswer, DialogOutcome, FileDialogError, FileDialogKind,
@@ -181,7 +187,7 @@ impl PhotoPickerOptions {
 /// Why [`Tx::pick_photos`] could not deliver picked photos.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PhotoPickerError {
-    /// This platform or host has no native photo library picker (desktop, web, Android, overlays,
+    /// This platform or host has no native photo library picker (desktop, web, overlays,
     /// and default embedded views).
     Unsupported,
     /// The picker could not be presented (for example another picker is already open or the window
@@ -226,7 +232,15 @@ impl Tx {
     /// temporary directory is removed when the last handle clone and open reader drop. Dismissal
     /// or an empty selection answers `Ok(None)`.
     ///
-    /// Desktop hosts, web, Android, native overlays, and default embedded views answer
+    /// On Android this presents `MediaStore.ACTION_PICK_IMAGES` on API 33+ and Android 11–12 with
+    /// R extension version 2+ (requesting ordered multi-select on API 35+ / R extension 9+),
+    /// falling back to `Intent.ACTION_OPEN_DOCUMENT` on older devices or when the system picker
+    /// cannot be launched. Picked `content://` URIs are delivered as read-only [`FileHandle`]s
+    /// in pick order with metadata populated from `ContentResolver` and streamed directly through
+    /// detached file descriptors (ignoring `options.representation`, which Android's photo picker
+    /// does not expose).
+    ///
+    /// Desktop hosts, web, native overlays, and default embedded views answer
     /// `Err(PhotoPickerError::Unsupported)`. Headless runs expose the open request in `--tree`
     /// under `fileDialog` with `"kind": "photos"` and accept
     /// `{"type": "file-dialog", "paths": [...]}` / `{"type": "file-dialog-cancel"}` script events
@@ -239,14 +253,33 @@ impl Tx {
         options: PhotoPickerOptions,
         on_answer: impl FnOnce(&mut S, PhotoPickerResult, &mut Tx) + 'static,
     ) {
-        crate::el::used::mark_file_dialog();
-        let multiple = options.is_multiple();
-        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+        self.push_pick_photos(options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() {
                 on_answer(s, outcome_to_photo_result(result), tx);
             }
-        });
+        }));
+    }
+
+    /// [`Self::pick_photos`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can observe photo picker answers without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
+    /// dropped.
+    pub fn pick_photos_erased(
+        &mut self,
+        options: PhotoPickerOptions,
+        on_answer: impl FnOnce(StateAccess<'_>, PhotoPickerResult, &mut Tx) + 'static,
+    ) {
+        self.push_pick_photos(options, Box::new(move |s, result, tx| {
+            on_answer(StateAccess::new(s), outcome_to_photo_result(result), tx);
+        }));
+    }
+
+    #[inline(never)]
+    fn push_pick_photos(&mut self, options: PhotoPickerOptions, on_answer: AnswerFn) {
+        crate::el::used::mark_file_dialog();
+        let multiple = options.is_multiple();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Open,
             multiple,

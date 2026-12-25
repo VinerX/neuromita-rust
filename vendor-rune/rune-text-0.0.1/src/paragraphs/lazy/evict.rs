@@ -11,7 +11,7 @@ use super::super::types::{ParagraphLayoutId, SAFE_F32_MONO_LIMIT, ShiftDelta, Sh
 use super::super::*;
 use super::{
     AsciiLine, BreakGroupPlan, FixedWrapCache, FixedWrapCfg, GROUP_MIN_BYTES, Lazy, LazyContent,
-    MonoCellSums, WrapCacheStamp, WrapStage, advance_waiting_y, encode_break_groups,
+    MonoCellSums, WrapCacheStamp, WrapStage, advance_paragraph_y, advance_waiting_y, encode_break_groups,
     finish_layout_wrap_cache, measure_break_groups,
 };
 
@@ -173,6 +173,7 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
         }
         if p.flow() == Flow::Ltr && words.len() >= GROUP_MIN_BYTES
             && let Some(fw) = ctx.fixed_wrap
+            && !fw.wrap_anywhere
             && let Some(plan) = ctx.group_plan
             && let Some(ews) = wrap_stage.filter(|e| e.stage.can_stage_groups())
             && old_wc.is_none_or(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width).is_none())
@@ -198,12 +199,8 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
             return None;
         };
         if lines as usize == p.visual_lines() {
-            let expected_h = if p.y_frac == 0.0 {
-                advance_waiting_y(0.0, lines, ctx.ascii.height) as f32
-            } else {
-                (advance_waiting_y(f64::from(p.y_frac), lines, ctx.ascii.height) - f64::from(p.y_frac)) as f32
-            };
-            if expected_h == p.height {
+            let expected_h = advance_waiting_y(0.0, lines, ctx.ascii.height);
+            if expected_h as f32 == p.height && expected_h.to_bits() == p.layout.exact_height().to_bits() {
                 if let (Some(ews), Some((m, has_g))) = (wrap_stage, fresh) {
                     let (hl, crlf) = (words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'));
                     if has_g { ews.stage.push_row_with_groups(ps, pe - ps, m, hl, crlf, &ews.buf); }
@@ -419,6 +416,9 @@ impl TextSystem {
             let Some(m) = k.lazy_meta.as_ref() else { return false };
             let ck = laid.lazy.as_deref().map_or(k.cache_key, |l| l.cache_key);
             if ck == 0 || k.doc_len != content.len() || laid.lazy.as_deref().is_some_and(|lz| lz.content.len() != content.len()) {
+                let pinned = normalize_pinned(pinned_bytes);
+                let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid), laid.shaped_epoch.get());
+                k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0)));
                 return false;
             }
             (Rc::clone(m), ck)
@@ -461,12 +461,12 @@ impl TextSystem {
             (k.spans.is_none(), nf)
         };
         let fixed_wrap = (meta.allow_fixed_wrap && has_no_spans)
-            .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, laid.max_width, meta.mono_tab_columns, meta.wrap_anywhere))
+            .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, laid.max_width, meta.mono_tab_columns, meta.wrap_anywhere).and_then(|c| c.with_hanging(laid.hanging_indent)))
             .flatten();
         let floor_fw = fixed_wrap.or_else(|| {
             let nw = narrow_floor?;
             (meta.allow_fixed_wrap && has_no_spans)
-                .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, Some(nw), meta.mono_tab_columns, meta.wrap_anywhere))
+                .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, Some(nw), meta.mono_tab_columns, meta.wrap_anywhere).and_then(|c| c.with_hanging(laid.hanging_indent)))
                 .flatten()
         });
         let mut stats = {
@@ -619,6 +619,7 @@ impl TextSystem {
         } else if let Some(mut lz) = old_lazy {
             let m = Rc::make_mut(&mut lz);
             (m.cost_stats, m.waiting_stats) = (cost_stats, waiting_stats);
+            m.redacted |= meta.redacted;
             m.has_fixed_wrap_runs |= stats.any_fixed_wrap_added;
             let prev_wc = m.wrap_cache.take();
             m.wrap_cache = finish_layout_wrap_cache(prev_wc, wc_stamp.map(|s| (s, s)), None, wrap_stage);
@@ -632,7 +633,7 @@ impl TextSystem {
                 style: meta.style, scale: pl.scale, wrap_anywhere: meta.wrap_anywhere,
                 cache_key, style_key, forced: meta.forced, start_flow,
                 element_features: meta.element_features.clone(), mono_tab_columns: meta.mono_tab_columns,
-                byte_order: meta.byte_order, has_fixed_wrap_runs: stats.any_fixed_wrap_added, ascii, cost_stats, waiting_stats, wrap_cache,
+                byte_order: meta.byte_order, redacted: meta.redacted, has_fixed_wrap_runs: stats.any_fixed_wrap_added, ascii, cost_stats, waiting_stats, wrap_cache,
             }))
         };
         #[cfg(debug_assertions)]
@@ -648,7 +649,7 @@ impl TextSystem {
         self.paragraphs.insert(cache_key, Entry::new(laid.clone(), g, cost, whole).with_promoted(promoted));
         if in_last { self.last_paragraphs = Some(laid.clone()); }
         if retired.len() > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP {
-            self.layouts.enqueue_retired_vec(retired, true);
+            self.layouts.enqueue_retired_vec(retired, !meta.redacted);
         } else {
             for old_p in retired { self.layouts.recycle_owned_layout(old_p.layout); }
         }
@@ -676,13 +677,8 @@ impl TextSystem {
             let (py, y_frac) = if !shaped { Paragraph::waiting_y_parts(y) } else { (if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 }, want_frac) };
             p.set_placement(py, y_frac, line_offset);
             line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
-            if shaped {
-                exact_int &= p.height.fract() == 0.0;
-                y += f64::from(p.height);
-            } else {
-                exact_int &= ascii.height.fract() == 0.0 && p.height.fract() == 0.0;
-                y = advance_waiting_y(y, p.lines, ascii.height);
-            }
+            y = advance_paragraph_y(y, p, Some(ascii.height));
+            exact_int &= p.height.fract() == 0.0 && y.fract() == 0.0 && (shaped || ascii.height.fract() == 0.0);
             wt.push(p.widths[0]);
             fwt.push(p.widths[1]);
         }

@@ -6,20 +6,20 @@ use super::*;
 /// or begins exiting during the commit.
 #[derive(Clone)]
 #[doc(hidden)] pub struct KeepCandidate {
-    pub path: String,
+    pub path: types::NodePath,
     pub was: f32,
     /// When the element lives inside a virtual row: `(virtual_list_path, row_key, y_in_row)`.
-    pub virtual_row: Option<(String, String, f32)>,
+    pub virtual_row: Option<(types::NodePath, String, f32)>,
 }
 
 /// One `Tx::keep_on_screen` or `El::scroll_anchor` anchor captured before a commit.
 #[derive(Clone)]
 #[doc(hidden)] pub struct Keep {
-    pub path: String,
-    pub viewport: String,
+    pub path: types::NodePath,
+    pub viewport: types::NodePath,
     pub was: f32,
     /// When the element lives inside a virtual row: `(virtual_list_path, row_key, y_in_row)`.
-    pub virtual_row: Option<(String, String, f32)>,
+    pub virtual_row: Option<(types::NodePath, String, f32)>,
     /// The element, or the header it's in, was stuck to the top: it stays there for the commit.
     pub hold: Option<Hold>,
     /// Ordered fallback candidates from `El::scroll_anchor` when `path` is removed by the commit.
@@ -45,7 +45,7 @@ impl Keep {
 /// the rows under it fold up to it before the scroll moves, on the same frame.
 #[derive(Clone)]
 #[doc(hidden)] pub struct Hold {
-    pub path: String,
+    pub path: types::NodePath,
     pub inset: f32,
     /// Set for the single frame where a `give_way` fold finishes and clears `GrowTrack::give`
     /// right before `lower_hold` applies its final descent delta; cleared immediately after
@@ -109,6 +109,15 @@ fn sync_touch_keep_shift(
     (drawn[i][1] - drawn[s][1]) / scale
 }
 
+/// Spatial-aware counterpart to [`keep_y`] converting both `i` and `s` to window coordinates.
+#[inline]
+pub(crate) fn keep_y_at(paint: &crate::runtime::paint::state::PaintState, env_scale: f32, i: usize, s: usize) -> f32 {
+    let scale = paint.drawn_scale.get(s).copied().unwrap_or(1.0).max(1e-4);
+    let yi = crate::runtime::elements::spatial_offset_xywh_from(paint, env_scale, i, paint.drawn[i])[1];
+    let ys = crate::runtime::elements::spatial_offset_xywh_from(paint, env_scale, s, paint.drawn[s])[1];
+    (yi - ys) / scale
+}
+
 /// Minimum vertical keep displacement (in viewport points) treated as real motion.
 ///
 /// `rune_motion::snap::grid` and `scroll::drawn::grid_f64` quantize drawn coordinates to
@@ -128,38 +137,51 @@ pub fn keep_deadband_pt(env_scale: f32) -> f32 {
 }
 
 impl RuntimeCore {
-    #[doc(hidden)] pub fn keep_virtual_row(&self, i: usize, s: usize) -> Option<(String, String, f32)> {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+    #[doc(hidden)] pub fn keep_virtual_row(&self, i: usize, s: usize) -> Option<(types::NodePath, String, f32)> {
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
             .take_while(|&p| p != s)
             .find_map(|r| {
-                let c = self.tree.nodes[r].parent()?;
-                self.commit.virtuals.get(self.tree.nodes[c].path.as_str()).is_some_and(|v| !v.horizontal).then(|| (
-                    self.tree.nodes[c].path.to_string(),
-                    self.tree.nodes[r].key.as_deref().unwrap_or_default().to_owned(),
-                    self.tree.nodes[i].target[1] - self.tree.nodes[r].target[1],
+                let c = self.tree.node(r).parent()?;
+                self.commit.virtuals.get(self.tree.node(c).path.as_str()).is_some_and(|v| !v.horizontal).then(|| (
+                    self.tree.node(c).path.clone(),
+                    self.tree.node(r).key.as_deref().unwrap_or_default().to_owned(),
+                    self.node_target(i)[1] - self.node_target(r)[1],
                 ))
             })
     }
 
     #[doc(hidden)] pub fn build_keep_candidate(&self, i: usize, s: usize) -> KeepCandidate {
+        self.build_keep_candidate_shifted(i, s, s)
+    }
+
+    #[doc(hidden)] pub fn build_keep_candidate_shifted(&self, i: usize, s: usize, old_s: usize) -> KeepCandidate {
+        let old_i = super::shifted_idx(old_s, s, i);
         KeepCandidate {
-            path: self.tree.nodes[i].path.to_string(),
-            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s),
+            path: self.tree.node(i).path.clone(),
+            was: keep_y_at(&self.paint, self.env.scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
         }
     }
 
     #[doc(hidden)] pub fn build_keep(&self, i: usize, s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
-        let hold = self.scroll.stuck_header(&self.tree.nodes, self.tree.has_sticky, i, s).map(|h| Hold {
-            path: self.tree.nodes[h].path.to_string(),
-            inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, h, s),
-            just_finished_give: false,
-            just_finished_shut_frames: 0,
-        });
+        self.build_keep_shifted(i, s, s, fallbacks)
+    }
+
+    #[doc(hidden)] pub fn build_keep_shifted(&self, i: usize, s: usize, old_s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
+        let old_i = super::shifted_idx(old_s, s, i);
+        let hold = (self.tree.has_sticky && self.scroll.stuck.len() == self.paint.drawn.len())
+            .then(|| self.scroll.stuck_header_shifted(&self.tree, i, s, old_s))
+            .flatten()
+            .map(|h| Hold {
+                path: self.tree.node(h).path.clone(),
+                inset: keep_y_at(&self.paint, self.env.scale, super::shifted_idx(old_s, s, h), old_s),
+                just_finished_give: false,
+                just_finished_shut_frames: 0,
+            });
         Keep {
-            path: self.tree.nodes[i].path.to_string(),
-            viewport: self.tree.nodes[s].path.to_string(),
-            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s),
+            path: self.tree.node(i).path.clone(),
+            viewport: self.tree.node(s).path.clone(),
+            was: keep_y_at(&self.paint, self.env.scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
             hold,
             fallbacks,
@@ -171,12 +193,26 @@ impl RuntimeCore {
     /// last frame, before the commit moves it. Explicit `Tx::keep_on_screen` entries arrive
     /// after `El::scroll_anchor` captures and replace them on the same viewport.
     #[doc(hidden)] pub fn capture_keeps(&mut self, tx: &mut Tx) {
-        // The last frame's rects describe these nodes only until a commit replaces them.
-        if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
-            if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
+        self.capture_keeps_scoped(tx, false);
+    }
+
+    /// Like [`Self::capture_keeps`], optionally skipping exterior `El::scroll_anchor` viewports
+    /// when the upcoming commit is an eligible `CommitKind::Retained` splice.
+    #[doc(hidden)] pub fn capture_keeps_scoped(&mut self, tx: &mut Tx, scope_retained: bool) {
+        // The last frame's rects describe these nodes only until a commit replaces them; when a
+        // retained splice cleared `built`, restore deferred exterior anchor skips from `built_id_at`
+        // instead of dropping them before the follow-up commit measures.
+        if !self.tree.built || self.paint.drawn.len() != self.tree.slot_cap() {
+            if !self.tree.built {
+                self.restore_scoped_anchor_keeps();
+                self.capture_explicit_keeps_from_built(tx);
+            } else {
+                self.scroll.clear_scoped_anchor_skips();
+                if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
+            }
             return;
         }
-        self.capture_anchor_keeps();
+        self.capture_anchor_keeps_scoped(scope_retained);
         for key in tx.take_cold(|cold| &mut cold.keep_on_screen) {
             let Some(i) = self.live_named(None, &key) else { continue };
             let Some(s) = self.viewport_of(i) else { continue };
@@ -186,17 +222,48 @@ impl RuntimeCore {
         }
     }
 
+    /// Captures explicit `Tx::keep_on_screen` targets after a retained splice cleared `tree.built`
+    /// while `tree.built_id_at`, `paint.drawn`, and `scroll.stuck` still hold the pre-splice frame.
+    #[cold]
+    #[inline(never)]
+    fn capture_explicit_keeps_from_built(&mut self, tx: &mut Tx) {
+        let keys = tx.take_cold(|cold| &mut cold.keep_on_screen);
+        let drawn_len = self.paint.drawn.len();
+        if keys.is_empty()
+            || drawn_len == 0
+            || self.tree.built_compacted()
+            || self.tree.built_slot_cap() != drawn_len
+        {
+            return;
+        }
+        for key in keys {
+            let Some(i) = self.live_named(None, &key).filter(|&i| self.tree.is_present(i)) else { continue };
+            let Some(s) = self.viewport_of(i).filter(|&s| self.tree.is_present(s)) else { continue };
+            let vp_id = self.tree.node(s).id;
+            let Some(old_s) = self.tree.built_slot_of_id(s, vp_id) else { continue };
+            if i == s
+                || !self.tree.contains_descendant(s, i)
+                || !super::super::anchor::subtree_matches_built_ids(&self.tree, s, old_s)
+            {
+                continue;
+            }
+            let mut keep = self.build_keep_shifted(i, s, old_s, Vec::new());
+            keep.explicit = true;
+            self.scroll.requests.step(requests::Event::Arrive(requests::Request::Capture(keep)));
+        }
+    }
+
     fn vertical_scroll_at(&self, path: &str) -> Option<usize> {
-        self.tree.find_path(path, |s| self.tree.nodes[s].scroll.is_some() && self.tree.nodes[s].scroll_axes.y())
+        self.tree.find_path(path, |s| self.tree.node(s).scroll.is_some() && self.tree.node(s).scroll_axes.y())
     }
 
     fn live_in_viewport(&self, path: &str, s: usize) -> Option<usize> {
         self.live_index(path).filter(|&i| self.viewport_of(i) == Some(s))
     }
 
-    fn virtual_row_laid(&self, vr: &Option<(String, String, f32)>) -> Option<f64> {
+    fn virtual_row_laid(&self, vr: &Option<(types::NodePath, String, f32)>) -> Option<f64> {
         let (v_path, row_key, in_row) = vr.as_ref()?;
-        let v = self.commit.virtuals.get(v_path)?;
+        let v = self.commit.virtuals.get(v_path.as_str())?;
         if v.horizontal { return None; }
         let idx = v.index_of(row_key)?;
         Some(v.top + f64::from(v.pad_top) + v.item_offset(idx) + f64::from(*in_row))
@@ -237,9 +304,9 @@ impl RuntimeCore {
                     continue;
                 }
                 let growing = self.viewport_growing(s);
-                let grew = !growing && self.scroll.scrolls.get(&self.tree.nodes[s].id)
+                let grew = !growing && self.scroll.scrolls.get(&self.tree.node(s).id)
                     .is_some_and(|st| st.pinned() && self.scroll_overflow(s) > st.offset + 0.5);
-                if (growing || grew) && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) {
+                if (growing || grew) && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.node(s).id) {
                     st.unpin();
                 }
             }
@@ -253,7 +320,7 @@ impl RuntimeCore {
                 let growing = self.viewport_growing(s);
                 let laid = match self.resolve_keep_target(k, s) {
                     ResolvedKeep::Mounted => {
-                        if growing && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) {
+                        if growing && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.node(s).id) {
                             st.unpin();
                         }
                         // Mounted anchors follow drawn geometry after the motion step.
@@ -262,8 +329,8 @@ impl RuntimeCore {
                     ResolvedKeep::VirtualLaid(laid) => laid,
                     ResolvedKeep::Missing => continue,
                 };
-                let id = self.tree.nodes[s].id;
-                let stick = self.tree.nodes[s].scroll.is_some_and(|sc| sc.stick_bottom);
+                let id = self.tree.node(s).id;
+                let stick = self.tree.node(s).scroll.is_some_and(|sc| sc.stick_bottom);
                 let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                 st.keep_moved();
                 let max = super::super::snap::clamp_max(st.max);
@@ -286,6 +353,11 @@ impl RuntimeCore {
                 moved = true;
             }
             if !moved || !self.virtual_window_changed() { break; }
+            if self.scroll.scoped_anchors_skipped {
+                self.scroll.requests.restore_keeps(keeps);
+                self.restore_scoped_anchor_keeps();
+                keeps = self.scroll.requests.take_keeps();
+            }
             self.commit_virtual_scroll(app, &Tx::default());
         }
         self.scroll.requests.restore_keeps(keeps);
@@ -307,44 +379,47 @@ impl RuntimeCore {
         let mut moved = false;
         for k in self.scroll.requests.keeps() {
             let Some(i) = self.live_index(&k.path) else { continue };
-            let Some(s) = self.viewport_of(i).filter(|&s| self.tree.nodes[s].path == k.viewport) else { continue };
+            let Some(s) = self.viewport_of(i).filter(|&s| self.tree.node(s).path == k.viewport) else { continue };
             if self.paint.drawn_scale_at(s) <= 1e-4 { continue; }
-            let delta = keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s) - k.was;
+            let delta = keep_y_at(&self.paint, self.env.scale, i, s) - k.was;
             let giving = k.hold.as_ref().is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path));
             let hold_clamped = delta < 0.0
                 && k.hold.as_ref().is_some_and(|h| {
                     if h.just_finished_shut_frames >= 2 {
                         delta.abs() <= 1.0 / 32.0
                             || self.live_index(&h.path).is_some_and(|hi| {
-                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - deadband
+                                keep_y_at(&self.paint, self.env.scale, hi, s) <= h.inset - deadband
                             })
                     } else if h.just_finished_shut_frames == 1 {
                         delta.abs() <= 1.0 / 32.0
                     } else {
                         self.fold_header_shut(&h.path)
                             && self.live_index(&h.path).is_some_and(|hi| {
-                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - deadband
+                                keep_y_at(&self.paint, self.env.scale, hi, s) <= h.inset - deadband
                             })
                     }
                 });
-            if delta.abs() < deadband {
+            // Keep the device-pixel deadband only for active `giving` / `hold_clamped` keeps so
+            // stationary anchors do not emit sub-`1/64 pt` `SnapPhase::AnchorShift` jumps.
+            let cutoff = if giving || hold_clamped { deadband } else { 1.0 / 64.0 };
+            if delta.abs() < cutoff {
                 // An explicit `Tx::keep_on_screen` whose fold gave way has exhausted all slack
                 // below the viewport; re-arm `stick_bottom` if `step_scroll` already clamped
                 // `offset` onto `st.max` (setting `let_down`) right at `k.was`.
                 if k.explicit
                     && giving
-                    && self.tree.nodes[s].scroll.is_some_and(|sc| sc.stick_bottom)
+                    && self.tree.node(s).scroll.is_some_and(|sc| sc.stick_bottom)
                     && !self.viewport_growing(s)
-                    && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id)
+                    && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.node(s).id)
                     && st.offset >= st.max - 0.5
                 {
                     st.keep_land(true);
                 }
                 continue;
             }
-            let stick = self.tree.nodes[s].scroll.is_some_and(|sc| sc.stick_bottom);
+            let stick = self.tree.node(s).scroll.is_some_and(|sc| sc.stick_bottom);
             let growing = self.viewport_growing(s);
-            let id = self.tree.nodes[s].id;
+            let id = self.tree.node(s).id;
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let max = super::super::snap::clamp_max(st.max);
             let before = st.offset;
@@ -384,32 +459,31 @@ impl RuntimeCore {
         }
         for r in self.scroll.requests.reveals() {
             let Some((i, s, rect, is_whole_node)) = self.reveal_in_viewport(r) else { continue };
+            let di = self.spatial_offset_xywh(i, self.paint.drawn[i]);
+            let ds = self.spatial_offset_xywh(s, self.paint.drawn[s]);
             let (drawn_top, drawn_h) = if is_whole_node {
-                (self.paint.drawn[i][1], self.paint.drawn[i][3])
+                (di[1], di[3])
             } else {
                 let scale = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-                let dy = (rect[1] - self.tree.nodes[i].target[1]) * scale;
-                (self.paint.drawn[i][1] + dy, (rect[3] - rect[1]).max(0.0) * scale)
+                let dy = (rect[1] - self.node_target(i)[1]) * scale;
+                (di[1] + dy, (rect[3] - rect[1]).max(0.0) * scale)
             };
             let scale = self.paint.drawn_scale_at(s);
             if scale <= 1e-4 { continue; }
             let Some(cover) = self.stuck_cover_for(&r.viewport, r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue };
             let scale_f64 = f64::from(scale);
             let cover = cover / scale_f64;
-            let (top_inset, vis_h) = self.visible_viewport_band(
-                f64::from(self.paint.drawn[s][1]),
-                f64::from(self.paint.drawn[s][3]),
-            );
+            let (top_inset, vis_h) = self.visible_viewport_band(f64::from(ds[1]), f64::from(ds[3]));
             let top_inset = top_inset / scale_f64;
             let vis_cover = (cover - top_inset).max(0.0);
-            let rel_top = f64::from((drawn_top - self.paint.drawn[s][1]) / scale) - (top_inset + vis_cover);
+            let rel_top = f64::from((drawn_top - ds[1]) / scale) - (top_inset + vis_cover);
             let height = f64::from(drawn_h / scale) + vis_cover;
             let viewport = vis_h / scale_f64;
-            let margin = f64::from(self.tree.nodes[s].scroll_edges.margin);
-            let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
+            let margin = f64::from(self.tree.node(s).scroll_edges.margin);
+            let stick = self.tree.node(s).scroll.is_some_and(|s| s.stick_bottom);
             let growing = self.viewport_growing(s);
             let snap_active = self.snap_axis_active(s, false);
-            let sid = self.tree.nodes[s].id;
+            let sid = self.tree.node(s).id;
             let Some((cur, max)) = self.scroll.scrolls.get(&sid).map(|st| (st.offset, super::super::snap::clamp_max(st.max))) else { continue };
             let top = cur + rel_top;
             let raw_to = scroll_offset::clamp_axis_offset(reveal::place(r.center, cur, top, height, viewport, margin), max);
@@ -455,9 +529,9 @@ impl RuntimeCore {
         // viewport again, including growth committed while the collapse is still settling.
         self.scroll.requests.step(requests::EndClamps { shown: |k: &Keep| {
             let Some(i) = self.tree.find_path(&k.path, |_| true) else { return requests::Shown::Unmounted };
-            let Some(s) = vertical_viewport(&self.tree.nodes, i) else { return requests::Shown::Loose };
-            if !self.scroll.scrolls.get(&self.tree.nodes[s].id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
-            requests::Shown::Pinned(keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s))
+            let Some(s) = vertical_viewport_tree(&self.tree, i) else { return requests::Shown::Loose };
+            if !self.scroll.scrolls.get(&self.tree.node(s).id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
+            requests::Shown::Pinned(keep_y_at(&self.paint, self.env.scale, i, s))
         } });
         moved
     }
@@ -501,9 +575,8 @@ impl RuntimeCore {
     fn finish_keeps_cold(&mut self) {
         let mut requests = std::mem::take(&mut self.scroll.requests);
         let store = self.scene.store();
-        let nodes = &self.tree.nodes;
-        let node_index = &self.tree.node_index;
-        let index_valid = node_index.len() == nodes.len();
+        let tree = &self.tree;
+        let index_valid = tree.node_index.len() == tree.live_len();
         let has_scene_active = store.active_len() > 0;
         let has_moving_grows = self.motion.grows.values().any(|g| g.moving());
         let has_slack_scrolls = self
@@ -521,7 +594,7 @@ impl RuntimeCore {
                 return false;
             }
             if !index_valid {
-                return nodes.iter().any(|n| {
+                return tree.walk_nodes().any(|(_, n)| {
                     path_within(n.path.as_str(), viewport)
                         && (store.is_animating(n.id, prop::FRAME)
                             || store.is_animating(n.id, prop::TRAVEL)
@@ -533,17 +606,16 @@ impl RuntimeCore {
                                 .is_some_and(|st| st.slack.height() != 0.0 || st.slack.moving()))
                 });
             }
-            let vp_id = self.tree.path_ids.get(viewport).copied();
+            let vp_id = tree.path_ids.get(viewport).copied();
             let id_within = |id: NodeId| {
                 if vp_id == Some(id) {
-                    return node_index
-                        .get(&id)
-                        .and_then(|&idx| nodes.get(idx))
+                    return tree
+                        .slot_of_id(id)
+                        .and_then(|idx| tree.get_node(idx))
                         .is_some_and(|n| n.path == viewport);
                 }
-                node_index
-                    .get(&id)
-                    .and_then(|&idx| nodes.get(idx))
+                tree.slot_of_id(id)
+                    .and_then(|idx| tree.get_node(idx))
                     .is_some_and(|n| path_within(n.path.as_str(), viewport))
             };
             (has_scene_active
@@ -580,7 +652,7 @@ impl RuntimeCore {
 
     fn reveal_in_viewport(&self, r: &Reveal) -> Option<(usize, usize, [f32; 4], bool)> {
         let (i, rect, is_whole) = self.resolve_reveal_target(r.scope.as_deref(), &r.key, r.highlight.as_deref())?;
-        let s = self.viewport_of(i).filter(|&s| self.tree.nodes[s].path == r.viewport)?;
+        let s = self.viewport_of(i).filter(|&s| self.tree.node(s).path == r.viewport)?;
         Some((i, s, rect, is_whole))
     }
 

@@ -11,7 +11,11 @@
 use rune_core::android_ffi::{jint, jobject, jvalue};
 
 use super::util::android_filter as filter;
-#[cfg(all(target_os = "android", feature = "android"))]
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+use crate::filter::FilterResult;
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+use crate::geometry::Rect;
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
 use crate::roles::Live;
 use crate::roles::{Action, Role, Toggled};
 use crate::tree::NodeRef;
@@ -22,9 +26,13 @@ use super::jni_ext::{Jni, jbool, range_to_java};
 use super::util::{
     ACTION_CLICK, ACTION_FOCUS, ACTION_NEXT_AT_MOVEMENT_GRANULARITY,
     ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY, ACTION_SCROLL_BACKWARD, ACTION_SCROLL_FORWARD,
-    ACTION_SET_SELECTION, LIVE_REGION_ASSERTIVE, LIVE_REGION_NONE, LIVE_REGION_POLITE,
-    MOVEMENT_GRANULARITY_CHARACTER, MOVEMENT_GRANULARITY_LINE, MOVEMENT_GRANULARITY_PARAGRAPH,
-    MOVEMENT_GRANULARITY_WORD, NodeIdMap,
+    ACTION_SET_SELECTION, MOVEMENT_GRANULARITY_CHARACTER, MOVEMENT_GRANULARITY_LINE,
+    MOVEMENT_GRANULARITY_PARAGRAPH, MOVEMENT_GRANULARITY_WORD,
+};
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+use super::util::{
+    LIVE_REGION_ASSERTIVE, LIVE_REGION_NONE, LIVE_REGION_POLITE, NodeIdMap, android_filter_local,
+    android_filter_under_exposed_parent, android_filtered_parent,
 };
 use super::util::Range;
 
@@ -37,7 +45,26 @@ pub(crate) fn add_action(jni: Jni<'_>, node_info: jobject, action: jint) -> bool
 
 pub(crate) struct NodeWrapper<'a>(pub(crate) &'a NodeRef<'a>);
 
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+pub(crate) const BOOL_PROP_METHODS: [&core::ffi::CStr; 9] = [
+    c"setClickable",
+    c"setEditable",
+    c"setEnabled",
+    c"setFocusable",
+    c"setFocused",
+    c"setPassword",
+    c"setScrollable",
+    c"setSelected",
+    c"setVisibleToUser",
+];
+
 impl NodeWrapper<'_> {
+    #[cfg_attr(not(any(all(target_os = "android", feature = "android"), test)), allow(dead_code))]
+    pub(crate) fn is_clickable(&self) -> bool {
+        let can_focus = self.is_focusable() && !self.0.is_focused();
+        self.0.is_clickable(&filter) || (can_focus && !self.is_range_control())
+    }
+
     #[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
     pub(crate) fn is_editable(&self) -> bool {
         self.0.is_text_input() && !self.0.is_read_only()
@@ -121,26 +148,17 @@ impl NodeWrapper<'_> {
             && (self.0.supports_text_ranges() || crate::long_text::long_text(self.0).is_some())
     }
 
+    #[cfg(test)]
     pub(crate) fn bounds_in_parent(&self) -> Option<[i32; 4]> {
         let rect = self.0.bounding_box()?;
-        let (ox, oy) = self
-            .0
-            .filtered_parent(&filter)
-            .and_then(|parent| parent.bounding_box())
-            .map_or((0.0, 0.0), |parent_rect| (parent_rect.x0, parent_rect.y0));
-        Some([
-            (rect.x0 - ox) as i32,
-            (rect.y0 - oy) as i32,
-            (rect.x1 - ox) as i32,
-            (rect.y1 - oy) as i32,
-        ])
+        let parent_rect =
+            android_filtered_parent(self.0).and_then(|parent| parent.bounding_box());
+        Some(bounds_relative_to(rect, parent_rect))
     }
 
     pub(crate) fn text(&self) -> Option<String> {
-        if !self.0.label_comes_from_value() {
-            if let Some(value) = self.0.value() {
-                return Some(value);
-            }
+        if !self.0.label_comes_from_value() && self.0.raw_value().is_some() {
+            return self.0.value();
         }
         self.0
             .supports_text_ranges()
@@ -241,22 +259,39 @@ impl NodeWrapper<'_> {
             .map(|value| (value - self.0.scroll_y_min().unwrap_or(0.0)) as i32)
     }
 
-    #[cfg(all(target_os = "android", feature = "android"))]
+    /// Captures all `AccessibilityNodeInfo` properties for `self.0` (which must be the tree root
+    /// or satisfy `is_android_exposed(self.0)`).
+    #[cfg(any(all(target_os = "android", feature = "android"), test))]
     pub(crate) fn snapshot_node_info(&self, id_map: &mut NodeIdMap) -> NodeInfoSnapshot {
-        let child_ids = self
-            .0
-            .filtered_children(filter)
-            .map(|child| id_map.get_or_create_java_id(&child))
-            .collect();
-        let parent = self.0.filtered_parent(&filter).map(|p| {
+        let rect = self.0.bounding_box();
+        let child_ids = if self.0.data().is_hidden() {
+            Vec::new()
+        } else {
+            let clip_bbox = (android_filter_local(self.0) == FilterResult::Include
+                && self.0.clips_children())
+            .then_some(rect)
+            .flatten();
+            self.0
+                .filtered_children(move |child| {
+                    android_filter_under_exposed_parent(child, clip_bbox)
+                })
+                .map(|child| id_map.get_or_create_java_id(&child))
+                .collect()
+        };
+        let filtered_parent = android_filtered_parent(self.0);
+        let parent = filtered_parent.map(|p| {
             if p.is_root() {
                 None
             } else {
                 Some(id_map.get_or_create_java_id(&p))
             }
         });
-        let bounds = self.0.bounding_box().map(|rect| (rect, self.bounds_in_parent()));
+        let bounds = rect.map(|rect| {
+            let parent_rect = filtered_parent.and_then(|p| p.bounding_box());
+            (rect, Some(bounds_relative_to(rect, parent_rect)))
+        });
         let can_focus = self.is_focusable() && !self.0.is_focused();
+        let clickable = self.is_clickable();
         let live_region = match self.0.live() {
             Live::Off => LIVE_REGION_NONE,
             Live::Polite => LIVE_REGION_POLITE,
@@ -269,6 +304,7 @@ impl NodeWrapper<'_> {
             checkable: self.is_checkable(),
             checked: self.is_checked(),
             bool_props: [
+                clickable,
                 self.is_editable(),
                 self.is_enabled(),
                 self.is_focusable(),
@@ -283,7 +319,7 @@ impl NodeWrapper<'_> {
             text_selection: self.text_selection(),
             url: self.url().map(str::to_owned),
             class_name: self.class_name(),
-            add_click: self.0.is_clickable(&filter) || (can_focus && !self.is_range_control()),
+            add_click: clickable,
             add_focus: can_focus,
             supports_text_navigation: self.supports_text_navigation(),
             scroll_backward: self.0.supports_action(Action::ScrollLeft, &filter)
@@ -299,29 +335,42 @@ impl NodeWrapper<'_> {
     }
 }
 
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+#[inline]
+fn bounds_relative_to(rect: Rect, parent_rect: Option<Rect>) -> [i32; 4] {
+    let (ox, oy) = parent_rect.map_or((0.0, 0.0), |parent_rect| (parent_rect.x0, parent_rect.y0));
+    [
+        (rect.x0 - ox) as i32,
+        (rect.y0 - oy) as i32,
+        (rect.x1 - ox) as i32,
+        (rect.y1 - oy) as i32,
+    ]
+}
+
 /// Owned snapshot of all `AccessibilityNodeInfo` properties extracted under the tree read lock
 /// so JNI calls in `Adapter::create_accessibility_node_info` run completely lock-free.
-#[cfg(all(target_os = "android", feature = "android"))]
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+#[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
 pub(crate) struct NodeInfoSnapshot {
     child_ids: Vec<i32>,
     parent: Option<Option<i32>>,
     bounds: Option<(crate::geometry::Rect, Option<[i32; 4]>)>,
     checkable: bool,
     checked: bool,
-    bool_props: [bool; 8],
+    pub(crate) bool_props: [bool; 9],
     content_description: Option<String>,
     text: Option<String>,
     text_selection: Option<(usize, usize)>,
     url: Option<String>,
     class_name: &'static str,
-    add_click: bool,
+    pub(crate) add_click: bool,
     add_focus: bool,
     supports_text_navigation: bool,
     scroll_backward: bool,
     scroll_forward: bool,
     range: Option<Range>,
     supports_set_progress: bool,
-    live_region: jint,
+    live_region: i32,
 }
 
 #[cfg(all(target_os = "android", feature = "android"))]
@@ -442,17 +491,7 @@ impl NodeInfoSnapshot {
                 return false;
             }
         }
-        let bool_methods: [&core::ffi::CStr; 8] = [
-            c"setEditable",
-            c"setEnabled",
-            c"setFocusable",
-            c"setFocused",
-            c"setPassword",
-            c"setScrollable",
-            c"setSelected",
-            c"setVisibleToUser",
-        ];
-        for (method, value) in bool_methods.into_iter().zip(self.bool_props) {
+        for (method, value) in BOOL_PROP_METHODS.into_iter().zip(self.bool_props) {
             if !jni.call_void(node_info, method, c"(Z)V", &[jvalue { z: jbool(value) }]) {
                 return false;
             }

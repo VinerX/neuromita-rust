@@ -1,6 +1,8 @@
 //! Headless runtime tests for opt-in keyboard caret browsing (`El::caret_browsing(true)`) on
 //! mounted `El::selectable(true)` text and `El::selection_group(true)` containers.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData, Role, TextPosition, TextSelection as AkSel};
 use rune_json::Value;
 
@@ -69,7 +71,7 @@ fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 }
 
 fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().id;
     rt.core().scroll.scrolls.get(&id).map_or(0.0, |s| s.offset)
 }
 
@@ -228,7 +230,7 @@ fn caret_browsing_selection_group_navigation_selection_collapse_and_copy() {
     let caret_c = Color { r: 0.2, g: 0.7, b: 1.0, a: 1.0 };
     let caret_rgb = if rt.core().paint.srgb_blend { caret_c.premul_srgb(1.0) } else { caret_c.premul(1.0) };
     let has_painted_caret = rt.instances.iter().any(|inst| {
-        inst.params[1] == crate::render::KIND_RECT
+        inst.kind() == Some(crate::render::Kind::Rect)
             && (inst.fill[0] - caret_rgb[0]).abs() < 0.02
             && (inst.fill[1] - caret_rgb[1]).abs() < 0.02
             && (inst.fill[2] - caret_rgb[2]).abs() < 0.02
@@ -292,7 +294,7 @@ fn caret_browsing_selection_group_navigation_selection_collapse_and_copy() {
     assert_eq!(rt.selected_text().as_deref(), Some("hello"));
     assert!(elem(&rt, "p1").caret.is_some());
     let has_painted_caret_during_sel = rt.instances.iter().any(|inst| {
-        inst.params[1] == crate::render::KIND_RECT
+        inst.kind() == Some(crate::render::Kind::Rect)
             && (inst.fill[0] - caret_rgb[0]).abs() < 0.02
             && (inst.fill[1] - caret_rgb[1]).abs() < 0.02
             && (inst.fill[2] - caret_rgb[2]).abs() < 0.02
@@ -674,7 +676,7 @@ fn caret_browsing_paragraph_navigation_across_nodes_and_shift_selection() {
 
     let focus_of = |rt: &Runtime<()>| -> (&'static str, usize) {
         let (node, byte, _) = rt.core().selectable_focus_mounted().expect("mounted caret");
-        let k = match rt.core().tree.nodes[node].key.as_deref() {
+        let k = match rt.core().tree.node(node).key.as_deref() {
             Some("p1") => "p1",
             Some("p2") => "p2",
             other => panic!("unexpected caret node: {other:?}"),
@@ -766,10 +768,10 @@ fn caret_browsing_virtual_paragraph_boundaries_and_offscreen_focus() {
 
     let focus_of = |rt: &Runtime<()>| -> (String, usize) {
         let (node, byte, _) = rt.core().selectable_focus_mounted().expect("mounted caret");
-        (rt.core().tree.nodes[node].key.as_deref().unwrap().to_owned(), byte)
+        (rt.core().tree.node(node).key.as_deref().unwrap().to_owned(), byte)
     };
     let vrange = |rt: &Runtime<()>| {
-        let p = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().path.clone();
+        let p = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("list")).unwrap().path.clone();
         rt.core().commit.virtuals[p.as_str()].range.clone()
     };
 

@@ -180,6 +180,8 @@ fn kvo_observed_layer_hook_in_both_orders() {
     use rune_objc::runtime::{Class, class_getName, object_getClass};
     use rune_objc::{AnyObject, NSString, Retained, autoreleasepool};
 
+    let _hook_lock = super::super::METAL_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let isa_of = |obj: &NSObject| -> *const Class {
         // SAFETY: `obj` is a live `NSObject`; `object_getClass` reads the real `isa` pointer
         // rather than `-[NSObject class]`, which KVO (`NSKVONotifying_*`) overrides.
@@ -382,6 +384,53 @@ fn metal_log_after_presented_active_records_and_clears_without_present_hook() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn metal_log_set_after_presented_inactive_preserves_unread_entries_until_drained_or_cleared() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::untraced();
+    let now = crate::time::now();
+
+    log.set_after_presented_active(true);
+    assert!(log.record_presented_with(1, 200.010, || (now, 200.0)));
+    assert!(log.record_presented_with(2, 200.020, || (now, 200.0)));
+
+    // Partial drain leaves seq 2 buffered for a not-yet-registered frame.
+    let mut out = Vec::new();
+    log.poll_and_watch_up_to_with(&mut out, true, 1, || (now, 200.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(10)))]);
+    out.clear();
+
+    // Deactivating turns watch and future buffering off immediately (so unrelated completions
+    // cannot keep waking the main loop) while preserving the already-buffered unread seq 2.
+    log.set_after_presented_active(false);
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(3, 200.030, || (now, 200.0)));
+
+    // The preserved unread seq 2 is still readable on the next poll, while seq 3 was ignored.
+    log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 200.0));
+    assert_eq!(out, vec![(2, Some(now + Duration::from_millis(20)))]);
+    out.clear();
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(4, 200.040, || (now, 200.0)));
+
+    // Explicit teardown clear discards unread entries and disables temporary buffering.
+    log.set_after_presented_active(true);
+    assert!(log.record_presented_with(5, 200.050, || (now, 200.0)));
+    log.clear_callbacks();
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(6, 200.060, || (now, 200.0)));
+    log.poll_and_watch_with(&mut out, false, || (now, 200.0));
+    assert!(out.is_empty());
+
+    // Permanent callback logs (`App::on_frame_presented`) ignore `clear_callbacks`.
+    let permanent = metal_log::Log::new(false, true);
+    assert!(!permanent.record_presented_with(1, 200.010, || (now, 200.0)));
+    permanent.clear_callbacks();
+    permanent.poll_and_watch_with(&mut out, false, || (now, 200.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(10)))]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn metal_log_zero_present_time_advances_landed_and_wakes_shadow_without_polluting_timing() {
     let _marks = crate::marks::test_scope();
     let log = metal_log::Log::new(false, true);
@@ -525,6 +574,116 @@ fn metal_log_poll_up_to_retains_unregistered_completions_for_next_drain() {
     log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 100.0));
     assert_eq!(out, vec![(3, Some(now + Duration::from_millis(375)))]);
     assert!(!log.callback_watching());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_gates_presented_handler_and_tracks_active_count() {
+    let _hook_lock = super::super::METAL_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _marks = crate::marks::test_scope();
+    let base = metal_log::active_handlers();
+    let now = crate::time::now();
+    let log = metal_log::Log::untraced();
+
+    // Unhooked logs start armed (until first display) without incrementing `active_handlers`.
+    assert!(log.needs_handler());
+    assert!(!log.has_temporary_callbacks());
+    assert_eq!(metal_log::active_handlers(), base);
+
+    // Attaching a hook counts the armed log; a skipped launch frame keeps it armed.
+    log.attach_hook();
+    assert_eq!(metal_log::active_handlers(), base + 1);
+    assert!(!log.record_presented_with(1, 0.0, || (now, 100.0)));
+    assert!(log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base + 1);
+
+    // First displayed drawable disarms the log and clears its active-handler count.
+    assert!(!log.record_presented_with(2, 100.016, || (now, 100.0)));
+    assert!(!log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base);
+
+    // Each consumer flag keeps the handler armed until every active flag clears.
+    log.set_obs_active(true);
+    assert!(log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base + 1);
+    log.watch(true);
+    log.set_obs_active(false);
+    assert!(log.needs_handler());
+    log.watch(false);
+    assert!(!log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base);
+
+    log.watch_skip(true);
+    assert!(log.needs_handler());
+    log.watch_skip(false);
+    assert!(!log.needs_handler());
+
+    log.set_after_presented_active(true);
+    assert!(log.has_temporary_callbacks());
+    assert!(log.needs_handler());
+    log.set_after_presented_active(false);
+    assert!(!log.has_temporary_callbacks());
+    assert!(!log.needs_handler());
+
+    log.set_after_presented_active(true);
+    log.clear_callbacks();
+    assert!(!log.has_temporary_callbacks());
+    assert!(!log.needs_handler());
+
+    // Sustained FIFO burst detection follows `PresentDrain`'s 7/4 * hw_period threshold.
+    let p60 = Duration::from_nanos(16_666_666);
+    let t0 = now + Duration::from_millis(10);
+    log.note_fifo_acquire(Some(t0), Some(p60));
+    assert!(!log.needs_handler(), "first tick after idle is not a burst");
+    log.note_fifo_acquire(Some(t0), Some(p60));
+    assert!(!log.needs_handler(), "same-target reacquire preserves sparse state");
+    let t30 = t0 + Duration::from_nanos(33_333_333);
+    log.note_fifo_acquire(Some(t30), Some(p60));
+    assert!(!log.needs_handler(), "30 Hz ambient stays below 60 Hz burst rate");
+    let t_edge = t30 + Duration::from_nanos(29_166_665);
+    log.note_fifo_acquire(Some(t_edge), Some(p60));
+    assert!(!log.needs_handler(), "exact 7/4 * hw_period counts as a natural gap");
+    let t_burst = t_edge + p60;
+    log.note_fifo_acquire(Some(t_burst), Some(p60));
+    assert!(log.needs_handler(), "consecutive 60 Hz tick arms burst handler");
+    log.note_fifo_acquire(Some(t_burst), Some(p60));
+    assert!(log.needs_handler(), "same-target reacquire preserves burst state");
+    log.note_fifo_acquire(Some(t_burst + Duration::from_millis(40)), Some(p60));
+    assert!(!log.needs_handler(), "gap disarms burst handler");
+
+    let p120 = Duration::from_nanos(8_333_333);
+    let t_hi = t_burst + Duration::from_millis(100);
+    log.note_fifo_acquire(Some(t_hi), Some(p120));
+    log.note_fifo_acquire(Some(t_hi + p60), Some(p120));
+    assert!(!log.needs_handler(), "60 Hz step on 120 Hz display is a natural gap");
+    log.note_fifo_acquire(Some(t_hi + p60 + p120), Some(p120));
+    assert!(log.needs_handler(), "consecutive 120 Hz tick arms burst handler");
+    log.clear_pacing();
+    assert!(!log.needs_handler(), "clear_pacing disarms burst handler");
+
+    // Overlapping hooks on one log (e.g. surface replacement) stay balanced.
+    log.attach_hook();
+    assert_eq!(metal_log::active_handlers(), base);
+    log.watch(true);
+    assert_eq!(metal_log::active_handlers(), base + 2);
+    log.detach_hook();
+    assert_eq!(metal_log::active_handlers(), base + 1);
+    log.watch(false);
+    assert_eq!(metal_log::active_handlers(), base);
+    log.detach_hook();
+    assert_eq!(metal_log::active_handlers(), base);
+
+    // Permanent traced and callback logs remain armed after first display.
+    let traced = metal_log::Log::new(true, false);
+    assert!(!traced.record_presented_with(1, 100.016, || (now, 100.0)));
+    assert!(traced.needs_handler());
+
+    let permanent = metal_log::Log::new(false, true);
+    assert!(!permanent.record_presented_with(1, 100.016, || (now, 100.0)));
+    permanent.set_after_presented_active(false);
+    permanent.clear_callbacks();
+    assert!(!permanent.has_temporary_callbacks());
+    assert!(permanent.needs_handler());
 }
 
 #[cfg(target_os = "macos")]

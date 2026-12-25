@@ -126,17 +126,17 @@ fn macos_ime_state_machine_handles_commit_direct_and_mouse_down() {
     let old = ime.begin_key_down();
     assert!(ime.set_marked_text(true));
     assert_eq!(ime.state(), ImeState::Preedit);
-    assert!(!ime.finish_key_down(old));
+    assert!(!ime.finish_key_down(old, true));
 
     let old = ime.begin_key_down();
     assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
-    assert!(!ime.finish_key_down(old));
+    assert!(!ime.finish_key_down(old, true));
     assert_eq!(ime.state(), ImeState::Ground);
 
     // Mouse-down flush with active marked text.
     let old = ime.begin_key_down();
     assert!(!ime.set_marked_text(true));
-    assert!(!ime.finish_key_down(old));
+    assert!(!ime.finish_key_down(old, true));
     assert!(ime.begin_mouse_down(true));
     assert_eq!(ime.finish_mouse_down(true, "ni"), MouseDownAction::ClearAndCommit);
     assert_eq!(ime.state(), ImeState::Ground);
@@ -148,7 +148,7 @@ fn macos_ime_do_command_by_selector_records_non_noop_commands() {
     let old = ime.begin_key_down();
     assert!(ime.do_command_by_selector(false, false));
     assert!(!ime.do_command_by_selector(false, true));
-    assert!(ime.finish_key_down(old));
+    assert!(ime.finish_key_down(old, true));
 }
 
 #[test]
@@ -182,20 +182,24 @@ fn swipe_button_maps_horizontal_discrete_and_ended_swipes() {
 #[test]
 fn cursor_rect_inset_and_visibility_rules() {
     let bounds = rect(0.0, 0.0, 800.0, 600.0);
-    assert_eq!(cursor_rect_action(true, true, bounds, true, true), None);
     assert_eq!(
-        cursor_rect_action(false, true, bounds, true, true),
+        cursor_rect_action(true, bounds, false, false),
+        Some((CursorRectKind::Custom, bounds)),
+    );
+    assert_eq!(
+        cursor_rect_action(false, bounds, true, true),
         Some((CursorRectKind::Invisible, bounds)),
     );
     assert_eq!(
-        cursor_rect_action(true, false, bounds, true, false),
+        cursor_rect_action(true, bounds, true, false),
         Some((CursorRectKind::Custom, rect(4.0, 0.0, 792.0, 596.0))),
     );
     assert_eq!(
-        cursor_rect_action(true, false, bounds, true, true),
+        cursor_rect_action(true, bounds, true, true),
         Some((CursorRectKind::Custom, rect(4.0, 4.0, 792.0, 592.0))),
     );
-    assert_eq!(cursor_rect_action(true, false, rect(0.0, 0.0, 8.0, 100.0), true, true), None);
+    assert_eq!(cursor_rect_action(true, rect(0.0, 0.0, 8.0, 100.0), true, true), None);
+    assert_eq!(cursor_rect_action(true, rect(0.0, 0.0, 8.0, 8.0), true, true), None);
 
     let titled_resizable = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
     assert_eq!(cursor_rect_inset_flags(titled_resizable), (true, false));
@@ -297,6 +301,30 @@ fn device_events_and_activation_hack_gating() {
     assert!(!should_activate_window_on_launch(true, false, false, true));
     assert!(!should_activate_window_on_launch(true, false, true, false));
 }
+
+#[test]
+fn cleared_wake_deadline_wakes_immediately_for_pending_redraw() {
+    use std::time::Duration;
+
+    use rune_core::time;
+
+    use super::app::cleared_wake_deadline;
+    use crate::event_loop::ControlFlow;
+
+    let past = time::now();
+    let now = past + Duration::from_millis(5);
+    let future = now + Duration::from_millis(25);
+
+    assert_eq!(cleared_wake_deadline(ControlFlow::Wait, now, false), None);
+    assert_eq!(cleared_wake_deadline(ControlFlow::Poll, now, false), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(future), now, false), Some(future));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(past), now, false), Some(past));
+
+    assert_eq!(cleared_wake_deadline(ControlFlow::Wait, now, true), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::Poll, now, true), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(future), now, true), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(past), now, true), Some(now));
+}
 #[test]
 fn event_loop_singleton_guard_rejects_second_creation() {
     use std::sync::atomic::AtomicBool;
@@ -351,12 +379,13 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
         alt: false,
         option_as_alt: false,
         commit: None,
+        replacement: None,
     };
-    assert!(should_direct_commit(&comma, false, "，"));
-    assert!(!should_direct_commit(&comma, false, ","));
-    assert!(!should_direct_commit(&comma, true, "，"));
+    assert!(should_direct_commit(&comma, false, "，", false));
+    assert!(!should_direct_commit(&comma, false, ",", false));
+    assert!(!should_direct_commit(&comma, true, "，", false));
     assert!(!should_direct_commit(&comma, false, "
-"));
+", false));
 
     let alt_shortcut = ActiveDirectKeyDown {
         chars: Some("å".into()),
@@ -366,8 +395,38 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
         alt: true,
         option_as_alt: true,
         commit: None,
+        replacement: None,
     };
-    assert!(!should_direct_commit(&alt_shortcut, false, "å"));
+    assert!(!should_direct_commit(&alt_shortcut, false, "å", false));
+
+    let ctrl_kd = |chars: Option<&str>, ign: Option<&str>, alt: bool, cmd: bool, option_as_alt: bool| {
+        ActiveDirectKeyDown {
+            chars: chars.map(Into::into),
+            chars_ignoring_mods: ign.map(Into::into),
+            ctrl: true,
+            cmd,
+            alt,
+            option_as_alt,
+            commit: None,
+            replacement: None,
+        }
+    };
+    // Russian layout Ctrl+Option+, / . and Ctrl+, emit layout punctuation differing from base key.
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, false), false, ",", false));
+    assert!(should_direct_commit(&ctrl_kd(Some("."), Some("ю"), true, false, false), false, ".", false));
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), false, false, false), false, ",", false));
+    // Option-as-Alt, Cmd, matching base key (US), whitespace, control bytes, letters, and missing base key stay off.
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, true), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, true, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some(","), true, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some(" "), true, false, false), false, " ", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some("б"), true, false, false), false, " ", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{01}"), Some("a"), false, false, false), false, "\u{01}", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{03}"), Some("c"), false, false, false), false, "\u{03}", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("t"), Some("е"), true, false, false), false, "t", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("c"), Some("c"), false, false, false), false, "ç", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, true, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, false, false, false), false, ",", false));
 
     assert!(!option_as_alt_matches(OptionAsAlt::None, true, NX_DEVICELALTKEYMASK));
     assert!(option_as_alt_matches(OptionAsAlt::OnlyLeft, true, NX_DEVICELALTKEYMASK));
@@ -436,10 +495,12 @@ fn deferred_keyboard_metadata_queue_preserves_fifo_order_without_overwriting() {
     q.push_deferred(KeyEventMetadata {
         key_commands: vec!["moveLeft:".into()],
         direct_commit: Some("，".into()),
+        direct_commit_replacement: Some(None),
     });
     q.push_deferred(KeyEventMetadata {
         key_commands: vec!["moveRight:".into()],
         direct_commit: None,
+        direct_commit_replacement: None,
     });
 
     let prev1 = q.activate_deferred();
@@ -456,10 +517,12 @@ fn deferred_keyboard_metadata_queue_preserves_fifo_order_without_overwriting() {
     let outer = q.activate_immediate(KeyEventMetadata {
         key_commands: vec!["outer:".into()],
         direct_commit: None,
+        direct_commit_replacement: None,
     });
     let inner = q.activate_immediate(KeyEventMetadata {
         key_commands: vec!["inner:".into()],
         direct_commit: Some("。".into()),
+        direct_commit_replacement: Some(None),
     });
     assert_eq!(q.take_key_commands(), vec!["inner:".to_owned()]);
     assert_eq!(q.take_direct_commit().as_deref(), Some("。"));
@@ -492,13 +555,10 @@ fn event_loop_proxy_send_sync_requires_send_payload() {
     assert_send_sync::<super::event_loop::MacOsProxy<u32>>();
 }
 
-#[test]
 #[allow(unsafe_code)]
-fn rune_view_declares_native_accessibility_selectors() {
-    use std::ffi::CStr;
+fn rune_view_declared_methods() -> Vec<*mut rune_objc::Method> {
     use std::ptr;
     use std::slice;
-    use rune_objc::sel;
     use super::ffi;
     use super::view::RuneView;
 
@@ -506,15 +566,24 @@ fn rune_view_declares_native_accessibility_selectors() {
     // SAFETY: `RuneView::class()` is a registered Objective-C class; `class_copyMethodList`
     // returns a `malloc`-allocated array of `count` `Method` pointers freed below.
     let list = unsafe { ffi::class_copyMethodList(ptr::from_ref(RuneView::class()), &raw mut count) };
-    let methods: Vec<_> = if list.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
-        let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
-        // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
-        unsafe { ffi::free(list.cast()) };
-        copied
-    };
+    if list.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
+    let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
+    // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
+    unsafe { ffi::free(list.cast()) };
+    copied
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn rune_view_declares_native_accessibility_selectors() {
+    use std::ffi::CStr;
+    use rune_objc::sel;
+    use super::ffi;
+
+    let methods = rune_view_declared_methods();
     let bool_enc = if cfg!(target_arch = "aarch64") { "B@:" } else { "c@:" };
     let hit_test_enc = "@@:{CGPoint=dd}";
 
@@ -547,6 +616,36 @@ fn rune_view_declares_native_accessibility_selectors() {
             "RuneView::{name} Objective-C type encoding mismatch",
         );
     }
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn rune_view_declares_keyboard_selectors_and_gates_private_key_down() {
+    use rune_objc::{Sel, sel};
+    use super::ffi;
+
+    let methods = rune_view_declared_methods();
+    let declares = |selector: Sel| {
+        methods.iter().copied().any(|m| {
+            // SAFETY: `m` is a live Objective-C `Method` returned by `class_copyMethodList`.
+            unsafe { ffi::method_getName(m) == selector }
+        })
+    };
+
+    for (name, selector) in [
+        ("acceptsFirstResponder", sel!(acceptsFirstResponder)),
+        ("keyDown:", sel!(keyDown:)),
+        ("keyUp:", sel!(keyUp:)),
+        ("flagsChanged:", sel!(flagsChanged:)),
+    ] {
+        assert!(declares(selector), "RuneView must directly declare public selector {name}");
+    }
+
+    assert_eq!(
+        declares(sel!(_wantsKeyDownForEvent:)),
+        cfg!(feature = "apple-private-apis"),
+        "RuneView must declare _wantsKeyDownForEvent: only when apple-private-apis is enabled",
+    );
 }
 
 #[test]
@@ -596,7 +695,7 @@ fn macos_ime_multiline_dictation_commits_marked_and_direct_text() {
         let old = ime.begin_key_down();
         assert_eq!(ime.insert_text(true, sample), InsertTextAction::CommitMarked);
         assert_eq!(ime.state(), ImeState::Committed);
-        assert!(!ime.finish_key_down(old));
+        assert!(!ime.finish_key_down(old, true));
         assert_eq!(ime.state(), ImeState::Ground);
     }
 
@@ -685,13 +784,142 @@ fn macos_ime_rejects_bare_line_breaks_and_control_sequences_and_keeps_committed_
     let old = ime.begin_key_down();
     assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
     assert_eq!(ime.insert_text(false, "a\nb"), InsertTextAction::None);
-    assert!(!ime.finish_key_down(old));
+    assert!(!ime.finish_key_down(old, true));
     assert_eq!(ime.state(), ImeState::Ground);
 
     assert!(!ime.set_marked_text(true));
     let old = ime.begin_key_down();
     assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
     assert_eq!(ime.insert_text(false, " "), InsertTextAction::None);
-    assert!(ime.finish_key_down(old));
+    assert!(ime.finish_key_down(old, true));
     assert_eq!(ime.state(), ImeState::Ground);
+}
+
+#[test]
+fn macos_ime_suppresses_silently_handled_key_down_and_tracks_marked_ranges() {
+    use rune_objc::foundation::NSNotFound;
+    use rune_objc::{NSRange, NSUInteger};
+
+    use super::hooks::{
+        ActiveDirectKeyDown, KeyEventMetadata, KeyMetadataQueue, should_direct_commit,
+    };
+    use super::view_ime::{compute_marked_origin, compute_marked_range, compute_selected_range};
+    use crate::platform::macos::MacosImeDocument;
+
+    // (a) handleEvent: == true with zero callbacks (e.g. PressAndHold repeat) suppresses KeyboardInput.
+    let mut ime = MacosIme::default();
+    let old = ime.begin_key_down();
+    assert!(!ime.finish_key_down(old, true));
+
+    // (b) handleEvent: == true with insertText: (plain key or non-accentable repeat) still forwards.
+    let old = ime.begin_key_down();
+    assert_eq!(ime.insert_text(false, "e"), InsertTextAction::None);
+    assert!(ime.finish_key_down(old, true));
+
+    // (c) handleEvent: == false still forwards even with zero callbacks (e.g. Cmd/Ctrl shortcut).
+    let old = ime.begin_key_down();
+    assert!(ime.finish_key_down(old, false));
+
+    // (d) should_direct_commit honors explicit replacement_range even when inserted == chars.
+    let e_kd = ActiveDirectKeyDown {
+        chars: Some("e".into()),
+        chars_ignoring_mods: Some("e".into()),
+        ctrl: false,
+        cmd: false,
+        alt: false,
+        option_as_alt: false,
+        commit: None,
+        replacement: None,
+    };
+    assert!(!should_direct_commit(&e_kd, false, "e", false));
+    assert!(should_direct_commit(&e_kd, false, "e", true));
+    let mut cmd_e = e_kd.clone();
+    cmd_e.cmd = true;
+    assert!(!should_direct_commit(&cmd_e, false, "e", true));
+
+    // Direct-commit replacement stays paired with KeyEventMetadata across deferred FIFO dispatch.
+    let mut q = KeyMetadataQueue::default();
+    q.push_deferred(KeyEventMetadata {
+        key_commands: Vec::new(),
+        direct_commit: Some("é".into()),
+        direct_commit_replacement: Some(Some(3..4)),
+    });
+    let prev = q.activate_deferred();
+    assert_eq!(q.take_direct_commit().as_deref(), Some("é"));
+    assert_eq!(q.take_direct_commit_replacement(), Some(Some(3..4)));
+    assert_eq!(q.take_direct_commit_replacement(), None);
+    q.restore(prev);
+
+    // (e) markedRange / selectedRange preserve non-zero UTF-16 origin ("caf" + "é") and {0, 0} fallback.
+    let not_found = NSRange::new(NSNotFound as NSUInteger, 0);
+    assert_eq!(compute_marked_range(None, 0), not_found);
+    assert_eq!(compute_selected_range(0, None, NSRange::new(0, 0), None, true), NSRange::new(0, 0));
+    assert_eq!(compute_selected_range(0, None, NSRange::new(0, 0), None, false), not_found);
+
+    let doc = MacosImeDocument { text: "cafe".into(), selection: 4..4, start_offset: 0 };
+    assert_eq!(compute_selected_range(0, None, NSRange::new(0, 0), Some(&doc), true), NSRange::new(4, 0));
+    let origin = compute_marked_origin(None, NSRange::new(3, 1), Some(&doc));
+    assert_eq!(origin, 3);
+    assert_eq!(compute_marked_range(Some(origin), 1), NSRange::new(3, 1));
+    assert_eq!(
+        compute_selected_range(1, Some(origin), NSRange::new(0, 1), None, true),
+        NSRange::new(3, 1),
+    );
+    // Subsequent setMarkedText: with NSNotFound keeps the active marked origin (3, not 4).
+    assert_eq!(compute_marked_origin(Some(origin), not_found, Some(&doc)), 3);
+}
+
+#[test]
+fn macos_ime_nested_key_down_restores_outer_state_and_isolates_direct_replacement() {
+    use super::hooks::{KeyEventMetadata, KeyMetadataQueue};
+    use super::view_ime::select_ime_replacement;
+
+    // Nested keyDown: must not erase the outer keyDown:'s phase, callbacks, or forward flag.
+    let mut ime = MacosIme::default();
+    let outer = ime.begin_key_down();
+    assert_eq!(ime.insert_text(false, "a"), InsertTextAction::None);
+    assert!(ime.do_command_by_selector(false, false));
+
+    let inner = ime.begin_key_down();
+    assert!(!ime.finish_key_down(inner, true), "silently handled inner keyDown suppresses itself");
+
+    // Outer callbacks and forward flag survive the nested keyDown:.
+    assert!(ime.finish_key_down(outer, true));
+
+    // Unwind path: restore_key_down puts back the outer frame's saw_insert_or_command.
+    let outer2 = ime.begin_key_down();
+    assert_eq!(ime.insert_text(false, "b"), InsertTextAction::None);
+    let inner2 = ime.begin_key_down();
+    ime.restore_key_down(inner2);
+    assert!(ime.finish_key_down(outer2, true));
+
+    // A deferred direct commit with `None` replacement must NOT steal a queued shared `ime_replacement`.
+    let mut shared = Some(7..9);
+    let mut q = KeyMetadataQueue::default();
+    q.push_deferred(KeyEventMetadata {
+        key_commands: Vec::new(),
+        direct_commit: Some("，".into()),
+        direct_commit_replacement: Some(None),
+    });
+    q.push_deferred(KeyEventMetadata {
+        key_commands: Vec::new(),
+        direct_commit: Some("é".into()),
+        direct_commit_replacement: Some(Some(3..4)),
+    });
+
+    let prev1 = q.activate_deferred();
+    assert_eq!(q.take_direct_commit().as_deref(), Some("，"));
+    assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), None);
+    assert_eq!(shared, Some(7..9), "shared ime_replacement must remain untouched");
+    q.restore(prev1);
+
+    let prev2 = q.activate_deferred();
+    assert_eq!(q.take_direct_commit().as_deref(), Some("é"));
+    assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), Some(3..4));
+    assert_eq!(shared, Some(7..9));
+    q.restore(prev2);
+
+    // Without an active direct commit, non-direct Ime events still consume the shared replacement.
+    assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), Some(7..9));
+    assert_eq!(shared, None);
 }

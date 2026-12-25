@@ -2,22 +2,29 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast::*;
 use super::lexer::Span;
 mod body;
-mod eval;
+mod enable;
+#[cfg(test)]
+mod enable_tests;
+pub(crate) mod eval;
 mod io;
+#[cfg(test)]
+mod io_tests;
 mod matrix;
 mod ops;
 mod order;
-#[cfg(test)]
+#[cfg(all(test, feature = "hlsl", feature = "msl", feature = "spv"))]
 mod order_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "spv"))]
 mod soundness_tests;
 
 pub use io::{EntryPointIo, InterpolationSampling, InterpolationType};
+#[cfg(any(feature = "hlsl", feature = "msl"))]
 pub(crate) use io::is_integer_io_type;
 use super::{WgslCapabilities, WgslError, WgslStage};
 
@@ -186,6 +193,7 @@ pub struct ValidatedModule {
     pub(crate) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(crate) entry_points: Vec<EntryPointInfo>,
     pub(crate) globals: Vec<GlobalBindingInfo>,
+    #[cfg_attr(not(any(feature = "hlsl", feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) aliases: HashMap<String, Type>,
 }
 
@@ -202,6 +210,7 @@ impl ValidatedModule {
         self.structs.get(name)
     }
 
+    #[cfg_attr(not(any(feature = "hlsl", feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) fn struct_layout_for(&self, name: &str, is_uniform: bool) -> Option<&StructLayout> {
         if is_uniform {
             self.uniform_structs.get(name).or_else(|| self.structs.get(name))
@@ -230,6 +239,7 @@ impl ValidatedModule {
         self.const_value(name)?.as_u32()
     }
 
+    #[cfg_attr(not(any(feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) fn eval_const_u32(&self, expr: &Expr) -> Option<u32> {
         eval::eval_const_in(&self.consts, expr, None, Span::default(), 0).ok()?.as_u32()
     }
@@ -284,23 +294,7 @@ pub fn validate_module(
     mut ast: Module,
     caps: WgslCapabilities,
 ) -> Result<ValidatedModule, WgslError> {
-    let mut dual_enabled = false;
-    for ext in &ast.enables {
-        match ext.as_str() {
-            "dual_source_blending" => {
-                if !caps.contains(WgslCapabilities::DUAL_SOURCE_BLENDING) {
-                    return Err(WgslError::msg(
-                        "shader requires `enable dual_source_blending;` capability",
-                    ));
-                }
-                dual_enabled = true;
-            }
-            "f16" | "clip_distances" | "subgroups" => {}
-            other => {
-                return Err(WgslError::msg(format!("unsupported WGSL enable extension '{other}'")));
-            }
-        }
-    }
+    let dual_enabled = enable::validate_enables(&ast.enables, caps)?;
 
     let mut ctx = CheckCtx {
         aliases: HashMap::new(),
@@ -309,6 +303,7 @@ pub fn validate_module(
         uniform_structs: BTreeMap::new(),
         consts: BTreeMap::new(),
         composite_consts: HashSet::new(),
+        f16_consts: HashSet::new(),
         overrides: BTreeMap::new(),
         dual_enabled,
     };
@@ -317,18 +312,20 @@ pub fn validate_module(
     // in topological dependency order (rewriting `ast` so downstream emitters see dependencies first).
     order::resolve_module_declarations(&mut ast, &mut ctx)?;
 
-    // 3. Track f16 module consts (already topologically ordered) and evaluate overrides.
-    let mut f16_names = eval::collect_f16_consts(&ast.consts, &ctx)?;
-    let mut override_consts = ctx.consts.clone();
-    let mut override_names = ctx.composite_consts.clone();
+    // 3. Evaluate overrides, borrowing module const tables until an override extends them.
+    let mut f16_names = Cow::Borrowed(&ctx.f16_consts);
+    let mut override_consts = Cow::Borrowed(&ctx.consts);
+    let mut override_names = Cow::Borrowed(&ctx.composite_consts);
     for o in &ast.overrides {
         let declared_ty = o.ty.as_ref().map(|t| ctx.resolve_type(t, o.span)).transpose()?;
         let hint = declared_ty.as_ref().and_then(eval::scalar_type_hint);
         let eval_res = match &o.init {
-            Some(expr) => eval::validate_const_expr_f16(
-                &override_consts, &override_names, &ctx.structs, &ctx.aliases,
-                &f16_names, expr, hint.as_ref().or(o.ty.as_ref()), o.span, 0,
-            )?,
+            Some(expr) => eval::ConstEnv {
+                consts: &override_consts, composite_consts: &override_names,
+                f16_names: eval::F16Lookup::Set(&f16_names), locals: &[], overrides: None,
+                structs: &ctx.structs, aliases: &ctx.aliases, span: o.span,
+            }
+            .check(expr, hint.as_ref().or(o.ty.as_ref()), 0)?,
             None => None,
         };
         let default = eval_res
@@ -338,9 +335,9 @@ pub fn validate_module(
             (Some(v), Some((_, f))) => eval::const_value_type(v, f),
             _ => o.init.as_ref().map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
         });
-        if eval_res.is_some_and(|(_, f)| f) { f16_names.insert(o.name.clone()); }
-        if let Some(v) = default { override_consts.entry(o.name.clone()).or_insert(v); }
-        else { override_names.insert(o.name.clone()); }
+        if eval_res.is_some_and(|(_, f)| f) { f16_names.to_mut().insert(o.name.clone()); }
+        if let Some(v) = default { override_consts.to_mut().entry(o.name.clone()).or_insert(v); }
+        else { override_names.to_mut().insert(o.name.clone()); }
         ctx.overrides.insert(o.name.clone(), (ty, default));
     }
 
@@ -361,10 +358,12 @@ pub fn validate_module(
             if g.space != AddressSpace::Private {
                 return Err(WgslError::at(g.span, format!("global '{}' cannot have an initializer in {:?} address space", g.name, g.space)));
             }
-            let _ = eval::validate_const_expr_f16(
-                &override_consts, &override_names, &ctx.structs, &ctx.aliases,
-                &f16_names, init, g.ty.as_ref(), g.span, 0,
-            )?;
+            let _ = eval::ConstEnv {
+                consts: &override_consts, composite_consts: &override_names,
+                f16_names: eval::F16Lookup::Set(&f16_names), locals: &[], overrides: None,
+                structs: &ctx.structs, aliases: &ctx.aliases, span: g.span,
+            }
+            .check(init, g.ty.as_ref(), 0)?;
         }
         let ty = match &g.ty {
             Some(t) => ctx.resolve_type_with_uniform(t, g.span, g.space == AddressSpace::Uniform)?,
@@ -452,10 +451,10 @@ pub fn validate_module(
         let return_ty = f.return_ty.as_ref().map(|rt| ctx.resolve_type(rt, f.span)).transpose()?;
         if let Some(stage) = stage {
             let ep = io::collect_entry_point(&ctx, f, stage, wg_size, param_tys, return_ty)?;
-            validate_frag_depth(&ctx, f, Some(&ep))?;
+            validate_frag_depth(&ctx, f, &ep)?;
             entry_points.push(ep);
         } else {
-            validate_frag_depth(&ctx, f, None)?;
+            io::validate_helper_builtins(f)?;
         }
     }
 
@@ -477,18 +476,11 @@ pub fn validate_module(
     })
 }
 
-fn validate_frag_depth(ctx: &CheckCtx, f: &FnDecl, ep: Option<&EntryPointInfo>) -> Result<(), WgslError> {
+fn validate_frag_depth(ctx: &CheckCtx, f: &FnDecl, ep: &EntryPointInfo) -> Result<(), WgslError> {
     let check = |b: Option<&FieldBinding>, ty: &Type, allow: bool| -> Result<(), WgslError> {
         if !matches!(b, Some(FieldBinding::Builtin(n)) if n == "frag_depth") { return Ok(()); }
         if !allow { return Err(WgslError::at(f.span, "@builtin(frag_depth) is only valid on fragment outputs")); }
         (*ty == Type::Scalar(Scalar::F32)).then_some(()).ok_or_else(|| WgslError::at(f.span, "@builtin(frag_depth) requires type f32"))
-    };
-    let Some(ep) = ep else {
-        let is_fd = |a: &[Attribute]| ctx.attr_ident(a, "builtin").as_deref() == Some("frag_depth");
-        if f.params.iter().any(|p| is_fd(&p.attrs)) || is_fd(&f.return_attrs) {
-            return Err(WgslError::at(f.span, "@builtin(frag_depth) is only valid on fragment outputs"));
-        }
-        return Ok(());
     };
     let out_ok = ep.stage == WgslStage::Fragment;
     for (io, allow) in ep.inputs.iter().map(|i| (i, false)).chain(ep.output.iter().map(|o| (o, out_ok))) {
@@ -509,6 +501,7 @@ pub(super) struct CheckCtx {
     pub(super) uniform_structs: BTreeMap<String, StructLayout>,
     pub(super) consts: BTreeMap<String, ConstValue>,
     pub(super) composite_consts: HashSet<String>,
+    pub(super) f16_consts: HashSet<String>,
     pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(super) dual_enabled: bool,
 }
@@ -526,19 +519,6 @@ impl CheckCtx {
             }
         }
         Ok(None)
-    }
-
-    pub(super) fn attr_ident(&self, attrs: &[Attribute], name: &str) -> Option<String> {
-        for a in attrs {
-            if a.name == name {
-                match a.args.first() {
-                    Some(AttrArg::Ident(s)) => return Some(s.clone()),
-                    Some(AttrArg::Expr(Expr::Ident(s))) => return Some(s.clone()),
-                    _ => {}
-                }
-            }
-        }
-        None
     }
 
     pub(super) fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<StructLayout, WgslError> {

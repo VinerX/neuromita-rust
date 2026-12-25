@@ -3,7 +3,10 @@
 
 mod accessible;
 mod cache;
+mod collection;
 mod component_action;
+mod hypertext;
+mod table;
 mod table_cell;
 mod text;
 mod value_selection;
@@ -39,9 +42,12 @@ pub(super) fn optional_object_address(
 
 pub(crate) use accessible::{ApplicationInterface, NodeAccessibleInterface, RootAccessibleInterface};
 pub(crate) use cache::{CacheInterface, cache_item_for_node};
+pub(crate) use collection::CollectionInterface;
 pub(crate) use component_action::{
     ActionInterface, ComponentInterface, DocumentInterface, HyperlinkInterface, ImageInterface,
 };
+pub(crate) use hypertext::HypertextInterface;
+pub(crate) use table::TableInterface;
 pub(crate) use table_cell::TableCellInterface;
 pub(crate) use text::{EditableTextInterface, TextInterface};
 pub(crate) use value_selection::{SelectionInterface, ValueInterface};

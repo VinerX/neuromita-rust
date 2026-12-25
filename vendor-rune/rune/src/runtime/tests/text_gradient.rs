@@ -1,11 +1,13 @@
 //! Headless Runtime, CPU-boot, GPU offscreen, PaintKeep, cache-budget, and CSS export tests
 //! for `El::text_gradient`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::color::{Color, hex};
 use crate::el::{col, el, text};
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{Gpu, KIND_GLYPH, KIND_IMAGE, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::{Env, Gradient, Span, TextStyle};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -14,17 +16,17 @@ const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).srgb_blend(true);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
 
 fn image_instances<S: 'static>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect()
 }
 
 fn glyph_instances<S: 'static>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect()
 }
 
 #[test]
@@ -221,8 +223,8 @@ fn composes_with_text_stroke_shadow_opacity_spans_and_paint_keep() {
     // Gradient fill carries element opacity (or 1.0 inside isolated opacity layer).
     assert!(imgs[0].fill[3] > 0.0);
     // Gradient fill sits AFTER its shadow and stroke in instance order.
-    let last_stroke_pos = rt.instances.iter().rposition(|i| i.params[1] == KIND_GLYPH && i.fill[1] > 0.4 && i.fill[0] < 0.05 && i.fill[2] < 0.05).unwrap();
-    let grad_pos = rt.instances.iter().position(|i| i.params[1] == KIND_IMAGE).unwrap();
+    let last_stroke_pos = rt.instances.iter().rposition(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.fill[1] > 0.4 && i.fill[0] < 0.05 && i.fill[2] < 0.05).unwrap();
+    let grad_pos = rt.instances.iter().position(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap();
     assert!(grad_pos > last_stroke_pos, "gradient fill must draw over text_stroke");
 
     // Steady subsequent frames produce zero PaintKeep mismatches and stay idle.
@@ -244,8 +246,8 @@ fn gradient_glyph_cache_enforces_limits_and_reuses_across_translation() {
     }
     let mut rt = Runtime::new(0.0f32, view, (200.0, 140.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let initial_entries = rt.paint.gradient_glyphs.len();
-    let initial_bytes = rt.paint.gradient_glyphs.bytes();
+    let initial_entries = rt.paint.gradient_glyphs.or_init().len();
+    let initial_bytes = rt.paint.gradient_glyphs.or_init().bytes();
     assert_eq!(initial_entries, 4, "4 glyphs cached on first frame");
     assert!(initial_bytes > 0);
 
@@ -255,15 +257,15 @@ fn gradient_glyph_cache_enforces_limits_and_reuses_across_translation() {
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.paint.gradient_glyphs.len(), initial_entries, "whole-pixel shift must hit gradient glyph cache without adding entries");
-    assert_eq!(rt.paint.gradient_glyphs.bytes(), initial_bytes);
+    assert_eq!(rt.paint.gradient_glyphs.or_init().len(), initial_entries, "whole-pixel shift must hit gradient glyph cache without adding entries");
+    assert_eq!(rt.paint.gradient_glyphs.or_init().bytes(), initial_bytes);
 
     // Entry and byte limits evict cleanly.
-    rt.paint.gradient_glyphs.set_limits(2, usize::MAX);
-    assert!(rt.paint.gradient_glyphs.len() <= 2);
-    rt.paint.gradient_glyphs.set_limits(16, 1);
-    assert_eq!(rt.paint.gradient_glyphs.len(), 0);
-    assert_eq!(rt.paint.gradient_glyphs.bytes(), 0);
+    rt.paint.gradient_glyphs.or_insert().set_limits(2, usize::MAX);
+    assert!(rt.paint.gradient_glyphs.or_init().len() <= 2);
+    rt.paint.gradient_glyphs.or_insert().set_limits(16, 1);
+    assert_eq!(rt.paint.gradient_glyphs.or_init().len(), 0);
+    assert_eq!(rt.paint.gradient_glyphs.or_init().bytes(), 0);
 }
 
 #[test]

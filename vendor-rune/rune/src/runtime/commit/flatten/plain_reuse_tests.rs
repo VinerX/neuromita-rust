@@ -1,6 +1,10 @@
-//! Parity and coalescing tests for plain same-slot sibling `ReusedSpan` coalescing,
+//! Parity tests for plain same-slot sibling reuse,
 //! preserved `inset_idx`, same-topology `NodeIndex` reuse, and RTL fail-closed placement.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, Direction, El, Env, Runtime, ScrollSpec, TextStyle, col, row, text};
 
@@ -36,7 +40,7 @@ fn assert_instances_bit_identical(
             ib.params.map(f32::to_bits),
             "{label}[{idx}].params"
         );
-        if ia.params[1] == crate::render::KIND_GLYPH && ia.radii[3] == 0.0 {
+        if ia.kind() == Some(crate::render::Kind::Glyph) && ia.radii[3] == 0.0 {
             // Independent `TextSystem` glyph atlases can pack subpixel glyphs at different shelf
             // origins (`uv[0..2]`) across frames; compare the glyph mask extent (`uv[2..4]`).
             assert_eq!(
@@ -70,50 +74,31 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
     let a = rt.core();
     let b = fresh.core();
     assert_eq!(
-        a.tree.nodes.len(),
-        b.tree.nodes.len(),
+        a.tree.live_len(),
+        b.tree.live_len(),
         "{label}: node count mismatch"
     );
-    for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
+    for (idx, ((ia, na), (ib, nb))) in a.tree.walk_nodes().zip(b.tree.walk_nodes()).enumerate() {
         assert_eq!(na.path, nb.path, "{label}: path mismatch at {idx}");
+        let (la, lb) = (a.node_local(ia), b.node_local(ib));
+        assert_eq!(la.x.to_bits(), lb.x.to_bits(), "{label}: local.x mismatch at {}", na.path);
+        assert_eq!(la.y.to_bits(), lb.y.to_bits(), "{label}: local.y mismatch at {}", na.path);
+        assert_eq!(la.w.to_bits(), lb.w.to_bits(), "{label}: local.w mismatch at {}", na.path);
+        assert_eq!(la.h.to_bits(), lb.h.to_bits(), "{label}: local.h mismatch at {}", na.path);
         assert_eq!(
-            na.local.x.to_bits(),
-            nb.local.x.to_bits(),
-            "{label}: local.x mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.local.y.to_bits(),
-            nb.local.y.to_bits(),
-            "{label}: local.y mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.local.w.to_bits(),
-            nb.local.w.to_bits(),
-            "{label}: local.w mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.local.h.to_bits(),
-            nb.local.h.to_bits(),
-            "{label}: local.h mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.target.map(f32::to_bits),
-            nb.target.map(f32::to_bits),
+            a.node_target(ia).map(f32::to_bits),
+            b.node_target(ib).map(f32::to_bits),
             "{label}: target mismatch at {}",
             na.path
         );
         assert_eq!(
-            a.tree.tables.node_inset(na).map(f32::to_bits),
-            b.tree.tables.node_inset(nb).map(f32::to_bits),
+            a.node_inset(na).map(f32::to_bits),
+            b.node_inset(nb).map(f32::to_bits),
             "{label}: inset mismatch at {}",
             na.path
         );
-        let pa = a.scene.presented(na.id).expect("presented node in rt");
-        let pb = b.scene.presented(nb.id).expect("presented node in fresh");
+        let pa = a.scene_presented(na.id).expect("presented node in rt");
+        let pb = b.scene_presented(nb.id).expect("presented node in fresh");
         assert_eq!(
             [pa.rect.x, pa.rect.y, pa.rect.w, pa.rect.h].map(f32::to_bits),
             [pb.rect.x, pb.rect.y, pb.rect.w, pb.rect.h].map(f32::to_bits),
@@ -143,12 +128,12 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
             .tree
             .node_index
             .get(ida)
-            .map(|&i| a.tree.nodes[i].path.as_str());
+            .map(|i| a.tree.node(i).path.as_str());
         let pb = b
             .tree
             .node_index
             .get(idb)
-            .map(|&i| b.tree.nodes[i].path.as_str());
+            .map(|i| b.tree.node(i).path.as_str());
         assert_eq!(pa, pb, "{label}: hit target path mismatch at {idx}");
         assert_eq!(
             ra.map(f32::to_bits),
@@ -183,6 +168,7 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
                     .w_full()
                     .gap(4.0)
                     .virtual_grid_cols(6)
+                    .virtual_overscan(2.0, 1.75)
                     .virtual_grid(
                         120,
                         (96.0, 32.0),
@@ -246,7 +232,8 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
 
-    // Mid-grid color mutation: 118+ untouched cells reuse and coalesce into contiguous sibling spans.
+    // Mid-grid color mutation: 118+ untouched cells reuse in place without coalescing merges.
+    let ptr_before = rt.core().tree.storage_ptr();
     reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
         tx.instant();
@@ -254,13 +241,10 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
     });
     rt.frame(1.0 / 60.0);
     let hits = plain_slot_reuse_hits();
-    let merges = plain_slot_coalesced_merges();
     assert!(hits >= 100, "expected >= 100 reused grid cells, got {hits}");
-    assert!(
-        merges + 4 >= hits,
-        "expected contiguous sibling coalescing to collapse {hits} cells into <= 4 spans (merges={merges})"
-    );
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(plain_slot_coalesced_merges(), 0);
+    assert_eq!(rt.core().tree.storage_ptr(), ptr_before, "in-place grid reuse must keep storage_ptr");
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
 
     let mut fresh = Runtime::new(rt.state.clone(), view, (640.0, 800.0), env);
     fresh.frame(0.0);
@@ -272,7 +256,7 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
         s.custom_text = Some((61, "UPDATED LONG LABEL 61"));
     });
     rt.frame(2.0 / 60.0);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_txt = Runtime::new(rt.state.clone(), view, (640.0, 800.0), env);
     fresh_txt.frame(0.0);
     assert_full_parity(&rt, &fresh_txt, "grid-text-mutation");
@@ -283,18 +267,24 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
         s.custom_pad = Some((62, 8.0));
     });
     rt.frame(3.0 / 60.0);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_sz = Runtime::new(rt.state.clone(), view, (640.0, 800.0), env);
     fresh_sz.frame(0.0);
     assert_full_parity(&rt, &fresh_sz, "grid-size-pad-mutation");
 
     rt.set_viewport((420.0, 360.0), 2.0);
-    rt.frame(4.0 / 60.0);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    if rt.frame(4.0 / 60.0) || rt.wake_deadline().is_some() {
+        for _ in 0..24 {
+            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
+                break;
+            }
+        }
+    }
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt.state.clone(), view, (420.0, 360.0), env);
-    if fresh_rsz.frame(0.0) {
-        for _ in 0..12 {
-            if !fresh_rsz.frame(1.0 / 60.0) {
+    if fresh_rsz.frame(0.0) || fresh_rsz.wake_deadline().is_some() {
+        for _ in 0..24 {
+            if !fresh_rsz.frame(1.0 / 60.0) && fresh_rsz.wake_deadline().is_none() {
                 break;
             }
         }
@@ -366,7 +356,7 @@ fn rtl_grid_parent_fails_closed_and_matches_fresh_parity() {
         0,
         "RTL parent must fail closed on plain_reuse and sibling placement"
     );
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
 
     let mut fresh = Runtime::new(rt.state.clone(), view, (640.0, 200.0), env);
     fresh.frame(0.0);
@@ -377,7 +367,7 @@ fn rtl_grid_parent_fails_closed_and_matches_fresh_parity() {
         s.width = 480.0;
     });
     rt.frame(2.0 / 60.0);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_w = Runtime::new(rt.state.clone(), view, (640.0, 200.0), env);
     fresh_w.frame(0.0);
     assert_full_parity(&rt, &fresh_w, "rtl-resize");
@@ -435,6 +425,7 @@ fn non_virtual_padded_siblings_coalesce_and_preserve_inset_across_resize() {
     rt.set_paint_keep_copies(true);
     rt.frame(0.0);
 
+    let ptr_before = rt.core().tree.storage_ptr();
     reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
         tx.instant();
@@ -446,11 +437,8 @@ fn non_virtual_padded_siblings_coalesce_and_preserve_inset_across_resize() {
         32,
         "30 untouched rows + 2 unchanged unkeyed text children inside mutated rows must reuse"
     );
-    assert_eq!(
-        plain_slot_coalesced_merges(),
-        28,
-        "30 reused rows around 2 mutated rows must coalesce into 2 spans"
-    );
+    assert_eq!(plain_slot_coalesced_merges(), 0);
+    assert_eq!(rt.core().tree.storage_ptr(), ptr_before);
     let mut fresh = Runtime::new(rt.state.clone(), view, (420.0, 400.0), env);
     fresh.frame(0.0);
     assert_full_parity(&rt, &fresh, "non-virtual-coalesced-inset");
@@ -464,7 +452,7 @@ fn non_virtual_padded_siblings_coalesce_and_preserve_inset_across_resize() {
 }
 
 #[test]
-fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_siblings() {
+fn plain_reused_siblings_stay_out_of_delta_and_keep_storage_ptr() {
     #[derive(Clone)]
     struct State {
         active: usize,
@@ -505,99 +493,55 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
     let mut rt = Runtime::new(State { active: 0 }, view, (300.0, 240.0), env);
     rt.frame(0.0);
 
-    // Locate siblings s-1..=s-5 and construct a coalesced multi-sibling ReusedSpan covering them.
-    let core = rt.core_mut();
-    let s1 = core
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("s-1"))
-        .unwrap();
-    let s3 = core
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("s-3"))
-        .unwrap();
-    let span_len = core.tree.nodes.len() - s1;
-    let coalesced = [memo_reuse::ReusedSpan {
-        new_start: s1,
-        old_start: s1,
-        len: span_len,
-        same_path: true,
-        moved: true,
-    }];
-    let nodes: Vec<Node> = core.tree.nodes.clone();
-    let empty_live = crate::runtime::HashMap::default();
+    let s_slots: Vec<usize> = (0..6)
+        .map(|i| {
+            rt.core()
+                .tree
+                .find_slot(|n| n.key.as_deref() == Some(format!("s-{i}").as_str()))
+                .unwrap()
+        })
+        .collect();
+    let ptr_before = rt.core().tree.storage_ptr();
 
-    // Perturb later coalesced sibling `s-3`'s resting Scene frame without changing `local`:
-    // `clean_apply_spans` must NOT skip `s-3` even though `s-1` (span root) is resting.
-    let s3_id = core.tree.nodes[s3].id;
-    let shifted = crate::runtime::MRect::new(
-        core.tree.nodes[s3].local.x + 12.0,
-        core.tree.nodes[s3].local.y,
-        core.tree.nodes[s3].local.w,
-        core.tree.nodes[s3].local.h,
-    );
-    core.scene.set(s3_id, rune_motion::prop::FRAME, shifted);
+    // 1. Steady rebuild: all rows reuse in place with empty sibling updates and stable storage_ptr.
+    reset_plain_slot_reuse_hits();
+    rt.update(|_, tx| tx.instant());
+    let mut tx = rt.transaction();
+    tx.instant();
+    let measured = rt.measure(&tx);
+    assert!(plain_slot_reuse_hits() >= 1);
+    assert_eq!(plain_slot_coalesced_merges(), 0);
+    assert_eq!(rt.core().tree.storage_ptr(), ptr_before);
+    assert!(measured.delta.inserted.is_empty() && measured.delta.removed.is_empty());
+    for &s in &s_slots {
+        assert!(!measured.delta.updated.contains(&s), "steady sibling slot {s} must stay out of delta.updated");
+    }
+    rt.core_mut().discard_measured(measured);
 
-    let mut out = Vec::new();
-    core.commit.clean_apply_spans(
-        &core.tree,
-        &core.scene,
-        &core.motion,
-        &empty_live,
-        &nodes,
-        &coalesced,
-        true,
-        |_| 0.0,
-        &mut out,
-    );
-    assert!(
-        !memo_reuse::is_in_clean_spans(&out, s3),
-        "later coalesced sibling with non-resting Scene frame must NOT be skipped"
-    );
-    assert!(
-        memo_reuse::is_in_clean_spans(&out, s1),
-        "resting first sibling in coalesced span must remain clean"
-    );
+    // 2. Flip active from s-0 to s-1: only s-0 and s-1 enter delta.updated; s-2..=s-5 stay reused.
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active = 1;
+    });
+    let mut tx = rt.transaction();
+    tx.instant();
+    let measured = rt.measure(&tx);
+    assert_eq!(plain_slot_reuse_hits(), 6, "4 untouched rows + 2 unchanged text children must reuse");
+    assert_eq!(plain_slot_coalesced_merges(), 0);
+    assert_eq!(rt.core().tree.storage_ptr(), ptr_before);
+    assert!(measured.delta.inserted.is_empty() && measured.delta.removed.is_empty());
+    assert!(measured.delta.updated.contains(&s_slots[0]));
+    assert!(measured.delta.updated.contains(&s_slots[1]));
+    for &s in &s_slots[2..] {
+        assert!(!measured.delta.updated.contains(&s), "unchanged sibling slot {s} must stay out of delta.updated");
+    }
+    rt.core_mut().discard_measured(measured);
 
-    // Also verify `VirtualList::replaced_view()` blocks EVERY coalesced sibling root (not only `s-1`).
-    core.scene
-        .set(s3_id, rune_motion::prop::FRAME, core.tree.nodes[s3].local);
-    let list_idx = core
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("list"))
-        .unwrap();
-    let list_path = core.tree.nodes[list_idx].path.as_str().to_owned();
-    let mut nodes_v = nodes;
-    nodes_v[list_idx]
-        .flags
-        .set(types::NodeFlags::VIRTUAL_LIST, true);
-    let mut vl = crate::el::virtual_list::VirtualList::default();
-    vl.set_keys_deduping(vec!["old-0".into(), "old-1".into()], 1, None, false);
-    vl.shown.insert("old-0".into());
-    vl.set_keys_deduping(vec!["new-0".into(), "new-1".into()], 2, None, false);
-    assert!(vl.replaced_view());
-    core.commit.virtuals.insert(list_path, vl);
-    out.clear();
-    core.commit.clean_apply_spans(
-        &core.tree,
-        &core.scene,
-        &core.motion,
-        &empty_live,
-        &nodes_v,
-        &coalesced,
-        true,
-        |_| 0.0,
-        &mut out,
-    );
-    assert!(
-        !memo_reuse::is_in_clean_spans(&out, s1) && !memo_reuse::is_in_clean_spans(&out, s3),
-        "replaced_view() must prevent skipping both first and later coalesced sibling roots"
-    );
+    rt.frame(1.0 / 60.0);
+    let mut fresh = Runtime::new(rt.state.clone(), view, (300.0, 240.0), env);
+    fresh.frame(0.0);
+    assert_full_parity(&rt, &fresh, "plain-reuse-delta");
 }
 
 #[test]
@@ -667,8 +611,7 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     tog.frame(0.0);
     assert!(
         tog.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r-")))
             .all(|n| !n.in_whole_rows())
     );
@@ -686,8 +629,7 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     );
     assert!(
         tog.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r-")))
             .all(|n| n.in_whole_rows())
     );
@@ -717,8 +659,7 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     );
     assert!(
         tog.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r-")))
             .all(|n| !n.in_whole_rows())
     );
@@ -770,14 +711,12 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     );
     let c0 = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("c0"))
         .unwrap();
     let c1 = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("c1"))
         .unwrap();
     assert!(
@@ -787,8 +726,7 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
 
     let pair_steady = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("pair"))
         .unwrap();
     assert!(
@@ -804,26 +742,22 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     srt.frame(2.0 / 60.0);
     let pair_after = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("pair"))
         .unwrap();
     let c0_after = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("c0"))
         .unwrap();
     let c1_after = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("c1"))
         .unwrap();
     let tick_after = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("tick"))
         .unwrap();
     assert!(
@@ -873,8 +807,7 @@ fn plain_reuse_marks_frame_damage_rebuilt_without_repaint_or_memo_reuse_count() 
     rt.frame(0.0);
     let row_epoch_before = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("plain-row"))
         .unwrap()
         .epoch();
@@ -889,8 +822,7 @@ fn plain_reuse_marks_frame_damage_rebuilt_without_repaint_or_memo_reuse_count() 
     assert_eq!(plain_slot_reuse_hits(), 2, "plain-row and plain-solo must both hit plain slot reuse");
     let row_epoch_after = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("plain-row"))
         .unwrap()
         .epoch();

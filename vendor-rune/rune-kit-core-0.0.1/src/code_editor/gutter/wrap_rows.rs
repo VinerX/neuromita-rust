@@ -50,7 +50,7 @@ use crate::syntax::hash_of;
 
 /// Byte budget for cached soft-wrap visual row counts per runtime.
 pub(super) const WRAP_ROWS_BUDGET: usize = 512 * 1024;
-/// Maximum distinct documents retained per `(style, wrap_anywhere, font_epoch)` bucket.
+/// Maximum distinct documents retained per `(style, wrap_anywhere, metrics)` bucket.
 const MAX_DOCS_PER_CONFIG: usize = 8;
 const MAX_SCRATCH_CAP: usize = 4096;
 const MAX_FP_SCRATCH_CAP: usize = MAX_BLOCKS_BEFORE_DOUBLE + 1;
@@ -299,12 +299,27 @@ fn select_superblock_candidate<'a>(
     best_cand
 }
 
+/// Returns `(metrics_key, settled)` for `wrap_rows` buckets: the settled [`crate::metrics_key`]
+/// when no fallback is unresolved or pending, otherwise the active `TextSystem`'s local
+/// `(instance_id, text_epoch, pretty_wrap)` scope via `rune::text::metrics_scope_stamp()` so
+/// incremental edits and width drags keep caching when a document contains permanent `.notdef`
+/// glyphs while still invalidating on every fallback arrival (including staggered pending families)
+/// and `font_epoch()` change. Returns `None` only on re-entrancy or thread-local teardown.
+#[inline]
+pub(super) fn wrap_metrics_key() -> Option<(crate::MetricsKey, bool)> {
+    if let Some(metrics) = crate::metrics_key() {
+        return Some((metrics, true));
+    }
+    let stamp = rune::text::metrics_scope_stamp()?;
+    Some(((rune::text::font_epoch(), stamp), false))
+}
+
 #[cfg(test)]
 fn cached_entry_has_superblocks(style: TextStyle, wrap_width: Option<f32>, wrap_anywhere: bool) -> Option<bool> {
     let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
     let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
-    let font_epoch = rune::text::font_epoch();
-    let config_key = hash_of((style, wrap_anywhere, font_epoch));
+    let (metrics, _) = wrap_metrics_key()?;
+    let config_key = hash_of((style, wrap_anywhere, metrics));
     let caches = gutter_caches_slot();
     let mut guard = caches.borrow_mut();
     let bucket = guard.wrap_rows.get(&config_key)?;
@@ -347,16 +362,17 @@ fn line_metrics_per_logical_line_in_budget(
     }
     let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
     let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
-    let font_epoch = rune::text::font_epoch();
+    let pre = wrap_metrics_key();
+    let pre_metrics = pre.map(|(m, _)| m);
     let line_starts_hash = hash_line_starts(line_starts);
-    let config = WrapRowsConfig { style, wrap_anywhere, font_epoch };
-    let config_key = hash_of((style, wrap_anywhere, font_epoch));
+    let config = pre_metrics.map(|metrics| WrapRowsConfig { style, wrap_anywhere, metrics });
     let doc_hash = doc_identity_hash(display_text, line_count, line_starts_hash);
     let edges = text_edges(display_text.as_bytes());
     let target_id = (doc_hash, edges, display_text.len(), line_count, line_starts_hash);
 
     let caches = gutter_caches_slot();
-    let (same_doc_slot, candidates): (Option<WrapRowsSlot>, Vec<WrapRowsDoc>) = {
+    let (same_doc_slot, candidates): (Option<WrapRowsSlot>, Vec<WrapRowsDoc>) = if let Some(config) = config {
+        let config_key = hash_of((style, wrap_anywhere, config.metrics));
         let mut guard = caches.borrow_mut();
         if let Some(bucket) = guard.wrap_rows.get(&config_key).filter(|b| b.config == config) {
             let matched = bucket.slots.iter().find(|s| s.identity() == target_id);
@@ -378,10 +394,12 @@ fn line_metrics_per_logical_line_in_budget(
         } else {
             (None, Vec::new())
         }
+    } else {
+        (None, Vec::new())
     };
 
     let options = layout_options(wrap_width, wrap_anywhere);
-    if let Some(slot) = same_doc_slot {
+    if let (Some(slot), Some(config)) = (same_doc_slot, config) {
         return reuse_width_or_remeasure(
             &caches,
             &slot,
@@ -445,6 +463,11 @@ fn line_metrics_per_logical_line_in_budget(
     });
 
     let is_full = best.is_none();
+    let pre_invalidation = if is_full && pre.is_some_and(|(_, settled)| settled) {
+        rune::text::metrics_invalidation_epoch()
+    } else {
+        None
+    };
     let mut cached = match best {
         Some(DiffPlan::SameLenBlocks { cand_idx, .. }) => build_same_len_blocks(
             &candidates[cand_idx],
@@ -472,12 +495,22 @@ fn line_metrics_per_logical_line_in_budget(
         ),
         None => full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false),
     };
-    let post_epoch = rune::text::font_epoch();
-    // Only cold global init (`0 -> 1` in `ensure_fonts` before shaping) reuses a full first pass;
-    // any other epoch bump re-measures once from scratch and skips caching if it moves again.
-    if post_epoch != font_epoch && !(is_full && font_epoch == 0 && post_epoch == 1) {
+    let Some((post_metrics, _)) = wrap_metrics_key() else {
+        return_scratch(&scratch_slot, scratch);
+        return cached;
+    };
+    // A cold full pass starting settled can trigger lazy synchronous additive font loads (such as
+    // `ui-monospace`, bundled Inter weights, or script/CJK fallbacks) or record a `.notdef` glyph
+    // without invalidating earlier lines; keep it under `post_metrics` only when the non-additive
+    // invalidation epoch (`font_epoch`, `fallback_chain.0`, config/language, `pretty_wrap`, and
+    // shared non-additive mutation epoch) stayed unchanged.
+    let same_metrics = pre_metrics == Some(post_metrics);
+    let additive_cold_full = !same_metrics
+        && pre_invalidation.is_some()
+        && pre_invalidation == rune::text::metrics_invalidation_epoch();
+    if !same_metrics && !additive_cold_full {
         cached = full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false);
-        if rune::text::font_epoch() != post_epoch {
+        if wrap_metrics_key().map(|(m, _)| m) != Some(post_metrics) {
             return_scratch(&scratch_slot, scratch);
             return cached;
         }
@@ -518,9 +551,9 @@ fn line_metrics_per_logical_line_in_budget(
         &caches,
         style,
         wrap_anywhere,
-        post_epoch,
+        post_metrics,
         WrapRowsSlot::single(doc),
-        if post_epoch == font_epoch { replace_id } else { None },
+        if same_metrics { replace_id } else { None },
         budget,
     );
     cached

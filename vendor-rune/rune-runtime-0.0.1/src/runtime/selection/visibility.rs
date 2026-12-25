@@ -30,10 +30,12 @@ impl RuntimeCore {
         let mut opacity = 1.0_f32;
         let mut layer_opacity = 1.0_f32;
         while let Some(j) = cur {
-            if super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, j) {
+            let n = self.tree.node(j);
+            if self.node_target(j) == [0.0; 4]
+                && n.parent().is_some_and(|p| self.tree.node(p).text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty()))
+            {
                 return true;
             }
-            let n = &self.tree.nodes[j];
             if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
@@ -45,13 +47,13 @@ impl RuntimeCore {
                 let resolved = if a.rect.is_some() {
                     a.explicit_target().is_some()
                 } else {
-                    anchor_index_live(&self.tree.nodes, j, a, |idx| self.subtree_exiting(idx)).is_some()
+                    self.anchor_of(j).is_some()
                 };
                 if !resolved && !(self.subtree_exiting(j) && self.paint.last_anchor_targets.contains_key(&n.id)) {
                     return true;
                 }
             }
-            if let Some(p) = self.scene.presented(n.id) {
+            if let Some(p) = self.scene_presented_at(j, n.id) {
                 let mut own = p.opacity;
                 if own <= 0.001 {
                     let entering = p.phase == PresencePhase::Entering
@@ -60,15 +62,15 @@ impl RuntimeCore {
                     if !entering {
                         return true;
                     }
-                    own = self.scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
+                    own = self.scene_get_at(j, n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
                 }
                 if n.vis.group_opacity.is_some() {
-                    let parent_group = std::iter::successors(n.parent(), |&k| self.tree.nodes[k].parent())
+                    let parent_group = std::iter::successors(n.parent(), |&k| self.tree.node(k).parent())
                         .find(|&k| {
-                            let an = &self.tree.nodes[k];
+                            let an = self.tree.node(k);
                             an.vis.tracks_hover_paint() || an.vis_flags.hover_group()
                         })
-                        .map_or(0.0, |k| self.scene.get(self.tree.nodes[k].id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0));
+                        .map_or(0.0, |k| self.scene_get_at(k, self.tree.node(k).id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0));
                     own *= group_factor(
                         &self.scene,
                         self.kbd.focus.keyboard(),
@@ -82,7 +84,7 @@ impl RuntimeCore {
                     return true;
                 }
                 let static_k = if n.scale_track() {
-                    self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale)
+                    self.scene_get_at(j, n.id, P_SCALE).unwrap_or(n.static_scale)
                 } else {
                     n.static_scale
                 };
@@ -93,7 +95,7 @@ impl RuntimeCore {
                 {
                     return true;
                 }
-                let [wf, hf] = crate::runtime::paint::build::pose::size_frac(&self.scene, n);
+                let [wf, hf] = crate::runtime::motion::tracks::size_frac(&self.scene, n);
                 let pw = p.rect.w * wf.unwrap_or(1.0);
                 let ph = p.rect.h * hf.unwrap_or(1.0);
                 if !p.mask.is_none() {
@@ -118,7 +120,7 @@ impl RuntimeCore {
                         || n.elided.is_some()
                         || n.text().is_some_and(|t| t.truncate || t.truncate_fade);
                     if self_clips {
-                        let ins = self.tree.tables.node_inset(n);
+                        let ins = self.node_inset(n);
                         let cw = pw - ins[0] - ins[2];
                         let ch = ph - ins[1] - ins[3];
                         let empty_auto_width = cw <= 0.0

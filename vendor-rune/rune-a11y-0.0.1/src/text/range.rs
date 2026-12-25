@@ -2,6 +2,7 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use crate::geometry::{Point, Rect};
 use crate::model::NodeId;
@@ -103,14 +104,31 @@ impl<'a> TextRange<'a> {
         None
     }
 
+    #[inline]
     pub fn traverse_text<F, T>(&self, mut f: F) -> Option<T>
     where
         F: FnMut(&NodeRef<'a>, &str) -> Option<T>,
     {
+        let mut out = None;
+        self.traverse_text_dyn(&mut |node, s| match f(node, s) {
+            Some(value) => {
+                out = Some(value);
+                ControlFlow::Break(())
+            }
+            None => ControlFlow::Continue(()),
+        });
+        out
+    }
+
+    #[inline(never)]
+    fn traverse_text_dyn(&self, f: &mut dyn FnMut(&NodeRef<'a>, &str) -> ControlFlow<()>) {
         let end_pos = if self.is_degenerate() { self.start } else { self.end };
         let is_masked = self.node.text_runs_need_masking();
         let mut masked = String::new();
         self.walk(|node| {
+            if node.role() != Role::TextRun {
+                return None;
+            }
             let lengths = node.data().character_lengths();
             let start_idx = if node.id() == self.start.node.id() {
                 self.start.character_index.min(lengths.len())
@@ -128,7 +146,7 @@ impl<'a> TextRange<'a> {
                     PASSWORD_MASKING_CHARACTER,
                     end_idx.saturating_sub(start_idx),
                 ));
-                return f(node, &masked);
+                return f(node, &masked).break_value();
             }
             let value = node.data().value().unwrap_or_default();
             let s = if start_idx >= end_idx {
@@ -144,8 +162,8 @@ impl<'a> TextRange<'a> {
                         .sum::<usize>();
                 value.get(b0..b1).unwrap_or_default()
             };
-            f(node, s)
-        })
+            f(node, s).break_value()
+        });
     }
 
     pub fn write_text<W: fmt::Write>(&self, mut writer: W) -> fmt::Result {
@@ -166,6 +184,9 @@ impl<'a> TextRange<'a> {
         let end_pos = if self.is_degenerate() { self.start } else { self.end };
         let mut result = Vec::new();
         self.walk(|node| {
+            if node.role() != Role::TextRun {
+                return None;
+            }
             let mut rect = match node.data().bounds() {
                 Some(r) if rect_is_finite(r) => r,
                 _ => return Some(Vec::new()),
@@ -353,12 +374,60 @@ impl WeakRange {
         let end = InnerPosition::upgrade(TreeView::Live(tree), node.id(), self.end)?;
         Some(TextRange::new(node, start, end))
     }
+
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reanchor_document<'a>(&self, tree: &'a A11yTree) -> Option<TextRange<'a>> {
+        let root = self.upgrade_node(tree)?;
+        if !matches!(root.role(), Role::Document | Role::RootWebArea) {
+            return None;
+        }
+        let view = TreeView::Live(tree);
+        let start = reanchor_position(view, root, self.start, &self.start_comparable);
+        let mut end = reanchor_position(view, root, self.end, &self.end_comparable);
+        if start.comparable(&root) > end.comparable(&root) {
+            end = start;
+        }
+        Some(TextRange::new(root, start, end))
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "windows"))]
+fn reanchor_position<'a>(
+    view: TreeView<'a>,
+    root: NodeRef<'a>,
+    weak: WeakPosition,
+    comparable: &(Vec<usize>, usize),
+) -> InnerPosition<'a> {
+    let root_id = root.id();
+    if let Some(pos) = InnerPosition::clamped_upgrade(view, root_id, weak) {
+        return pos;
+    }
+    let mut last_run: Option<NodeRef<'a>> = None;
+    for run in root.text_runs() {
+        match run.relative_index_path(root_id).cmp(&comparable.0) {
+            Ordering::Equal => {
+                let len = run.data().character_lengths().len();
+                return InnerPosition { node: run, character_index: comparable.1.min(len) };
+            }
+            Ordering::Greater => return InnerPosition { node: run, character_index: 0 },
+            Ordering::Less => last_run = Some(run),
+        }
+    }
+    match last_run {
+        Some(run) => InnerPosition {
+            node: run,
+            character_index: run.data().character_lengths().len(),
+        },
+        None => root.document_range().start,
+    }
 }
 
 pub(super) fn text_node_filter(root_id: NodeId, node: &NodeRef<'_>) -> FilterResult {
     if node.id() == root_id || node.role() == Role::TextRun {
         FilterResult::Include
-    } else if node.is_text_input() || matches!(node.role(), Role::Document | Role::Terminal) {
+    } else if node.is_text_input() || matches!(node.role(), Role::Document | Role::RootWebArea | Role::Terminal) {
         FilterResult::ExcludeSubtree
     } else {
         FilterResult::ExcludeNode

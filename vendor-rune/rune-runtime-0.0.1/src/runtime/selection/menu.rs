@@ -41,8 +41,7 @@ impl RuntimeCore {
         self.tree.node_is_secure(i)
             || self
                 .tree
-                .nodes
-                .get(i)
+                .get_node(i)
                 .is_some_and(|n| n.text().is_some_and(|t| t.redacted))
     }
 
@@ -50,15 +49,16 @@ impl RuntimeCore {
     /// [`El::selection_menu`], stopping if a same-node or nearer [`El::on_secondary_press`]
     /// overrides it. Returns `None` for text inputs, disabled nodes, or secure/redacted nodes.
     #[doc(hidden)] pub fn selection_menu_provider(&self, i: usize) -> Option<usize> {
-        let node = self.tree.nodes.get(i)?;
+        let node = self.tree.get_node(i)?;
         if node.input.is_some() || self.node_disabled(i) || self.is_selection_menu_blocked(i) {
             return None;
         }
-        for j in crate::runtime::input::focus::ancestor_indices(&self.tree.nodes, Some(i)) {
+        let len = self.tree.live_len();
+        for j in std::iter::successors(Some(i).filter(|&k| self.tree.is_alive(k)), |&p| self.tree.parent_of(p).filter(|&q| self.tree.is_alive(q))).take(len) {
             if self.subtree_exiting(j) || !self.allowed(j) {
                 break;
             }
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             if n.handlers.on_secondary_press.is_some()
                 && !(n.input.is_some() && self.node_disabled(j))
             {
@@ -123,7 +123,7 @@ impl RuntimeCore {
             target.and_then(|i| self.selection_menu_provider(i))
         };
         let custom = if let Some(p) = provider
-            && let Some(spec) = self.tree.nodes[p]
+            && let Some(spec) = self.tree.node(p)
                 .handlers
                 .get()
                 .and_then(|h| h.selection_menu.as_deref())
@@ -135,9 +135,9 @@ impl RuntimeCore {
             };
             let anchor_rect = self.selection_anchor_rect(anchor);
             let selection = self.selection(app);
-            let target_key = target.and_then(|i| self.tree.nodes[i].key.as_deref().map(str::to_owned));
+            let target_key = target.and_then(|i| self.tree.node(i).key.as_deref().map(str::to_owned));
             let target_path = target
-                .map(|i| self.tree.nodes[i].path.to_string())
+                .map(|i| self.tree.node(i).path.to_string())
                 .unwrap_or_default();
             let ctx = crate::SelectionMenuContext::new(
                 point,
@@ -190,7 +190,7 @@ impl RuntimeCore {
         } else {
             fallback
         };
-        let path = self.tree.nodes[target].path.clone();
+        let path = self.tree.node(target).path.clone();
         !matches!(
             self.queue_selection_copy_menu(app, Some(&path), ax, ay),
             SelectionMenuOutcome::Empty

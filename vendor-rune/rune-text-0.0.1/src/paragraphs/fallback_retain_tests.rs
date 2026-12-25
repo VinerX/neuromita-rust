@@ -1,12 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{FontBlob as Blob, Language};
-use crate::PositionedItem;
-
 use super::*;
 use crate::fonts::full_faces::TestFaceRegistry;
 use crate::fonts_tests::system_fonts::tests::make_test_font;
+use crate::{FontBlob as Blob, Language, PositionedItem};
 
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const INTER_SEMI: &[u8] = include_bytes!("../../../rune/assets/Inter-SemiBold.ttf");
@@ -36,10 +34,24 @@ fn as_paragraphs(tl: &TextLayout) -> &Rc<ParagraphLayout> {
     }
 }
 
+fn settle_pl(ts: &mut TextSystem, tl: TextLayout) -> Rc<ParagraphLayout> {
+    match tl {
+        TextLayout::Paragraphs(pl) => two_splice_tests::finish_fill(ts, pl),
+        _ => panic!("expected TextLayout::Paragraphs"),
+    }
+}
+
 fn layout_ptrs(pl: &ParagraphLayout) -> Vec<usize> {
     pl.paragraphs
         .iter()
         .map(|p| Rc::as_ptr(&p.layout).addr())
+        .collect()
+}
+
+fn layout_weaks(pl: &ParagraphLayout) -> Vec<std::rc::Weak<BrokenParagraph>> {
+    pl.paragraphs
+        .iter()
+        .map(|p| Rc::downgrade(&p.layout))
         .collect()
 }
 
@@ -116,7 +128,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
     let style = TextStyle::new(14.0, 400.0);
     let scale = 1.0;
 
-    // 1a. Settled wrapping note (all lines wrap so 0 waiting lines).
+    // 1a. Settled wrapping note (drained before recording baseline pointers).
     let settled_doc: String = (0..120)
         .map(|i| {
             format!(
@@ -134,7 +146,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
         Alignment::Start,
         None,
     );
-    let pl_s0 = as_paragraphs(&settled0).clone();
+    let pl_s0 = settle_pl(&mut ts, settled0);
     assert!(!pl_s0.waiting(), "wrapping settled note must have 0 waiting lines");
     assert_eq!(pl_s0.paragraphs.len(), 120);
     let settled_ptrs0 = layout_ptrs(&pl_s0);
@@ -173,7 +185,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
         scale,
         settled_w,
         Alignment::Start,
-        Some(settled0),
+        Some(TextLayout::Paragraphs(Rc::clone(&pl_s0))),
     );
     assert_eq!(
         ts.shaped, shaped_before_settled,
@@ -239,7 +251,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         Alignment::Start,
         None,
     );
-    let pl0 = as_paragraphs(&tl0).clone();
+    let pl0 = settle_pl(&mut ts, tl0);
     assert!(!pl0.waiting());
     assert_eq!(pl0.paragraphs.len(), 60);
     assert!(count_notdef(&pl0.paragraphs[7].layout) > 0, "CJK line must start with .notdef");
@@ -257,7 +269,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         scale,
         max_w,
         Alignment::Start,
-        Some(tl0),
+        Some(TextLayout::Paragraphs(Rc::clone(&pl0))),
     );
     let reshaped = ts.shaped - shaped_before;
     assert_eq!(
@@ -295,7 +307,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         Alignment::Start,
         None,
     );
-    let cold_pl = as_paragraphs(&cold_tl);
+    let cold_pl = settle_pl(&mut cold, cold_tl);
     assert_eq!(pl1.width.to_bits(), cold_pl.width.to_bits());
     assert_eq!(pl1.full_width.to_bits(), cold_pl.full_width.to_bits());
     assert_eq!(pl1.height.to_bits(), cold_pl.height.to_bits());
@@ -322,7 +334,8 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         Alignment::Start,
         None,
     );
-    let base_ptrs = layout_ptrs(as_paragraphs(&base_tl));
+    let base_pl = settle_pl(&mut ts2, base_tl);
+    let (base_ptrs, base_weaks) = (layout_ptrs(&base_pl), layout_weaks(&base_pl));
     register_synthetic_cjk(&mut ts2);
     register_synthetic_emoji(&mut ts2);
 
@@ -342,7 +355,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         scale,
         max_w,
         Alignment::Start,
-        Some(base_tl),
+        Some(TextLayout::Paragraphs(base_pl)),
     );
     assert_eq!(
         ts2.shaped - shaped_before_edit,
@@ -361,6 +374,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
             );
         }
     }
+    drop(base_weaks);
 }
 
 /// Suite 3: Shared-family priority (`"RuneTestArrivingSans7270, Inter"`), same-family bold arrival
@@ -370,6 +384,12 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
 fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation() {
     let ascii_chars: Vec<char> = (0x20u8..=0x7Eu8).map(char::from).collect();
     let doc = "iiiiiiiiii 0123456789\niiiiiiiiii 0123456789\niiiiiiiiii 0123456789";
+    let assert_rebuilt_shared = |pl: &ParagraphLayout, old: &[usize], label: &str| {
+        let ptrs = layout_ptrs(pl);
+        assert_eq!(ptrs.len(), 3, "{label}: expected 3 paragraphs");
+        assert!(ptrs.iter().all(|p| !old.contains(p)), "{label}: every line must get a new Rc");
+        assert!(ptrs.iter().all(|&p| p == ptrs[0]), "{label}: adjacent identical lines share one Rc");
+    };
 
     // 3a. Shared-family priority: "RuneTestArrivingSans7270, Inter" starts on Inter, then
     //     "RuneTestArrivingSans7270" arrives via follow_async_fallbacks() -> must fully rebuild.
@@ -413,8 +433,8 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         Some(prio0),
     );
     let prio1_pl = as_paragraphs(&prio1);
-    assert_eq!(ts_prio.shaped - shaped_before, 3, "all 3 pure-ASCII lines must rebuild in arriving higher-priority family");
-    assert_ne!(layout_ptrs(prio1_pl), prio0_ptrs);
+    assert_eq!(ts_prio.shaped - shaped_before, 1, "3 identical lines shape once and share Rc via fresh reuse after invalidation");
+    assert_rebuilt_shared(prio1_pl, &prio0_ptrs, "3a");
     assert!(
         (prio1_pl.full_width - prio0_w).abs() > 10.0,
         "monospace custom family width {} must replace proportional Inter width {}",
@@ -445,6 +465,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         None,
     );
     let bold0_ptrs = layout_ptrs(as_paragraphs(&bold0));
+    let bold0_weaks = layout_weaks(as_paragraphs(&bold0));
     let reg0_ptrs = layout_ptrs(as_paragraphs(&reg0));
 
     let semi_blob = Blob::new(Arc::new(INTER_SEMI));
@@ -463,8 +484,9 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         Alignment::Start,
         Some(bold0),
     );
-    assert_eq!(ts_bold.shaped - shaped_before_bold, 3, "weight 600 note must rebuild on Inter-SemiBold arrival");
-    assert_ne!(layout_ptrs(as_paragraphs(&bold1)), bold0_ptrs);
+    assert_eq!(ts_bold.shaped - shaped_before_bold, 1, "weight 600 identical lines shape once and share Rc on Inter-SemiBold arrival");
+    assert_rebuilt_shared(as_paragraphs(&bold1), &bold0_ptrs, "3b");
+    assert!(bold0_weaks.iter().all(|w| w.upgrade().is_none()));
 
     let shaped_before_reg = ts_bold.shaped;
     let reg1 = ts_bold.layout_text_owned(
@@ -493,6 +515,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         None,
     );
     let gen0_ptrs = layout_ptrs(as_paragraphs(&gen0));
+    let gen0_weaks = layout_weaks(as_paragraphs(&gen0));
     register_synthetic_cjk(&mut ts_gen);
     let shaped_before_gen = ts_gen.shaped;
     let gen1 = ts_gen.layout_text_owned(
@@ -503,8 +526,9 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         Alignment::Start,
         Some(gen0),
     );
-    assert_eq!(ts_gen.shaped - shaped_before_gen, 3, "Generic(_) prefix must force full rebuild");
-    assert_ne!(layout_ptrs(as_paragraphs(&gen1)), gen0_ptrs);
+    assert_eq!(ts_gen.shaped - shaped_before_gen, 1, "Generic(_) prefix identical lines shape once and share Rc on full rebuild");
+    assert_rebuilt_shared(as_paragraphs(&gen1), &gen0_ptrs, "3c");
+    assert!(gen0_weaks.iter().all(|w| w.upgrade().is_none()));
 }
 
 /// Suite 4: Non-fallback invalidations (`set_language`, `set_script_fallback`,
@@ -535,6 +559,7 @@ fn non_fallback_font_mutations_retain_full_invalidation() {
             None,
         );
         let ptrs0 = layout_ptrs(as_paragraphs(&tl0));
+        let old_weaks = layout_weaks(as_paragraphs(&tl0));
         let ep0 = ts.text_epoch();
         mutate(&mut ts);
         assert!(ts.text_epoch() > ep0, "{label}: must advance shaped_epoch");
@@ -553,6 +578,7 @@ fn non_fallback_font_mutations_retain_full_invalidation() {
         );
         assert_eq!(ts.shaped - shaped_before, 3, "{label}: must rebuild all 3 paragraphs");
         assert_ne!(layout_ptrs(as_paragraphs(&tl1)), ptrs0, "{label}: must not reuse old Layout Rcs");
+        assert!(old_weaks.iter().all(|w| w.upgrade().is_none()), "{label}: old Layout Rcs must be dropped");
     };
 
     check_full_invalidation("set_language", true, |ts| {

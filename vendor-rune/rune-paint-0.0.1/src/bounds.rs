@@ -6,11 +6,22 @@
 
 use crate::instance::{Instance, KIND_GLYPH, KIND_SLOT_LUT, Kind, kind_slot};
 use crate::shader_consts;
+use crate::spatial::{SPATIAL_PARAMS_MASK, SPATIAL_PARAMS_TAG, unpack_tagged_kind};
 
 /// Sentinel index for `None` (invalid `params[1]` with `<= 11.5` or NaN) in the 15-entry `Kind`
 /// tables. Every `None` entry inside `KIND_SLOT_LUT[0..30]` sits at `slot <= 23` (`<= 7.5`),
 /// so any `None` with `params[1] > 11.5` always falls outside `0..30`.
 const KIND_NONE: usize = Kind::COUNT;
+/// Non-zero `spatial_id` payload bits inside a `SPATIAL_PARAMS_TAG`-prefixed `Instance::params[1]`.
+const SPATIAL_ID_PAYLOAD_MASK: u32 = !SPATIAL_PARAMS_MASK & !0xF;
+/// Lowest valid spatial-tagged `params[1]` bit pattern (`spatial_id = 1`, `kind = 0`).
+const SPATIAL_TAGGED_MIN: u32 = SPATIAL_PARAMS_TAG | 0x10;
+
+const _: () = {
+    assert!(SPATIAL_ID_PAYLOAD_MASK == 0x000F_FFF0);
+    assert!((SPATIAL_PARAMS_TAG & !SPATIAL_PARAMS_MASK) == 0);
+    assert!(Kind::Rect.as_u32() < 16 && Kind::Glyph.as_u32() < 16);
+};
 
 #[inline(always)]
 const fn kind_slot_index(slot: u32) -> usize {
@@ -28,7 +39,10 @@ const fn kind_index_nonzero(bits: u32) -> usize {
     if slot < KIND_SLOT_LUT.len() as u32 {
         kind_slot_index(slot)
     } else {
-        KIND_NONE
+        match unpack_tagged_kind(bits) {
+            Some(kind) => kind.as_u8() as usize,
+            None => KIND_NONE,
+        }
     }
 }
 
@@ -310,7 +324,7 @@ fn turned_glyph_bounds(rect: [f32; 4], angle: f32) -> [f32; 4] {
 
 /// Band window clamp for a big shadow or border ring (`runtime/bands.rs`, `uv[2] < 0`).
 /// Kept inline: it makes no calls (no extra XMM spills) and fires on banded rects/shadows.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn clamp_band(rect: [f32; 4], uv: [f32; 4], lo0: f32, lo1: f32, hi0: f32, hi1: f32) -> (f32, f32, f32, f32) {
     let bx0 = rect[0] + uv[0];
     let by0 = rect[1] + uv[1];
@@ -378,43 +392,48 @@ impl Instance {
         }
     }
 
-    /// Fast path for the two dominant kinds (`Rect` and `Glyph`): pure integer tests, no LUT
-    /// load, no `uv` load for glyphs, and zero extra kind checks.
-    #[inline(always)]
+    /// Fast path for the two dominant kinds (`Rect` and `Glyph`), both untagged (`±0.0`, `2.0`) and
+    /// spatial-tagged (`SPATIAL_PARAMS_TAG | (sid << 4) | kind` with `sid != 0`): pure integer
+    /// tests, no LUT load, no `uv` load for glyphs, and zero extra kind checks.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn fast_rect_or_glyph_bounds<const DIRECT_HI: bool, const GLYPH_FIRST: bool>(
         &self,
         bits: u32,
         glyph_rot_pad: f32,
     ) -> Option<(f32, f32, f32, f32)> {
+        let is_tagged = bits.wrapping_sub(SPATIAL_TAGGED_MIN) < SPATIAL_ID_PAYLOAD_MASK;
         if GLYPH_FIRST {
-            if bits == KIND_GLYPH.to_bits() {
+            if bits == KIND_GLYPH.to_bits() || (is_tagged && (bits & 0xF) == Kind::Glyph.as_u32()) {
                 return Some(self.glyph_bounds(glyph_rot_pad));
             }
-            if (bits & 0x7FFF_FFFF) == 0 {
+            if (bits & 0x7FFF_FFFF) == 0 || (is_tagged && (bits & 0xF) == Kind::Rect.as_u32()) {
                 return Some(self.rect_bounds::<DIRECT_HI>());
             }
         } else {
-            if (bits & 0x7FFF_FFFF) == 0 {
+            if (bits & 0x7FFF_FFFF) == 0 || (is_tagged && (bits & 0xF) == Kind::Rect.as_u32()) {
                 return Some(self.rect_bounds::<DIRECT_HI>());
             }
-            if bits == KIND_GLYPH.to_bits() {
+            if bits == KIND_GLYPH.to_bits() || (is_tagged && (bits & 0xF) == Kind::Glyph.as_u32()) {
                 return Some(self.glyph_bounds(glyph_rot_pad));
             }
         }
         None
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn bounds_core<const DAMAGE: bool>(&self, glyph_rot_pad: f32) -> Option<(f32, f32, f32, f32)> {
         let bits = self.params[1].to_bits();
         if let Some(fast) = self.fast_rect_or_glyph_bounds::<DAMAGE, false>(bits, glyph_rot_pad) {
             return Some(fast);
         }
 
-        // Remaining kinds (`1.0..=13.0` and invalid): branchless 30-entry LUT + affine grow table.
+        // Remaining kinds (excluding `Rect` and `Glyph`): branchless 30-entry LUT + affine grow table.
         let slot = kind_slot(bits);
         let k = if slot < KIND_SLOT_LUT.len() as u32 {
             kind_slot_index(slot)
+        } else if let Some(kind) = unpack_tagged_kind(bits) {
+            debug_assert!(!matches!(kind, Kind::Rect | Kind::Glyph));
+            kind.as_u8() as usize
         } else if bits_gt_uber_max(bits) {
             return None;
         } else {
@@ -561,7 +580,7 @@ impl Instance {
     /// [`Self::layer_bounds`] when the caller has already ruled out `Kind::Layer` and
     /// `Kind::LayerEnd` (`render/layers.rs`, `render/cpu_boot/bin.rs`). Fast-paths the two
     /// dominant kinds (`Glyph` and `Rect`) without LUT loads or `uv` reads on glyphs.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)]
     pub fn layer_bounds_non_scope(&self) -> (f32, f32, f32, f32) {
         let bits = self.params[1].to_bits();
@@ -569,6 +588,7 @@ impl Instance {
             fast
         } else {
             let k = kind_index_nonzero(bits);
+            debug_assert!(k != Kind::Glyph.as_u8() as usize && k != Kind::Rect.as_u8() as usize);
             let p2 = if k == Kind::Effect.as_u8() as usize {
                 self.params[2].max(0.0)
             } else {

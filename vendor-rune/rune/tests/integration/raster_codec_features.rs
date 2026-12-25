@@ -38,7 +38,7 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
 
     assert!(
         rune_manifest.contains(
-            r#"png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs"]"#
+            r#"png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs", "rune-host/png", "rune-shell/png", "rune-devtools/png"]"#
         ),
         "rune `png` feature must forward to text-full, rune-image, rune-text, rune-transfer, and optional dep:rune-codecs"
     );
@@ -52,8 +52,8 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
     );
     for feat in ["jpeg", "gif", "webp", "bmp", "ico", "icc"] {
         assert!(
-            rune_manifest.contains(&format!(r#"{feat} = ["rune-image/{feat}"]"#)),
-            "rune `{feat}` feature must forward to `rune-image/{feat}`"
+            rune_manifest.contains(&format!(r#"{feat} = ["rune-image?/{feat}"]"#)),
+            "rune `{feat}` feature must forward to `rune-image?/{feat}`"
         );
     }
     assert!(
@@ -65,8 +65,8 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
         "rune-image default must not enable opt-in `jpeg-encode`: {image_default}"
     );
     assert!(
-        rune_manifest.contains(r#"jpeg-encode = ["rune-image/jpeg-encode"]"#),
-        "rune `jpeg-encode` feature must forward to `rune-image/jpeg-encode`"
+        rune_manifest.contains(r#"jpeg-encode = ["rune-image?/jpeg-encode"]"#),
+        "rune `jpeg-encode` feature must forward to `rune-image?/jpeg-encode`"
     );
     assert!(
         rune_default.contains(r#""animated""#),
@@ -79,8 +79,8 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
     assert!(
         rune_manifest
             .lines()
-            .any(|line| line.trim() == r#"animated = ["rune-image/animated"]"#),
-        "rune `animated` feature must forward to `rune-image/animated`"
+            .any(|line| line.trim() == r#"animated = ["rune-image?/animated"]"#),
+        "rune `animated` feature must forward to `rune-image?/animated`"
     );
 
     assert!(

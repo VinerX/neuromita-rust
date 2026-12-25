@@ -5,35 +5,35 @@ use super::*;
 macro_rules! style_setters {
     () => {};
     ($(#[$m:meta])* [set] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p; self }
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [some] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p); self }
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p); self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [pts] $f:ident($p:ident: f32) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = crate::markdown::table::pts($p); self }
+        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = crate::markdown::table::pts($p); self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [pos] $f:ident($p:ident: f32) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = ($p.is_finite() && $p > 0.0).then_some($p); self }
+        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = ($p.is_finite() && $p > 0.0).then_some($p); self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [margin] $f:ident($a:ident: f32, $b:ident: f32) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $a: f32, $b: f32) -> Self { self.$($path).+ = [crate::markdown::table::pts($a), crate::markdown::table::pts($b)]; self }
+        $(#[$m])* pub fn $f(mut self, $a: f32, $b: f32) -> Self { self.$($path).+ = [crate::markdown::table::pts($a), crate::markdown::table::pts($b)]; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [pair] $f:ident($a:ident: $A:ty, $b:ident: $B:ty) => ($($pa:ident).+, $($pb:ident).+); $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self }
+        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [triple] $f:ident($a:ident: $A:ty, $b:ident: $B:ty, $c:ident: $C:ty) => ($($pa:ident).+, $($pb:ident).+, $($pc:ident).+); $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B, $c: $C) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self.$($pc).+ = $c; self }
+        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B, $c: $C) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self.$($pc).+ = $c; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [val] $f:ident($($p:ident: $T:ty),+) => $($path:ident).+ = $e:expr; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $($p: $T),+) -> Self { self.$($path).+ = $e; self }
+        $(#[$m])* pub fn $f(mut self, $($p: $T),+) -> Self { self.$($path).+ = $e; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
 }
@@ -125,6 +125,33 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::from_kit(&k).heading_color(k.c.text_accent);
         /// ```
         [some] heading_color(c: Color) => heading_color;
+        /// Whether a heading that opens the document keeps its top margin (`false` by default,
+        /// giving the first block 0 top margin).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).lead_heading_margin(true);
+        /// ```
+        [set] lead_heading_margin(on: bool) => lead_heading_margin;
+        /// Line height in points for paragraphs inside lists (and their list markers / task
+        /// checkboxes), leaving top-level and quote paragraphs at [`Self::body_font`]'s line height.
+        /// Non-finite or non-positive values restore the body line height.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).list_item_line_height(20.0);
+        /// ```
+        [pos] list_item_line_height(lh: f32) => list_item_line_height;
+        /// Background chip behind inline code turned into a link by [`Markdown::code_link`] (none
+        /// by default). Uses [`Self::inline_code_pad`] horizontally, `vpad` vertically, and corner
+        /// radius `radius` in points (negative or non-finite values clamp to `0.0`).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::{Kit, MarkdownStyle};
+        /// # let k = Kit::neutral(false);
+        /// let _s = MarkdownStyle::from_kit(&k).linked_code_chip(k.c.text_accent.alpha(0.12), 1.0, 4.0);
+        /// ```
+        [val] linked_code_chip(fill: Color, vpad: f32, radius: f32) => linked_code_chip = Some(LinkedCodeChip { fill, vpad: crate::markdown::table::pts(vpad), radius: crate::markdown::table::pts(radius) });
         /// Code blocks and diffs. Inline code is set in the app's mono slot, so keep this on
         /// `Family::Mono` for the two to match; for the platform's monospaced font (SF Mono) in
         /// both, name `ui-monospace` in the mono slot of `AppSpec::families`.
@@ -168,10 +195,11 @@ impl MarkdownStyle {
         /// (off by default: they align to the column's start edge). Does nothing without a
         /// `prose_width`. Under [`Self::table_full_width`]`(true)` a table narrower than the prose
         /// width keeps the prose width, so it lines up with the paragraphs above and below; under the
-        /// default `table_full_width(false)` it is as wide as its content and centred. Either way, a
-        /// table wider than the prose width widens its columns toward the full column and breaks out
-        /// evenly on both sides, scrolling with [`Self::table_fade`] only when even its narrowest
-        /// columns do not fit. Only top-level tables centre or break out: one in a quote or list stays
+        /// default `table_full_width(false)` it is as wide as its content and, with a known
+        /// [`Self::text_width`], starts at the prose width's start edge. Either way, a table wider
+        /// than the prose width widens its columns toward the full column and breaks out evenly on
+        /// both sides, scrolling with [`Self::table_fade`] only when even its narrowest columns do
+        /// not fit. Only top-level tables centre or break out: one in a quote or list stays
         /// at its indent, inside the measure that caps the quote or list.
         ///
         /// ```no_run
@@ -179,6 +207,28 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true);
         /// ```
         [set] prose_center(on: bool) => prose_center;
+        /// Under [`Self::prose_center`], caps paragraphs, headings, lists and quotes at `points` wide
+        /// from the start edge of the centred [`Self::prose_width`], while other top-level blocks keep
+        /// using the whole `prose_width`. Blocks inside a list or quote stay inside `points`. Does
+        /// nothing without `prose_center` and `prose_width`, or when it is wider than `prose_width`.
+        /// Non-finite or non-positive values clear the cap (off by default).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true).prose_text_width(560.0);
+        /// ```
+        [pos] prose_text_width(points: f32) => prose_text_width;
+        /// Under [`Self::prose_center`] with a known [`Self::text_width`], whether a top-level table
+        /// narrower than the prose width hangs its frame and first-column padding into the start
+        /// gutter, so the text in its first column lines up with the prose above and below instead
+        /// of its border (off by default: the border lines up). Tables as wide as the prose width or
+        /// wider are centred either way.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true).table_hang_text(true);
+        /// ```
+        [set] table_hang_text(on: bool) => table_hang_text;
         /// How far the sides of a code block that scrolls sideways ([`Markdown::scroll_wide`]) fade
         /// out, in points: 12 by default, 0 for a hard edge as a web page's `overflow: auto` clips.
         [pts] wide_fade(points: f32) => wide_fade;
@@ -271,6 +321,7 @@ impl MarkdownStyle {
     pub fn link(mut self, c: Color) -> Self {
         self.accent = c;
         self.link_underline = c.alpha(0.4);
+        self.invalidate_digest();
         self
     }
     /// The column a list's markers sit centred in (32 by default), and the gap between its
@@ -278,6 +329,7 @@ impl MarkdownStyle {
     pub fn list(mut self, indent: f32, gap: f32) -> Self {
         self.list_indent = crate::markdown::table::pts(indent);
         self.list_gap = crate::markdown::table::pts(gap);
+        self.invalidate_digest();
         self
     }
     /// Inline code's size as a multiple of the surrounding text, and its weight (the family is
@@ -285,15 +337,18 @@ impl MarkdownStyle {
     pub fn inline_code_font(mut self, scale: f32, weight: f32) -> Self {
         if scale.is_finite() && scale > 0.0 {
             self.inline_code_scale = scale;
+            self.invalidate_digest();
         }
         if weight.is_finite() && weight > 0.0 {
             self.inline_code_weight = weight;
+            self.invalidate_digest();
         }
         self
     }
     pub fn strong_weight(mut self, w: f32) -> Self {
         if w.is_finite() && w > 0.0 {
             self.strong_weight = w;
+            self.invalidate_digest();
         }
         self
     }
@@ -303,6 +358,7 @@ impl MarkdownStyle {
     pub fn diagram_max_width(mut self, points: f32) -> Self {
         if points.is_finite() {
             self.diagram.max_width = points.max(120.0);
+            self.invalidate_digest();
         }
         self
     }
@@ -312,6 +368,7 @@ impl MarkdownStyle {
     pub fn diagram_min_scale(mut self, k: f32) -> Self {
         if k.is_finite() {
             self.diagram.min_scale = k.clamp(0.0, 1.0);
+            self.invalidate_digest();
         }
         self
     }
@@ -324,6 +381,37 @@ impl MarkdownStyle {
             pad: crate::markdown::table::pts(pad),
             text: Some(text),
         };
+        self.invalidate_digest();
+        self
+    }
+    /// Heading text colour for a single heading `level` (1 to 6; out-of-range values clamp to
+    /// `1..=6`), overriding [`Self::heading_color`] and the default `text`/`muted` colours for
+    /// that level alone.
+    ///
+    /// ```no_run
+    /// # use rune_kit_core::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).heading_level_color(1, k.c.text_accent);
+    /// ```
+    pub fn heading_level_color(mut self, level: u8, c: Color) -> Self {
+        let i = (level.clamp(1, 6) - 1) as usize;
+        self.heading_level_colors[i] = Some(c);
+        self.invalidate_digest();
+        self
+    }
+    /// A 1 pt bottom rule in `color` drawn `pad` points below headings of `level` (1 to 6;
+    /// out-of-range values clamp to `1..=6`), matching CSS `border-bottom` + `padding-bottom`.
+    /// Negative or non-finite `pad` clamps to `0.0`.
+    ///
+    /// ```no_run
+    /// # use rune_kit_core::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).heading_rule(1, k.c.border_base, 6.0);
+    /// ```
+    pub fn heading_rule(mut self, level: u8, color: Color, pad: f32) -> Self {
+        let i = (level.clamp(1, 6) - 1) as usize;
+        self.heading_rule[i] = Some((color, crate::markdown::table::pts(pad)));
+        self.invalidate_digest();
         self
     }
     /// The font of heading `level` (1 to 6; out-of-range values clamp to `1..=6`). Level 3 sets
@@ -331,6 +419,7 @@ impl MarkdownStyle {
     /// 1 to 3 or 1 to 4 cascade cleanly while levels 5 and 6 can be overridden independently.
     pub fn heading_font(mut self, level: u8, f: TextStyle) -> Self {
         set_heading(&mut self.headings, level, f);
+        self.invalidate_digest();
         self
     }
     /// The space above and below heading `level` (1 to 6; out-of-range values clamp to `1..=6`).
@@ -347,6 +436,7 @@ impl MarkdownStyle {
             level,
             [crate::markdown::table::pts(top), crate::markdown::table::pts(bottom)],
         );
+        self.invalidate_digest();
         self
     }
     /// Tints added and removed lines' text `amount` (0 to 1) of the way toward the theme's green
@@ -358,11 +448,13 @@ impl MarkdownStyle {
         let t = amount.clamp(0.0, 1.0);
         self.diff_add_text = tint(self.text, self.diff_hues[0], t);
         self.diff_remove_text = tint(self.text, self.diff_hues[1], t);
+        self.invalidate_digest();
         self
     }
     /// The colour of one kind of token in highlighted code blocks.
     pub fn syntax(mut self, kind: Syntax, c: Color) -> Self {
         self.syntax = self.syntax.with(kind, c);
+        self.invalidate_digest();
         self
     }
 }
@@ -385,6 +477,7 @@ impl MarkdownStyle {
         geometry: rune_mermaid::FlowchartGeometry,
     ) -> Self {
         self.diagram_flowchart = geometry;
+        self.invalidate_digest();
         self
     }
 }

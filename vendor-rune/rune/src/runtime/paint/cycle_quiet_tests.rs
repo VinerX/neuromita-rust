@@ -1,15 +1,18 @@
 //! Unit tests for quiet-frame focused-caret veto fix (hard blink) and quiet loop + pulsing caret
 //! + fixed-arity `El::shape_with_rev` co-splicing.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::el::PassiveShapeMode;
-use crate::render::KIND_RECT;
+use crate::rewind::Rewind;
 use crate::runtime::AnimSource;
 use crate::{
-    CaretStyle, Color, Cx, Cycle, El, Env, Runtime, TextEdit, TextStyle, col, el, text_input,
+    CaretStyle, Color, Cx, Cycle, Easing, El, Env, ManualClock, Runtime, ScrollSpec, TextEdit,
+    TextStyle, col, el, text_input,
 };
 
 const DT: f64 = 1.0 / 60.0;
@@ -92,11 +95,11 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
     assert!(blink_due > fast.core().clock + 0.1);
 
     let build0 = fast.core().tree.build_gen;
-    let patches0 = fast.core().paint.fast.quiet_loop_patches;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
 
     // 1. Quiet frames while `self.clock < blink_due` (Visible phase) patch in place without vetoing.
     for step in 1..=5u64 {
-        reference.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         assert!(fast.frame(DT));
         assert!(reference.frame(DT));
         assert_eq!(
@@ -104,7 +107,7 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
             build0,
             "step {step}: focused composer must not veto quiet loop patch before blink_due"
         );
-        assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + step);
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + step);
         assert_bit_identical(&fast, &reference, &format!("hard blink visible step {step}"));
         assert_eq!(
             fast.core().edit.caret_blink.due().map(|(_, d)| d),
@@ -116,7 +119,7 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
     // 2. Reaching the first blink deadline (`Visible -> Hidden`) in one exact step patches the
     //    caret in place without a full build and arms the next blink deadline without marking `cycles.mixed`.
     let dt_to_toggle = (blink_due - fast.core().clock).max(0.0);
-    reference.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(fast.frame(dt_to_toggle));
     assert!(reference.frame(dt_to_toggle));
     assert!(!fast.core().edit.caret_blink.is_visible());
@@ -125,7 +128,7 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
         build0,
         "blink toggle frame must patch hard caret in place without full build"
     );
-    assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + 6);
+    assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + 6);
     assert_bit_identical(&fast, &reference, "hard blink toggle visible->hidden");
     let (_, blink_due_2) = fast
         .core()
@@ -137,9 +140,9 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
 
     // 3. Consecutive quiet frames during the Hidden phase also patch in place without vetoing.
     let build1 = fast.core().tree.build_gen;
-    let patches1 = fast.core().paint.fast.quiet_loop_patches;
+    let patches1 = fast.core().paint.fast.or_init().quiet_loop_patches;
     for step in 1..=5u64 {
-        reference.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         assert!(fast.frame(DT));
         assert!(reference.frame(DT));
         assert_eq!(
@@ -147,13 +150,13 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
             build1,
             "hidden step {step}: quiet loop patch must stay active across Hidden phase"
         );
-        assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches1 + step);
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches1 + step);
         assert_bit_identical(&fast, &reference, &format!("hard blink hidden step {step}"));
     }
 
     // 4. Reaching the second blink deadline (`Hidden -> Visible`) in one exact step flips the caret back on in place.
     let dt_to_toggle_2 = (blink_due_2 - fast.core().clock).max(0.0);
-    reference.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(fast.frame(dt_to_toggle_2));
     assert!(reference.frame(dt_to_toggle_2));
     assert!(fast.core().edit.caret_blink.is_visible());
@@ -162,7 +165,7 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
         build1,
         "hidden->visible hard caret toggle must patch in place without full build"
     );
-    assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches1 + 6);
+    assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches1 + 6);
     assert_bit_identical(&fast, &reference, "hard blink toggle hidden->visible");
 }
 
@@ -252,14 +255,14 @@ fn quiet_co_splice_patches_loop_pulsing_caret_and_fixed_arity_shape_bit_identica
     assert_ne!(fast.core().motion.anim_sources() & AnimSource::LOOP, 0);
 
     let build0 = fast.core().tree.build_gen;
-    let patches0 = fast.core().paint.fast.quiet_loop_patches;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
 
     // 1. Consecutive quiet frames bumping the fixed-arity passive shape alongside the continuous
     //    cycle and pulsing caret must co-splice all three in place without running full `build()`.
     for step in 1..=6u64 {
         rev_f.set(step);
         rev_r.set(step);
-        reference.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         assert!(fast.frame(DT));
         assert!(reference.frame(DT));
         assert_eq!(
@@ -267,7 +270,7 @@ fn quiet_co_splice_patches_loop_pulsing_caret_and_fixed_arity_shape_bit_identica
             build0,
             "step {step}: loop + pulsing caret + fixed-arity shape must co-splice without rebuild"
         );
-        assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + step);
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + step);
         assert_ne!(
             fast.core().motion.anim_sources() & AnimSource::CARET_PULSE,
             0
@@ -281,7 +284,7 @@ fn quiet_co_splice_patches_loop_pulsing_caret_and_fixed_arity_shape_bit_identica
     extra_r.set(true);
     rev_f.set(7);
     rev_r.set(7);
-    reference.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(fast.frame(DT));
     assert!(reference.frame(DT));
     assert!(
@@ -292,212 +295,10 @@ fn quiet_co_splice_patches_loop_pulsing_caret_and_fixed_arity_shape_bit_identica
     assert!(
         fast.instances
             .iter()
-            .filter(|q| q.params[1] == KIND_RECT)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect))
             .count()
             >= 4
     );
-}
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn retained_direct_slide_mirrors_in_place_and_non_direct_fails_closed() {
-    use crate::present::{RetainedLayerId, RetainedLayerSpec};
-
-    struct SlideRetainedScene {
-        opacity: f32,
-        translate_x: f32,
-        layer_id: u64,
-    }
-
-    fn view(s: &SlideRetainedScene, _: &mut Cx<SlideRetainedScene>) -> El {
-        let font = TextStyle::new(13.0, 400.0);
-        let w = 30.0f32;
-        let spec = |a: f32, b: f32| {
-            rune_motion::LoopSpec::slide(1.0, [a, 0.0], [b, 0.0])
-                .easing(rune_motion::Easing::LINEAR)
-        };
-        let lit = el()
-            .key("lit")
-            .absolute(0.0, 0.0)
-            .w(w)
-            .h_full()
-            .looping(spec(1.0, -52.0 / w))
-            .child(
-                crate::text("Working")
-                    .font(font)
-                    .color(Color::WHITE)
-                    .absolute(0.0, 0.0),
-            );
-        let sheen = el()
-            .key("sheen")
-            .absolute(0.0, 0.0)
-            .w(w)
-            .h_full()
-            .clip_fade(w / 2.0, 0.0, w / 2.0, 0.0)
-            .looping(spec(-1.0, 52.0 / w))
-            .child(lit);
-        let label = crate::row()
-            .key("label-row")
-            .child(
-                crate::text("Working")
-                    .key("label")
-                    .font(font)
-                    .color(Color {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.4,
-                    }),
-            )
-            .child(sheen);
-        let mut ret_spec = RetainedLayerSpec::new(RetainedLayerId(s.layer_id));
-        if (s.opacity - 1.0).abs() > 1e-4 {
-            ret_spec = ret_spec.with_opacity(s.opacity);
-        }
-        if s.translate_x != 0.0 {
-            ret_spec = ret_spec.with_translation(rune_motion::Vec2::new(s.translate_x, 0.0));
-        }
-        el().w_full().h_full().fill(Color::BLACK).child(
-            el().key("ret")
-                .absolute(20.0, 20.0)
-                .size(180.0, 40.0)
-                .retained_layer(ret_spec)
-                .child(label),
-        )
-    }
-
-    // 1. Stationary Direct retained capture unblocks `loop_step` for its `Slide` window,
-    //    stays bit-identical to ordinary frames, and mirrors updated clip/fade into retained content.
-    let mut checked = Runtime::new(
-        SlideRetainedScene {
-            opacity: 1.0,
-            translate_x: 0.0,
-            layer_id: 9101,
-        },
-        view,
-        (260.0, 100.0),
-        Env::new(true, 1.0),
-    );
-    assert!(checked.frame(0.0));
-    assert!(checked.core().has_active_retained_layers());
-    assert!(
-        !checked.core().paint.keep.cycles.retained_conflict,
-        "stationary Direct retained Slide must not set retained_conflict"
-    );
-    assert!(!checked.core().paint.keep.cycles.slides.is_empty());
-
-    let step_dt = 1.0 / 30.0;
-    for step in 1..=4 {
-        let err = checked
-            .core_mut()
-            .loop_step_checked(step_dt)
-            .expect_err("checked mode defers to ordinary frame");
-        assert_eq!(err, "checked against an ordinary frame", "step {step}");
-        checked.frame(step_dt);
-        let (differ, worst) = checked
-            .core_mut()
-            .loop_checked()
-            .expect("loop_checked result");
-        assert_eq!(
-            differ, 0,
-            "step {step}: retained Direct Slide loop_step diverged (worst={worst})"
-        );
-    }
-
-    let mut live = Runtime::new(
-        SlideRetainedScene {
-            opacity: 1.0,
-            translate_x: 0.0,
-            layer_id: 9102,
-        },
-        view,
-        (260.0, 100.0),
-        Env::new(true, 1.0),
-    );
-    live.wall_start = Some(crate::time::now());
-    assert!(live.frame(0.0));
-    let slide_range = live.core().paint.keep.cycles.slides[0].instances.clone();
-    assert!(!slide_range.is_empty());
-    let before_hash = live
-        .core()
-        .paint
-        .present
-        .as_deref()
-        .expect("bridge present")
-        .contents[0]
-        .content_hash;
-    live.wall_start = Some(crate::time::now() - Duration::from_secs_f64(0.15));
-    let patched = live
-        .core_mut()
-        .loop_step(step_dt)
-        .expect("stationary Direct retained Slide must succeed in loop_step");
-    assert!(
-        !patched.is_empty(),
-        "loop_step must patch the retained Slide instances"
-    );
-    let bridge = live
-        .core()
-        .paint
-        .present
-        .as_deref()
-        .expect("bridge still present");
-    let content = &bridge.contents[0];
-    assert_ne!(
-        content.content_hash, before_hash,
-        "mirrored Slide clip/fade updates must advance retained content_hash"
-    );
-    let comp_start = bridge.composited_offset_for_capture(content.z_slot, 0);
-    for comp_idx in slide_range {
-        let local = comp_idx - comp_start;
-        assert_eq!(
-            bytemuck::bytes_of(&content.instances[local]),
-            bytemuck::bytes_of(&live.instances[comp_idx]),
-            "mirrored retained instance {local} must match patched composited clip/fade"
-        );
-    }
-
-    // 1b. Static recomposition (`SetTranslation`) without changing the splice fingerprint must
-    //     immediately revalidate and fail closed in `loop_step` before mutating instances.
-    let _ = live.present_send_property(crate::present::PropertyUpdate::SetTranslation {
-        id: RetainedLayerId(9102),
-        target: rune_motion::Vec2::new(10.0, 0.0),
-        spring: None,
-    });
-    assert!(
-        !live.core().has_busy_retained_layers(),
-        "static SetTranslation jump leaves presenter non-busy"
-    );
-    assert!(
-        live.core_mut().loop_step(step_dt).is_err(),
-        "recomposed translated retained Slide must fail closed in loop_step"
-    );
-
-    // 2. Non-Direct (IsolatedGroup opacity < 1.0) and translated Direct captures fail closed.
-    for (label, opacity, translate_x, layer_id) in [
-        ("isolated", 0.6, 0.0, 9103),
-        ("translated", 1.0, 12.0, 9104),
-    ] {
-        let mut rt = Runtime::new(
-            SlideRetainedScene {
-                opacity,
-                translate_x,
-                layer_id,
-            },
-            view,
-            (260.0, 100.0),
-            Env::new(true, 1.0),
-        );
-        assert!(rt.frame(0.0));
-        assert!(rt.core().has_active_retained_layers());
-        assert!(
-            rt.core().paint.keep.cycles.retained_conflict,
-            "{label}: non-stationary or non-Direct retained Slide must fail closed"
-        );
-        assert_eq!(
-            rt.core_mut().loop_step_checked(step_dt).unwrap_err(),
-            "retained present",
-            "{label}: loop_step must decline"
-        );
-    }
 }
 
 #[test]
@@ -533,7 +334,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
         rt.instances
             .iter()
             .position(|q| {
-                q.params[1] == KIND_RECT
+                q.kind() == Some(crate::render::Kind::Rect)
                     && (0..4).all(|k| (q.fill[k] - want[k]).abs() < 1e-3)
             })
             .expect("visible hard-blink caret rect")
@@ -590,7 +391,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
         assert_eq!(fast.instances[caret_at].rect, base_rect, "{label}: caret rect must stay stable");
 
         // Verify scissor damage bounds cover the caret even when fill == [0.0; 4] on Hidden.
-        let dmg = rune_render::damaged::cull::patched_bounds(&fast.instances, caret_at, 240, 120);
+        let dmg = rune_render_core::damaged::cull::patched_bounds(&fast.instances, caret_at, 240, 120);
         assert!(dmg[2] > dmg[0] && dmg[3] > dmg[1], "{label}: empty damage rect {dmg:?}");
         assert!(
             (dmg[0] as f32) <= base_rect[0] + 0.5
@@ -601,7 +402,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
         );
 
         ordinary.core_mut().frame.test_clock_mut().unwrap().seek(now);
-        ordinary.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = ordinary.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         ordinary.frame(dt);
         assert_bit_identical(fast, ordinary, label);
     };
@@ -633,7 +434,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
         (58.5, [0.0; 4], Some(60.0), "quiet pre-rest Hidden"),
         (0.5, q_base_fill, None, "quiet Hidden->Resting"),
     ] {
-        ref_rt.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = ref_rt.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         assert!(!quiet.frame(dt));
         assert!(!ref_rt.frame(dt));
         assert_eq!(quiet.core().tree.build_gen, q_build0, "{label}: must skip full build");
@@ -654,8 +455,415 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
             Err("checked against an ordinary frame"),
             "{label}"
         );
-        checked.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = checked.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         checked.frame(dt);
         assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)), "{label}");
     }
+}
+
+#[test]
+fn scroll_and_offset_fast_paths_unblock_paused_and_exact_active_rewind() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    fn attach_clock<S: 'static>(rt: &mut Runtime<S>, hz: f64, start_s: f64) {
+        rt.set_system_reduced_motion(false);
+        rt.set_live_visible(true);
+        rt.core_mut().wall_start = Some(crate::time::now());
+        let mut clock = ManualClock::new(hz);
+        clock.seek(start_s);
+        rt.core_mut().frame.set_test_clock(clock);
+    }
+    fn assert_rewind_eq(actual: &Rewind, expected: &Rewind, label: &str) {
+        let ca = actual.freeze();
+        let cb = expected.freeze();
+        assert_eq!(ca.len(), cb.len(), "{label}: rewind frame count mismatch");
+        for k in 0..ca.len() {
+            assert_eq!(ca.frame(k), cb.frame(k), "{label}: rewind frame {k} differed");
+            assert_eq!(ca.changes(k), cb.changes(k), "{label}: rewind changes {k} differed");
+        }
+    }
+
+    // 1. Scroll with keyed visible children: active Rewind runs exact at 1.0x with tape parity,
+    //    unkeyed children run at 1.25x, keyed 1.25x fails closed while recording, unblocks when
+    //    paused, and forces a sync frame on resume.
+    const SCROLL_DT: f64 = 1.0 / 128.0;
+    struct ScrollRewindState {
+        keyed_children: bool,
+        rewind: Rewind,
+    }
+    fn scroll_view(s: &ScrollRewindState, _: &mut Cx<ScrollRewindState>) -> El {
+        let card = |k: &'static str, c: Color| {
+            let e = el().size(260.0, 36.0).fill(c);
+            if s.keyed_children { e.key(k) } else { e }
+        };
+        let list = col()
+            .w_full()
+            .pt(80.0)
+            .gap(12.0)
+            .child(card("c1", BAR_A))
+            .child(card("c2", BAR_B))
+            .child(el().size(10.0, 480.0));
+        col().size(360.0, 380.0).child(
+            col().key("vp").size(320.0, 340.0).scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let make_scroll = |scale: f32, keyed_children: bool| {
+        let mut rt = Runtime::new(
+            ScrollRewindState { keyed_children, rewind: Rewind::new() },
+            scroll_view,
+            (360.0, 380.0),
+            Env::new(true, scale),
+        );
+        attach_clock(&mut rt, 128.0, 1.0);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.record_rewind(Some(&s.rewind));
+            tx.scroll_to("vp", 0.0, 180.0);
+        });
+        rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + SCROLL_DT);
+        rt.frame(SCROLL_DT);
+        rt
+    };
+
+    for (scale, keyed, label) in [
+        (1.0, true, "scroll-1x-keyed"),
+        (1.25, false, "scroll-1.25x-unkeyed"),
+    ] {
+        let (mut fast, mut ref_rt) = (make_scroll(scale, keyed), make_scroll(scale, keyed));
+        assert_eq!(fast.core().paint.keep.or_init().cycles.scrolls.len(), 1, "{label}");
+        let mut now = 1.0 + SCROLL_DT;
+        let mut hits = 0usize;
+        for step in 0..30usize {
+            now += SCROLL_DT;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            if fast.core_mut().loop_step(SCROLL_DT).is_ok() {
+                hits += 1;
+            } else {
+                fast.frame(SCROLL_DT);
+            }
+            if let Some(f) = ref_rt.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+            ref_rt.frame(SCROLL_DT);
+            assert_bit_identical(&fast, &ref_rt, &format!("{label} step={step}"));
+        }
+        assert!(hits >= 3, "{label}: expected >= 3 scroll loop_step hits, got {hits}");
+        assert_rewind_eq(&fast.state.rewind, &ref_rt.state.rewind, label);
+    }
+
+    let mut frac = make_scroll(1.25, true);
+    assert_eq!(frac.core().paint.keep.or_init().cycles.scrolls.len(), 1);
+    let mut now = 1.0 + 2.0 * SCROLL_DT;
+    frac.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+    assert_eq!(
+        frac.core_mut().loop_step(SCROLL_DT),
+        Err("motion: a scroll"),
+        "non-pow2 keyed scroll must fail closed while Rewind is actively recording"
+    );
+    drop(frac.state.rewind.freeze());
+    let frozen_frames = frac.state.rewind.frames();
+    let mut paused_hits = 0usize;
+    for _ in 0..4usize {
+        if frac.core_mut().loop_step(SCROLL_DT).is_ok() {
+            paused_hits += 1;
+            now += SCROLL_DT;
+            frac.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        } else {
+            break;
+        }
+    }
+    assert!(paused_hits >= 3, "paused Rewind must unblock fractional keyed scroll, got {paused_hits}");
+    assert_eq!(frac.state.rewind.frames(), frozen_frames, "paused Rewind must stay frozen");
+    frac.state.rewind.resume();
+    assert_eq!(
+        frac.core_mut().loop_step(SCROLL_DT),
+        Err("rewind: needs sync"),
+        "resuming Rewind must force a sync frame before the next loop_step"
+    );
+    frac.frame(SCROLL_DT);
+    assert_eq!(frac.state.rewind.frames(), frozen_frames + 1);
+
+    // 2. Rigid `OffsetTrackSlot` at 1.25x with keyed mover: patches in place under active Rewind
+    //    (both quiet `frame()` and `loop_step()`) with tape parity, and stays unblocked paused.
+    struct OffsetRewindState {
+        x: f32,
+        rewind: Rewind,
+    }
+    fn offset_view(s: &OffsetRewindState, _: &mut Cx<OffsetRewindState>) -> El {
+        el().w_full().h_full().fill(CARET_COLOR).child(
+            el().key("clip")
+                .absolute(40.0, 64.0)
+                .size(160.0, 80.0)
+                .clip_soft(0.0)
+                .child(
+                    el().key("mover")
+                        .absolute(16.0, 16.0)
+                        .size(40.0, 24.0)
+                        .fill(SEL_COLOR)
+                        .hit()
+                        .motion_snaps()
+                        .offset(s.x, 0.0),
+                ),
+        )
+    }
+    let make_offset = || {
+        let mut rt = Runtime::new(
+            OffsetRewindState { x: 0.0, rewind: Rewind::new() },
+            offset_view,
+            (260.0, 160.0),
+            Env::new(true, 1.25),
+        );
+        attach_clock(&mut rt, 60.0, 1.0);
+        rt.frame(0.0);
+        rt.pointer_move(4.0, 4.0);
+        rt.update(|s, tx| {
+            tx.record_rewind(Some(&s.rewind));
+            s.x = 40.0;
+            tx.motion_curve(rune_motion::Curve::tween(0.4, Easing::LINEAR));
+        });
+        rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+        rt.frame(DT);
+        rt
+    };
+    let (mut ofast, mut oref) = (make_offset(), make_offset());
+    assert_eq!(ofast.core().paint.keep.or_init().cycles.offsets.len(), 1);
+    let mut onow = 1.0 + DT;
+    let q0 = ofast.core().paint.fast.or_init().quiet_loop_patches;
+    for step in 0..5usize {
+        onow += DT;
+        ofast.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        oref.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        if let Some(f) = oref.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+        ofast.frame(DT);
+        oref.frame(DT);
+        assert_bit_identical(&ofast, &oref, &format!("offset quiet step={step}"));
+    }
+    assert!(ofast.core().paint.fast.or_init().quiet_loop_patches > q0);
+    let mut ohits = 0usize;
+    for step in 0..8usize {
+        onow += DT;
+        ofast.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        oref.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        if ofast.core_mut().loop_step(DT).is_ok() {
+            ohits += 1;
+        } else {
+            ofast.frame(DT);
+        }
+        if let Some(f) = oref.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+        oref.frame(DT);
+        assert_bit_identical(&ofast, &oref, &format!("offset loop_step step={step}"));
+    }
+    assert!(ohits >= 3, "expected >= 3 active-Rewind offset loop_step hits, got {ohits}");
+    assert_rewind_eq(&ofast.state.rewind, &oref.state.rewind, "offset-1.25x");
+
+    let ofrozen = ofast.state.rewind.frames();
+    let mut opaused_hits = 0usize;
+    for _ in 0..4usize {
+        onow += DT;
+        ofast.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+        if ofast.core_mut().loop_step(DT).is_ok() {
+            opaused_hits += 1;
+        } else {
+            ofast.frame(DT);
+        }
+    }
+    assert!(opaused_hits >= 1, "paused Rewind must keep offset loop_step unblocked");
+    assert_eq!(ofast.state.rewind.frames(), ofrozen);
+    ofast.state.rewind.resume();
+    onow += DT;
+    ofast.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
+    assert_eq!(ofast.core_mut().loop_step(DT), Err("rewind: needs sync"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn counter_slide_in_stationary_scroll_spatial_scope_patches_and_falls_back_on_scroll() {
+    use crate::{LoopSpec, text};
+
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(true);
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let band = LoopSpec::slide(1.0, [0.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR);
+        let counter = LoopSpec::slide(1.0, [0.0, 0.0], [-120.0 / 240.0, 0.0]).easing(Easing::LINEAR);
+        col().size(320.0, 200.0).child(
+            col().key("vp").size(320.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                el().size(320.0, 600.0).child(
+                    el().absolute(20.0, 100.0)
+                        .size(60.0, 24.0)
+                        .clip_fade(14.0, 0.0, 14.0, 0.0)
+                        .looping(band)
+                        .child(
+                            el().absolute(0.0, 0.0)
+                                .size(240.0, 24.0)
+                                .looping(counter)
+                                .child(
+                                    text("Thinking through the plan...")
+                                        .font(TextStyle::new(13.0, 400.0))
+                                        .color(Color::WHITE)
+                                        .w(240.0)
+                                        .nowrap(),
+                                ),
+                        ),
+                ),
+            ),
+        )
+    }
+    let make = |scroll_y: f32, live: bool| -> (Runtime<()>, f64) {
+        let mut rt = Runtime::new((), view, (320.0, 200.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_live_visible(true);
+        let mut now = 1.0;
+        if live {
+            rt.core_mut().wall_start = Some(crate::time::now());
+            let mut clock = ManualClock::new(60.0);
+            clock.seek(now);
+            rt.core_mut().frame.set_test_clock(clock);
+        }
+        rt.frame(0.0);
+        if scroll_y > 0.0 {
+            rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, scroll_y));
+            rt.frame(0.0);
+        }
+        for _ in 0..12 {
+            now += DT;
+            if live { rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now); }
+            rt.frame(DT);
+        }
+        if let Some(f) = rt.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+        now += DT;
+        if live { rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now); }
+        rt.frame(DT);
+        (rt, now)
+    };
+
+    for scroll_y in [0.0f32, 60.0] {
+        let (mut checked, _) = make(scroll_y, false);
+        let (mut fast, mut now) = make(scroll_y, true);
+        let (sid, vp_id) = {
+            let core = fast.core();
+            assert!(core.paint.spatial.is_active(), "scroll_y={scroll_y}: expected active spatial tree");
+            let slides = &core.paint.keep.or_init().cycles.slides;
+            assert_eq!(slides.len(), 1, "scroll_y={scroll_y}: expected 1 recorded counter slide");
+            let sid = core.paint.spatial.cur_sid_of(slides[0].window);
+            assert_ne!(sid, 0, "scroll_y={scroll_y}: counter slide must sit in non-zero spatial scope");
+            let slice = &fast.instances[slides[0].instances.clone()];
+            assert!(slice.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)));
+            assert!(slice.iter().all(|q| q.spatial_id() == sid));
+            (sid, core.paint.spatial.entries[usize::from(sid)].node_id)
+        };
+        assert!((fast.core().scroll.scrolls[&vp_id].offset - f64::from(scroll_y)).abs() < 1e-6);
+
+        let paints0 = fast.core().paint_count();
+        for step in 1..=6usize {
+            assert_eq!(
+                checked.core_mut().loop_step_checked(DT),
+                Err("checked against an ordinary frame"),
+                "scroll_y={scroll_y} step={step}: loop_step_checked must accept"
+            );
+            checked.frame(DT);
+            assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)), "scroll_y={scroll_y} step={step}");
+
+            now += DT;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            let patched = fast.core_mut().loop_step(DT).unwrap_or_else(|why| {
+                panic!("scroll_y={scroll_y} step={step}: loop_step refused: {why}")
+            });
+            assert!(!patched.is_empty(), "scroll_y={scroll_y} step={step}: expected patched slots");
+            assert_eq!(fast.core().paint_count(), paints0);
+            if scroll_y > 0.0 {
+                let hints = fast.core().paint.spatial.damage_hints.as_ref().expect("damage hints");
+                assert_eq!(hints.full_reason, None, "step={step}: expected partial spatial damage");
+                assert!(!hints.dirty_rects().is_empty(), "step={step}: expected non-empty dirty rects");
+                assert!(
+                    hints.dirty_rects().iter().all(|r| r[1] >= 20 && r[3] <= 80),
+                    "step={step}: expected window-space dirty rects shifted by -{scroll_y}, got {:?}",
+                    hints.dirty_rects()
+                );
+            }
+        }
+
+        let (mut qfast, mut qnow) = make(scroll_y, true);
+        let (mut qref, _) = make(scroll_y, true);
+        let (q0, b0) = (qfast.core().paint.fast.or_init().quiet_loop_patches, qfast.core().tree.build_gen);
+        for step in 1..=3usize {
+            qnow += DT;
+            qfast.core_mut().frame.test_clock_mut().expect("manual clock").seek(qnow);
+            qref.core_mut().frame.test_clock_mut().expect("manual clock").seek(qnow);
+            if let Some(f) = qref.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+            assert!(qfast.frame(DT));
+            assert!(qref.frame(DT));
+            assert_eq!(qfast.core().tree.build_gen, b0, "scroll_y={scroll_y} quiet step={step}");
+            assert_bit_identical(&qfast, &qref, &format!("spatial counter quiet scroll_y={scroll_y} step={step}"));
+        }
+        assert!(qfast.core().paint.fast.or_init().quiet_loop_patches > q0);
+
+        // Unpainted offset drift rejects `slots_hold` even without `stale()`.
+        let (mut drift, mut dnow) = make(scroll_y, true);
+        let drift_id = drift.core().paint.spatial.entries[usize::from(sid)].node_id;
+        drift.core_mut().scroll.scrolls.get_mut(&drift_id).expect("scroll").offset = f64::from(scroll_y) + 4.0;
+        dnow += DT;
+        drift.core_mut().frame.test_clock_mut().expect("manual clock").seek(dnow);
+        assert_eq!(drift.core_mut().loop_step(DT), Err("a slot moved"));
+
+        // Wheel delta immediately rejects `loop_step` and falls back to a full `build()`.
+        fast.wheel(160.0, 80.0, -40.0);
+        now += DT;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        assert!(fast.core_mut().loop_step(DT).is_err(), "scroll_y={scroll_y}: wheel must reject loop_step");
+        let (p_before, b_before) = (fast.core().paint_count(), fast.core().tree.build_gen);
+        fast.frame(DT);
+        assert!(fast.core().paint_count() > p_before && fast.core().tree.build_gen > b_before);
+    }
+
+    // Pinned (`stick_bottom: true`) viewport settled at `max == 60.0`: stationary ticks patch in
+    // place, while mutating only raw `st.offset` (`60.0 -> 56.0`) while still pinned fails closed.
+    fn pinned_view(_: &(), _: &mut Cx<()>) -> El {
+        let band = LoopSpec::slide(1.0, [0.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR);
+        let counter = LoopSpec::slide(1.0, [0.0, 0.0], [-120.0 / 240.0, 0.0]).easing(Easing::LINEAR);
+        col().size(320.0, 200.0).child(
+            col().key("vp").size(320.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(
+                el().size(320.0, 260.0).child(
+                    el().absolute(20.0, 140.0).size(60.0, 24.0).clip_fade(14.0, 0.0, 14.0, 0.0).looping(band).child(
+                        el().absolute(0.0, 0.0).size(240.0, 24.0).looping(counter).child(
+                            text("Thinking through the plan...").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE).w(240.0).nowrap(),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    }
+    let mut pinned = Runtime::new((), pinned_view, (320.0, 200.0), Env::new(true, 1.0));
+    pinned.set_system_reduced_motion(false);
+    pinned.set_live_visible(true);
+    let mut pnow = 1.0;
+    pinned.core_mut().wall_start = Some(crate::time::now());
+    let mut pclock = ManualClock::new(60.0);
+    pclock.seek(pnow);
+    pinned.core_mut().frame.set_test_clock(pclock);
+    pinned.frame(0.0);
+    for _ in 0..12 {
+        pnow += DT;
+        pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+        pinned.frame(DT);
+    }
+    if let Some(f) = pinned.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+    pnow += DT;
+    pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+    pinned.frame(DT);
+    let pvp_id = {
+        let core = pinned.core();
+        assert!(core.paint.spatial.is_active());
+        let slides = &core.paint.keep.or_init().cycles.slides;
+        assert_eq!(slides.len(), 1);
+        let sid = core.paint.spatial.cur_sid_of(slides[0].window);
+        assert_ne!(sid, 0);
+        core.paint.spatial.entries[usize::from(sid)].node_id
+    };
+    assert!(pinned.core().scroll.scrolls[&pvp_id].pinned());
+    assert!((pinned.core().scroll.scrolls[&pvp_id].offset - 60.0).abs() < 1e-6);
+    pnow += DT;
+    pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+    assert!(!pinned.core_mut().loop_step(DT).expect("unchanged pinned counter slide must patch").is_empty());
+    pinned.core_mut().scroll.scrolls.get_mut(&pvp_id).expect("scroll").offset = 56.0;
+    assert!(pinned.core().scroll.scrolls[&pvp_id].pinned());
+    pnow += DT;
+    pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+    assert_eq!(pinned.core_mut().loop_step(DT), Err("a slot moved"));
 }

@@ -1,6 +1,8 @@
 //! Behavior tests preserved from the retired `sent_tests.rs` suite plus P1 revision-ordering
 //! checks for [`super::A11yTree`]'s single canonical `SharedA11yTree`.
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use rune_a11y::{
     A11yTree as CanonicalTree, Action, ActionRequest, BridgeChangeHandler, Role, SharedA11yTree,
     TreeId,
@@ -156,11 +158,9 @@ fn sub_node_pruning_and_text_sub_print_reuse_preserve_full_build_parity() {
     let doc_nid = rt
         .core()
         .semantic_view()
-        .nodes()
-        .iter()
-        .find(|n| n.key.as_deref() == Some("doc"))
-        .expect("doc")
-        .id;
+        .iter_slot_nodes()
+        .find_map(|(_, n)| (n.key.as_deref() == Some("doc")).then_some(n.id))
+        .expect("doc");
     assert!(
         attr_upd
             .nodes
@@ -221,12 +221,10 @@ fn line_cache_invalidates_on_in_place_resize_rebreak() {
 
     let wrapped_info = |rt: &Runtime<S>| {
         let view = rt.core().semantic_view();
-        let idx = view
-            .nodes()
-            .iter()
-            .position(|n| n.key.as_deref() == Some("wrapped"))
+        let n = view
+            .iter_slot_nodes()
+            .find_map(|(_, n)| (n.key.as_deref() == Some("wrapped")).then_some(n))
             .expect("wrapped node");
-        let n = &view.nodes()[idx];
         let tree = view.a11y().expect("active tree");
         let shared = tree.shared.read();
         let entry = shared.entry(element_id(n.id)).expect("wrapped entry");
@@ -292,9 +290,8 @@ fn caret_browsing_blur_clears_selection_even_when_text_sub_print_matches() {
     let cb_id = {
         let view = rt.core().semantic_view();
         let n = view
-            .nodes()
-            .iter()
-            .find(|n| n.key.as_deref() == Some("cb"))
+            .iter_slot_nodes()
+            .find_map(|(_, n)| (n.key.as_deref() == Some("cb")).then_some(n))
             .expect("cb");
         element_id(n.id)
     };
@@ -475,11 +472,9 @@ fn sync_in_place_publishes_revision_before_os_notifications() {
     let btn_id = element_id(
         rt.core()
             .semantic_view()
-            .nodes()
-            .iter()
-            .find(|n| n.key.as_deref() == Some("go"))
-            .expect("go button")
-            .id,
+            .iter_slot_nodes()
+            .find_map(|(_, n)| (n.key.as_deref() == Some("go")).then_some(n.id))
+            .expect("go button"),
     );
 
     let mut link = AccessibilityLink::new();
@@ -504,4 +499,127 @@ fn sync_in_place_publishes_revision_before_os_notifications() {
     );
     rt.frame(0.0);
     assert_eq!(rt.state.clicks, 1);
+}
+
+#[test]
+fn rigid_text_translation_reuses_text_runs_and_anchored_container_establishes_transform() {
+    use rune_a11y::{NodeId as AkId, Rect};
+    use crate::{Align, Side, TextEdit, el, text_input, tok};
+
+    struct S {
+        spacer_h: f32,
+        edit: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(500.0, 400.0)
+            .child(el().key("spacer").size(20.0, s.spacer_h))
+            .child(
+                text("Line alpha\nLine beta\nLine gamma")
+                    .key("sel")
+                    .selectable(true)
+                    .size(300.0, 60.0),
+            )
+            .child(
+                text_input(&s.edit, tok::type_::BODY)
+                    .key("inp")
+                    .label("Note")
+                    .size(300.0, 40.0)
+                    .on_edit(|s: &mut S| &mut s.edit),
+            )
+            .child(
+                col()
+                    .key("pop")
+                    .role("menu")
+                    .label("Menu")
+                    .size(160.0, 80.0)
+                    .anchored("spacer", Side::Bottom, Align::Start, 0.0)
+                    .child(text("Menu item").key("pop-item").size(140.0, 20.0)),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S { spacer_h: 20.0, edit: TextEdit::new("hello") },
+        view,
+        (500.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let _ = link.service(&mut rt, "Window").expect("initial update");
+
+    let ak_id_of = |rt: &Runtime<S>, key: &str| {
+        let view = rt.core().semantic_view();
+        element_id(
+            view.iter_slot_nodes()
+                .find_map(|(_, n)| (n.key.as_deref() == Some(key)).then_some(n.id))
+                .unwrap(),
+        )
+    };
+    let run_boxes = |rt: &Runtime<S>, owner: AkId| -> Vec<(AkId, Rect)> {
+        let view = rt.core().semantic_view();
+        let shared = view.a11y().unwrap().shared.read();
+        let node = shared.node_by_id(owner).unwrap();
+        node.data()
+            .children()
+            .iter()
+            .filter_map(|&c| {
+                let cr = shared.node_by_id(c)?;
+                (cr.role() == Role::TextRun).then(|| (c, cr.bounding_box().unwrap()))
+            })
+            .collect()
+    };
+
+    let (sel_id, inp_id, pop_id, pop_item_id) = (
+        ak_id_of(&rt, "sel"),
+        ak_id_of(&rt, "inp"),
+        ak_id_of(&rt, "pop"),
+        ak_id_of(&rt, "pop-item"),
+    );
+    let (sel_runs_0, inp_runs_0) = (run_boxes(&rt, sel_id), run_boxes(&rt, inp_id));
+    assert!(sel_runs_0.len() >= 3 && !inp_runs_0.is_empty());
+    let pop_item_y0 = {
+        let view = rt.core().semantic_view();
+        let shared = view.a11y().unwrap().shared.read();
+        let sel = shared.entry(sel_id).unwrap();
+        assert!(sel.node.transform().is_some(), "offset text owner must carry transform");
+        assert_eq!(sel.node.bounds().unwrap().y0, 0.0, "text owner bounds stay local");
+        assert!(shared.entry(pop_id).unwrap().node.transform().is_some(), "anchored container must carry transform");
+        shared.node_by_id(pop_item_id).unwrap().bounding_box().unwrap().y0
+    };
+
+    // Rigid +80 pt translation: parent transforms update while TextRuns and pop-item stay untouched.
+    rt.update(|s, tx| {
+        s.spacer_h = 100.0;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    let upd = link.service(&mut rt, "Window").expect("translation update");
+    assert!(upd.nodes.iter().any(|(id, _)| *id == sel_id));
+    assert!(upd.nodes.iter().any(|(id, _)| *id == inp_id));
+    assert!(!upd.nodes.iter().any(|(_, n)| n.role() == Role::TextRun), "rigid move must emit 0 TextRuns");
+    assert!(upd.nodes.iter().any(|(id, _)| *id == pop_id));
+    assert!(!upd.nodes.iter().any(|(id, _)| *id == pop_item_id), "anchored child must stay local");
+
+    for (before, after) in [
+        (&sel_runs_0, &run_boxes(&rt, sel_id)),
+        (&inp_runs_0, &run_boxes(&rt, inp_id)),
+    ] {
+        assert_eq!(before.len(), after.len());
+        for ((id0, b0), (id1, b1)) in before.iter().zip(after.iter()) {
+            assert_eq!(id0, id1);
+            assert!((b1.x0 - b0.x0).abs() < 1e-4 && (b1.x1 - b0.x1).abs() < 1e-4);
+            assert!((b1.y0 - (b0.y0 + 80.0)).abs() < 1e-4 && (b1.y1 - (b0.y1 + 80.0)).abs() < 1e-4);
+        }
+    }
+    let pop_item_y1 = rt.core().semantic_view().a11y().unwrap().shared.read()
+        .node_by_id(pop_item_id).unwrap().bounding_box().unwrap().y0;
+    assert!((pop_item_y1 - (pop_item_y0 + 80.0)).abs() < 1e-4);
+
+    // Content edit still invalidates text_sub_print and re-emits TextRun.
+    rt.update(|s, _| s.edit.insert("!"));
+    rt.frame(0.0);
+    let edit_upd = link.service(&mut rt, "Window").expect("edit update");
+    assert!(edit_upd.nodes.iter().any(|(id, n)| split_id(*id).0 == split_id(inp_id).0 && n.role() == Role::TextRun));
 }

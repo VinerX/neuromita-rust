@@ -21,7 +21,7 @@ fn el_and_node_sizes_unchanged_and_cold_allocation_discipline() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 B");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 B");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
         assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
         assert!(std::mem::size_of::<crate::runtime::types::NodeCold>() <= 160);
     }
@@ -375,8 +375,7 @@ fn memo_reuse_and_keep_epoch_diff_parity_for_large_content() {
     let node_epoch = |rt: &Runtime<S>| -> u32 {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("lc-memo"))
             .expect("lc-memo node")
             .epoch()

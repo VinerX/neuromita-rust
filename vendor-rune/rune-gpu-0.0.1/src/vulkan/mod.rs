@@ -11,9 +11,11 @@
 
 pub mod allocator;
 pub mod buffer;
+pub(crate) mod buffer_hazard;
 pub mod command;
 pub(crate) mod copy_check;
 pub mod descriptors;
+pub(crate) mod display_timing;
 pub mod device;
 pub mod instance;
 pub mod exports;
@@ -26,6 +28,12 @@ mod command_query_tests;
 #[cfg(test)]
 mod pass_state_tests;
 pub mod pipeline;
+pub(crate) mod shader_f16;
+#[cfg(test)]
+mod shader_f16_tests;
+pub(crate) mod spv_entry;
+#[cfg(test)]
+mod spv_entry_tests;
 pub mod query;
 pub mod readback;
 pub mod surface;
@@ -81,6 +89,17 @@ pub(crate) fn lock_unpoison<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexG
 }
 
 #[inline]
+pub(crate) fn try_lock_unpoison<T>(
+    mutex: &std::sync::Mutex<T>,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[inline]
 pub(crate) fn check_same_device(
     a: &std::sync::Arc<VulkanDeviceShared>,
     b: &std::sync::Arc<VulkanDeviceShared>,
@@ -127,6 +146,24 @@ impl VulkanError {
                 Self::OutOfMemory
             }
             _ => Self::Vulkan { op, code },
+        }
+    }
+
+    /// Whether this error confirms that no usable Vulkan loader or compatible driver exists
+    /// (permanent absence) rather than a transient initialization, enumeration, or device failure.
+    #[must_use]
+    pub fn is_permanent_absence(&self) -> bool {
+        match self {
+            Self::Loader(_) => true,
+            Self::Vulkan { code, .. } => *code == vk::Result::ERROR_INCOMPATIBLE_DRIVER,
+            Self::DeviceLost
+            | Self::OutOfMemory
+            | Self::BufferMapped
+            | Self::InvalidArgument(_)
+            | Self::Shader(_)
+            | Self::Surface(_)
+            | Self::Unsupported(_)
+            | Self::WrongSubmissionIndex { .. } => false,
         }
     }
 }
@@ -401,6 +438,7 @@ pub fn texture_usage_to_vk(usage: TextureUsages, format: TextureFormat) -> vk::I
             vk::ImageUsageFlags::COLOR_ATTACHMENT
         };
     }
+    if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) { flags |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT; }
     flags
 }
 

@@ -271,8 +271,8 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
         view: 16.0,
         body: r#"<rect x="1" y="1" width="14" height="14" fill="currentColor"/>"#,
     };
-    for px in [1500, 1501, 1502] {
-        assert!(text.icon_quad(&ICON, px, [0.0, 0.0]).is_some());
+    for i in 0..=text.atlas.steady_pages() as u32 {
+        assert!(text.icon_quad(&ICON, 1500 + i, [0.0, 0.0]).is_some());
     }
     text.begin_frame();
     text.atlas.dirty = None;
@@ -572,6 +572,19 @@ fn whole_frames_env_escape_hatch_disables_window_and_overlay_damage() {
     assert!(!parse_whole_frames(Some(OsStr::new("0"))));
     assert!(!parse_whole_frames(Some(OsStr::new(""))));
     assert!(!parse_whole_frames(None));
+    for raw in ["1", "true", "TRUE", " on ", "yes", "Yes"] {
+        assert_eq!(parse_web_whole_frames_str(raw), Some(true), "expected true for {raw:?}");
+    }
+    for raw in ["0", "false", "FALSE", " off ", "no", "No"] {
+        assert_eq!(parse_web_whole_frames_str(raw), Some(false), "expected false for {raw:?}");
+    }
+    for raw in ["", "   ", "2", "maybe"] {
+        assert_eq!(parse_web_whole_frames_str(raw), None, "expected None for {raw:?}");
+    }
+    assert!(!resolve_whole_frames(None, false));
+    assert!(resolve_whole_frames(None, true));
+    assert!(resolve_whole_frames(Some(true), false));
+    assert!(!resolve_whole_frames(Some(false), true));
 
     let size = (200, 80);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -896,9 +909,9 @@ fn over_256_changed_rects_in_separate_panes_cluster_instead_of_collapsing() {
 
 #[test]
 fn low_uma_partial_damage_cap_preserves_82_percent_main_pane_and_caps_over_88_percent() {
-    use rune_render::damaged::RetainedDamagePolicy;
+    use rune_render_core::damaged::RetainedDamagePolicy;
     assert_eq!(most_pct_for_policy(RetainedDamagePolicy::LowFillRateUma), LOW_UMA_MOST_PCT);
-    for other in [RetainedDamagePolicy::Standard, RetainedDamagePolicy::AppleTbdr, RetainedDamagePolicy::MobileTbdr] {
+    for other in [RetainedDamagePolicy::Standard, RetainedDamagePolicy::Disabled, RetainedDamagePolicy::AppleTbdr, RetainedDamagePolicy::MobileTbdr] {
         assert_eq!(most_pct_for_policy(other), MOST_PCT);
     }
     let (size, clear, atlas) = ((1000u32, 1000u32), [0.1, 0.1, 0.1, 1.0], GlyphAtlas::default());

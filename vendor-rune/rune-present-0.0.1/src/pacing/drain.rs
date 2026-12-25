@@ -27,20 +27,38 @@
 //! - Filters transitional display-link intervals (such as ProMotion 60/80 Hz ramp ticks on a
 //!   120 Hz link where `tick_interval` differs from `hw_period` by more than `hw_period / 4`)
 //!   without mutating `floor`, `min_seen_lag`, `consecutive_late`, or `AwaitingProbe`.
-//! - Requires [`FLOOR_LOWER_CONFIRM_FRAMES`] consecutive steady-interval fast frames below
-//!   `floor` before lowering an established `floor`, preventing 1–2 frame ramp blips from wiping
-//!   a latched offset.
-//! - If a skip fails to reduce lag and no lower lag has ever been seen on the current display,
+//! - Requires [`FLOOR_LOWER_CONFIRM_FRAMES`] consecutive steady-interval fast frames (unbroken by
+//!   gaps, transitional intervals, discards, or CPU overruns) to record or lower `min_seen_lag`
+//!   and to lower an established `floor`, preventing 1–2 early or ramp blips from poisoning the
+//!   baseline or wiping a latched offset.
+//! - If a skip fails to reduce lag and no confirmed lower lag exists on the current display,
 //!   latches `floor` (up to [`MAX_STATIC_FLOOR_PERIODS`] refreshes) so displays with a constant
-//!   `output.hostTime` / `presentedTime` offset probe at most once. If a lower lag *was* seen
-//!   previously, records the non-drainable `failed_plateau` and backs off exponentially
-//!   (`4 -> 8 -> 16 -> 32 -> 60 -> 120 -> 240 -> 480` frames), while still bypassing cooldown
-//!   immediately for excess lag above `failed_plateau + 3/4 * hw_period` and stopping chained
-//!   skips once back at the plateau.
+//!   `output.hostTime` / `presentedTime` offset probe at most once. If a lower lag *was* confirmed,
+//!   records `failed_plateau` and backs off exponentially (`4 -> 8 -> 16 -> 32 -> 60 -> 120 -> 240
+//!   -> 480` frames) while interactive, pauses same-plateau retries (`DrainPhase::Deferred`) when
+//!   unsteered (no recent input or precise scroll), still bypasses cooldown/deferral immediately
+//!   for excess lag above `failed_plateau + 3/4 * hw_period`, and draws the first interactive tick
+//!   before re-probing (capped at [`MAX_COOLDOWN`]).
+//! - After a skip probe drops lag into the floor band (`lag - floor <= 3/4 * hw_period`), requires
+//!   [`PROBE_HOLD_FRAMES`] consecutive fast on-time frames (ignoring transitional ticks) before
+//!   counting it as improved. One rebound runs a tentative backed-off retry so isolated stalls
+//!   recover; a second consecutive rebound ([`PLATEAU_REBOUND_CONFIRM`]) or a rebound against an
+//!   existing `failed_plateau` records `failed_plateau` (or latches `floor` if unconfirmed) and
+//!   grows backoff. Clearing an active `failed_plateau` or rebound backoff requires
+//!   [`PLATEAU_CLEAR_CONFIRM_FRAMES`] consecutive post-gap on-time frames (while disarming
+//!   `PendingSkip` immediately). Overruns, discards, and gaps cancel a hold as inconclusive.
+
+mod plateau;
 
 use std::time::Duration;
 
 use rune_core::time::Instant;
+
+use plateau::PlateauTracker;
+pub use plateau::{
+    INITIAL_COOLDOWN, MAX_COOLDOWN, PLATEAU_CLEAR_CONFIRM_FRAMES, PLATEAU_REBOUND_CONFIRM,
+    PROBE_HOLD_FRAMES,
+};
 
 /// Fixed ring capacity for recent `(drawable_seq, presentedTime)` completions shared with
 /// `frame::present_time::metal_log::Log`.
@@ -107,13 +125,6 @@ pub const LATE_CONFIRM_FRAMES: u8 = 2;
 /// `floor`, preventing 1–2 frame ProMotion ramp blips from wiping a latched offset.
 pub const FLOOR_LOWER_CONFIRM_FRAMES: u8 = 3;
 
-/// Initial frame cooldown before retrying a probe skip when a lower lag was previously observed on
-/// this display but the previous probe skip did not reduce lag.
-pub const INITIAL_COOLDOWN: u16 = 4;
-
-/// Maximum exponential-backoff cooldown between unsuccessful probe skips.
-pub const MAX_COOLDOWN: u16 = 480;
-
 /// Maximum static clock offset (in multiples of `hw_period`) latched as `floor` when no lower lag
 /// has ever been observed on the current display.
 const MAX_STATIC_FLOOR_PERIODS: u32 = 4;
@@ -141,22 +152,6 @@ fn natural_gap_threshold(hw_period: Duration) -> Duration {
 #[inline]
 fn is_transitional_interval(tick_interval: Option<Duration>, hw_period: Duration) -> bool {
     tick_interval.is_some_and(|interval| interval.abs_diff(hw_period) > hw_period / 4)
-}
-
-#[inline]
-const fn next_backoff_cooldown(current: u16) -> u16 {
-    if current < 32 {
-        current.saturating_mul(2)
-    } else if current < 60 {
-        60
-    } else {
-        let doubled = current.saturating_mul(2);
-        if doubled > MAX_COOLDOWN {
-            MAX_COOLDOWN
-        } else {
-            doubled
-        }
-    }
 }
 
 #[inline]
@@ -237,26 +232,34 @@ pub enum DrainPhase {
         lag_before: Duration,
         next_cooldown: u16,
     },
+    /// Repeat probe at `failed_plateau` paused while unsteered (no recent input or precise scroll).
+    Deferred { next_cooldown: u16 },
 }
 
 impl DrainPhase {
+    #[inline]
+    const fn monitoring(cooldown_left: u16, next_cooldown: u16) -> Self {
+        Self::Monitoring {
+            consecutive_late: 0,
+            cooldown_left,
+            next_cooldown,
+        }
+    }
+
     #[inline]
     const fn next_cooldown(self) -> u16 {
         match self {
             Self::Monitoring { next_cooldown, .. }
             | Self::PendingSkip { next_cooldown, .. }
-            | Self::AwaitingProbe { next_cooldown, .. } => next_cooldown,
+            | Self::AwaitingProbe { next_cooldown, .. }
+            | Self::Deferred { next_cooldown } => next_cooldown,
         }
     }
 }
 
 impl Default for DrainPhase {
     fn default() -> Self {
-        Self::Monitoring {
-            consecutive_late: 0,
-            cooldown_left: 0,
-            next_cooldown: INITIAL_COOLDOWN,
-        }
+        Self::monitoring(0, INITIAL_COOLDOWN)
     }
 }
 
@@ -276,11 +279,14 @@ pub struct PresentDrain {
     len: usize,
     last_submitted_seq: u64,
     phase: DrainPhase,
+    plateau: PlateauTracker,
     min_seen_lag: Option<Duration>,
     floor: Duration,
-    lower_floor_streak: u8,
-    lower_floor_max: Duration,
-    failed_plateau: Option<Duration>,
+    steady_lags: [Duration; FLOOR_LOWER_CONFIRM_FRAMES as usize],
+    steady_lag_len: u8,
+    confirm_after_seq: u64,
+    deferred_after_seq: u64,
+    deferred_spike: bool,
     last_pre_skip_lag: Option<Duration>,
     last_post_skip_lag: Option<Duration>,
     drain_probes_improved: u64,
@@ -307,11 +313,14 @@ impl PresentDrain {
                 cooldown_left: 0,
                 next_cooldown: INITIAL_COOLDOWN,
             },
+            plateau: PlateauTracker::new(),
             min_seen_lag: None,
             floor: Duration::ZERO,
-            lower_floor_streak: 0,
-            lower_floor_max: Duration::ZERO,
-            failed_plateau: None,
+            steady_lags: [Duration::ZERO; FLOOR_LOWER_CONFIRM_FRAMES as usize],
+            steady_lag_len: 0,
+            confirm_after_seq: 0,
+            deferred_after_seq: 0,
+            deferred_spike: false,
             last_pre_skip_lag: None,
             last_post_skip_lag: None,
             drain_probes_improved: 0,
@@ -328,6 +337,10 @@ impl PresentDrain {
 
     pub(crate) fn restore_phase(&mut self, phase: DrainPhase) {
         self.phase = phase;
+        self.deferred_spike = false;
+        if !matches!(phase, DrainPhase::AwaitingProbe { .. }) {
+            self.plateau.clear_awaiting_skip();
+        }
     }
 
     #[doc(hidden)]
@@ -342,14 +355,14 @@ impl PresentDrain {
 
     #[doc(hidden)]
     pub const fn failed_plateau(&self) -> Option<Duration> {
-        self.failed_plateau
+        self.plateau.failed_plateau()
     }
 
     /// Returns a zero-allocation snapshot of current drain gauges and monotonic probe counters.
     pub const fn diagnostics(&self) -> DrainDiagnostics {
         DrainDiagnostics {
             drain_floor_us: duration_us_u32(self.floor),
-            drain_plateau_us: match self.failed_plateau {
+            drain_plateau_us: match self.plateau.failed_plateau() {
                 Some(d) => duration_us_u32(d),
                 None => 0,
             },
@@ -369,9 +382,36 @@ impl PresentDrain {
     }
 
     #[inline]
-    fn reset_lower_floor_streak(&mut self) {
-        self.lower_floor_streak = 0;
-        self.lower_floor_max = Duration::ZERO;
+    fn reset_steady_lag_window(&mut self) {
+        self.steady_lag_len = 0;
+    }
+
+    #[inline]
+    fn reset_after_gap(&mut self) {
+        self.steady_lag_len = 0;
+        if self.plateau.reset_after_gap() {
+            self.drain_probes_inconclusive = self.drain_probes_inconclusive.saturating_add(1);
+        }
+        self.confirm_after_seq = self.confirm_after_seq.max(self.last_submitted_seq);
+        self.deferred_spike = false;
+        if matches!(self.phase, DrainPhase::Deferred { .. }) {
+            self.deferred_after_seq = self.deferred_after_seq.max(self.last_submitted_seq);
+        }
+    }
+
+    fn push_steady_lag(&mut self, lag: Duration) -> Option<Duration> {
+        let len = self.steady_lag_len as usize;
+        if len < self.steady_lags.len() {
+            self.steady_lags[len] = lag;
+            self.steady_lag_len += 1;
+            if (self.steady_lag_len as usize) < self.steady_lags.len() {
+                return None;
+            }
+        } else {
+            self.steady_lags.copy_within(1.., 0);
+            self.steady_lags[len - 1] = lag;
+        }
+        self.steady_lags.into_iter().max()
     }
 
     /// Clears in-flight correlations and active drain state while preserving the learned display
@@ -381,13 +421,16 @@ impl PresentDrain {
         self.in_flight = [None; IN_FLIGHT_CAP];
         self.head = 0;
         self.len = 0;
-        self.reset_lower_floor_streak();
-        let next_cooldown = self.phase.next_cooldown();
-        self.phase = DrainPhase::Monitoring {
-            consecutive_late: 0,
-            cooldown_left: 0,
-            next_cooldown,
-        };
+        let kept_cd = self
+            .plateau
+            .failed_plateau()
+            .map_or(INITIAL_COOLDOWN, |_| self.phase.next_cooldown());
+        self.plateau.reset_queue();
+        self.reset_steady_lag_window();
+        self.confirm_after_seq = 0;
+        self.deferred_after_seq = 0;
+        self.deferred_spike = false;
+        self.phase = DrainPhase::monitoring(0, kept_cd);
     }
 
     /// Resets everything display-specific including `floor`, `min_seen_lag`, `failed_plateau`,
@@ -398,10 +441,13 @@ impl PresentDrain {
         self.head = 0;
         self.len = 0;
         self.phase = DrainPhase::default();
+        self.plateau.reset_for_display();
         self.min_seen_lag = None;
         self.floor = Duration::ZERO;
-        self.reset_lower_floor_streak();
-        self.failed_plateau = None;
+        self.reset_steady_lag_window();
+        self.confirm_after_seq = 0;
+        self.deferred_after_seq = 0;
+        self.deferred_spike = false;
         self.last_pre_skip_lag = None;
         self.last_post_skip_lag = None;
     }
@@ -492,44 +538,35 @@ impl PresentDrain {
             return;
         };
         if entry.transitional {
-            self.reset_lower_floor_streak();
+            self.reset_steady_lag_window();
             return;
         }
         let Some(shown) = presented_at else {
-            self.reset_lower_floor_streak();
+            self.reset_steady_lag_window();
+            if self.plateau.cancel_hold_inconclusive() {
+                self.drain_probes_inconclusive = self.drain_probes_inconclusive.saturating_add(1);
+            }
             // Metal discarded this presented drawable itself, already draining one FIFO slot.
             match self.phase {
                 DrainPhase::Monitoring {
                     cooldown_left,
                     next_cooldown,
                     ..
-                } => {
-                    self.phase = DrainPhase::Monitoring {
-                        consecutive_late: 0,
-                        cooldown_left,
-                        next_cooldown,
-                    };
-                }
+                } => self.phase = DrainPhase::monitoring(cooldown_left, next_cooldown),
                 DrainPhase::PendingSkip { next_cooldown, .. } => {
-                    self.phase = DrainPhase::Monitoring {
-                        consecutive_late: 0,
-                        cooldown_left: 0,
-                        next_cooldown,
-                    };
+                    self.phase = DrainPhase::monitoring(0, next_cooldown);
                 }
                 DrainPhase::AwaitingProbe {
                     after_seq,
                     next_cooldown,
                     ..
                 } if entry.seq > after_seq => {
+                    self.plateau.clear_awaiting_skip();
                     self.drain_probes_inconclusive =
                         self.drain_probes_inconclusive.saturating_add(1);
-                    self.phase = DrainPhase::Monitoring {
-                        consecutive_late: 0,
-                        cooldown_left: 0,
-                        next_cooldown,
-                    };
+                    self.phase = DrainPhase::monitoring(0, next_cooldown);
                 }
+                DrainPhase::Deferred { .. } => self.deferred_spike = false,
                 DrainPhase::AwaitingProbe { .. } => {}
             }
             return;
@@ -540,7 +577,11 @@ impl PresentDrain {
         let improve = improve_margin(hw_period);
 
         if entry.overran_cpu {
-            self.reset_lower_floor_streak();
+            self.reset_steady_lag_window();
+            if self.plateau.cancel_hold_inconclusive() {
+                self.drain_probes_inconclusive = self.drain_probes_inconclusive.saturating_add(1);
+            }
+            self.deferred_spike = false;
             if let DrainPhase::AwaitingProbe {
                 after_seq,
                 next_cooldown,
@@ -548,35 +589,25 @@ impl PresentDrain {
             } = self.phase
                 && entry.seq > after_seq
             {
-                // The post-skip probe frame itself stalled on CPU: treat probe as inconclusive.
+                self.plateau.clear_awaiting_skip();
                 self.drain_probes_inconclusive = self.drain_probes_inconclusive.saturating_add(1);
-                self.phase = DrainPhase::Monitoring {
-                    consecutive_late: 0,
-                    cooldown_left: 0,
-                    next_cooldown,
-                };
+                self.phase = DrainPhase::monitoring(0, next_cooldown);
             }
             return;
         }
 
-        self.min_seen_lag = Some(self.min_seen_lag.map_or(lag, |m| m.min(lag)));
-        if lag < self.floor {
-            self.lower_floor_max = if self.lower_floor_streak == 0 {
-                lag
-            } else {
-                self.lower_floor_max.max(lag)
-            };
-            self.lower_floor_streak = self.lower_floor_streak.saturating_add(1);
-            if self.lower_floor_streak >= FLOOR_LOWER_CONFIRM_FRAMES {
-                self.floor = self.lower_floor_max;
-                self.reset_lower_floor_streak();
-            }
-        } else {
-            self.reset_lower_floor_streak();
+        if entry.seq > self.confirm_after_seq
+            && let Some(confirmed) = self.push_steady_lag(lag)
+        {
+            self.min_seen_lag = Some(self.min_seen_lag.map_or(confirmed, |m| m.min(confirmed)));
+            self.floor = self.floor.min(confirmed);
         }
 
-        let effective_lag = lag.saturating_sub(self.floor);
-        let is_late = effective_lag > threshold;
+        let is_late = lag.saturating_sub(self.floor) > threshold;
+        if !is_late && !matches!(self.phase, DrainPhase::AwaitingProbe { .. }) {
+            self.on_on_time_non_probe(entry.seq);
+            return;
+        }
 
         match self.phase {
             DrainPhase::Monitoring {
@@ -584,30 +615,17 @@ impl PresentDrain {
                 mut cooldown_left,
                 next_cooldown,
             } => {
-                if !is_late {
-                    self.failed_plateau = None;
-                    self.phase = DrainPhase::default();
-                    return;
-                }
-                let above_plateau = self
-                    .failed_plateau
-                    .is_some_and(|p| lag > p.saturating_add(threshold));
-                if cooldown_left > 0 && !above_plateau {
+                self.plateau.reset_clear_streak();
+                if cooldown_left > 0 && !self.plateau.above_plateau(lag, threshold) {
                     cooldown_left -= 1;
-                    self.phase = DrainPhase::Monitoring {
-                        consecutive_late: 0,
-                        cooldown_left,
-                        next_cooldown,
-                    };
+                    self.phase = DrainPhase::monitoring(cooldown_left, next_cooldown);
                     return;
                 }
                 consecutive_late = consecutive_late.saturating_add(1);
                 if consecutive_late >= LATE_CONFIRM_FRAMES {
-                    self.phase = DrainPhase::PendingSkip {
-                        lag_before: lag,
-                        next_cooldown,
-                    };
+                    self.on_confirmed_late(lag, next_cooldown, hw_period, threshold, improve);
                 } else {
+                    self.plateau.reset_hold_remaining();
                     self.phase = DrainPhase::Monitoring {
                         consecutive_late,
                         cooldown_left,
@@ -615,89 +633,42 @@ impl PresentDrain {
                     };
                 }
             }
-            DrainPhase::PendingSkip { .. } => {
-                if !is_late {
-                    self.failed_plateau = None;
-                    self.phase = DrainPhase::default();
+            DrainPhase::PendingSkip { .. } => self.plateau.reset_clear_streak(),
+            DrainPhase::Deferred { .. } => {
+                if entry.seq > self.deferred_after_seq {
+                    self.plateau.reset_clear_streak();
+                    self.deferred_spike = self.plateau.above_plateau(lag, threshold);
                 }
             }
             DrainPhase::AwaitingProbe {
                 after_seq,
                 lag_before,
                 next_cooldown,
-            } => {
-                if entry.seq <= after_seq {
-                    return;
-                }
-                self.last_pre_skip_lag = Some(lag_before);
-                self.last_post_skip_lag = Some(lag);
-                if !is_late {
-                    self.drain_probes_improved = self.drain_probes_improved.saturating_add(1);
-                    self.failed_plateau = None;
-                    self.phase = DrainPhase::default();
-                    return;
-                }
-                if lag.saturating_add(improve) <= lag_before {
-                    // Skipping drained at least one refresh, and lag is still above threshold:
-                    // chain the next single-refresh skip only while still above any known
-                    // non-drainable plateau.
-                    self.drain_probes_improved = self.drain_probes_improved.saturating_add(1);
-                    if self
-                        .failed_plateau
-                        .is_none_or(|p| lag > p.saturating_add(threshold))
-                    {
-                        let chained_cooldown = if self.failed_plateau.is_some() {
-                            next_cooldown
-                        } else {
-                            INITIAL_COOLDOWN
-                        };
-                        self.phase = DrainPhase::PendingSkip {
-                            lag_before: lag,
-                            next_cooldown: chained_cooldown,
-                        };
-                    } else {
-                        self.phase = DrainPhase::Monitoring {
-                            consecutive_late: 0,
-                            cooldown_left: next_cooldown,
-                            next_cooldown,
-                        };
-                    }
-                    return;
-                }
-                self.drain_probes_unchanged = self.drain_probes_unchanged.saturating_add(1);
-                let seen_lower = self
-                    .min_seen_lag
-                    .is_some_and(|m| m.saturating_add(improve) <= lag);
-                let max_floor = hw_period.saturating_mul(MAX_STATIC_FLOOR_PERIODS);
-                if !seen_lower && lag <= max_floor {
-                    // No lower lag has ever been seen on this display and skipping failed to
-                    // shrink it: latch the static clock/pipeline offset so we probe only once.
-                    self.floor = lag;
-                    self.reset_lower_floor_streak();
-                    self.failed_plateau = None;
-                    self.drain_floor_latches = self.drain_floor_latches.saturating_add(1);
-                    self.phase = DrainPhase::default();
-                } else {
-                    self.failed_plateau = Some(lag.min(lag_before));
-                    let stepped = next_backoff_cooldown(next_cooldown);
-                    self.phase = DrainPhase::Monitoring {
-                        consecutive_late: 0,
-                        cooldown_left: next_cooldown,
-                        next_cooldown: stepped,
-                    };
-                }
+            } if entry.seq > after_seq => {
+                self.on_probe_presented(
+                    lag,
+                    lag_before,
+                    next_cooldown,
+                    hw_period,
+                    threshold,
+                    improve,
+                    is_late,
+                );
             }
+            DrainPhase::AwaitingProbe { .. } => {}
         }
     }
 
     /// Credits a rested gap (`Opportunity::Now`) as having already let the display drain at least
     /// one refresh.
     pub fn on_gap(&mut self) {
+        self.reset_after_gap();
         match self.phase {
             DrainPhase::PendingSkip {
                 lag_before,
                 next_cooldown,
             } => {
+                self.plateau.arm_probe(false);
                 self.phase = DrainPhase::AwaitingProbe {
                     after_seq: self.last_submitted_seq,
                     lag_before,
@@ -709,17 +680,14 @@ impl PresentDrain {
                 next_cooldown,
                 ..
             } => {
-                self.phase = DrainPhase::Monitoring {
-                    consecutive_late: 0,
-                    cooldown_left,
-                    next_cooldown,
-                };
+                self.phase = DrainPhase::monitoring(cooldown_left, next_cooldown);
             }
-            DrainPhase::AwaitingProbe { .. } => {}
+            DrainPhase::AwaitingProbe { .. } | DrainPhase::Deferred { .. } => {}
         }
     }
 
-    /// Evaluates a permitted hardware tick opportunity (`Opportunity::Tick(target)`).
+    /// Evaluates a permitted hardware tick opportunity (`Opportunity::Tick(target)`), allowing
+    /// backoff retries at a known non-drainable plateau (interactive stream).
     pub fn on_tick_opportunity(
         &mut self,
         last_target: Option<Instant>,
@@ -728,6 +696,29 @@ impl PresentDrain {
         was_rested: bool,
         urgent: bool,
     ) -> TickDecision {
+        self.on_tick_opportunity_with_input(
+            last_target,
+            target,
+            hw_period,
+            was_rested,
+            urgent,
+            true,
+        )
+    }
+
+    /// Like [`Self::on_tick_opportunity`], pausing repeat probe skips at `failed_plateau` while
+    /// `interactive` is false (no recent user input or precise scroll). Natural gaps and excess
+    /// lag above `failed_plateau + 3/4 * hw_period` remain eligible; the first interactive tick
+    /// draws before re-confirming a retry capped at [`MAX_COOLDOWN`].
+    pub fn on_tick_opportunity_with_input(
+        &mut self,
+        last_target: Option<Instant>,
+        target: Instant,
+        hw_period: Duration,
+        was_rested: bool,
+        urgent: bool,
+        interactive: bool,
+    ) -> TickDecision {
         if hw_period.is_zero() {
             return TickDecision::Draw;
         }
@@ -735,26 +726,37 @@ impl PresentDrain {
             || last_target.is_none_or(|prev| {
                 target.saturating_duration_since(prev) >= natural_gap_threshold(hw_period)
             });
+        if natural_gap {
+            self.reset_after_gap();
+        }
         match self.phase {
             DrainPhase::PendingSkip {
                 lag_before,
                 next_cooldown,
             } => {
+                if urgent && !natural_gap {
+                    return TickDecision::Draw;
+                }
+                if !natural_gap
+                    && !interactive
+                    && self
+                        .plateau
+                        .should_defer(lag_before, late_threshold(hw_period))
+                {
+                    self.deferred_after_seq = self.last_submitted_seq;
+                    self.deferred_spike = false;
+                    self.phase = DrainPhase::Deferred { next_cooldown };
+                    return TickDecision::Draw;
+                }
+                self.plateau.arm_probe(!natural_gap);
+                self.phase = DrainPhase::AwaitingProbe {
+                    after_seq: self.last_submitted_seq,
+                    lag_before,
+                    next_cooldown,
+                };
                 if natural_gap {
-                    self.phase = DrainPhase::AwaitingProbe {
-                        after_seq: self.last_submitted_seq,
-                        lag_before,
-                        next_cooldown,
-                    };
-                    TickDecision::Draw
-                } else if urgent {
                     TickDecision::Draw
                 } else {
-                    self.phase = DrainPhase::AwaitingProbe {
-                        after_seq: self.last_submitted_seq,
-                        lag_before,
-                        next_cooldown,
-                    };
                     TickDecision::Skip
                 }
             }
@@ -764,9 +766,19 @@ impl PresentDrain {
                 ..
             } => {
                 if natural_gap {
+                    self.phase = DrainPhase::monitoring(cooldown_left, next_cooldown);
+                }
+                TickDecision::Draw
+            }
+            DrainPhase::Deferred { next_cooldown } => {
+                let spike = self.deferred_spike;
+                self.deferred_spike = false;
+                if interactive {
+                    self.phase = DrainPhase::monitoring(0, MAX_COOLDOWN);
+                } else if spike {
                     self.phase = DrainPhase::Monitoring {
-                        consecutive_late: 0,
-                        cooldown_left,
+                        consecutive_late: 1,
+                        cooldown_left: 0,
                         next_cooldown,
                     };
                 }
@@ -780,3 +792,7 @@ impl PresentDrain {
 #[cfg(test)]
 #[path = "drain_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "drain_plateau_tests.rs"]
+mod plateau_tests;

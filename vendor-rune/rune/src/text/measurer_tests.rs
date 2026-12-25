@@ -121,12 +121,8 @@ impl TextMeasurer for MockGridMeasurer {
 }
 
 fn node_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
-    rt.tree
-        .nodes
-        .iter()
-        .find(|n| n.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("missing node {key}"))
-        .target
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node {key}"));
+    rt.node_target(i)
 }
 
 #[test]
@@ -188,7 +184,7 @@ fn two_runtimes_independent_measurers_reflow_invalidation_and_view_parity() {
     // Zero Parley shaping and zero native glyph quads for custom-measured leaves.
     assert_eq!(rt_a.text.shaped, 0);
     assert_eq!(rt_b.text.shaped, 0);
-    assert_eq!(rt_a.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).count(), 0);
+    assert_eq!(rt_a.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(), 0);
 
     // Scale was forwarded to provider.
     assert!(seen_a.borrow().iter().any(|(_, _, sc)| (*sc - 2.0).abs() < 1e-4));
@@ -312,7 +308,7 @@ fn custom_measurer_text_edit_click_drag_keys_scroll_placeholder_and_preedit() {
     rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.single.focus, 10);
-    let caret = rt.core().focused_index().and_then(|i| rt.core().caret_rect(&rt.core().tree.nodes, i)).expect("focused single-line caret rect");
+    let caret = rt.core().focused_index().and_then(|i| rt.core().caret_rect_in_tree(i)).expect("focused single-line caret rect");
     assert!(caret[0] <= sr[0] + 51.0, "single_line_scroll must keep caret inside 50pt box, got {caret:?}");
     assert!(caret[0] >= sr[0] + 40.0, "caret should sit near right edge of 50pt box, got {caret:?}");
     assert_eq!(rt.text.shaped, 0);
@@ -373,11 +369,11 @@ fn custom_measurer_fallback_secure_masking_and_text_geometry_precedence() {
     assert_eq!(node_rect(&rt_c, "rich"), node_rect(&rt_n, "rich"));
     assert_eq!(node_rect(&rt_c, "bidi"), node_rect(&rt_n, "bidi"));
     assert!(matches!(
-        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich")).unwrap().text_layout(),
+        rt_c.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("rich")).unwrap().text_layout(),
         Some(TextLayout::Single(_))
     ));
     assert!(matches!(
-        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("bidi")).unwrap().text_layout(),
+        rt_c.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("bidi")).unwrap().text_layout(),
         Some(TextLayout::Single(_))
     ));
 
@@ -401,7 +397,7 @@ fn custom_measurer_fallback_secure_masking_and_text_geometry_precedence() {
     rt_c.pointer_up(gr[0] + 45.0, gr[1] + 15.0);
     rt_c.frame(1.0 / 60.0);
     assert_eq!(rt_c.state.app_drawn.focus, 1);
-    let caret = rt_c.core().focused_index().and_then(|i| rt_c.core().caret_rect(&rt_c.core().tree.nodes, i)).expect("focused text_geometry caret rect");
+    let caret = rt_c.core().focused_index().and_then(|i| rt_c.core().caret_rect_in_tree(i)).expect("focused text_geometry caret rect");
     assert!((caret[0] - (gr[0] + 50.0)).abs() <= 2.0, "expected 50pt caret from text_geometry, got {caret:?}");
 }
 
@@ -437,11 +433,9 @@ fn custom_text_inline_links_hit_test_hover_and_open_url() {
 
     let idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("lnk"))
+        .find_slot(|n| n.key.as_deref() == Some("lnk"))
         .expect("lnk node");
-    assert!(matches!(rt.tree.nodes[idx].text_layout(), Some(TextLayout::Custom(_))));
+    assert!(matches!(rt.tree.node(idx).text_layout(), Some(TextLayout::Custom(_))));
     assert_eq!(rt.core().text.shaped, 0);
 
     let r = node_rect(&rt, "lnk");
@@ -558,8 +552,8 @@ fn custom_text_truncate_and_max_lines_elision_emits_ellipsis() {
     ] {
         let node = rt
             .tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node {key}"));
         assert!(matches!(node.text_layout(), Some(TextLayout::Custom(_))), "{key} must stay Custom");
@@ -621,7 +615,7 @@ fn custom_text_max_lines_preserves_hard_break_before_empty_line_and_falls_back_o
             (1, "a\n…".to_owned(), "…".to_owned()),
         ]
     );
-    let blank_node = rt_ok.tree.nodes.iter().find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
+    let blank_node = rt_ok.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
     assert!(matches!(blank_node.text_layout(), Some(TextLayout::Custom(_))));
     assert_eq!(blank_node.elided.expect("blank_nl elided").head, 2);
 
@@ -663,7 +657,7 @@ fn custom_text_max_lines_preserves_hard_break_before_empty_line_and_falls_back_o
         text_runs(&out_empty.snapshot, "clamp_one"),
         vec![(0, "ab".to_owned(), "ab".to_owned())]
     );
-    let empty_blank = rt_empty.tree.nodes.iter().find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
+    let empty_blank = rt_empty.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
     assert_eq!(empty_blank.elided.expect("blank_nl elided").ellipsis_len, 0);
     assert_eq!(
         text_runs(&out_empty.snapshot, "blank_nl"),
@@ -770,7 +764,7 @@ fn custom_measurer_declines_fixed_rtl_so_nowrap_aligns_right() {
     let snap = rt.frame_snapshot(0.0).snapshot;
     let base_snap = base.frame_snapshot(0.0).snapshot;
 
-    let node_of = |key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+    let node_of = |key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap();
     assert!(matches!(node_of("rtl_digits").text_layout(), Some(TextLayout::Single(_))));
     assert!(matches!(node_of("ltr_digits").text_layout(), Some(TextLayout::Custom(_))));
 

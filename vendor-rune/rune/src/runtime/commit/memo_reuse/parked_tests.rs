@@ -23,36 +23,39 @@ fn maybe_memo(
     }
 }
 
-fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
+pub(super) fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
-        memo_rt.commit.memo.present_len,
-        "{step}: live_count must equal present_len (tree.nodes.len() - exiting_count)"
+        memo_rt.tree.present_count(),
+        "{step}: live_count must equal present_count (tree.live_len() - exiting_count)"
     );
     assert_eq!(
-        memo_rt.tree.nodes.len(),
-        fresh_rt.tree.nodes.len(),
+        memo_rt.tree.live_len(),
+        fresh_rt.tree.live_len(),
         "{step}: node count"
     );
-    for (idx, (a, b)) in memo_rt
+    for (idx, ((sa, a), (sb, b))) in memo_rt
         .tree
-        .nodes
-        .iter()
-        .zip(&fresh_rt.tree.nodes)
+        .walk_nodes()
+        .zip(fresh_rt.tree.walk_nodes())
         .enumerate()
     {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
-        assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(
-            a.target, b.target,
+            a.parent().and_then(|p| memo_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            b.parent().and_then(|p| fresh_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            "{step}: node[{idx}] parent",
+        );
+        assert_eq!(memo_rt.node_local(sa), fresh_rt.node_local(sb), "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(
+            memo_rt.node_target(sa), fresh_rt.node_target(sb),
             "{step}: node[{idx}] target ({})",
             a.path
         );
         assert_eq!(
-            memo_rt.tree.tables.node_inset(a),
-            fresh_rt.tree.tables.node_inset(b),
+            memo_rt.node_inset(a),
+            fresh_rt.node_inset(b),
             "{step}: node[{idx}] inset ({})",
             a.path
         );
@@ -77,7 +80,7 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
         );
     }
     fn hit_paths<S: 'static>(rt: &Runtime<S>) -> Vec<(&str, [f32; 4])> {
-        rt.hit.hits.iter().map(|&(id, r)| (rt.tree.nodes[rt.tree.node_index[&id]].path.as_str(), r)).collect()
+        rt.hit.hits.iter().map(|&(id, r)| (rt.tree.node(rt.tree.node_index.get(&id).expect("node not indexed")).path.as_str(), r)).collect()
     }
     assert_eq!(hit_paths(memo_rt), hit_paths(fresh_rt), "{step}: hit rects");
     let bytes_a: &[u8] = bytemuck::cast_slice::<Instance, u8>(&memo_rt.instances);
@@ -85,7 +88,7 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
     assert_eq!(bytes_a, bytes_b, "{step}: paint instances must match");
 }
 
-fn step_both<S: 'static>(
+pub(super) fn step_both<S: 'static>(
     a: &mut Runtime<S>,
     b: &mut Runtime<S>,
     dt: f64,
@@ -101,12 +104,12 @@ fn step_both<S: 'static>(
 }
 
 #[derive(Clone)]
-struct TabState {
-    use_memo: bool,
-    active_tab: usize,
-    tab_outer_ver: u32,
-    tick: u32,
-    inert: bool,
+pub(super) struct TabState {
+    pub(super) use_memo: bool,
+    pub(super) active_tab: usize,
+    pub(super) tab_outer_ver: u32,
+    pub(super) tick: u32,
+    pub(super) inert: bool,
 }
 
 fn build_tab_body(tab: usize, use_memo: bool) -> El {
@@ -149,7 +152,7 @@ fn build_tab_body(tab: usize, use_memo: bool) -> El {
         .children(rows)
 }
 
-fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
+pub(super) fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
     let tab = s.active_tab;
     let body = maybe_memo(
         s.use_memo,
@@ -184,7 +187,7 @@ fn unmount_parks_and_warm_remount_splices_with_exact_parity_and_live_count() {
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 0);
 
     // Switch Tab 0 -> Tab 1: Tab 0 unmounts and parks with sentinel Taffy slots while
-    // `layout.live_count() == tree.nodes.len()` stays exact.
+    // `layout.live_count() == tree.present_count()` stays exact.
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "switch-to-tab-1", |rt| {
         rt.update(|s, tx| {
             tx.instant();
@@ -196,10 +199,8 @@ fn unmount_parks_and_warm_remount_splices_with_exact_parity_and_live_count() {
         rt_m.commit.memo_reuse.parked.total_nodes() >= MIN_PARK_LEN,
         "parked node count reflects detached subtree"
     );
-    assert!(
-        rt_m.commit.memo_reuse.parked.all_taffy_sentinels(),
-        "parked nodes must hold sentinel Taffy slots"
-    );
+    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout, &rt_m.tree));
+    assert_eq!(rt_m.commit.layout.parked_count(), rt_m.commit.memo_reuse.parked.total_nodes());
     assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), 0);
 
     // Switch back Tab 1 -> Tab 0: warm remount splices Tab 0 linearly from `ParkedSubtrees`
@@ -431,7 +432,7 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
             s.active_tab = tab;
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.commit.layout.live_count(), rt.tree.nodes.len());
+        assert_eq!(rt.commit.layout.live_count(), rt.tree.live_len());
         assert!(rt.commit.memo_reuse.parked.len() <= MAX_PARKED_SUBTREES);
         assert!(rt.commit.memo_reuse.parked.total_nodes() <= MAX_PARKED_NODES);
         assert!(rt.commit.memo_reuse.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
@@ -457,7 +458,7 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo_reuse.parked.len(), blocks_per_tab);
-    rt.commit.clear_memo();
+    rt.commit.clear_memo(&mut rt.tree, &mut rt.scene);
     assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
     assert_eq!(rt.commit.memo_reuse.parked.total_nodes(), 0);
     assert_eq!(rt.commit.memo_reuse.parked.lease_bytes(), 0);
@@ -478,14 +479,14 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
         assert_eq!(rt.commit.memo_reuse.parked.len(), blocks_per_tab);
         let now_s = rt.core().memo_cold_clock();
         rt.commit
-            .trim_unused(now_s + crate::memo::MemoCache::COLD_MAX_AGE_SECS - 1.0);
+            .trim_unused(now_s + crate::memo::MemoCache::COLD_MAX_AGE_SECS - 1.0, &mut rt.tree, &mut rt.scene);
         assert_eq!(
             rt.commit.memo_reuse.parked.len(),
             blocks_per_tab,
             "entry younger than COLD_MAX_AGE_SECS stays parked"
         );
         rt.commit
-            .trim_unused(now_s + crate::memo::MemoCache::COLD_MAX_AGE_SECS + 1.0);
+            .trim_unused(now_s + crate::memo::MemoCache::COLD_MAX_AGE_SECS + 1.0, &mut rt.tree, &mut rt.scene);
         assert_eq!(
             rt.commit.memo_reuse.parked.len(),
             0,
@@ -606,7 +607,7 @@ fn animated_exit_and_rapid_remount_keep_parity_and_live_count() {
     step_both(&mut rt_m, &mut rt_f, 0.0, "init-animated", |_| {});
 
     // Animated switch Tab 0 -> Tab 1 (no `tx.instant()`): Tab 0 nodes enter `Exiting` in
-    // `tree.nodes[present_len..]` while `layout.live_count() == present_len` (zero parked Taffy
+    // `tree.exiting_slots()` while `layout.live_count() == tree.present_count()` (zero parked Taffy
     // slots) and Tab 0 still parks cleanly.
     step_both(
         &mut rt_m,
@@ -618,8 +619,8 @@ fn animated_exit_and_rapid_remount_keep_parity_and_live_count() {
         },
     );
     assert!(
-        rt_m.tree.nodes.len() > rt_m.commit.memo.present_len,
-        "animated unmount must retain exiting nodes in tree.nodes"
+        rt_m.tree.has_exiting(),
+        "animated unmount must retain exiting nodes in TreeState"
     );
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
 
@@ -656,7 +657,7 @@ fn animated_exit_and_rapid_remount_keep_parity_and_live_count() {
             |_| {},
         );
     }
-    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.nodes.len());
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.live_len());
 }
 
 #[test]
@@ -734,7 +735,7 @@ fn measurement_retry_preserves_parking_and_pass2_parked_splice() {
         1,
         "Tab 1 parked on retry switch"
     );
-    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.nodes.len());
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.live_len());
 }
 
 #[test]
@@ -836,7 +837,7 @@ fn retained_sibling_range_parks_and_splices_across_tab_restore() {
         1,
         "restoring tab with RetainedRegion must warm-splice parked sibling range"
     );
-    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.nodes.len());
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.live_len());
 }
 
 #[test]
@@ -864,7 +865,7 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
     assert_eq!(rt.commit.memo_reuse.parked.len(), 1);
     let single_accounted = rt.commit.memo_reuse.parked.accounted_bytes();
     assert!(single_accounted > rt.commit.memo_reuse.parked.total_bytes());
-    rt.commit.evict_memo_prefix("tab-0");
+    rt.commit.evict_memo_prefix("tab-0", &mut rt.tree, &mut rt.scene);
     assert_eq!(
         rt.commit.memo_reuse.parked.len(),
         0,
@@ -896,7 +897,7 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
     assert!(rt.commit.memo_reuse.parked.lease_bytes() <= tight_budget);
 
     // Direct `CommitState::rest()` flushes parked subtrees even without calling `Runtime::rest()`.
-    rt.commit.rest();
+    rt.commit.rest(&mut rt.tree, &mut rt.scene);
     assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
     assert_eq!(rt.commit.memo_reuse.parked.total_bytes(), 0);
     assert_eq!(rt.commit.memo_reuse.parked.lease_bytes(), 0);
@@ -951,7 +952,7 @@ fn warm_nine_tab_switching_drops_text_layouts_on_park_and_splices_cleanly() {
     }
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 8);
     assert_eq!(
-        rt_m.commit.memo_reuse.parked.retained_text_layout_count(),
+        rt_m.commit.memo_reuse.parked.retained_text_layout_count(&rt_m.tree),
         0,
         "parked subtrees must drop Rc<BrokenParagraph> clones so TextSystem::trim_unused is never pinned"
     );
@@ -992,5 +993,5 @@ fn warm_nine_tab_switching_drops_text_layouts_on_park_and_splices_cleanly() {
     rt_c.update(|t, tx| { tx.instant(); *t = 1; });
     rt_c.frame(1.0 / 60.0);
     assert_eq!(rt_c.commit.memo_reuse.parked.len(), 1, "subtree still parks after dropping oversized custom layout");
-    assert_eq!(rt_c.commit.memo_reuse.parked.retained_text_layout_count(), 0, "multi-cluster CustomTextLayout > 64 KiB must drop");
+    assert_eq!(rt_c.commit.memo_reuse.parked.retained_text_layout_count(&rt_c.tree), 0, "multi-cluster CustomTextLayout > 64 KiB must drop");
 }

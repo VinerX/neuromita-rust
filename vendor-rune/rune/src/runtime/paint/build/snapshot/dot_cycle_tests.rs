@@ -233,28 +233,25 @@ fn dot_cycle_geometry_quantization_scale_nonsquare_painter_order_culling_and_ele
         let gone_id = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("gone"))
             .expect("gone tree node")
             .id;
-        rt.core_mut().scene.unmount(gone_id);
+        rt.core_mut().scene_unmount(gone_id);
         let _ = rt.core_mut().scene.frame();
-        assert!(rt.core().scene.presented(gone_id).is_none());
+        assert!(rt.core().scene_presented(gone_id).is_none());
 
         let f_remap = rt.frame_snapshot(0.05);
         let dots_remap = dot_fills(&f_remap.snapshot);
         let spin_tree_idx = rt
             .core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("spin"))
+            .find_slot(|n| n.key.as_deref() == Some("spin"))
             .expect("spin tree node");
         let els = rt.elements();
         assert_eq!(
             els.len() + 1,
-            rt.core().tree.nodes.len(),
+            rt.core().tree.live_len(),
             "scale={scale}: unmounted preceding sibling must be omitted from elements()"
         );
         let idx = dots_remap[0].0.expect("dot_cycle must carry element_index");

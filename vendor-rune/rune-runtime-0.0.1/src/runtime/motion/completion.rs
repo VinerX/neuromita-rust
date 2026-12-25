@@ -115,16 +115,16 @@ impl RuntimeCore {
             && self.scene.store().target(id, prop).unwrap_or(identity) != to
         {
             if !self.scene.store().has(id, prop) {
-                self.scene.set(id, prop, identity);
+                self.scene_set(id, prop, identity);
             }
-            self.scene.animate(
+            self.scene_animate(
                 id,
                 prop,
                 to,
                 Anim { curve: rune_motion::Curve::Instant, delay: 0.0, ..anim },
             );
         } else {
-            self.scene.set(id, prop, to);
+            self.scene_set(id, prop, to);
         }
     }
 
@@ -142,14 +142,14 @@ impl RuntimeCore {
         spring: Spring,
     ) {
         if quiet {
-            self.scene.set(id, prop, to);
+            self.scene_set(id, prop, to);
         } else if self.reduced_motion {
             self.set_or_complete_reduced(id, prop, to, identity, motion);
         } else if self.scene.store().target(id, prop) != Some(to) {
             if !self.scene.store().has(id, prop) {
-                self.scene.set(id, prop, identity);
+                self.scene_set(id, prop, identity);
             }
-            self.scene.animate(id, prop, to, motion.unwrap_or_else(|| spring.into()));
+            self.scene_animate(id, prop, to, motion.unwrap_or_else(|| spring.into()));
         }
     }
 
@@ -178,12 +178,12 @@ impl RuntimeCore {
             }
             motion.completions.record_event(ev);
             let has_tx = motion.completions.has_callback(token);
-            let el_path = tree.node_index.get(&node).and_then(|&i| {
-                let n = &tree.nodes[i];
+            let el_path = tree.slot_of_id(node).and_then(|i| {
+                let n = tree.node(i);
                 n.handlers
                     .get()
                     .and_then(|h| h.on_anim_complete.as_ref())
-                    .map(|_| n.path.to_string())
+                    .map(|_| n.path.clone())
             });
             if has_tx || el_path.is_some() {
                 frame.queue.push(Action::AnimComplete { path: el_path, token, finished });
@@ -198,7 +198,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn run_anim_complete(
         &mut self,
         app: &mut dyn AppDriver,
-        path: Option<String>,
+        path: Option<types::NodePath>,
         token: u64,
         finished: bool,
         one: &mut Tx,

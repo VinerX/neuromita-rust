@@ -756,9 +756,11 @@ fn segmented_control_guards_oob_indices_and_non_finite_widths() {
 fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
     use rune::TextEdit;
 
+    #[cfg(feature = "extra-widgets")]
+    use crate::{FindBar, FindBarAppearance, ShortcutRecorder, ShortcutRecorderState};
     use crate::{
-        DateField, DateFieldState, DateTimeField, DateTimeFieldState, FindBar, FindBarAppearance, NumberField,
-        NumberFieldState, ShortcutRecorder, ShortcutRecorderState, TextArea, TextInput, TimeField, TimeFieldState,
+        DateField, DateFieldState, DateTimeField, DateTimeFieldState, NumberField,
+        NumberFieldState, TextArea, TextInput, TimeField, TimeFieldState,
     };
 
     const BAD: [(&str, f32); 3] = [("nan", f32::NAN), ("inf", f32::INFINITY), ("neg-inf", f32::NEG_INFINITY)];
@@ -770,6 +772,7 @@ fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
         time: TimeFieldState,
         date: DateFieldState,
         dt: DateTimeFieldState,
+        #[cfg(feature = "extra-widgets")]
         shortcut: ShortcutRecorderState,
     }
 
@@ -804,11 +807,15 @@ fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
             .child(TextArea::new(&s.edit).build(&k).key("ta-default"))
             .child(TextArea::new(&s.edit).width(Some(1.0)).max_height(1.0).build(&k).key("ta-one"))
             .child(TextArea::new(&s.edit).width(Some(0.0)).max_height(-4.0).build(&k).key("ta-neg"))
-            .child(TextArea::new(&s.edit).width(None).build(&k).key("ta-fill"))
-            .child(FindBar::new(&s.edit).key("fb-float-one").width(Some(1.0)).build(&k))
-            .child(FindBar::new(&s.edit).key("fb-float-neg").width(Some(-10.0)).build(&k))
-            .child(FindBar::new(&s.edit).key("fb-float-fill").width(None).build(&k))
-            .child(ShortcutRecorder::new("sr-neg", &s.shortcut, |s: &mut Form| &mut s.shortcut).width(-5.0).build(&k));
+            .child(TextArea::new(&s.edit).width(None).build(&k).key("ta-fill"));
+        #[cfg(feature = "extra-widgets")]
+        {
+            body = body
+                .child(FindBar::new(&s.edit).key("fb-float-one").width(Some(1.0)).build(&k))
+                .child(FindBar::new(&s.edit).key("fb-float-neg").width(Some(-10.0)).build(&k))
+                .child(FindBar::new(&s.edit).key("fb-float-fill").width(None).build(&k))
+                .child(ShortcutRecorder::new("sr-neg", &s.shortcut, |s: &mut Form| &mut s.shortcut).width(-5.0).build(&k));
+        }
         for &(tag, bad) in &BAD {
             body = body
                 .child(TimeField::new(&s.time).width(Some(bad)).height(bad).key(format!("tf-{tag}")).build(&k))
@@ -818,10 +825,14 @@ fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
                 .child(TextInput::new(&s.edit).leading_icon(k.glyph.search).leading_icon_size(bad).width(Some(bad)).height(bad).build(&k).key(format!("ti-{tag}")))
                 .child(TextInput::new(&s.edit).width(Some(bad)).build(&kf).key(format!("ti-kf-{tag}")))
                 .child(TextArea::new(&s.edit).width(Some(bad)).max_height(bad).build(&k).key(format!("ta-{tag}")))
-                .child(TextArea::new(&s.edit).width(Some(bad)).build(&kf).key(format!("ta-kf-{tag}")))
-                .child(FindBar::new(&s.edit).key(format!("fb-float-{tag}")).width(Some(bad)).build(&k))
-                .child(FindBar::new(&s.edit).key(format!("fb-inline-{tag}")).appearance(FindBarAppearance::Inline).width(Some(bad)).build(&k))
-                .child(ShortcutRecorder::new(format!("sr-{tag}"), &s.shortcut, |s: &mut Form| &mut s.shortcut).width(bad).build(&k));
+                .child(TextArea::new(&s.edit).width(Some(bad)).build(&kf).key(format!("ta-kf-{tag}")));
+            #[cfg(feature = "extra-widgets")]
+            {
+                body = body
+                    .child(FindBar::new(&s.edit).key(format!("fb-float-{tag}")).width(Some(bad)).build(&k))
+                    .child(FindBar::new(&s.edit).key(format!("fb-inline-{tag}")).appearance(FindBarAppearance::Inline).width(Some(bad)).build(&k))
+                    .child(ShortcutRecorder::new(format!("sr-{tag}"), &s.shortcut, |s: &mut Form| &mut s.shortcut).width(bad).build(&k));
+            }
         }
         crate::root(col().w_full().h_full().items_start().child(body), layer)
     }
@@ -859,14 +870,127 @@ fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
     let ti_lead = leading_size("ti-default");
     assert_eq!(leading_size("ti-neg"), leading_size("ti-one"));
     assert!(leading_size("ti-neg").0 < ti_lead.0 && leading_size("ti-neg").1 < ti_lead.1);
-    assert_eq!((size("fb-float-neg").0, size("fb-float-fill").0), (size("fb-float-one").0, 500.0));
-    assert_eq!(size("sr-neg-field").0, 1.0);
+    #[cfg(feature = "extra-widgets")]
+    {
+        assert_eq!((size("fb-float-neg").0, size("fb-float-fill").0), (size("fb-float-one").0, 500.0));
+        assert_eq!(size("sr-neg-field").0, 1.0);
+    }
     for &(tag, _) in &BAD {
         assert_eq!(leading_size(&format!("ti-{tag}")), ti_lead);
         assert_eq!(size(&format!("ti-kf-{tag}")).0, 500.0);
         assert_eq!(size(&format!("ta-kf-{tag}")).0, 500.0);
-        assert_eq!(size(&format!("fb-float-{tag}")).0, 340.0);
-        assert_eq!(size(&format!("fb-inline-{tag}")).0, 500.0);
-        assert_eq!(size(&format!("sr-{tag}-field")).0, 240.0);
+        #[cfg(feature = "extra-widgets")]
+        {
+            assert_eq!(size(&format!("fb-float-{tag}")).0, 340.0);
+            assert_eq!(size(&format!("fb-inline-{tag}")).0, 500.0);
+            assert_eq!(size(&format!("sr-{tag}-field")).0, 240.0);
+        }
+    }
+}
+
+#[test]
+fn segmented_look_kit_matches_legacy_paint_and_recessed_lifts_pill() {
+    use crate::SegmentedLook;
+
+    let k = Kit::neutral(true);
+    let kit = SegmentedLook::kit(&k);
+    assert_eq!(
+        kit,
+        SegmentedLook {
+            track_fill: k.c.layer_01,
+            track_border_width: 0.5,
+            track_border_color: k.c.border_base,
+            indicator_fill: k.c.bg_base,
+            indicator_border_width: 0.5,
+            indicator_border_color: k.c.border_strong,
+            indicator_elevated: false,
+            hover_fill: k.c.hover,
+            active_ink: k.c.text_base,
+            inactive_ink: k.c.text_muted,
+            flat: false,
+        }
+    );
+    assert_eq!(k.segmented_look(), kit);
+    let flat = SegmentedLook::flat(&k);
+    assert_eq!(
+        (flat.flat, flat.track_border_width, flat.indicator_border_width, flat.indicator_elevated),
+        (true, 0.0, 0.0, false)
+    );
+
+    for dark in [true, false] {
+        let k = Kit::neutral(dark);
+        let look = SegmentedLook::recessed(&k);
+        let (track, pill) = if dark { (k.c.bg_deep, k.c.layer_02) } else { (k.c.layer_02, k.c.bg_base) };
+        assert_eq!((look.track_fill, look.track_border_width, look.track_border_color), (track, 0.5, k.c.border_muted));
+        assert_eq!(
+            (look.indicator_fill, look.indicator_border_width, look.indicator_border_color),
+            (pill, 0.0, k.c.border_strong)
+        );
+        assert_eq!((look.indicator_elevated, look.hover_fill, look.flat), (true, k.c.hover, false));
+        assert_eq!((look.active_ink, look.inactive_ink), (k.c.text_base, k.c.text_muted));
+        assert_ne!(look.track_fill, look.indicator_fill, "dark={dark}: groove and pill must differ");
+    }
+}
+
+#[test]
+fn segmented_look_recessed_renders_fit_fill_scroll_and_flat() {
+    use rune::Color;
+    use crate::SegmentedLook;
+
+    const HOVER: Color = Color { r: 0.3, g: 0.6, b: 0.9, a: 1.0 };
+    struct Dark(bool);
+    fn view(s: &Dark, _: &mut Cx<Dark>) -> El {
+        let mut k = Kit::neutral(s.0);
+        let recessed = SegmentedLook::recessed(&k);
+        k.metrics.segmented_look = Some(recessed);
+        col()
+            .w(320.0)
+            .gap(8.0)
+            .child(SegmentedControl::new(&["A", "B"], Some(0)).key("fit").fit().build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(0)).key("fill").width(None).build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(0)).key("scroll").fit().scrolls(true).build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(0)).key("flat").fit().flat().build(&k))
+            .child(
+                SegmentedControl::new(&["A", "B"], Some(0))
+                    .key("hover")
+                    .width(None)
+                    .look(SegmentedLook { hover_fill: HOVER, ..recessed })
+                    .segment_state(1, State::Hover)
+                    .build(&k),
+            )
+    }
+    for dark in [true, false] {
+        let mut k = Kit::neutral(dark);
+        let recessed = SegmentedLook::recessed(&k);
+        k.metrics.segmented_look = Some(recessed);
+        let expected: Vec<_> = k.shadow_layers(&k.elevation.elements).collect();
+        let mut rt = Runtime::new(Dark(dark), view, (360.0, 260.0), Env::new(dark, 1.0));
+        settle(&mut rt);
+        let els = rt.elements();
+        let by_key =
+            |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
+        let child_under = |root_key: &str, child_key: &str| {
+            let root_path = &by_key(root_key).path;
+            els.iter().find(|e| {
+                e.key.as_deref() == Some(child_key)
+                    && e.path.starts_with(root_path)
+                    && e.path.as_bytes().get(root_path.len()) == Some(&b'/')
+            })
+        };
+        for key in ["fit", "fill", "scroll"] {
+            let groove = by_key(key);
+            assert_eq!(groove.fill, recessed.track_fill, "{key} groove fill (dark={dark})");
+            let shadows = rt.presented_pose(&groove.path).unwrap().shadows().to_vec();
+            assert!(shadows.iter().any(|s| s.spread == 0.5 && s.color == recessed.track_border_color), "{key} border");
+        }
+        for (root, child) in [("fit", "indicator"), ("fill", "segment0"), ("scroll", "indicator")] {
+            let pill = child_under(root, child).unwrap();
+            assert_eq!((pill.fill, pill.border_color), (recessed.indicator_fill, None), "{root}/{child}");
+            assert_eq!(rt.presented_pose(&pill.path).unwrap().shadows(), expected.as_slice(), "{root}/{child}");
+        }
+        assert!(child_under("scroll", "segments").is_some());
+        assert!(rt.presented_pose(&by_key("flat").path).unwrap().shadows().is_empty());
+        assert!(rt.presented_pose(&child_under("flat", "indicator").unwrap().path).unwrap().shadows().is_empty());
+        assert_eq!(child_under("hover", "segment1").unwrap().fill, HOVER);
     }
 }

@@ -1,5 +1,7 @@
 //! White-box runtime tests for `El::virtual_sticky_headers`:
 //! `CommitKind::Remount` fast path, pinned-header reuse, and `PaintKeep` / `PaintShift` parity.
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 
@@ -275,7 +277,7 @@ fn nested_two_and_three_level_sticky_stacking_push_out_and_paint_order() {
     // Paint order: shallower sticky depth paints on top of deeper sticky depth and normal rows.
     let order = rt.core().paint.layer_paint_order();
     let paint_pos = |key: &str| {
-        let ni = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap() as u32;
+        let ni = rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap() as u32;
         order.iter().position(|&idx| idx == ni).unwrap()
     };
     assert!(paint_pos("r41") < paint_pos("r20"), "d2 sticky paints above normal row");

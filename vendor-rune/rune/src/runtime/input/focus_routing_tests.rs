@@ -34,8 +34,8 @@ fn menu_runtime(state: Menu) -> Runtime<Menu> {
     rt.frame(0.0); rt
 }
 fn highlighted(rt: &Runtime<Menu>) -> Option<String> {
-    (0..rt.tree.nodes.len()).find(|&i| rt.tree.nodes[i].focus.highlight.is_some() && rt.highlight_visible(i))
-        .and_then(|i| rt.tree.nodes[i].key.as_deref().map(str::to_owned))
+    rt.tree.iter_slot_nodes().find(|&(i, n)| n.focus.highlight.is_some() && rt.highlight_visible(i))
+        .and_then(|(_, n)| n.key.as_deref().map(str::to_owned))
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn a_control_without_a_ring_draws_the_default_one_from_the_keyboard_only() {
     rt.set_tab_visits_controls(true);
     rt.frame(0.0);
     let rings = |rt: &Runtime<crate::TextEdit>| -> Vec<([f32; 4], [f32; 4], f32)> {
-        rt.instances.iter().filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.params[1] == KIND_RECT)
+        rt.instances.iter().filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.kind() == Some(crate::render::Kind::Rect))
             .map(|i| (i.rect, i.border, i.radii[0])).collect()
     };
     assert!(rings(&rt).is_empty());
@@ -409,7 +409,7 @@ fn a_focused_link_draws_no_default_ring_and_is_what_tx_focused_names() {
     press(&mut rt, Key::Tab);
     let link = rt.elements().into_iter().find(|e| e.focused).unwrap();
     assert_eq!(link.key.as_deref(), Some("docs"));
-    let rings = rt.instances.iter().filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.params[1] == KIND_RECT).count();
+    let rings = rt.instances.iter().filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.kind() == Some(crate::render::Kind::Rect)).count();
     assert_eq!(rings, 0, "the link's own look shows its focus, not a ring round the paragraph");
     assert_eq!(rt.state.seen, [None], "Tab with nothing focused");
     press(&mut rt, Key::Text("x".into()));
@@ -589,7 +589,7 @@ fn page_keys_move_a_scrolling_listbox_highlight_by_what_it_shows() {
     }
     let mut rt = Runtime::new((), view, (200.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    rt.set_focus(Some(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item0")).unwrap().path.to_string()), true);
+    rt.set_focus(Some(rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("item0")).unwrap().path.to_string()), true);
     rt.frame(0.0);
     let shown = |rt: &Runtime<()>, key: &str| {
         let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
@@ -686,10 +686,10 @@ fn fallback_in_new_skips_collapsed_zero_size_controls() {
     }
     let mut rt = Runtime::new((), view, (200.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let line = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("line")).unwrap().path.clone();
-    let visible = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("visible")).unwrap().path.clone();
+    let line = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("line")).unwrap().path.clone();
+    let visible = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("visible")).unwrap().path.clone();
     let gone = format!("{line}/comment");
-    let picked = rt.core().fallback_in_new(&gone, &rt.tree.nodes);
+    let picked = rt.core().fallback_in_new_tree(&gone, &rt.tree, rt.geom());
     assert_eq!(picked.as_deref(), Some(visible.as_str()), "fallback_in_new must skip collapsed zero-size controls");
 }
 

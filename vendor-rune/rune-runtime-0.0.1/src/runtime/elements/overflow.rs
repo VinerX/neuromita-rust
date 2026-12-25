@@ -14,7 +14,7 @@ use rune_layout::prelude::{CompactLength, Display, FlexDirection as TaffyFlexDir
 
 use crate::text::TextFlow;
 
-use super::super::{Node, RuntimeCore, is_elided_inline_child};
+use super::super::{Node, RuntimeCore, is_elided_inline_child_tree};
 
 /// Minimum horizontal overflow (in logical view points) reported by
 /// [`Runtime::overflow_warnings`](crate::Runtime::overflow_warnings).
@@ -121,7 +121,7 @@ fn parse_overflow_warn_env(raw: &str) -> bool {
 }
 
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
-thread_local! {
+rune_core::tls::thread_local! {
     static FAKE_OVERFLOW_WARN_ENV: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
     static RESIZE_WARN_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
@@ -214,31 +214,28 @@ impl RuntimeCore {
     ///   fields) with a line or unbreakable word wider than their content box by more than `1.0`
     ///   pt (single-line text inputs are exempt).
     pub fn overflow_warnings(&self) -> Vec<OverflowWarning> {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        if present_len == 0 {
+        if self.tree.is_empty() {
             return Vec::new();
         }
-        let nodes = &self.tree.nodes[..present_len];
         let scale = if self.env.scale.is_finite() && self.env.scale > 0.0 {
             self.env.scale
         } else {
             1.0
         };
-        let mut flags = vec![0u8; present_len];
+        let mut flags = vec![0u8; self.tree.slot_cap()];
         let mut out = Vec::new();
 
-        for i in 0..present_len {
-            let n = &nodes[i];
+        for i in self.tree.walk_present() {
+            let n = self.tree.node(i);
             let parent_flags = n
                 .parent()
-                .filter(|&p| p < i)
+                .filter(|&p| self.tree.is_present(p))
                 .map_or(0, |p| flags[p]);
 
             let skip_self = (parent_flags & SKIP_SUBTREE) != 0
-                || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
-                || is_elided_inline_child(nodes, i);
+                || is_elided_inline_child_tree(&self.tree, self.geom(), i);
             if skip_self {
                 flags[i] = SKIP_SUBTREE;
                 continue;
@@ -253,17 +250,18 @@ impl RuntimeCore {
             // 1. Escape: horizontal overflow > 1.0 pt past parent (outermost escaping node only).
             if !overlay_or_portal
                 && (parent_flags & (SKIP_ESCAPE_DESCENDANTS | ESCAPED_SUBTREE)) == 0
-                && let Some(pi) = n.parent().filter(|&p| p < present_len)
+                && let Some(pi) = n.parent().filter(|&p| self.tree.is_present(p))
             {
-                let parent = &nodes[pi];
-                if parent.scroll.is_none() && rect_finite(n.target) && rect_finite(parent.target) {
-                    let parent_w = parent.target[2] - parent.target[0];
-                    let child_w = n.target[2] - n.target[0];
-                    let child_h = n.target[3] - n.target[1];
+                let parent = self.tree.node(pi);
+                let (nt, pt) = (self.node_target(i), self.node_target(pi));
+                if parent.scroll.is_none() && rect_finite(nt) && rect_finite(pt) {
+                    let parent_w = pt[2] - pt[0];
+                    let child_w = nt[2] - nt[0];
+                    let child_h = nt[3] - nt[1];
                     let is_small_mark = child_w <= MARK_MAX_PT && child_h <= MARK_MAX_PT;
                     if parent_w > ZERO_WIDTH_EPS_PT && !is_small_mark {
-                        let left_over = (parent.target[0] - n.target[0]).max(0.0);
-                        let right_over = (n.target[2] - parent.target[2]).max(0.0);
+                        let left_over = (pt[0] - nt[0]).max(0.0);
+                        let right_over = (nt[2] - pt[2]).max(0.0);
                         let overflow_pt = left_over.max(right_over);
                         if overflow_pt > OVERFLOW_THRESHOLD_PT {
                             my_flags |= ESCAPED_SUBTREE;
@@ -298,16 +296,17 @@ impl RuntimeCore {
                 || n.input.as_deref().is_some_and(|inp| inp.single_line)
                 || (spec.display_str(n.input.as_deref()).is_empty()
                     && spec.cold.inline_boxes.is_empty())
-                || !rect_finite(n.target)
+                || !rect_finite(self.node_target(i))
             {
                 continue;
             }
-            let ins = self.tree.tables.node_inset(n);
+            let nt = self.node_target(i);
+            let ins = self.node_inset(n);
             let outer_w = self
                 .motion
                 .reflow_widths
                 .get(&n.id)
-                .map_or(n.target[2] - n.target[0], |reflow| reflow.width);
+                .map_or(nt[2] - nt[0], |reflow| reflow.width);
             let box_w = (outer_w - ins[0] - ins[2]).max(0.0);
             if !box_w.is_finite() {
                 continue;
@@ -359,24 +358,26 @@ impl RuntimeCore {
     /// Kept separate from [`Self::overflow_warnings`] and default `--tree` `"warnings"` so
     /// standalone 280 pt fields never trip overflow assertions.
     pub fn default_width_warnings(&self) -> Vec<String> {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        if present_len == 0 {
+        let order: Vec<usize> = self.tree.walk_present().collect();
+        if order.is_empty() {
             return Vec::new();
         }
-        let nodes = &self.tree.nodes[..present_len];
-        let mut skipped = vec![false; present_len];
-        let mut in_textbox = vec![false; present_len];
-        let mut has_editable = vec![false; present_len];
+        let cap = self.tree.slot_cap();
+        let mut skipped = vec![false; cap];
+        let mut in_textbox = vec![false; cap];
+        let mut has_editable = vec![false; cap];
 
-        for i in 0..present_len {
-            let n = &nodes[i];
-            let parent_skipped = n.parent().filter(|&p| p < i).is_some_and(|p| skipped[p]);
+        for &i in &order {
+            let n = self.tree.node(i);
+            let parent_skipped = n
+                .parent()
+                .filter(|&p| self.tree.is_present(p))
+                .is_some_and(|p| skipped[p]);
             if parent_skipped
-                || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
                 || is_overlay_or_portal(n)
-                || is_elided_inline_child(nodes, i)
+                || is_elided_inline_child_tree(&self.tree, self.geom(), i)
             {
                 skipped[i] = true;
                 continue;
@@ -386,11 +387,11 @@ impl RuntimeCore {
             }
         }
 
-        for i in (0..present_len).rev() {
+        for &i in order.iter().rev() {
             if skipped[i] || !has_editable[i] {
                 continue;
             }
-            if let Some(p) = nodes[i].parent().filter(|&p| p < i)
+            if let Some(p) = self.tree.parent_of(i).filter(|&p| self.tree.is_present(p))
                 && !skipped[p]
             {
                 has_editable[p] = true;
@@ -398,12 +399,15 @@ impl RuntimeCore {
         }
 
         let mut out = Vec::new();
-        for i in 0..present_len {
+        for &i in &order {
             if skipped[i] {
                 continue;
             }
-            let n = &nodes[i];
-            let parent_in_textbox = n.parent().filter(|&p| p < i).is_some_and(|p| in_textbox[p]);
+            let n = self.tree.node(i);
+            let parent_in_textbox = n
+                .parent()
+                .filter(|&p| self.tree.is_present(p))
+                .is_some_and(|p| in_textbox[p]);
             let is_textbox_root = !parent_in_textbox
                 && has_editable[i]
                 && (n.input.is_some() || matches!(n.role(), "textbox" | "searchbox"));
@@ -418,11 +422,12 @@ impl RuntimeCore {
             if !is_default_field_width(style.size().width) {
                 continue;
             }
-            let Some(pi) = n.parent().filter(|&p| p < present_len && !skipped[p]) else {
+            let Some(pi) = n.parent().filter(|&p| self.tree.is_present(p) && !skipped[p]) else {
                 continue;
             };
-            let parent = &nodes[pi];
-            if !rect_finite(parent.target) {
+            let parent = self.tree.node(pi);
+            let pt = self.node_target(pi);
+            if !rect_finite(pt) {
                 continue;
             }
             let Some(parent_style) = self.commit.layout.mounted_style(parent.id.0, parent.taffy)
@@ -432,8 +437,8 @@ impl RuntimeCore {
             if !is_vertical_flex_column(parent_style) {
                 continue;
             }
-            let pins = self.tree.tables.node_inset(parent);
-            let parent_inner_w = (parent.target[2] - parent.target[0] - pins[0] - pins[2]).max(0.0);
+            let pins = self.node_inset(parent);
+            let parent_inner_w = (pt[2] - pt[0] - pins[0] - pins[2]).max(0.0);
             let in_field_group = parent.explicit_group()
                 && (parent_inner_w - DEFAULT_FIELD_WIDTH_PT).abs() > OVERFLOW_THRESHOLD_PT;
             let in_wide_column = parent_inner_w >= WIDE_COLUMN_MIN_PT;

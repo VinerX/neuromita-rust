@@ -95,7 +95,7 @@ pub use input::arena as gesture_arena;
 pub use input::LargeContentItem;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use input::paste::MAX_PENDING_PASTES;
-pub use input::paste::PasteRequest;
+pub use input::paste::{PasteCompletion, PasteRequest};
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use input::PointerTarget;
@@ -114,13 +114,11 @@ pub use layout_seed::LayoutSeed;
 #[doc(hidden)] pub mod node_lists;
 use node_index::NodeIndex;
 #[doc(hidden)] pub mod paint;
-#[doc(hidden)] pub use paint::build::drag_preview::PreparedDragPreview;
+#[doc(hidden)] pub use paint::state::PreparedDragPreview;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(unused_imports))]
-#[doc(hidden)] pub use paint::HostDotCycleDraw;
+#[doc(hidden)] pub use paint::{HostCaretDraw, HostDotCycleDraw};
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
-#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub mod paint_probe;
 #[doc(hidden)] pub mod panic_recovery;
 #[doc(hidden)] pub mod pick;
 #[doc(hidden)] pub mod playground;
@@ -142,7 +140,6 @@ pub use rest::{
 #[doc(hidden)] pub use shared_state::SharedState;
 #[doc(hidden)] pub mod subtree_capture;
 #[doc(hidden)] pub mod system_settings;
-#[doc(hidden)] pub mod text_fill;
 #[doc(hidden)] pub mod tooling_hooks;
 #[doc(hidden)] pub mod turn;
 #[doc(hidden)] pub mod types;
@@ -156,15 +153,12 @@ use virtual_list::items_stub as virtual_items;
 #[path = "runtime/virtual_list/stub.rs"]
 #[doc(hidden)] pub mod virtual_list;
 #[doc(hidden)] pub mod visible;
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub mod web;
-#[cfg(not(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers"))))]
-#[path = "runtime/web_stub.rs"]
+#[doc(hidden)] pub mod watchdog;
 #[doc(hidden)] pub mod web;
 #[doc(hidden)] pub mod window_requests;
 #[doc(hidden)] pub mod zoom;
 
-#[doc(hidden)] pub use commit::inline::is_elided_inline_child;
+#[doc(hidden)] pub use commit::inline::{is_elided_inline_child, is_elided_inline_child_tree};
 #[doc(hidden)] pub use commit::memo_reuse;
 #[doc(hidden)] pub use commit::path as element_path;
 #[doc(hidden)] pub use commit::text_layout::{Elision, caret_index, text_width};
@@ -193,7 +187,7 @@ pub use input::help_look::HelpLook;
 #[doc(hidden)] pub use input::titlebar::{DragHit, DragHitKind, drag_hit_at};
 pub use input::touch::TouchPhase;
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
-#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy};
+#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy, TouchPanPose};
 #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
 use input::primary_selection;
 use input::{
@@ -210,18 +204,17 @@ use input::pointer::CLICK_SLOP;
 pub use motion::motion_elements::MotionElement;
 #[cfg(any(test, feature = "test-helpers"))]
 use motion::live_check;
-use motion::{content_slide, flights, growth_runs, timer_wake, tracks};
+use motion::{content_slide, flights, growth_runs, scene_access, timer_wake, tracks};
 use motion::props::*;
 use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, RevealPhase};
 use motion::tracks::{SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64, virtual_layout_origin_between_in, virtual_omitted_under_in};
 
 #[doc(hidden)] pub use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
-use paint::{
-    border as border_paint, content as paint_content, exit_mask, keep as paint_keep, pixel_snap,
-    shadow as shadow_paint, slots as paint_slots, state as paint_state, tracks as paint_tracks,
-};
-use paint::cache_layer::{ActiveCache, AnotherFrame, NodeCache, RasterPass, RasterPhase, ScaleSettle};
-use paint::helpers::*;
+use paint::blend::glyph_or_image;
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+use paint::blend::rect_inst;
+use paint::{exit_mask, state as paint_state, tracks as paint_tracks};
+use paint::state::AnotherFrame;
 use paint::soft_edges::{in_fade, inherit_fade};
 
 #[doc(hidden)] pub use scroll::offset::{ScrollKeyAnchor, ScrollRequest};
@@ -282,39 +275,35 @@ use selection::{caret, click as input_click, links, text_marks};
 
 use virtual_list::{fill as virtual_fill, row_reorder};
 
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use web::a11y as web_a11y;
 #[doc(hidden)] pub use web::{export as web_export, page as web_page};
 pub use web::export::{
     DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
 };
-#[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-#[doc(hidden)] pub use web::runtime as web_runtime;
 
 #[doc(hidden)] pub use anchor::anchor_position;
-use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
+use anchor::{anchor_index, anchor_index_live, anchor_index_live_in};
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use cx::edr_headroom::EdrHeadroom;
-pub use cx::keyboard_inset::KeyboardCurve;
+pub use cx::keyboard_inset::{KeyboardCurve, KeyboardShift};
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use cx::keyboard_inset::sanitize_duration as sanitize_keyboard_anim_duration;
 pub use cx::provided::{Provided, provided};
 #[doc(hidden)] pub use cx::provided::with_provided;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover};
-pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visible};
+pub use input::focus::access_keys::{focus_target_key_matches, has_native_menubar, keyboard_cues_visible};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use frame::scene_setup::push_scene_window_any;
 #[doc(hidden)] pub use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
-pub use panic_recovery::{PanicPhase, PanicReport};
+pub use elements::{ClickError, ElementDetails, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, LayoutNode, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
+pub use panic_recovery::{PanicPhase, PanicReport, panic_boundary};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 #[doc(hidden)] pub use rect::intersect;
-use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
-#[doc(hidden)] pub use types::{AnimSource, Node};
+use turn::{Turn, compose_turn, compose_turn_scaled, has_presented_3d, has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
+#[doc(hidden)] pub use types::{AnimSource, Node, NodeSlot};
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use types::NodeKey;
 #[cfg(any(test, feature = "test-helpers"))]
@@ -436,8 +425,8 @@ runtime_core_fields! {
 
 // Moving a non-Copy field out fails with E0509 if `RuntimeCore` or `Runtime<S>` ever implements `Drop`.
 const _: () = {
-    fn check<S: 'static>(core: RuntimeCore, rt: Runtime<S>) -> (Vec<Node>, Vec<Node>) {
-        (core.tree.nodes, rt.tree.nodes)
+    fn check<S: 'static>(core: RuntimeCore, rt: Runtime<S>) -> (HashMap<types::NodePath, NodeId>, HashMap<types::NodePath, NodeId>) {
+        (core.tree.path_ids, rt.tree.path_ids)
     }
     let _ = check::<()>;
 };
@@ -457,13 +446,11 @@ impl<S: 'static> Runtime<S> {
     /// rt.frame(0.0);
     /// ```
     pub fn new(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env) -> Self {
-        host_hooks::ensure_el_hooks();
-        let mut text = TextSystem::default();
-        // Standalone runtimes are headless/deterministic like `App::headless_runtime`, so
-        // `FontSmoothing::On` does not query macOS `AppleFontSmoothing` (avoiding the
-        // `CFPreferences` / `CFBundleGetMainBundle` executable-directory scan in test binaries).
-        text.set_respect_user_font_smoothing(false);
-        Self::with_text(state, view, viewport, env, text)
+        Self::from_core(
+            RuntimeCore::new_standalone(viewport, env, None),
+            state,
+            view,
+        )
     }
 
     /// Creates a standalone runtime with a caller-supplied [`TextSystem`].
@@ -471,12 +458,18 @@ impl<S: 'static> Runtime<S> {
     /// Blends in sRGB-encoded space by default (`srgb_blend() == true`), matching `App` windows
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
-    pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
-        host_hooks::ensure_el_hooks();
-        rune_core::render_used::mark_layer_effects();
-        let mut rt = Self::from_core(RuntimeCore::new(viewport, env, text), state, view);
-        rt.core_mut().host.foreground_lease.arm();
-        rt
+    pub fn with_text(
+        state: S,
+        view: fn(&S, &mut Cx<S>) -> El,
+        viewport: (f32, f32),
+        env: Env,
+        text: TextSystem,
+    ) -> Self {
+        Self::from_core(
+            RuntimeCore::new_standalone(viewport, env, Some(text)),
+            state,
+            view,
+        )
     }
 
     /// Creates a runtime owned by a native window, overlay, popup, or web host without arming
@@ -545,7 +538,7 @@ impl<S: 'static> Runtime<S> {
     ///
     /// As with [`Self::core_mut`], mutate fields on the returned `&mut RuntimeCore` rather than
     /// replacing the whole value.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn split_mut(&mut self) -> (&mut RuntimeCore, AppRefMut<'_, S>) {
         assert_prefix_layout::<S>();

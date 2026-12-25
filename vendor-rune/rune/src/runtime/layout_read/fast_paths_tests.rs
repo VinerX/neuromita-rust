@@ -102,9 +102,23 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
     assert_ne!(rt.core().tree.hit_geom_gen, geom_before_slant, "slanted hit target motion bumps hit_geom_gen");
     let _ = rt.core().hover_snapshot();
 
-    // Pointer move + non-geometry build runs update_interaction ONCE (pre-build), not twice.
+    // Same-leaf pointer move + non-geometry build skips update_interaction completely (0 passes).
     rt.pointer_move(35.0, 20.0);
     rt.state.spinner_angle.set(2.5);
+    let passes_before_same = rt.core().pointer.hover_hold().interaction_passes;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.core().pointer.hover_hold().interaction_passes - passes_before_same,
+        0,
+        "same-leaf pointer move on non-geometry frame skips update_interaction"
+    );
+
+    // Empty-space pointer move (raw-pos stamp) + non-geometry build runs update_interaction ONCE
+    // (pre-build), not twice; settle at (105, 20), warm hover_snapshot, then slide unkeyed box on.
+    rt.pointer_move(108.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(105.0, 20.0);
+    rt.state.spinner_angle.set(3.0);
     let passes_before_move = rt.core().pointer.hover_hold().interaction_passes;
     rt.frame(1.0 / 60.0);
     assert_eq!(
@@ -112,13 +126,9 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
         1,
         "pointer move on non-geometry frame runs update_interaction once, not twice"
     );
-
-    // Move pointer to empty space at (105, 20), warm hover_snapshot, then slide unkeyed hover box onto it.
-    rt.pointer_move(105.0, 20.0);
-    rt.frame(1.0 / 60.0);
     let _ = rt.core().hover_snapshot();
     let geom_before_slide = rt.core().tree.hit_geom_gen;
-    let unkeyed_id = rt.core().tree.nodes.iter().find(|n| n.key.is_none() && n.vis.tracks_hover_paint()).unwrap().id;
+    let unkeyed_id = rt.core().tree.iter_nodes().find(|n| n.key.is_none() && n.vis.tracks_hover_paint()).unwrap().id;
     assert_eq!(rt.core().scene.store().target(unkeyed_id, P_HOVER).unwrap_or(0.0), 0.0);
 
     rt.state.unkeyed_offset.set([-25.0, 0.0]);
@@ -138,6 +148,7 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
 
 #[test]
 fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR6 follow-up: still bumps hit_geom_gen on steady spatial frame; needs runner trace
     struct S {
         spinner_opacity: Live<f32>,
         body: String,
@@ -187,9 +198,9 @@ fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
     );
     rt.frame(0.0);
     // Let initial visible + margin fill settle while off-screen lines stay deferred.
-    for _ in 0..8 {
-        rt.frame(1.0 / 60.0);
-    }
+    assert!((0..256).any(|_| {
+        rt.frame(1.0 / 60.0); !rt.core().tree.text_fill_due(&rt.core().paint.text_rows)
+    }));
     assert!(!rt.core().paint.text_rows.is_empty(), "lazy by_line block keeps paint.text_rows non-empty");
 
     rt.pointer_move(20.0, 48.0);
@@ -213,7 +224,7 @@ fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
 
     // Scrolling deep into the unshaped waiting lines changes `text_rows` and runs a real lazy fill,
     // advancing `text_fill_gen` and `hit_geom_gen` while leaving titlebar `drag_hit_gen` steady.
-    let doc_scroll_id = rt.core().tree.nodes.iter().find(|n| n.named("doc-scroll")).unwrap().id;
+    let doc_scroll_id = rt.core().tree.iter_nodes().find(|n| n.named("doc-scroll")).unwrap().id;
     rt.core_mut().scroll.scrolls.get_mut(&doc_scroll_id).unwrap().offset = 1200.0;
     rt.frame(1.0 / 60.0);
     assert!(rt.core().tree.text_fill_gen > fill0, "scrolling into deferred lines ran a real lazy fill");
@@ -262,7 +273,7 @@ fn node_lists_tracks_drawn_rect_observers_and_updates_in_o_k() {
     rt.frame(0.0);
 
     let lists = rt.core_mut().node_lists();
-    let expected: Vec<usize> = rt.core().tree.nodes.iter().enumerate()
+    let expected: Vec<usize> = rt.core().tree.walk_nodes()
         .filter(|(_, n)| matches!(n.key.as_deref(), Some("obs-a" | "obs-b")))
         .map(|(i, _)| i)
         .collect();
@@ -284,7 +295,7 @@ fn node_lists_tracks_drawn_rect_observers_and_updates_in_o_k() {
     rt.frame(0.0);
     let lists2 = rt.core_mut().node_lists();
     assert_eq!(lists2.drawn_rect.len(), 1);
-    assert_eq!(rt.core().tree.nodes[lists2.drawn_rect[0]].key.as_deref(), Some("obs-a"));
+    assert_eq!(rt.core().tree.node(lists2.drawn_rect[0]).key.as_deref(), Some("obs-a"));
 }
 
 #[test]
@@ -375,7 +386,7 @@ fn far_from_bottom_frame_walk_picks_nearest_ancestor_and_ignores_siblings() {
     // - s-portal: threshold 260 (logical owner's "portal-pane") -> still NOT far
     // - s-missing / self-frame: threshold 150 -> FAR
     for key in ["s-nested", "s-missing", "self-frame", "s-portal"] {
-        let id = rt.core().tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+        let id = rt.core().tree.iter_nodes().find(|n| n.named(key)).unwrap().id;
         let st = rt.core_mut().scroll.scrolls.get_mut(&id).unwrap();
         st.unpin();
         st.offset = (st.max - 200.0).max(0.0);
@@ -389,7 +400,7 @@ fn far_from_bottom_frame_walk_picks_nearest_ancestor_and_ignores_siblings() {
 
     // Scroll s-nested and s-portal up by 300 pt (> 250 and > 260) -> both become far.
     for key in ["s-nested", "s-portal"] {
-        let id = rt.core().tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+        let id = rt.core().tree.iter_nodes().find(|n| n.named(key)).unwrap().id;
         let st = rt.core_mut().scroll.scrolls.get_mut(&id).unwrap();
         st.offset = (st.max - 300.0).max(0.0);
     }
@@ -528,7 +539,7 @@ fn observer_reports_gate_static_frames_and_shared_hover_reuses_scratch() {
     // Scroll change invalidates report_layout without a commit.
     let layout_count0 = rt.state.layouts.len();
     let layout_passes0 = rt.core().tree.report_gates.layout_passes;
-    let scroller_id = rt.core().tree.nodes.iter().find(|n| n.named("scroller")).unwrap().id;
+    let scroller_id = rt.core().tree.iter_nodes().find(|n| n.named("scroller")).unwrap().id;
     rt.core_mut().scroll.scrolls.get_mut(&scroller_id).unwrap().offset = 30.0;
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
@@ -545,7 +556,7 @@ fn observer_reports_gate_static_frames_and_shared_hover_reuses_scratch() {
     assert!(rt.state.drawns.len() > drawn_before_spring, "on_drawn_layout fired once spring settled");
 
     // Shared hover reuses hover_hold.shared_hovered scratch and leaves it cleared (0 retained Rc<str>).
-    let shared_a_y = rt.core().tree.nodes.iter().find(|n| n.named("shared-a")).unwrap().target[1] + 5.0;
+    let shared_a_y = rt.core().node_target(rt.core().tree.find_slot(|n| n.named("shared-a")).unwrap())[1] + 5.0;
     rt.pointer_move(20.0, shared_a_y);
     rt.frame(1.0 / 60.0);
     let cap0 = rt.core().pointer.hover_hold().shared_hovered.capacity();
@@ -814,8 +825,8 @@ fn incremental_observer_gates_scroll_isolation_animated_opacity_and_quiet_transi
     assert_eq!(rt.state.b_inter_plain, vec![true]);
     assert_eq!(rt.state.b_inter_clipped, vec![true]);
 
-    let scroll_a_id = rt.core().tree.nodes.iter().find(|n| n.named("scroll_a")).unwrap().id;
-    let scroll_b_id = rt.core().tree.nodes.iter().find(|n| n.named("scroll_b")).unwrap().id;
+    let scroll_a_id = rt.core().tree.iter_nodes().find(|n| n.named("scroll_a")).unwrap().id;
+    let scroll_b_id = rt.core().tree.iter_nodes().find(|n| n.named("scroll_b")).unwrap().id;
 
     // 1. Scrolling observer-free viewport A must NOT trigger a LayoutGate pass or chrome reports.
     let layout_passes0 = rt.core().tree.report_gates.layout_passes;

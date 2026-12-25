@@ -6,16 +6,19 @@
 //! check one relaxed atomic and one thread-local `bool` without clocks, TLS writes, or heap
 //! traffic.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::timing::build::{
-    LayerTargetAllocEvent, PipelineBuildEvent, clear_background_pipeline_builds,
+    FrameAcquireTiming, LayerTargetAllocEvent, PipelineBuildEvent, PresentWorkerTiming,
+    clear_background_pipeline_builds, clear_background_present_workers,
 };
 use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
+use crate::timing::touch::{TouchEncodedTiming, TouchPresentTiming};
 use rune_core::time::Instant;
 
 pub use super::scope::{
@@ -30,6 +33,7 @@ static ACTIVE_GATES: AtomicUsize = AtomicUsize::new(0);
 fn dec_active_gates() {
     if ACTIVE_GATES.fetch_sub(1, Ordering::AcqRel) == 1 {
         clear_background_pipeline_builds();
+        clear_background_present_workers();
     }
 }
 
@@ -53,6 +57,12 @@ pub type OnWindowKey = Box<dyn FnMut(&WindowKeyEvent)>;
 /// `App::on_window_focus`'s hook.
 pub type OnWindowFocus = Box<dyn FnMut(&WindowFocusEvent)>;
 
+/// `App::on_window_pointer`'s hook.
+pub type OnWindowPointer = Box<dyn FnMut(&WindowPointerEvent)>;
+
+/// Cloneable UI-thread pointer observability callback used across `CoreConfig` and `RuntimeCore`.
+#[doc(hidden)] pub type SharedWindowPointer = Rc<RefCell<dyn FnMut(&WindowPointerEvent) + 'static>>;
+
 /// Thread-safe toggle controlling whether gated frame observability callbacks collect events.
 ///
 /// Sampled once at redraw entry (and separately at out-of-frame scopes), so toggling mid-frame
@@ -72,11 +82,14 @@ impl Drop for GateState {
 pub(super) struct WeakGate(Weak<GateState>);
 
 impl WeakGate {
+    /// Upgrades to a strong `FrameGate` without dropping it inside the caller's lock guard.
+    /// Callers must bind and drop the returned handle strictly outside any mutex so
+    /// `GateState::drop` cannot run while holding a lock.
     #[inline]
-    pub(super) fn state(&self) -> Option<(bool, u64)> {
-        let strong = self.0.upgrade()?;
-        let raw = strong.0.load(Ordering::Acquire);
-        Some(((raw & 1) != 0, raw >> 1))
+    pub(super) fn upgrade(&self) -> Option<FrameGate> {
+        Some(FrameGate {
+            state: self.0.upgrade()?,
+        })
     }
 
     #[inline]
@@ -134,11 +147,12 @@ impl FrameGate {
                     return;
                 }
                 let next = (cur >> 1).wrapping_add(1) << 1;
-                match self
-                    .state
-                    .0
-                    .compare_exchange_weak(cur, next, Ordering::Acquire, Ordering::Relaxed)
-                {
+                match self.state.0.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
                     Ok(_) => {
                         dec_active_gates();
                         return;
@@ -159,6 +173,14 @@ impl FrameGate {
     #[inline]
     pub fn state(&self) -> (bool, u64) {
         let raw = self.state.0.load(Ordering::Relaxed);
+        ((raw & 1) != 0, raw >> 1)
+    }
+
+    /// Returns `(enabled, epoch)` with acquire ordering so the caller observes all prior
+    /// transitions published by [`Self::set_enabled`].
+    #[inline]
+    pub(super) fn state_acquire(&self) -> (bool, u64) {
+        let raw = self.state.0.load(Ordering::Acquire);
         ((raw & 1) != 0, raw >> 1)
     }
 
@@ -192,6 +214,18 @@ pub enum FrameObservation<'a> {
     PipelineBuilt(&'a PipelineBuildEvent),
     /// An offscreen layer-target texture allocation or spare-pool reuse during layer preparation.
     LayerTargetAllocated(&'a LayerTargetAllocEvent),
+    /// UI-thread breakdown of one surface-acquisition wait, separating prior off-thread
+    /// `PresentWorker` wait from swapchain-image wait.
+    Acquire(&'a FrameAcquireTiming),
+    /// Asynchronously completed off-thread `PresentWorker` submit and present-call timings tagged
+    /// with the originating frame's `seq`.
+    PresentWorker(&'a PresentWorkerTiming),
+    /// Encode-time touch-latency attribution for a touch-driven `Drawn`, `Unchanged`, or
+    /// `Skipped` frame, delivered immediately before the matching [`Self::Encoded`] report.
+    TouchEncoded(&'a TouchEncodedTiming),
+    /// Presentation-time touch-latency resolution for a touch-driven `Drawn` frame, correlated to
+    /// [`Self::TouchEncoded`] and [`Self::Encoded`] via `seq`.
+    TouchPresented(&'a TouchPresentTiming),
     /// Another host entered a nested scope while this window's redraw scope was open,
     /// invalidating exclusive stage and UI-thread allocation attribution for the outer attempt.
     Interrupted,
@@ -244,6 +278,12 @@ pub enum FrameStage {
     /// Encoding GPU draw commands (or painting on CPU-first windows).
     Encode,
     /// Submitting encoded commands to the GPU queue.
+    ///
+    /// On offloaded Android Vulkan frames, this UI-thread stage covers pre-submit preparation and
+    /// enqueuing the job onto `PresentWorker` (ending at
+    /// [`FrameEncoded::at()`](crate::timing::encoded::FrameEncoded::at)); the worker-thread submit
+    /// and present spans (`[completed_at - duration, completed_at]`) are reported separately by
+    /// [`PresentWorkerTiming::submit`] and [`PresentWorkerTiming::present`].
     Submit,
     /// Presenting the rendered frame (`queue.present`, CPU blit, or resize-sync commit).
     Present,
@@ -387,6 +427,163 @@ impl WindowFocusEvent {
     /// `true` when the window gained focus, `false` when it lost focus.
     pub fn focused(&self) -> bool {
         self.focused
+    }
+}
+/// Kind of dispatched pointer or scroll interaction reported by [`WindowPointerEvent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WindowPointerKind {
+    /// Primary or secondary pointer press began (including touch contact start).
+    Down,
+    /// Pointer press released (including touch contact end or cancellation).
+    Up,
+    /// Synthesized click or tap activation on release.
+    Click,
+    /// Pointer moved within the window.
+    Move,
+    /// Wheel, trackpad, or touch-scroll interaction.
+    Scroll,
+}
+
+/// How Rune handled a dispatched pointer or scroll interaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PointerHandled {
+    /// No handler or built-in interaction consumed the event (for example, a dead click on static content).
+    #[default]
+    None,
+    /// A built-in interaction handled the event (focusing a control or text input, scrolling,
+    /// text selection, modal/menu dismissal, drag-to-scroll, or autoscroll).
+    BuiltIn,
+    /// An explicit element or app handler handled the event (`on_press`, `on_drag`, `on_wheel`,
+    /// `on_pointer_move_local`, `on_touch`, inline link, `GestureArena`, and so on).
+    Handler,
+}
+
+impl PointerHandled {
+    /// Returns `true` when either a built-in interaction or an explicit handler consumed the event.
+    #[inline]
+    pub const fn is_handled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Metadata for a post-dispatch pointer or scroll interaction reported by `App::on_window_pointer`
+/// (and matching `WindowSpec`, `SharedWindowSpec`, `WebIsland`, and `OverlaySpec` hooks).
+///
+/// Enforces a strict `&'static str`-only privacy boundary: exposes only static [`Self::role`] and
+/// compile-time [`Self::trace_name`] labels, omitting dynamic element keys, text, and input
+/// content so telemetry never captures user data.
+#[derive(Clone, Debug)]
+pub struct WindowPointerEvent {
+    at: Instant,
+    input_time: Option<Instant>,
+    window: Option<Rc<str>>,
+    kind: WindowPointerKind,
+    pos: [f32; 2],
+    node_id: Option<u64>,
+    role: &'static str,
+    trace_name: Option<&'static str>,
+    disabled: bool,
+    handled: PointerHandled,
+}
+
+impl WindowPointerEvent {
+    /// Internal constructor used by `rune-runtime` to emit post-dispatch pointer events.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    #[doc(hidden)] pub fn new(
+        at: Instant,
+        input_time: Option<Instant>,
+        window: Option<Rc<str>>,
+        kind: WindowPointerKind,
+        pos: [f32; 2],
+        node_id: Option<u64>,
+        role: &'static str,
+        trace_name: Option<&'static str>,
+        disabled: bool,
+        handled: PointerHandled,
+    ) -> Self {
+        Self {
+            at,
+            input_time,
+            window,
+            kind,
+            pos,
+            node_id,
+            role,
+            trace_name,
+            disabled,
+            handled,
+        }
+    }
+
+    /// CPU wall-clock timestamp when Rune finished dispatching this pointer event on the UI thread.
+    #[inline]
+    pub fn at(&self) -> Instant {
+        self.at
+    }
+
+    /// Platform event timestamp when available (matching `Tx::input_time`), for input-to-present
+    /// latency alongside `App::on_frame_encoded` and `App::on_frame_presented`.
+    #[inline]
+    pub fn input_time(&self) -> Option<Instant> {
+        self.input_time
+    }
+
+    /// The window, island, or overlay key (`App::window_key`, `WindowSpec::new`, `WebIsland::new`,
+    /// or `OverlaySpec::new`).
+    #[inline]
+    pub fn window(&self) -> Option<&str> {
+        self.window.as_deref()
+    }
+
+    /// Which phase or interaction kind occurred.
+    #[inline]
+    pub fn kind(&self) -> WindowPointerKind {
+        self.kind
+    }
+
+    /// Pointer coordinates `[x, y]` in logical window points.
+    #[inline]
+    pub fn pos(&self) -> [f32; 2] {
+        self.pos
+    }
+
+    /// Stable internal `u64` identifier of the hit-tested (or captured) node, if any.
+    #[inline]
+    pub fn node_id(&self) -> Option<u64> {
+        self.node_id
+    }
+
+    /// Static role name of the target node (`""` when no node was hit).
+    #[inline]
+    pub fn role(&self) -> &'static str {
+        self.role
+    }
+
+    /// Optional compile-time `El::trace_name` label of the target node.
+    #[inline]
+    pub fn trace_name(&self) -> Option<&'static str> {
+        self.trace_name
+    }
+
+    /// Whether the target node (or an ancestor) is disabled.
+    #[inline]
+    pub fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// Whether an explicit handler, a built-in interaction, or neither handled this interaction.
+    #[inline]
+    pub fn handled(&self) -> PointerHandled {
+        self.handled
+    }
+
+    /// Convenience shorthand for `self.handled().is_handled()`.
+    #[inline]
+    pub fn is_handled(&self) -> bool {
+        self.handled.is_handled()
     }
 }
 

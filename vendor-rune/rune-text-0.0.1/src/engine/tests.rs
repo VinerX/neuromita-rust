@@ -623,14 +623,14 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
     );
     let fi_runs: Vec<_> = fi_shaped.runs.iter().map(|r| r.byte_range()).collect();
     assert_eq!(fi_runs, vec![0..1, 1..2]);
-    assert!(fi_shaped.ligature_advances.is_empty());
+    assert!(fi_shaped.ligature_advances().is_empty());
     assert!(fi_shaped.clusters.iter().all(|c| !c.is_ligature_cont()));
     assert_eq!(
         fi_shaped.inline_boxes.iter().map(|b| (b.inline_box.id, b.inline_box.index)).collect::<Vec<_>>(),
         vec![(10, 1), (20, 2)],
     );
     assert_eq!(
-        fi_shaped.logical_items.as_ref(),
+        fi_shaped.logical_items(),
         &[
             LogicalItem::TextRun(0),
             LogicalItem::InlineBox(0),
@@ -673,7 +673,7 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
         vec![(0, 1), (1, 3), (2, 3), (3, 5)],
     );
     assert_eq!(
-        utf8_shaped.logical_items.as_ref(),
+        utf8_shaped.logical_items(),
         &[
             LogicalItem::TextRun(0),
             LogicalItem::InlineBox(0),
@@ -711,7 +711,7 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
     assert_eq!(ov_shaped.runs.iter().map(|r| r.byte_range()).collect::<Vec<_>>(), vec![0..5]);
     assert_eq!(ov_shaped.inline_boxes.len(), 1);
     assert_eq!((ov_shaped.inline_boxes[0].inline_box.id, ov_shaped.inline_boxes[0].inline_box.index), (42, 3));
-    assert_eq!(ov_shaped.logical_items.as_ref(), &[LogicalItem::TextRun(0)]);
+    assert_eq!(ov_shaped.logical_items(), &[LogicalItem::TextRun(0)]);
 }
 
 #[test]
@@ -879,9 +879,8 @@ fn variation_span_metrics_reuse_run_metrics_0ulp_and_clear_caches_shrinks_span_s
     let mut dead_mid = default.clone();
     dead_mid.range = 3..4;
     let mut dead_scratch = SpanScratch::default();
-    let dead_flat = flatten_spans(
-        "café", &default, &[dead_empty, dead_oob, dead_inv, dead_mid], &mut dead_scratch,
-    );
+    let dead_overrides = [dead_empty, dead_oob, dead_inv, dead_mid];
+    let dead_flat = flatten_spans("café", &default, &dead_overrides, &mut dead_scratch);
     assert!(matches!(dead_flat.styles, FlattenedStyles::Single(_)));
     assert!(!dead_flat.has_multiple_styles);
     assert!(dead_flat.char_style_indices.is_empty());
@@ -898,4 +897,58 @@ fn variation_span_metrics_reuse_run_metrics_0ulp_and_clear_caches_shrinks_span_s
     scratch.clear_caches();
     assert_eq!(scratch.span_scratch.total_capacity(), 0);
     assert_eq!(scratch.shaper.retained_bytes(), 0);
+}
+
+#[test]
+fn cjk_fallback_beats_symbol_tail_for_fullwidth_punct_only() {
+    use crate::fonts::locale::{FallbackKey, Script};
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
+
+    let mut fonts = FontCollection::new();
+    let reg = |fonts: &mut FontCollection, name: &str, cps: &[char]| {
+        fonts.register_fonts(FontBlob::from_vec(make_test_font(name, cps, false)), None)[0].0
+    };
+    let primary = reg(&mut fonts, "Mock Primary", &['A']);
+    let sym = reg(&mut fonts, "Mock Sym", &['？', '，', '！', '：', '；', '→', '⌘']);
+    let cjk = reg(&mut fonts, "Mock CJK", &['测', '试', '文', '字', '？', '，', '。', '！', '：', '；', '→', '⌘']);
+    let hani = Script::from_bytes(*b"Hani");
+    assert!(fonts.set_fallbacks(FallbackKey::new(hani, None), [cjk]));
+
+    let mut stack = FamilyStack::from_slice(&[primary, sym]);
+    stack.set_explicit_len(1);
+    assert_eq!(stack.explicit_len(), 1);
+    let mut scratch = EngineScratch::new();
+    let sample = "A测试文字？，。！：；→⌘";
+    let (_, broken) = shape_and_break_with_locale(&fonts, &mut scratch, &stack, sample, None);
+    for (idx, ch) in sample.char_indices() {
+        let g = glyphs_in_byte_range(&broken, idx..idx + ch.len_utf8());
+        let expected = match ch {
+            'A' => "Mock Primary",
+            '→' | '⌘' => "Mock Sym",
+            _ => "Mock CJK",
+        };
+        assert_eq!(g.len(), 1, "{ch:?}");
+        assert_eq!(g[0].0, expected, "char {ch:?} resolved to {:?}", g[0]);
+        assert_ne!(g[0].1, 0, "char {ch:?} must not be .notdef");
+    }
+
+    // Explicit user-listed symbol font keeps priority over CJK script fallback.
+    stack.set_explicit_len(2);
+    let (_, explicit_broken) = shape_and_break_with_locale(&fonts, &mut scratch, &stack, "测试？。", None);
+    for (idx, ch) in "测试？。".char_indices() {
+        let g = glyphs_in_byte_range(&explicit_broken, idx..idx + ch.len_utf8());
+        assert_eq!(g[0].0, if ch == '？' { "Mock Sym" } else { "Mock CJK" }, "{ch:?}");
+    }
+
+    // Symbol tail still covers fullwidth punctuation when no CJK fallback font has it.
+    let mut no_punct = FontCollection::new();
+    let p2 = reg(&mut no_punct, "Mock Primary", &['A']);
+    let s2 = reg(&mut no_punct, "Mock Sym", &['？']);
+    let c2 = reg(&mut no_punct, "Mock CJK", &['测']);
+    assert!(no_punct.set_fallbacks(FallbackKey::new(hani, None), [c2]));
+    let mut st2 = FamilyStack::from_slice(&[p2, s2]);
+    st2.set_explicit_len(1);
+    let (_, tail_broken) = shape_and_break_with_locale(&no_punct, &mut scratch, &st2, "测？", None);
+    let q_idx = "测".len();
+    assert_eq!(glyphs_in_byte_range(&tail_broken, q_idx..q_idx + '？'.len_utf8())[0].0, "Mock Sym");
 }

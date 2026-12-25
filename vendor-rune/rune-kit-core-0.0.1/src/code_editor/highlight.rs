@@ -48,7 +48,7 @@ struct SpanEntry {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<SpanEntry>() <= 64);
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure font-independent resolved highlight spans shared across windows; rested once all runtimes rest,
     // and soft-trimmed (stale entries swept, sparse capacity shrunk) while preserving live sibling windows.
     static SPAN_CACHE: RefCell<Budget<u64, SpanEntry>> = {
@@ -98,9 +98,7 @@ pub(super) fn resolve_spans(
                 });
                 if !raw.is_sorted_by_key(|s| s.start) {
                     let mut order: Vec<usize> = (0..raw.len()).collect();
-                    order.sort_unstable_by(|&a, &b| {
-                        raw[a].start.cmp(&raw[b].start).then_with(|| a.cmp(&b))
-                    });
+                    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| (raw[a].start, a) < (raw[b].start, b));
                     for start in 0..order.len() {
                         let mut cur = start;
                         while order[cur] != start {

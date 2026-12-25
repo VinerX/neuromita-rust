@@ -1,6 +1,6 @@
 //! Access to packed node state, cold metadata, and the placeholder used during commit reuse.
 
-use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeKey, NodePath, NodeTables, RowLayout, Visual};
+use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeGeomFlags, NodeId, NodeKey, NodeLayoutFlags, NodePath, NodeTables, ParentIdx, RowLayout, Visual};
 
 impl Node {
     #[inline]
@@ -120,6 +120,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn virtual_items(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_ITEMS) }
     #[inline(always)] #[doc(hidden)] pub const fn selection_group(&self) -> bool { self.flags.has(NodeFlags::SELECTION_GROUP) }
     #[inline(always)] #[doc(hidden)] pub fn window_drag(&self) -> crate::el::WindowDrag { self.cold.window_drag }
+    #[inline(always)] #[doc(hidden)] pub fn modal_exempt(&self) -> bool { self.cold.modal_exempt }
     #[inline(always)] #[doc(hidden)] pub const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] #[doc(hidden)] pub const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }
@@ -134,45 +135,11 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn flow(&self) -> crate::el::Flow { self.flags.flow() }
     #[inline(always)] #[doc(hidden)] pub const fn in_whole_rows(&self) -> bool { self.flags.has(NodeFlags::IN_WHOLE_ROWS) }
     #[inline(always)] #[doc(hidden)] pub const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
+    #[inline(always)] #[doc(hidden)] pub const fn is_implicit_static(&self) -> bool { self.flags.has(NodeFlags::IMPLICIT_STATIC) }
     #[inline(always)] #[doc(hidden)] pub const fn has_table_overflow(&self) -> bool {
         self.motion_idx == NodeTables::OVERFLOW
             || self.hover_within_idx == NodeTables::OVERFLOW
-            || self.inset_idx == NodeTables::OVERFLOW
             || self.lang_idx == NodeTables::OVERFLOW
-    }
-    #[inline(always)] #[doc(hidden)] pub const fn has_zero_inset(&self) -> bool {
-        self.inset_idx == NodeTables::ZERO_INSET
-    }
-    #[inline] #[doc(hidden)] pub fn clear_inset(&mut self) {
-        if self.inset_idx == NodeTables::OVERFLOW
-            && let Some(r) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-        {
-            r.inset_overflow = None;
-        }
-        self.inset_idx = NodeTables::ZERO_INSET;
-    }
-    #[inline] #[doc(hidden)] pub fn copy_inset_from(&mut self, other: &Self) {
-        if other.inset_idx == NodeTables::OVERFLOW {
-            let val = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow);
-            self.cold_mut().rare_mut().inset_overflow = val;
-        } else if self.inset_idx == NodeTables::OVERFLOW
-            && let Some(r) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-        {
-            r.inset_overflow = None;
-        }
-        self.inset_idx = other.inset_idx;
-    }
-    #[inline] #[doc(hidden)] pub fn same_inset_bits(&self, other: &Self) -> bool {
-        if self.inset_idx != other.inset_idx {
-            return false;
-        }
-        if self.inset_idx == NodeTables::OVERFLOW {
-            let a = self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow).unwrap_or([0.0; 4]);
-            let b = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow).unwrap_or([0.0; 4]);
-            a.map(f32::to_bits) == b.map(f32::to_bits)
-        } else {
-            true
-        }
     }
     #[inline] #[doc(hidden)] pub fn same_motion(&self, other: &Self) -> bool {
         if self.motion_idx != other.motion_idx {
@@ -249,7 +216,12 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn freeze_while_selected(&self) -> bool { self.flags.has(NodeFlags::FREEZE_WHILE_SELECTED) }
     #[inline(always)] #[doc(hidden)] pub const fn in_secure(&self) -> bool { self.flags.has(NodeFlags::IN_SECURE) }
     #[inline(always)] #[doc(hidden)] pub const fn deferred_offscreen(&self) -> bool { self.flags.has(NodeFlags::DEFERRED_OFFSCREEN) }
-    #[inline(always)] #[doc(hidden)] pub fn set_deferred_offscreen(&mut self, on: bool) { self.flags.set(NodeFlags::DEFERRED_OFFSCREEN, on); }
+    #[inline(always)] #[doc(hidden)] pub fn set_deferred_offscreen(&mut self, on: bool) {
+        self.flags.set(NodeFlags::DEFERRED_OFFSCREEN, on);
+        if on { self.layout_flags.set_layout_released(false); }
+    }
+    #[inline(always)] #[doc(hidden)] pub const fn layout_released(&self) -> bool { self.layout_flags.layout_released() }
+    #[inline(always)] #[doc(hidden)] pub fn set_layout_released(&mut self, on: bool) { self.layout_flags.set_layout_released(on); }
 
     /// Whether this node is exempt from system Smart Invert ([`Cx::invert_colors`](crate::Cx::invert_colors)):
     /// an explicit [`El::ignores_invert_colors`](crate::El::ignores_invert_colors) wins, else
@@ -265,29 +237,27 @@ impl Node {
             })
     }
 
-    /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
-    /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
-    /// identity, parent index, geometry and track flags that `apply` and retry restoration read.
-    #[doc(hidden)] pub fn moved_stub(old: &Self) -> Self {
+    /// Zero-allocation placeholder stored in dead, free, or parked slot entries.
+    /// Dropping a tombstone performs zero heap or TLS-pool work.
+    #[inline]
+    #[doc(hidden)] pub fn tombstone() -> Self {
         Node {
-            id: old.id,
+            id: NodeId(0),
             path: NodePath::empty(),
             key: NodeKey::NONE,
-            handlers: Default::default(),
+            handlers: crate::cold::Cold::NONE,
             cold: NodeColdSlot::NONE,
             vis: Visual::default(),
-            target: old.target,
-            local: old.local,
-            taffy: old.taffy,
-            epoch: old.epoch,
-            flags: NodeFlags::moved_stub(old.flags),
-            parent_idx: old.parent_idx,
+            taffy: rune_layout::SlotId(u32::MAX),
+            epoch: 0,
+            flags: NodeFlags(0),
+            parent_idx: ParentIdx::NONE,
             role_tag: crate::el::RoleTag::GROUP,
             vis_flags: crate::el::VisualFlags::default(),
             hover_within_idx: NodeTables::NO_HOVER_WITHIN,
-            motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
-            inset_idx: if old.inset_idx == NodeTables::OVERFLOW { NodeTables::ZERO_INSET } else { old.inset_idx },
-            layout_flags: old.layout_flags,
+            motion_idx: NodeTables::DEFAULT_MOTION,
+            geom_flags: NodeGeomFlags::ZERO,
+            layout_flags: NodeLayoutFlags::default(),
             lang_idx: NodeTables::NO_LANG,
         }
     }
@@ -302,16 +272,75 @@ impl Node {
         self.layout_flags.stacks_forward_vertically()
     }
 
+    /// Whether this node carries a preset `El::transition` inline inside `layout_flags`.
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_transition(&self) -> bool {
+        self.layout_flags.has_inline_transition()
+    }
+
+    /// Explicit `El::transition` attached to this node: reads the 2-bit inline preset tag first,
+    /// falling back to `NodeCold::transition` for custom transitions.
+    #[inline(always)]
+    #[doc(hidden)] pub fn transition(&self) -> Option<rune_motion::Transition> {
+        self.layout_flags
+            .inline_transition()
+            .or_else(|| self.cold.get().and_then(|c| c.transition.as_deref().copied()))
+    }
+
+    /// Whether this node carries any inline transition preset or instant motion flag in
+    /// `layout_flags`.
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_cold(&self) -> bool {
+        self.layout_flags.has_inline_cold()
+    }
+
+    /// Whether this node carries [`Anim::INSTANT`] `El::frame_motion` inline in `layout_flags`.
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_frame_motion(&self) -> bool {
+        self.layout_flags.has_inline_frame_motion()
+    }
+
+    /// Whether this node carries [`Anim::INSTANT`] `El::opacity_motion` inline in `layout_flags`.
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_inline_opacity_motion(&self) -> bool {
+        self.layout_flags.has_inline_opacity_motion()
+    }
+
+    /// Explicit `El::frame_motion` attached to this node: reads the inline instant bit first,
+    /// falling back to `NodeRare::frame_motion` for non-instant curves.
+    #[inline(always)]
+    #[doc(hidden)] pub fn frame_motion(&self) -> Option<Anim> {
+        if self.layout_flags.has_inline_frame_motion() {
+            debug_assert!(
+                self.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.frame_motion.is_none()),
+                "Node::frame_motion cannot be both inline-instant and boxed in NodeRare",
+            );
+            Some(Anim::INSTANT)
+        } else {
+            self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.frame_motion.as_deref().copied())
+        }
+    }
+
+    /// Explicit `El::opacity_motion` attached to this node: reads the inline instant bit first,
+    /// falling back to `NodeRare::opacity_motion` for non-instant curves.
+    #[inline(always)]
+    #[doc(hidden)] pub fn opacity_motion(&self) -> Option<Anim> {
+        if self.layout_flags.has_inline_opacity_motion() {
+            debug_assert!(
+                self.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.opacity_motion.is_none()),
+                "Node::opacity_motion cannot be both inline-instant and boxed in NodeRare",
+            );
+            Some(Anim::INSTANT)
+        } else {
+            self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.opacity_motion.as_deref().copied())
+        }
+    }
+
     /// Its hover track's curves: its own explicit `El::hover_motion`, else the inherited
     /// `El::hover_motion_within` pair, else a theme/token default (`El::token_hover_motion`).
     #[inline]
     #[doc(hidden)] pub fn hover_motion(&self, tables: &NodeTables) -> Option<(Anim, Anim)> {
         tables.node_hover_motion(self)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn is_moved_stub(&self) -> bool {
-        self.flags.has(NodeFlags::MOVED_STUB)
     }
 
     #[inline]
@@ -360,11 +389,47 @@ impl Node {
         })
     }
 
+    /// Declared delegated accessibility text-action bitmask (`El::a11y_text_actions`).
+    #[inline]
+    #[doc(hidden)] pub fn a11y_text_actions(&self) -> crate::a11y::A11yTextActions {
+        self.cold.get().and_then(|c| c.a11y.more.as_deref()).map_or(crate::a11y::A11yTextActions::EMPTY, |m| m.proxy.text_actions)
+    }
+
+    /// Whether this node attaches a per-element `El::on_a11y_text_action` handler.
+    #[inline]
+    #[doc(hidden)] pub fn has_a11y_text_action(&self) -> bool {
+        self.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.on_a11y_text_action.is_some())
+    }
+
+    /// Whether this node is an unbound `text_input` opted into delegated accessibility text actions.
+    #[inline]
+    #[doc(hidden)] pub fn is_delegated_text_provider(&self) -> bool {
+        self.input.as_deref().is_some_and(|inp| inp.access.is_none())
+            && (self.a11y_text_actions().is_set() || self.has_a11y_text_action())
+    }
+
+    /// Whether this unbound `text_input` delegates at least one editing action (`ReplaceSelectedText`
+    /// or `SetValue`) to `El::on_a11y_text_action`, clearing implicit read-only state.
+    #[inline]
+    #[doc(hidden)] pub fn delegates_a11y_text_edit(&self) -> bool {
+        self.input.as_deref().is_some_and(|inp| inp.access.is_none())
+            && self.a11y_text_actions().allows_edit()
+            && self.has_a11y_text_action()
+    }
+
     /// Whether its text is a secret: marked secure, redacted, or a secure field.
+    #[inline]
     #[doc(hidden)] pub fn is_secure(&self) -> bool {
-        self.cold.get().is_some_and(|c| c.a11y.secure)
-            || self.text().is_some_and(|t| t.redacted)
-            || self.input.as_ref().is_some_and(|i| i.edit.is_secure())
+        let Some(ex) = self.cold.extra() else {
+            return false;
+        };
+        ex.cold.get().is_some_and(|c| {
+            c.a11y.secure
+                || c.rare
+                    .get()
+                    .and_then(|r| r.input.as_deref())
+                    .is_some_and(|i| i.edit.is_secure())
+        }) || ex.text.as_ref().is_some_and(|t| t.spec.redacted)
     }
     /// Whether this node's laid-out text holds unmasked secret plaintext rather than plain
     /// non-secret text or a hidden bullet mask.
@@ -391,9 +456,86 @@ impl Node {
     #[doc(hidden)] pub fn has_primary_handler(&self) -> bool {
         self.handlers.get().is_some_and(crate::el::Handlers::has_primary)
     }
+    #[inline]
+    fn cold_data(&self) -> &[crate::el::data::ElData] {
+        self.cold.get().map_or(&[], |c| c.data.as_slice())
+    }
+    #[inline]
+    #[doc(hidden)] pub fn focus_extra(&self) -> Option<&crate::el::data::FocusExtra> {
+        crate::el::data::focus_extra(self.cold_data())
+    }
+    #[inline]
+    #[doc(hidden)] pub fn press_visual_extra(&self) -> Option<crate::el::data::PressVisualExtra> {
+        crate::el::data::press_visual_extra(self.cold_data())
+    }
+    #[inline]
+    #[doc(hidden)] pub fn is_press_group(&self) -> bool {
+        self.press_visual_extra().is_some_and(|p| p.press_group)
+    }
+    #[inline]
+    #[doc(hidden)] pub fn is_group_press(&self) -> bool {
+        self.press_visual_extra().is_some_and(|p| p.group_press)
+    }
+    #[inline]
+    #[doc(hidden)] pub fn pressing_tracks_bounds(&self) -> bool {
+        crate::el::data::has_pressing_tracks_bounds(self.cold_data())
+    }
+    /// Effective `[sx, sy]` press scale for this node, preferring dynamic `El::press_scale_inset`
+    /// computed against the node's laid-out target box over static `El::press_scale_xy`.
+    /// Rejects non-finite or non-positive dimensions (including `NaN` and `+INFINITY`).
+    #[inline]
+    #[doc(hidden)] pub fn press_scale_opt(&self, target: [f32; 4]) -> Option<[f32; 2]> {
+        if let Some([dx, dy]) = self.press_visual_extra().and_then(|p| p.press_inset()) {
+            let w = target[2] - target[0];
+            let h = target[3] - target[1];
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && dx.is_finite() && dy.is_finite() {
+                let rx = 1.0 - (2.0 * dx) / w;
+                let ry = 1.0 - (2.0 * dy) / h;
+                if rx.is_finite() && ry.is_finite() {
+                    let sx = rx.clamp(0.01, 4.0);
+                    let sy = ry.clamp(0.01, 4.0);
+                    if sx != 1.0 || sy != 1.0 {
+                        return Some([sx, sy]);
+                    }
+                }
+            }
+            return None;
+        }
+        self.handlers.get().and_then(crate::el::Handlers::press_scale_opt)
+    }
+    /// Whether this node has either static `El::press_scale` / `press_scale_xy` or dynamic
+    /// `El::press_scale_inset`.
+    #[inline]
+    #[doc(hidden)] pub fn has_press_scale(&self) -> bool {
+        self.handlers.get().is_some_and(crate::el::Handlers::has_press_scale)
+            || self.press_visual_extra().is_some_and(|p| p.press_inset_bits.is_some())
+    }
+    /// Whether `El::press_scale_snap_reduced_motion(true)` is active on this node.
+    #[inline]
+    #[doc(hidden)] pub fn press_snap_reduced(&self) -> bool {
+        self.press_visual_extra().is_some_and(|p| p.press_snap_reduced)
+    }
     /// Whether `selector` names this node, as `Cx::layout` reads it: its key, its full path, or
     /// a key path such as `msg-42/body` (see `flight::selects`).
     #[doc(hidden)] pub fn named(&self, selector: &str) -> bool {
         self.path == selector || crate::flight::selects(selector, &self.path, self.key.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_tombstone_is_empty_and_drops_cleanly() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<Node>(), 104);
+        let t = Node::tombstone();
+        assert_eq!(t.id, NodeId(0));
+        assert!(!t.in_secure());
+        assert!(t.parent().is_none());
+        assert_eq!(t.taffy, rune_layout::SlotId(u32::MAX));
+        assert!(t.cold.is_empty());
+        drop(t);
     }
 }

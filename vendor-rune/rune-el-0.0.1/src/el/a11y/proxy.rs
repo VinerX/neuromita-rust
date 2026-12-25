@@ -18,6 +18,8 @@ use super::*;
     pub selected: Option<bool>,
     /// `El::a11y_actions`: explicit `[Click, Focus]` advertisement replacing default actions.
     pub actions: Option<[bool; 2]>,
+    /// `El::a11y_text_actions`: delegated text-action mask on an unbound `text_input`.
+    pub text_actions: a11y::A11yTextActions,
     /// `El::a11y_omit_bounds`: omit this node's bounds from AccessKit; children keep theirs.
     pub omit_bounds: bool,
     /// `El::a11y_focused`: mark this node as the AccessKit focus target.
@@ -30,7 +32,7 @@ impl El {
     /// Use this element's presented box as a native accessibility viewport. Descendants outside
     /// the box keep their identity and actions with no bounds. Paint and input are unaffected.
     pub fn a11y_clip(mut self) -> Self {
-        self.cold_mut().a11y.more().proxy.clip = true;
+        self.set_a11y_flag(true, presets::PresetId::ProxyClip, |m| m.proxy.clip, |m, v| m.proxy.clip = v);
         self
     }
 
@@ -69,16 +71,34 @@ impl El {
         self
     }
 
+    /// Advertise delegated native accessibility text actions (`Action::SetTextSelection`,
+    /// `Action::ReplaceSelectedText`, `Action::SetValue`) on an unbound
+    /// [`text_input`](crate::text_input), composing independently with [`El::a11y_actions`] and
+    /// default element actions. Pair with [`El::on_a11y_text_action`] on the same element;
+    /// declared actions are neither advertised nor accepted without a handler.
+    ///
+    /// Advertising `Action::ReplaceSelectedText` or `Action::SetValue` alongside a handler clears
+    /// the implicit read-only state of an unbound `text_input` while still honoring explicit
+    /// `El::read_only(true)` (on the element or an ancestor). `Action::SetTextSelection` remains
+    /// suppressed on `.secure()` elements. An unbound `text_input` using delegated text actions
+    /// skips pointer hit-testing and implicit text-cursor capture unless it carries explicit
+    /// pointer or focus handlers. Bound `text_input`s and non-input elements ignore this setting,
+    /// as do unsupported variants in `actions`.
+    pub fn a11y_text_actions(mut self, actions: &[a11y::Action]) -> Self {
+        self.cold_mut().a11y.more().proxy.text_actions = a11y::A11yTextActions::from_slice(actions);
+        self
+    }
+
     /// Leave this node's bounds out of the native accessibility tree. Children keep their bounds.
     pub fn a11y_omit_bounds(mut self) -> Self {
-        self.cold_mut().a11y.more().proxy.omit_bounds = true;
+        self.set_a11y_flag(true, presets::PresetId::ProxyOmitBounds, |m| m.proxy.omit_bounds, |m, v| m.proxy.omit_bounds = v);
         self
     }
 
     /// Mark the native accessibility focus target without moving Rune's keyboard focus. The first
     /// reachable marked node wins. Without one, the tree follows Rune's keyboard focus.
     pub fn a11y_focused(mut self) -> Self {
-        self.cold_mut().a11y.more().proxy.focused = true;
+        self.set_a11y_flag(true, presets::PresetId::ProxyFocused, |m| m.proxy.focused, |m, v| m.proxy.focused = v);
         self
     }
 
@@ -86,7 +106,15 @@ impl El {
     /// background semantics. Composes with Rune's existing scoped-modal `Dialog`/`AlertDialog`
     /// rule; use [`El::modal_trap`] for a Rune-owned input trap.
     pub fn a11y_modal(mut self) -> Self {
-        self.cold_mut().a11y.more().proxy.modal = true;
+        self.set_a11y_flag(true, presets::PresetId::ProxyModal, |m| m.proxy.modal, |m, v| m.proxy.modal = v);
+        self
+    }
+
+    /// Declare this element's drawn box as the pointer hit box checked by the accessibility audit's
+    /// `SmallTarget` rule for interactive descendants without their own press handler.
+    #[doc(hidden)]
+    pub fn a11y_hit_box(mut self) -> Self {
+        self.set_a11y_flag(true, presets::PresetId::HitBox, A11yMore::is_hit_box, A11yMore::set_hit_box);
         self
     }
 }

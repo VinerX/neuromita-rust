@@ -32,6 +32,7 @@ default = [
     "block-layout",
 ]
 size-lean = []
+test-helpers = []
 
 [lib]
 name = "rune_layout"
@@ -54,8 +55,24 @@ name = "cache_invalidation"
 path = "tests/cache_invalidation.rs"
 
 [[test]]
+name = "cull_column_cache"
+path = "tests/cull_column_cache.rs"
+
+[[test]]
+name = "cull_width_probes"
+path = "tests/cull_width_probes.rs"
+
+[[test]]
 name = "deep_stack"
 path = "tests/deep_stack.rs"
+
+[[test]]
+name = "eg2_slot_lifecycle"
+path = "tests/eg2_slot_lifecycle.rs"
+
+[[test]]
+name = "fast_col_parity"
+path = "tests/fast_col_parity.rs"
 
 [[test]]
 name = "fast_cull_hardening"
@@ -64,6 +81,10 @@ path = "tests/fast_cull_hardening.rs"
 [[test]]
 name = "flex"
 path = "tests/flex.rs"
+
+[[test]]
+name = "flex_column_clamp"
+path = "tests/flex_column_clamp.rs"
 
 [[test]]
 name = "grid"
@@ -76,6 +97,14 @@ path = "tests/grid_bounds.rs"
 [[test]]
 name = "hidden_grid_hook"
 path = "tests/hidden_grid_hook.rs"
+
+[[test]]
+name = "hidden_subtree"
+path = "tests/hidden_subtree.rs"
+
+[[test]]
+name = "layout_solver_parity"
+path = "tests/layout_solver_parity.rs"
 
 [[test]]
 name = "modify_cold_latch"
@@ -96,6 +125,18 @@ path = "tests/store_cache.rs"
 [[test]]
 name = "style_track_bounds"
 path = "tests/style_track_bounds.rs"
+
+[[test]]
+name = "w25_fast_paths_parity"
+path = "tests/w25_fast_paths_parity.rs"
+
+[[test]]
+name = "w29_layout_resize_parity"
+path = "tests/w29_layout_resize_parity.rs"
+
+[[test]]
+name = "w32_single_pass_parity"
+path = "tests/w32_single_pass_parity.rs"
 
 [dependencies]
 

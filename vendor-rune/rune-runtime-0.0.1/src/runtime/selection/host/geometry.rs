@@ -153,11 +153,19 @@ impl RuntimeCore {
         let idx = self
             .selection_live(group)
             .or_else(|| self.live_named(None, group))?;
-        self.tree.nodes[idx].selection_group().then_some(idx)
+        self.tree.node(idx).selection_group().then_some(idx)
     }
 
     /// Resolves `ep` against the current committed tree without building any unmounted row.
     #[doc(hidden)] pub fn resolve_host_endpoint(&self, ep: &VirtualSelectionEndpoint) -> ResolvedEndpoint {
+        self.resolve_host_endpoint_with_state(ep, None)
+    }
+
+    pub(super) fn resolve_host_endpoint_with_state(
+        &self,
+        ep: &VirtualSelectionEndpoint,
+        state: Option<crate::states::StatesRef<'_>>,
+    ) -> ResolvedEndpoint {
         let Some(list_node) = self.selection_live(ep.list_path()) else {
             return ResolvedEndpoint::Missing;
         };
@@ -167,7 +175,11 @@ impl RuntimeCore {
         if v.selection.scope.inert || v.selection.scope.selection_off {
             return ResolvedEndpoint::Missing;
         }
-        let Some(row_index) = v.index_of(ep.row_key()) else {
+        let row_index = match state {
+            Some(s) => v.index_of_with_source(ep.row_key(), s),
+            None => v.index_of(ep.row_key()),
+        };
+        let Some(row_index) = row_index else {
             return ResolvedEndpoint::Missing;
         };
         if !v.is_mounted(row_index) {
@@ -211,7 +223,7 @@ impl RuntimeCore {
             if x < vis[0] || x > vis[2] || y < vis[1] || y > vis[3] {
                 continue;
             }
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             let Some(spec) = n.text_spec() else { continue };
             let z = self.paint.drawn_scale.get(j).copied().unwrap_or(1.0).max(1e-4);
             let (rect, ux, uy) = self.unturned_box_and_point(j, x, y);
@@ -219,7 +231,7 @@ impl RuntimeCore {
                 continue;
             }
             let (raw_byte, affinity, direction) = if let Some(pt) = spec.positioned() {
-                let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
+                let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, rect, z);
                 let Some([sx, sy]) = tf.to_source(ux, uy) else { continue };
                 let at = pt.hit(sx, sy).0.min(pt.len());
                 let clamped = spec.content_str().floor_char_boundary(at);
@@ -228,7 +240,7 @@ impl RuntimeCore {
                 let Some(laid) = n.text_layout() else { continue };
                 let flow = laid.view();
                 let s = self.env.scale;
-                let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+                let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
                 let px = s / z;
                 let hit = flow.hit((ux - ox) * px, (uy - oy) * px);
                 let mapped = n.elided.map_or(hit.index, |e| e.content(hit.index));
@@ -261,8 +273,26 @@ impl RuntimeCore {
         a: &VirtualSelectionEndpoint,
         b: &VirtualSelectionEndpoint,
     ) -> VirtualSelectionQuery<Ordering> {
-        let ra = self.resolve_host_endpoint(a);
-        let rb = self.resolve_host_endpoint(b);
+        self.compare_virtual_endpoints_with_state(a, b, None)
+    }
+
+    #[doc(hidden)] pub fn compare_virtual_endpoints_with_app(
+        &self,
+        app: &dyn crate::runtime::ViewDriver,
+        a: &VirtualSelectionEndpoint,
+        b: &VirtualSelectionEndpoint,
+    ) -> VirtualSelectionQuery<Ordering> {
+        self.compare_virtual_endpoints_with_state(a, b, Some(app.states_ref()))
+    }
+
+    pub(super) fn compare_virtual_endpoints_with_state(
+        &self,
+        a: &VirtualSelectionEndpoint,
+        b: &VirtualSelectionEndpoint,
+        state: Option<crate::states::StatesRef<'_>>,
+    ) -> VirtualSelectionQuery<Ordering> {
+        let ra = self.resolve_host_endpoint_with_state(a, state);
+        let rb = self.resolve_host_endpoint_with_state(b, state);
         let (la, ia) = match ra {
             ResolvedEndpoint::Mounted { list_node, row_index, .. }
             | ResolvedEndpoint::Unmounted { list_node, row_index } => (list_node, row_index),
@@ -307,20 +337,21 @@ impl RuntimeCore {
     /// returning `Unmounted` vs `Missing` when the row is unmounted or its key/node is gone.
     #[doc(hidden)] pub fn virtual_selection_endpoint_geometry(
         &self,
+        app: &dyn crate::runtime::ViewDriver,
         endpoint: &VirtualSelectionEndpoint,
         affinity: VirtualSelectionAffinity,
     ) -> VirtualSelectionQuery<VirtualEndpointGeometry> {
-        let (node, clamped_byte) = match self.resolve_host_endpoint(endpoint) {
+        let (node, clamped_byte) = match self.resolve_host_endpoint_with_state(endpoint, Some(app.states_ref())) {
             ResolvedEndpoint::Mounted { node, clamped_byte, .. } => (node, clamped_byte),
             ResolvedEndpoint::Unmounted { .. } => return VirtualSelectionQuery::Unmounted,
             ResolvedEndpoint::Missing => return VirtualSelectionQuery::Missing,
         };
-        let n = &self.tree.nodes[node];
+        let n = self.tree.node(node);
         let Some(spec) = n.text_spec() else {
             return VirtualSelectionQuery::Missing;
         };
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(node) } else { n.target };
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
+        let rect = if valid { self.drawn_box(node) } else { self.node_target(node) };
         let z = if valid {
             self.paint.drawn_scale.get(node).copied().unwrap_or(1.0).max(1e-4)
         } else {
@@ -331,7 +362,7 @@ impl RuntimeCore {
         let zero_drawn = valid && self.paint.drawn.get(node).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0);
 
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, rect, z);
             let Some(c) = pt.caret(clamped_byte.min(pt.len())) else {
                 return VirtualSelectionQuery::Ready(VirtualEndpointGeometry {
                     caret_rect: [0.0; 4],
@@ -362,7 +393,7 @@ impl RuntimeCore {
         };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         let drawn_byte = n.elided.map_or(clamped_byte, |e| e.range(clamped_byte, clamped_byte).0);
         let aff = affinity.to_affinity();
         let bb = flow.caret(drawn_byte, aff, 0.0);
@@ -398,11 +429,13 @@ impl RuntimeCore {
     /// `Unmounted` / `Missing`). Never builds unmounted rows.
     #[doc(hidden)] pub fn virtual_selection_range_geometry(
         &self,
+        app: &dyn crate::runtime::ViewDriver,
         anchor: &VirtualSelectionEndpoint,
         focus: &VirtualSelectionEndpoint,
     ) -> VirtualRangeGeometry {
-        let ra = self.resolve_host_endpoint(anchor);
-        let rb = self.resolve_host_endpoint(focus);
+        let state = Some(app.states_ref());
+        let ra = self.resolve_host_endpoint_with_state(anchor, state);
+        let rb = self.resolve_host_endpoint_with_state(focus, state);
         let (sa, sb) = (ra.state(), rb.state());
         if sa == VirtualEndpointState::Missing || sb == VirtualEndpointState::Missing {
             return VirtualRangeGeometry {
@@ -420,7 +453,7 @@ impl RuntimeCore {
                 backward: false,
             };
         }
-        let backward = match self.compare_virtual_endpoints(anchor, focus) {
+        let backward = match self.compare_virtual_endpoints_with_state(anchor, focus, state) {
             VirtualSelectionQuery::Ready(Ordering::Greater) => true,
             VirtualSelectionQuery::Ready(Ordering::Less | Ordering::Equal) => false,
             VirtualSelectionQuery::Unmounted => {
@@ -446,7 +479,7 @@ impl RuntimeCore {
         } else {
             ((anchor, ra), (focus, rb))
         };
-        let ranges = self.host_mounted_ranges_between(start_ep, end_ep);
+        let ranges = self.host_mounted_ranges_between(start_ep, end_ep, state);
         if ranges.is_empty() {
             return VirtualRangeGeometry {
                 rects: Vec::new(),
@@ -464,7 +497,7 @@ impl RuntimeCore {
             _ => None,
         };
         let zoom = self.host.zoom.k;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let mut rects = Vec::new();
         for (i, a, b) in ranges {
             if a >= b {
@@ -477,9 +510,9 @@ impl RuntimeCore {
             if clip[2] <= clip[0] || clip[3] <= clip[1] {
                 continue;
             }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(spec) = n.text_spec() else { continue };
-            let rect = if valid { self.drawn_box(i) } else { n.target };
+            let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
             let z = if valid {
                 self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
             } else {
@@ -494,7 +527,7 @@ impl RuntimeCore {
                 if a >= b {
                     continue;
                 }
-                let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
+                let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, rect, z);
                 let raw = pt.range_boxes(a, b);
                 let total = raw.len();
                 for (k, r) in raw.into_iter().enumerate() {
@@ -519,7 +552,7 @@ impl RuntimeCore {
             }
             let (da, db) = n.elided.map_or((a, b), |e| e.range(a, b));
             let s = self.env.scale;
-            let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+            let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
             let raw = flow.range_boxes(da, db, true);
             let total = raw.len();
             let dir = node_direction(flow, da);

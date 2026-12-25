@@ -47,6 +47,7 @@ default-features = false
 [dependencies.rune-font]
 path = '..\rune-font'
 optional = true
+default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"

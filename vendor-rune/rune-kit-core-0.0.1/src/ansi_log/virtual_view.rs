@@ -1,19 +1,76 @@
 //! Virtualized streaming ANSI log view ([`LogView`]) backed by [`El::virtual_rows`].
 
-use std::borrow::Cow;
 use std::hash::Hash;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rune::{El, GrowthSpec, ScrollSpec, TextHighlight, col, memo, row};
+use rune::{El, GrowthSpec, ScrollSpec, StateRef, TextHighlight, col, memo, row};
 
 use super::view::{AnsiViewOpts, impl_ansi_view_builders};
-use super::{AnsiLine, AnsiLog, format_row_key};
+use super::{AnsiLine, AnsiLog};
 use crate::syntax::hash_of;
 use crate::{Kit, ScrollBar};
 
 type LogGetter<S> = Rc<dyn Fn(&S) -> &AnsiLog>;
 type LineHighlightsFn<S> = Rc<dyn Fn(&S, usize) -> Vec<TextHighlight>>;
 type AtBottomFn<S> = Rc<dyn Fn(&mut S, bool)>;
+
+/// Formats a monotonic log row key (`"l-{seq}"`) into a 22-byte stack buffer (`"l-"` plus up to
+/// 20 decimal digits of `u64::MAX`, zero heap allocation) and returns the formatted suffix.
+#[inline]
+pub(super) fn format_row_key_stack(mut seq: u64, buf: &mut [u8; 22]) -> &str {
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (seq % 10) as u8;
+        seq /= 10;
+        if seq == 0 {
+            break;
+        }
+    }
+    start -= 2;
+    buf[start] = b'l';
+    buf[start + 1] = b'-';
+    std::str::from_utf8(&buf[start..]).expect("ascii row key")
+}
+
+fn next_stream_id() -> u64 {
+    static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Unique identity for one [`AnsiLog`] instance and clear epoch.
+///
+/// Intentionally non-`Copy` so `Clone` (and default `clone_from`) always mints a fresh ID and
+/// diverging clones never share [`LogView`] virtual-row state or [`rune::memo`] entries.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct StreamId(u64);
+
+impl StreamId {
+    #[inline]
+    pub(super) const fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for StreamId {
+    #[inline]
+    fn default() -> Self {
+        Self(next_stream_id())
+    }
+}
+
+impl Clone for StreamId {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
 
 /// Virtualized, selectable streaming ANSI log view backed by [`El::virtual_rows`].
 ///
@@ -102,53 +159,70 @@ impl<S: 'static> LogView<S> {
     pub fn build(mut self, s: &S, k: &Kit) -> El {
         let log = (self.get)(s);
         let count = log.line_count();
+        let stream_id = log.stream_id();
         let structure_version = log.structure_version();
+        let evicted = log.evicted_lines();
         let r = self.opts.resolve(log, k);
         let look = Rc::new(self.opts.into_row_look(k, &r, self.active_match_at));
 
         let key_get = self.get.clone();
+        let text_get = self.opts.selectable.then(|| self.get.clone());
         let row_get = self.get;
         let line_hl = self.line_highlights;
         let hl_ver = self.highlights_version;
         let row_look = look.clone();
 
-        let list = col()
+        let mut list = col()
             .key("rows")
             .w_full()
             .py(self.opts.pad_y)
             .selection_group(self.opts.selectable)
             .growth(GrowthSpec::default())
-            .virtual_rows(
+            .virtual_rows_erased_key_with(
                 count,
                 r.line_px,
-                move |st: &S, i| {
-                    let seq = key_get(st).line(i).map_or(i as u64, AnsiLine::seq);
-                    Cow::Owned(format_row_key(seq))
+                move |st: StateRef<'_>, i, emit| {
+                    let seq = st.cast::<S>().and_then(|s| key_get(s).line(i)).map_or(i as u64, AnsiLine::seq);
+                    let mut key_buf = [0u8; 22];
+                    emit(format_row_key_stack(seq, &mut key_buf));
                 },
-                move |st: &S, i| {
-                    let Some(line) = row_get(st).line(i) else {
+                move |st: StateRef<'_>, i| {
+                    let Some(st) = st.cast::<S>() else {
                         return row().w_full().min_h(row_look.line_px);
                     };
+                    let log = row_get(st);
+                    let Some(line) = log.line(i) else {
+                        return row().w_full().min_h(row_look.line_px);
+                    };
+                    let stream_id = log.stream_id();
                     let active_col =
                         row_look.active_match_at.and_then(|(row_idx, col_byte)| (row_idx == i).then_some(col_byte));
                     let display_idx = row_look.first_line.map(|_| i);
                     if let Some(hl_fn) = &line_hl {
                         if let Some(ver) = hl_ver {
-                            let row_key = format_row_key(line.seq());
-                            let memo_ver = (line.revision(), row_look.hash, active_col, display_idx, ver);
+                            let mut key_buf = [0u8; 22];
+                            let row_key = format_row_key_stack(line.seq(), &mut key_buf);
+                            let memo_ver = (stream_id, line.revision(), row_look.hash, active_col, display_idx, i, ver);
                             memo(row_key, memo_ver, || row_look.build_row(line, i, hl_fn(st, i)))
                         } else {
                             row_look.build_row(line, i, hl_fn(st, i))
                         }
                     } else {
-                        let row_key = format_row_key(line.seq());
-                        let memo_ver = (line.revision(), row_look.hash, active_col, display_idx);
+                        let mut key_buf = [0u8; 22];
+                        let row_key = format_row_key_stack(line.seq(), &mut key_buf);
+                        let memo_ver = (stream_id, line.revision(), row_look.hash, active_col, display_idx);
                         memo(row_key, memo_ver, || row_look.build_row(line, i, Vec::new()))
                     }
                 },
             )
-            .virtual_rows_version(structure_version)
-            .virtual_rows_append_only();
+            .virtual_rows_version((stream_id, structure_version))
+            .virtual_rows_append_only()
+            .virtual_rows_evicted(stream_id, evicted);
+        if let Some(text_get) = text_get {
+            list = list.virtual_rows_plain_text_erased("cell/text", Some("text"), move |st, i| {
+                st.cast::<S>().and_then(|s| text_get(s).line(i)).map(AnsiLine::text)
+            });
+        }
 
         let mut vp = col().key("scroll").w_full();
         let flex_root_grow = match (self.opts.height, self.opts.max_height, self.opts.rows) {

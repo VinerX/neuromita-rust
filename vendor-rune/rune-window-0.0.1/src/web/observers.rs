@@ -105,7 +105,6 @@ pub(crate) struct ResizeScaleObserver(Rc<ResizeScaleInner>);
 
 struct ResizeScaleInner {
     window: Window,
-    document: Document,
     canvas: HtmlCanvasElement,
     style: CanvasStyle,
     mql: RefCell<Option<MediaQueryListHandle>>,
@@ -121,7 +120,7 @@ impl ResizeScaleObserver {
     /// Creates and attaches the canvas `ResizeObserver` and recursive `devicePixelRatio` watcher.
     pub(crate) fn new(
         window: Window,
-        document: Document,
+        _document: Document,
         canvas: HtmlCanvasElement,
         style: CanvasStyle,
         scale_handler: impl Fn(PhysicalSize<u32>, f64) + 'static,
@@ -161,7 +160,6 @@ impl ResizeScaleObserver {
                 };
             ResizeScaleInner {
                 window,
-                document,
                 canvas,
                 style,
                 mql: RefCell::new(mql),
@@ -180,6 +178,15 @@ impl ResizeScaleObserver {
     /// Must be invoked with no `CanvasState` `RefCell` borrow held.
     pub(crate) fn notify_resize(&self) {
         self.0.notify();
+    }
+
+    /// Re-registers the canvas with `ResizeObserver` so the browser reports its current box on
+    /// the next rendering frame even when it matches the previously reported size.
+    pub(crate) fn reobserve(&self) {
+        if let Some(observer) = &self.0.observer {
+            observer.unobserve(&self.0.canvas);
+            observe_canvas(observer, &self.0.canvas);
+        }
     }
 }
 
@@ -200,7 +207,7 @@ impl ResizeScaleInner {
     }
 
     fn notify(&self) {
-        if !self.document.contains(Some(&self.canvas)) || self.style.get("display") == "none" {
+        if !self.canvas.is_connected() || self.style.get("display") == "none" {
             let size = PhysicalSize::new(0, 0);
             if self.notify_scale.replace(false) {
                 (self.scale_handler)(size, super::scale_factor(&self.window));

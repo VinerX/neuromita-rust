@@ -8,10 +8,15 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallVec;
+
 use super::vk_ffi as vk;
 
+mod bind_group;
+
+pub use bind_group::{VulkanBindGroup, VulkanBindGroupEntry, VulkanBindResource};
+
 use super::{VulkanError, check_same_device, lock_unpoison};
-use super::buffer::VulkanBuffer;
 use super::device::{VulkanDeviceShared, VulkanTexture, VulkanTextureInner};
 use super::sync::RetainedObject;
 use crate::types::{
@@ -20,6 +25,8 @@ use crate::types::{
 };
 
 const MAX_SETS_PER_CHUNK: u32 = 256;
+const INLINE_LAYOUT_BINDINGS: usize = 16;
+const INLINE_EXTERNAL_PARAMS_BINDINGS: usize = 4;
 
 /// Concrete `VkDescriptorSetLayout` wrapper.
 pub struct VulkanBindGroupLayout {
@@ -29,7 +36,7 @@ pub struct VulkanBindGroupLayout {
     pub(crate) dynamic_offset_count: u32,
     /// Maps each `BindingType::ExternalTexture` declared binding index to its companion
     /// 208-byte `ExternalTextureParams` `UNIFORM_BUFFER` binding index.
-    pub(crate) external_params_bindings: Vec<(u32, u32)>,
+    pub(crate) external_params_bindings: SmallVec<(u32, u32), INLINE_EXTERNAL_PARAMS_BINDINGS>,
 }
 
 impl VulkanBindGroupLayout {
@@ -37,9 +44,12 @@ impl VulkanBindGroupLayout {
         shared: &Arc<VulkanDeviceShared>,
         entries: &[BindGroupLayoutEntry],
     ) -> Result<Self, VulkanError> {
-        let mut vk_bindings = Vec::with_capacity(entries.len());
-        let mut binding_flags = Vec::with_capacity(entries.len());
-        let mut external_params_bindings = Vec::new();
+        let mut vk_bindings: SmallVec<vk::DescriptorSetLayoutBinding, INLINE_LAYOUT_BINDINGS> =
+            SmallVec::with_capacity(entries.len());
+        let mut binding_flags: SmallVec<vk::DescriptorBindingFlags, INLINE_LAYOUT_BINDINGS> =
+            SmallVec::with_capacity(entries.len());
+        let mut external_params_bindings: SmallVec<(u32, u32), INLINE_EXTERNAL_PARAMS_BINDINGS> =
+            SmallVec::new();
         let mut needs_indexing_flags = false;
         let mut dynamic_offset_count = 0u32;
         let mut next_synthetic_binding = entries
@@ -124,21 +134,6 @@ impl Drop for VulkanBindGroupLayout {
     }
 }
 
-/// Resource bound to a single slot of a `VulkanBindGroup`.
-pub enum VulkanBindResource<'a> {
-    Buffer { buffer: &'a VulkanBuffer, offset: u64, size: Option<u64> },
-    Sampler(&'a VulkanSampler),
-    TextureView(&'a VulkanTextureView),
-    TextureViewArray(&'a [&'a VulkanTextureView]),
-    ExternalTexture(&'a super::query::VulkanExternalTexture),
-}
-
-/// Entry describing one binding in a `VulkanBindGroup`.
-pub struct VulkanBindGroupEntry<'a> {
-    pub binding: u32,
-    pub resource: VulkanBindResource<'a>,
-}
-
 struct PoolChunk {
     id: u64,
     raw: vk::DescriptorPool,
@@ -150,8 +145,8 @@ struct ArenaState {
     chunks: Vec<PoolChunk>,
 }
 
-/// Chunked `VkDescriptorPool` allocator growing on demand and freeing empty non-head chunks
-/// outside the mutex.
+/// Chunked `VkDescriptorPool` allocator growing on demand, reusing under-capacity chunks, freeing
+/// empty non-tail chunks on `free`, and releasing all empty chunks at idle rest outside the mutex.
 pub struct DescriptorArena {
     state: Mutex<ArenaState>,
 }
@@ -166,22 +161,37 @@ impl DescriptorArena {
         Self { state: Mutex::new(ArenaState { next_id: 1, chunks: Vec::new() }) }
     }
 
+    fn try_allocate_existing_with(
+        &self,
+        mut alloc_from_pool: impl FnMut(vk::DescriptorPool) -> vk::VkResult<vk::DescriptorSet>,
+    ) -> Result<Option<(u64, vk::DescriptorSet)>, VulkanError> {
+        let mut state = lock_unpoison(&self.state);
+        for chunk in state.chunks.iter_mut().rev() {
+            if chunk.live_sets >= MAX_SETS_PER_CHUNK {
+                continue;
+            }
+            match alloc_from_pool(chunk.raw) {
+                Ok(set) => {
+                    chunk.live_sets += 1;
+                    return Ok(Some((chunk.id, set)));
+                }
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
+                Err(err) => return Err(VulkanError::from_vk("vkAllocateDescriptorSets", err)),
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn allocate(&self, raw: &vk::Device, layout: vk::DescriptorSetLayout) -> Result<(u64, vk::DescriptorSet), VulkanError> {
         let layouts = [layout];
-        {
-            let mut state = lock_unpoison(&self.state);
-            if let Some(chunk) = state.chunks.last_mut() {
-                let info = vk::DescriptorSetAllocateInfo { descriptor_pool: chunk.raw, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
-                // SAFETY: `chunk.raw` and `layout` are live handles on `raw`, synchronized by mutex.
-                match unsafe { raw.allocate_descriptor_sets(&info) } {
-                    Ok(mut sets) => {
-                        chunk.live_sets += 1;
-                        return Ok((chunk.id, sets.pop().unwrap()));
-                    }
-                    Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
-                    Err(err) => return Err(VulkanError::from_vk("vkAllocateDescriptorSets", err)),
-                }
-            }
+        if let Some(allocated) = self.try_allocate_existing_with(|descriptor_pool| {
+            let info = vk::DescriptorSetAllocateInfo { descriptor_pool, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
+            let mut sets = [vk::DescriptorSet::null(); 1];
+            // SAFETY: `descriptor_pool` and `layout` are live handles on `raw`, synchronized by `self.state`, and `sets.len() == info.descriptor_set_count`.
+            unsafe { raw.allocate_descriptor_sets_into(&info, &mut sets) }?;
+            Ok(sets[0])
+        })? {
+            return Ok(allocated);
         }
 
         let pool_sizes = [
@@ -199,22 +209,19 @@ impl DescriptorArena {
             .map_err(|e| VulkanError::from_vk("vkCreateDescriptorPool", e))?;
 
         let alloc_info = vk::DescriptorSetAllocateInfo { descriptor_pool: pool, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
-        // SAFETY: `pool` was freshly created exclusively by this call.
-        let mut sets = match unsafe { raw.allocate_descriptor_sets(&alloc_info) } {
-            Ok(sets) => sets,
-            Err(err) => {
-                // SAFETY: `pool` has zero allocated sets; destroy on failure.
-                unsafe { raw.destroy_descriptor_pool(pool) };
-                return Err(VulkanError::from_vk("vkAllocateDescriptorSets(fresh)", err));
-            }
-        };
-        let set = sets.pop().unwrap();
+        let mut sets = [vk::DescriptorSet::null(); 1];
+        // SAFETY: `pool` was freshly created exclusively by this call, and `sets.len() == alloc_info.descriptor_set_count`.
+        if let Err(err) = unsafe { raw.allocate_descriptor_sets_into(&alloc_info, &mut sets) } {
+            // SAFETY: `pool` has zero allocated sets; destroy on failure.
+            unsafe { raw.destroy_descriptor_pool(pool) };
+            return Err(VulkanError::from_vk("vkAllocateDescriptorSets(fresh)", err));
+        }
 
         let mut state = lock_unpoison(&self.state);
         let id = state.next_id;
         state.next_id += 1;
         state.chunks.push(PoolChunk { id, raw: pool, live_sets: 1 });
-        Ok((id, set))
+        Ok((id, sets[0]))
     }
 
     pub(crate) fn free(&self, raw: &vk::Device, pool_id: u64, set: vk::DescriptorSet) {
@@ -239,6 +246,35 @@ impl DescriptorArena {
         }
     }
 
+    fn take_empty_pools(&self, rest: bool) -> Vec<vk::DescriptorPool> {
+        if !rest {
+            return Vec::new();
+        }
+        let mut state = lock_unpoison(&self.state);
+        let mut dead = Vec::new();
+        state.chunks.retain(|chunk| {
+            if chunk.live_sets == 0 {
+                dead.push(chunk.raw);
+                false
+            } else {
+                true
+            }
+        });
+        if state.chunks.is_empty() {
+            state.chunks.shrink_to_fit();
+        }
+        dead
+    }
+
+    /// Destroys all empty (`live_sets == 0`) descriptor pools outside `self.state` when `rest` is
+    /// `true`, preserving the warm empty tail chunk during active frames (`!rest`).
+    pub(crate) fn trim_idle(&self, raw: &vk::Device, rest: bool) {
+        for pool in self.take_empty_pools(rest) {
+            // SAFETY: `pool` has zero live sets and has been removed from `chunks`.
+            unsafe { raw.destroy_descriptor_pool(pool) };
+        }
+    }
+
     pub(crate) fn destroy_all(&self, raw: &vk::Device) {
         let pools: Vec<vk::DescriptorPool> = lock_unpoison(&self.state).chunks.drain(..).map(|c| c.raw).collect();
         for pool in pools {
@@ -249,320 +285,6 @@ impl DescriptorArena {
 
     #[must_use]
     pub fn live_chunk_count(&self) -> usize { lock_unpoison(&self.state).chunks.len() }
-}
-
-/// RAII cleanup guard freeing a freshly allocated descriptor set on early `?` error (P1-10).
-struct AllocSetGuard<'a> {
-    shared: &'a VulkanDeviceShared,
-    pool_id: u64,
-    set: vk::DescriptorSet,
-    armed: bool,
-}
-
-impl AllocSetGuard<'_> {
-    fn disarm(mut self) -> (u64, vk::DescriptorSet) {
-        self.armed = false;
-        (self.pool_id, self.set)
-    }
-}
-
-impl Drop for AllocSetGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.shared.descriptor_arena.free(&self.shared.raw, self.pool_id, self.set);
-        }
-    }
-}
-
-pub(crate) struct VulkanBindGroupInner {
-    pub(crate) shared: Arc<VulkanDeviceShared>,
-    pub(crate) raw: vk::DescriptorSet,
-    pool_id: u64,
-    pub(crate) layout: Arc<VulkanBindGroupLayout>,
-    pub(crate) bound_buffers: Vec<VulkanBuffer>,
-    pub(crate) bound_views: Vec<VulkanTextureView>,
-    pub(crate) bound_view_layouts: Vec<(VulkanTextureView, vk::ImageLayout)>,
-    pub(crate) bound_samplers: Vec<VulkanSampler>,
-    pub(crate) dynamic_bindings: Vec<super::pass_state::DynamicBufferBinding>,
-    pub(crate) last_used_serial: AtomicU64,
-    _live: super::query::VkLive,
-}
-
-impl VulkanBindGroupInner {
-    pub(crate) fn mark_used(&self, serial: u64) {
-        self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
-        for b in &self.bound_buffers { b.inner.mark_used(serial); }
-        for v in &self.bound_views { v.inner.mark_used(serial); }
-        for s in &self.bound_samplers { s.inner.mark_used(serial); }
-    }
-}
-
-impl Drop for VulkanBindGroupInner {
-    fn drop(&mut self) {
-        let used = self.last_used_serial.load(Ordering::Acquire);
-        self.shared.sync.retire_at(
-            &self.shared,
-            used,
-            RetainedObject::DescriptorSet { pool_id: self.pool_id, set: self.raw },
-        );
-    }
-}
-
-/// Concrete `VkDescriptorSet` handle retaining its layout and all bound GPU resources.
-#[derive(Clone)]
-pub struct VulkanBindGroup {
-    pub(crate) inner: Arc<VulkanBindGroupInner>,
-}
-
-impl VulkanBindGroup {
-    pub(crate) fn new(
-        shared: &Arc<VulkanDeviceShared>,
-        layout: &Arc<VulkanBindGroupLayout>,
-        entries: &[VulkanBindGroupEntry<'_>],
-    ) -> Result<Self, VulkanError> {
-        check_same_device(shared, &layout.shared)?;
-        if entries.len() != layout.entries.len() {
-            return Err(VulkanError::InvalidArgument("bind group entry count does not match layout"));
-        }
-
-        let mut buf_infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
-        let mut img_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
-        let mut write_specs: Vec<(u32, vk::DescriptorType, usize, usize, bool)> = Vec::with_capacity(entries.len());
-        let mut seen_bindings: Vec<u32> = Vec::with_capacity(entries.len());
-        let mut bound_buffers: Vec<VulkanBuffer> = Vec::new();
-        let mut bound_views: Vec<VulkanTextureView> = Vec::new();
-        let mut bound_view_layouts: Vec<(VulkanTextureView, vk::ImageLayout)> = Vec::new();
-        let mut bound_samplers: Vec<VulkanSampler> = Vec::new();
-        let mut dynamic_bindings: Vec<super::pass_state::DynamicBufferBinding> = Vec::new();
-
-        // Validate every binding's variant, array count, range bounds, and device identity BEFORE
-        // allocating a descriptor set or issuing `vkUpdateDescriptorSets` (P0-4, P0-5).
-        for entry in entries {
-            if seen_bindings.contains(&entry.binding) {
-                return Err(VulkanError::InvalidArgument("duplicate bind group entry binding"));
-            }
-            seen_bindings.push(entry.binding);
-            let layout_entry = layout
-                .entries
-                .iter()
-                .find(|e| e.binding == entry.binding)
-                .ok_or(VulkanError::InvalidArgument("bind group entry binding not in layout"))?;
-            let (desc_type, _) = binding_type_to_vk(&layout_entry.ty);
-
-            match (&layout_entry.ty, &entry.resource) {
-                (
-                    BindingType::Buffer { ty, has_dynamic_offset, .. },
-                    VulkanBindResource::Buffer { buffer, offset, size },
-                ) => {
-                    check_same_device(shared, &buffer.inner.shared)?;
-                    if layout_entry.count.is_some() {
-                        return Err(VulkanError::InvalidArgument("buffer binding arrays are unsupported"));
-                    }
-                    let is_storage = matches!(ty, BufferBindingType::Storage { .. });
-                    let min_align = u64::from(if is_storage {
-                        shared.limits.min_storage_buffer_offset_alignment
-                    } else {
-                        shared.limits.min_uniform_buffer_offset_alignment
-                    })
-                    .max(1);
-                    if !offset.is_multiple_of(min_align) {
-                        return Err(VulkanError::InvalidArgument("buffer binding offset is not aligned"));
-                    }
-                    if *offset >= buffer.size() {
-                        return Err(VulkanError::InvalidArgument("buffer binding offset out of bounds"));
-                    }
-                    let range = match *size {
-                        Some(sz) => {
-                            if sz == 0 || offset.checked_add(sz).is_none_or(|end| end > buffer.size()) {
-                                return Err(VulkanError::InvalidArgument("buffer binding size out of bounds"));
-                            }
-                            sz
-                        }
-                        None => buffer.size() - *offset,
-                    };
-                    if *has_dynamic_offset {
-                        dynamic_bindings.push(super::pass_state::DynamicBufferBinding {
-                            binding: entry.binding,
-                            is_storage,
-                            base_offset: *offset,
-                            bound_size: range,
-                            buffer_size: buffer.size(),
-                        });
-                    }
-                    let start = buf_infos.len();
-                    buf_infos.push(vk::DescriptorBufferInfo { buffer: buffer.raw(), offset: *offset, range });
-                    write_specs.push((entry.binding, desc_type, start, 1, true));
-                    bound_buffers.push((*buffer).clone());
-                }
-                (BindingType::Sampler(_), VulkanBindResource::Sampler(sampler)) => {
-                    check_same_device(shared, &sampler.inner.shared)?;
-                    if layout_entry.count.is_some() {
-                        return Err(VulkanError::InvalidArgument("sampler binding arrays are unsupported"));
-                    }
-                    let start = img_infos.len();
-                    img_infos.push(vk::DescriptorImageInfo {
-                        sampler: sampler.raw(),
-                        image_view: vk::ImageView::null(),
-                        image_layout: vk::ImageLayout::UNDEFINED,
-                    });
-                    write_specs.push((entry.binding, desc_type, start, 1, false));
-                    bound_samplers.push((*sampler).clone());
-                }
-                (
-                    BindingType::Texture { .. } | BindingType::ExternalTexture | BindingType::StorageTexture { .. },
-                    VulkanBindResource::TextureView(view),
-                ) => {
-                    check_same_device(shared, &view.inner.shared)?;
-                    if layout_entry.count.is_some() {
-                        return Err(VulkanError::InvalidArgument("expected TextureViewArray for binding array"));
-                    }
-                    let start = img_infos.len();
-                    let (req_usage, image_layout) = if desc_type == vk::DescriptorType::STORAGE_IMAGE {
-                        (TextureUsages::STORAGE_BINDING, vk::ImageLayout::GENERAL)
-                    } else {
-                        (TextureUsages::TEXTURE_BINDING, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    };
-                    if !view.usage().contains(req_usage) {
-                        return Err(VulkanError::InvalidArgument("texture view lacks required binding usage"));
-                    }
-                    img_infos.push(vk::DescriptorImageInfo {
-                        sampler: vk::Sampler::null(),
-                        image_view: view.raw(),
-                        image_layout,
-                    });
-                    write_specs.push((entry.binding, desc_type, start, 1, false));
-                    bound_views.push((*view).clone());
-                    bound_view_layouts.push(((*view).clone(), image_layout));
-                }
-                (
-                    BindingType::Texture { .. } | BindingType::ExternalTexture | BindingType::StorageTexture { .. },
-                    VulkanBindResource::TextureViewArray(views),
-                ) => {
-                    let Some(expected) = layout_entry.count else {
-                        return Err(VulkanError::InvalidArgument("TextureViewArray supplied for non-array binding"));
-                    };
-                    let expected_len = expected.get() as usize;
-                    if views.len() > expected_len
-                        || (!shared.has_descriptor_binding_partially_bound && views.len() != expected_len)
-                    {
-                        return Err(VulkanError::InvalidArgument("texture view array length mismatch"));
-                    }
-                    let start = img_infos.len();
-                    let (req_usage, image_layout) = if desc_type == vk::DescriptorType::STORAGE_IMAGE {
-                        (TextureUsages::STORAGE_BINDING, vk::ImageLayout::GENERAL)
-                    } else {
-                        (TextureUsages::TEXTURE_BINDING, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    };
-                    for view in *views {
-                        check_same_device(shared, &view.inner.shared)?;
-                        if !view.usage().contains(req_usage) {
-                            return Err(VulkanError::InvalidArgument("texture view lacks required binding usage"));
-                        }
-                        img_infos.push(vk::DescriptorImageInfo {
-                            sampler: vk::Sampler::null(),
-                            image_view: view.raw(),
-                            image_layout,
-                        });
-                        bound_views.push((*view).clone());
-                        bound_view_layouts.push(((*view).clone(), image_layout));
-                    }
-                    write_specs.push((entry.binding, desc_type, start, views.len(), false));
-                }
-                (BindingType::ExternalTexture, VulkanBindResource::ExternalTexture(ext)) => {
-                    check_same_device(shared, &ext.shared)?;
-                    let img_start = img_infos.len();
-                    for plane in ext.planes() {
-                        if !plane.usage().contains(TextureUsages::TEXTURE_BINDING) {
-                            return Err(VulkanError::InvalidArgument("external texture plane lacks TEXTURE_BINDING usage"));
-                        }
-                        img_infos.push(vk::DescriptorImageInfo {
-                            sampler: vk::Sampler::null(),
-                            image_view: plane.raw(),
-                            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        });
-                        bound_views.push(plane.clone());
-                        bound_view_layouts.push((plane.clone(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
-                    }
-                    write_specs.push((entry.binding, vk::DescriptorType::SAMPLED_IMAGE, img_start, 3, false));
-                    if let Some(&(_, params_binding)) = layout
-                        .external_params_bindings
-                        .iter()
-                        .find(|&&(b, _)| b == entry.binding)
-                    {
-                        let buf_start = buf_infos.len();
-                        let pb = ext.params_buffer();
-                        buf_infos.push(vk::DescriptorBufferInfo {
-                            buffer: pb.raw(),
-                            offset: 0,
-                            range: pb.size(),
-                        });
-                        write_specs.push((params_binding, vk::DescriptorType::UNIFORM_BUFFER, buf_start, 1, true));
-                        bound_buffers.push(pb.clone());
-                    }
-                }
-                _ => {
-                    return Err(VulkanError::InvalidArgument("bind group resource variant does not match layout"));
-                }
-            }
-        }
-
-        let (pool_id, raw) = shared.descriptor_arena.allocate(&shared.raw, layout.raw)?;
-        let guard = AllocSetGuard { shared, pool_id, set: raw, armed: true };
-
-        let writes: Vec<vk::WriteDescriptorSet> = write_specs
-            .iter()
-            .filter(|spec| spec.3 > 0)
-            .map(|&(binding, ty, start, count, is_buf)| {
-                let mut w = vk::WriteDescriptorSet {
-                    dst_set: raw,
-                    dst_binding: binding,
-                    descriptor_count: count as u32,
-                    descriptor_type: ty,
-                    ..Default::default()
-                };
-                if is_buf {
-                    w.p_buffer_info = buf_infos[start..start + count].as_ptr();
-                } else {
-                    w.p_image_info = img_infos[start..start + count].as_ptr();
-                }
-                w
-            })
-            .collect();
-
-        if !writes.is_empty() {
-            // SAFETY: `raw` is a fresh descriptor set and every slice in `writes` is non-empty and live.
-            unsafe { shared.raw.update_descriptor_sets(&writes, &[]) };
-        }
-        if !dynamic_bindings.is_sorted_by_key(|b| b.binding) {
-            let mut order: Vec<(u64, u32)> = dynamic_bindings
-                .iter()
-                .enumerate()
-                .map(|(i, b)| (u64::from(b.binding), i as u32))
-                .collect();
-            rune_core::sort::sort_u64_u32_pairs(&mut order);
-            let prev = core::mem::take(&mut dynamic_bindings);
-            dynamic_bindings = order.into_iter().map(|(_, i)| prev[i as usize]).collect();
-        }
-        let (pool_id, raw) = guard.disarm();
-
-        Ok(Self {
-            inner: Arc::new(VulkanBindGroupInner {
-                shared: Arc::clone(shared),
-                raw,
-                pool_id,
-                layout: Arc::clone(layout),
-                bound_buffers,
-                bound_views,
-                bound_view_layouts,
-                bound_samplers,
-                dynamic_bindings,
-                last_used_serial: AtomicU64::new(0),
-                _live: super::query::VkLive::new(&shared.counters.bind_groups),
-            }),
-        })
-    }
-
-    #[must_use] pub fn raw(&self) -> vk::DescriptorSet { self.inner.raw }
 }
 
 /// Concrete `VkPipelineLayout` wrapper.
@@ -674,7 +396,9 @@ pub(crate) struct VulkanSamplerInner {
 
 impl VulkanSamplerInner {
     pub(crate) fn mark_used(&self, serial: u64) {
-        self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        if self.last_used_serial.load(Ordering::Relaxed) < serial {
+            self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        }
     }
 }
 
@@ -749,9 +473,12 @@ pub(crate) fn binding_type_to_vk(ty: &BindingType) -> (vk::DescriptorType, bool)
         BindingType::StorageTexture { .. } => (vk::DescriptorType::STORAGE_IMAGE, false),
     }
 }
+static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct VulkanTextureViewInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::ImageView,
+    pub(crate) view_id: u64,
     pub(crate) texture: Option<Arc<VulkanTextureInner>>,
     pub(crate) format: TextureFormat,
     pub(crate) usage: TextureUsages,
@@ -762,13 +489,26 @@ pub(crate) struct VulkanTextureViewInner {
     pub(crate) base_array_layer: u32,
     pub(crate) array_layer_count: u32,
     pub(crate) last_used_serial: AtomicU64,
-    pub(crate) _live: super::query::VkLive,
+    /// For per-acquisition swapchain view aliases, pins the owning root `VulkanTextureViewInner`
+    /// that controls `VkImageView` destruction, `FramebufferCache` eviction, and `_live`.
+    pub(crate) owner: Option<Arc<VulkanTextureViewInner>>,
+    pub(crate) _live: Option<super::query::VkLive>,
 }
 
 impl VulkanTextureViewInner {
+    #[inline]
+    pub(crate) fn next_view_id() -> u64 {
+        NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub(crate) fn mark_used(&self, serial: u64) {
-        self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
-        if let Some(ref tex) = self.texture {
+        if self.last_used_serial.load(Ordering::Relaxed) < serial {
+            self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        }
+        if let Some(owner) = &self.owner {
+            owner.mark_used(serial);
+        }
+        if let Some(tex) = &self.texture {
             tex.mark_used(serial);
         }
     }
@@ -777,7 +517,16 @@ impl VulkanTextureViewInner {
 impl Drop for VulkanTextureViewInner {
     fn drop(&mut self) {
         let used = self.last_used_serial.load(Ordering::Acquire);
-        self.shared.sync.retire_at(&self.shared, used, RetainedObject::ImageView(self.raw));
+        if let Some(owner) = &self.owner {
+            owner.last_used_serial.fetch_max(used, Ordering::AcqRel);
+            return;
+        }
+        if self.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            // Enqueue and flush dependent framebuffers before retiring the `VkImageView`
+            // (only `RENDER_ATTACHMENT` views can enter `FramebufferCache`).
+            self.shared.framebuffers.remove_view(&self.shared, self.view_id);
+        }
+        self.shared.sync.retire_image_view_at(&self.shared, used, self.raw);
     }
 }
 
@@ -787,7 +536,41 @@ pub struct VulkanTextureView {
 }
 
 impl VulkanTextureView {
+    /// Returns a view sharing `owner`'s `vk::ImageView` and `view_id` while binding `texture` as
+    /// its backing [`VulkanTextureInner`] (preserving per-acquisition layout and monotonic
+    /// `frame_live`). Reuses `owner` directly when it already points at `texture`.
+    #[must_use]
+    pub(crate) fn from_cached_owner(
+        owner: Arc<VulkanTextureViewInner>,
+        texture: Arc<VulkanTextureInner>,
+    ) -> Self {
+        if owner.texture.as_ref().is_some_and(|t| Arc::ptr_eq(t, &texture)) {
+            return Self { inner: owner };
+        }
+        debug_assert!(owner.owner.is_none(), "cached swapchain view owner must be root");
+        Self {
+            inner: Arc::new(VulkanTextureViewInner {
+                shared: Arc::clone(&owner.shared),
+                raw: owner.raw,
+                view_id: owner.view_id,
+                texture: Some(texture),
+                format: owner.format,
+                usage: owner.usage,
+                extent: owner.extent,
+                sample_count: owner.sample_count,
+                base_mip_level: owner.base_mip_level,
+                mip_level_count: owner.mip_level_count,
+                base_array_layer: owner.base_array_layer,
+                array_layer_count: owner.array_layer_count,
+                last_used_serial: AtomicU64::new(0),
+                owner: Some(owner),
+                _live: None,
+            }),
+        }
+    }
+
     #[must_use] pub fn raw(&self) -> vk::ImageView { self.inner.raw }
+    #[must_use] pub(crate) fn id(&self) -> u64 { self.inner.view_id }
     #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }
     #[must_use] pub(crate) fn usage(&self) -> TextureUsages { self.inner.usage }
     #[must_use] pub fn extent(&self) -> Extent3d { self.inner.extent }
@@ -796,3 +579,7 @@ impl VulkanTextureView {
         self.inner.texture.as_ref().map(|t| VulkanTexture { inner: Arc::clone(t) })
     }
 }
+
+#[cfg(test)]
+#[path = "descriptors_tests.rs"]
+mod descriptors_tests;

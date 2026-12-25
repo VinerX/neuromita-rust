@@ -42,7 +42,6 @@ metal-backend = [
     "rune-objc/foundation",
     "rune-objc/metal",
     "rune-objc/quartz-core",
-    "uber-shaders",
 ]
 metal-ray-query = []
 metal-wgsl-compiler = ["wgsl-compiler"]

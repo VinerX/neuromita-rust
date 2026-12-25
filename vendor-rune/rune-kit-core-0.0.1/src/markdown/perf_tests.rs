@@ -1,7 +1,6 @@
 //! Regression and scaling tests for Markdown linear parsing, link-span merging, block-key
 //! resolution, tabbed code highlight shifting, and outside-list spacing.
 
-#[cfg(feature = "mermaid")]
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -676,4 +675,324 @@ fn swapping_capturing_link_closure_type_with_same_key_invalidates_via_type_id() 
             ("b", 1, "https://typeid.example.test/x".into()),
         ]
     );
+}
+
+#[test]
+fn non_streaming_stream_key_reuses_chunk_index_memos_on_append() {
+    use super::memo::{block_builds, reset_block_builds};
+    use super::render::{memo_lookups, reset_memo_lookups};
+
+    struct State {
+        buf: AppendableSource,
+        tick: u32,
+        style: MarkdownStyle,
+    }
+    let mut initial: String = (0..64).map(|i| format!("VK{i:04}: settled paragraph.\n\n")).collect();
+    initial.push_str("VK_TAIL: start");
+    let mut rt = Runtime::new(
+        State {
+            buf: AppendableSource::with_text(0xC42A_0094, &initial),
+            tick: 0,
+            style: MarkdownStyle::neutral(true),
+        },
+        |s: &State, _| {
+            let _ = s.tick;
+            let md = Markdown::borrowed().stream_key(s.buf.stream_key()).render_str(&s.style, s.buf.as_str());
+            col().w(600.0).child(md.key("md"))
+        },
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Extending the trailing block hits both 32-block leaf memos (2 lookups) and rebuilds only block 64.
+    reset_block_builds();
+    reset_memo_lookups();
+    rt.update(|s, _| s.buf.append(" more"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(memo_lookups(), 3, "64 settled blocks coalesce into 2 leaf memos plus 1 trailing block");
+    assert_eq!(block_builds(), 1, "only the modified trailing block should rebuild");
+    // Bidi identifier isolation wraps `VK_TAIL` (underscore) in LRI/PDI (`\u{2066}`/`\u{2069}`).
+    assert!(rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.replace(['\u{2066}', '\u{2069}'], "") == "VK_TAIL: start more")));
+
+    // Unchanged rebuild hits all 3 memos with zero block rebuilds.
+    reset_block_builds();
+    reset_memo_lookups();
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(2.0 / 60.0);
+    assert_eq!((memo_lookups(), block_builds()), (3, 0));
+}
+
+#[test]
+fn static_root_memo_allows_keyed_callbacks_and_invalidates_on_changes() {
+    const DOC: &str = "Read [docs](https://root-memo-keyed.example.test/a).\n\n```rust\nlet x = 1;\n```\n";
+
+    struct State {
+        tick: u32,
+        width: f32,
+        with_code_frame: bool,
+        key_code: bool,
+        code_key: u64,
+        key_link: bool,
+        link_key: u64,
+        sec_key: u64,
+        hover_key: u64,
+        use_alt_link: bool,
+        last_tag: u64,
+        code_calls: Rc<Cell<usize>>,
+    }
+    let code_calls = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        State {
+            tick: 0,
+            width: 520.0,
+            with_code_frame: true,
+            key_code: true,
+            code_key: 1,
+            key_link: true,
+            link_key: 1,
+            sec_key: 1,
+            hover_key: 1,
+            use_alt_link: false,
+            last_tag: 0,
+            code_calls: code_calls.clone(),
+        },
+        |s: &State, _| {
+            let _ = (s.tick, s.last_tag);
+            let st = MarkdownStyle::neutral(true).text_width(s.width);
+            let (lk, sk, hk) = (s.link_key, s.sec_key, s.hover_key);
+            let mut md = if s.with_code_frame {
+                let cc = s.code_calls.clone();
+                Markdown::borrowed().code_frame(move |card, _| {
+                    cc.set(cc.get() + 1);
+                    card
+                })
+            } else {
+                Markdown::borrowed()
+            };
+            if s.key_code {
+                md = md.code_frame_key(s.code_key);
+            }
+            md = if s.use_alt_link {
+                md.on_link(move |st: &mut State, _| st.last_tag = lk.wrapping_add(100))
+            } else {
+                md.on_link(move |st: &mut State, _| st.last_tag = lk)
+            };
+            if s.key_link {
+                md = md.on_link_key(lk);
+            }
+            let el = md
+                .on_link_secondary(move |st: &mut State, _, _, _| st.last_tag = sk)
+                .on_link_secondary_key(sk)
+                .on_link_hover(move |st: &mut State, _, _, _| st.last_tag = hk)
+                .on_link_hover_key(hk)
+                .render_str(&st, DOC);
+            col().w(s.width).child(el.key("md"))
+        },
+        (560.0, 400.0),
+        Env::new(true, 1.0),
+    );
+
+    let mut t = 0.0f64;
+    let mut step = |rt: &mut Runtime<State>, mutate: fn(&mut State)| -> usize {
+        RENDERS.with(|n| n.set(0));
+        rt.update(|s, _| mutate(s));
+        t += 1.0 / 60.0;
+        rt.frame(t);
+        RENDERS.with(Cell::get)
+    };
+
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    assert_eq!(RENDERS.with(Cell::get), 1);
+    code_calls.set(0);
+
+    assert_eq!(step(&mut rt, |s| s.tick += 1), 0, "unchanged keyed callbacks must hit root memo");
+    assert_eq!(code_calls.get(), 0);
+    assert_eq!(step(&mut rt, |s| s.code_key = 2), 1, "code_frame_key change must invalidate root memo");
+    assert_eq!(code_calls.get(), 1);
+    assert_eq!(step(&mut rt, |s| s.link_key = 2), 1, "on_link_key change must invalidate root memo");
+    assert_eq!(step(&mut rt, |s| s.sec_key = 2), 1, "on_link_secondary_key change must invalidate root memo");
+    assert_eq!(step(&mut rt, |s| s.hover_key = 2), 1, "on_link_hover_key change must invalidate root memo");
+    assert_eq!(step(&mut rt, |s| s.width = 320.0), 1, "text_width change must invalidate keyed code_frame memo");
+    assert_eq!(step(&mut rt, |s| s.use_alt_link = true), 1, "on_link TypeId swap with same key must invalidate");
+    assert_eq!(step(&mut rt, |s| s.tick += 1), 0);
+    assert_eq!(step(&mut rt, |s| s.with_code_frame = false), 1, "removing code_frame while keeping key must invalidate");
+    assert_eq!(step(&mut rt, |s| s.tick += 1), 0);
+
+    // Unkeyed `code_frame` or unkeyed capturing `on_link` must bypass root memo.
+    assert_eq!(step(&mut rt, |s| { s.with_code_frame = true; s.key_code = false; }), 1);
+    assert_eq!(step(&mut rt, |s| s.tick += 1), 1, "unkeyed code_frame must not cache");
+    assert_eq!(step(&mut rt, |s| { s.key_code = true; s.key_link = false; }), 1);
+    assert_eq!(step(&mut rt, |s| s.tick += 1), 1, "unkeyed capturing on_link must not cache");
+
+    // Non-capturing `on_link` without an explicit key still hits root memo (matching `wire_memoable`).
+    let mut zst_rt = Runtime::new(
+        0u32,
+        |tick: &u32, _| {
+            let _ = tick;
+            let st = MarkdownStyle::neutral(true);
+            col().w(480.0).child(Markdown::borrowed().on_link(|_: &mut u32, _| {}).render_str(&st, DOC).key("md"))
+        },
+        (520.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    RENDERS.with(|n| n.set(0));
+    zst_rt.frame(0.0);
+    assert_eq!(RENDERS.with(Cell::get), 1);
+    RENDERS.with(|n| n.set(0));
+    zst_rt.update(|tick, _| *tick += 1);
+    zst_rt.frame(1.0 / 60.0);
+    assert_eq!(RENDERS.with(Cell::get), 0, "non-capturing on_link without key should hit root memo");
+}
+
+#[test]
+fn static_root_memo_allows_keyed_help_favicon_diagram_and_code_wrap_hooks() {
+    const DOC: &str = "Read [docs](https://root-memo-hooks.example.test/a) and `path`.\n\n```rust\nlet x = 1;\n```\n";
+    macro_rules! keyed { ($m:expr, $k:expr, $f:ident) => {{ let m = $m; if let Some(v) = $k { m.$f(v) } else { m } }}; }
+
+    #[derive(Clone, Copy)]
+    enum Mode { Off, A(Option<u64>), B(Option<u64>) }
+    #[derive(Clone, Copy)]
+    enum Extra { None, LinkStyle, CodeLink }
+    struct State {
+        tick: u32, width: f32, with_code_frame: bool, code_key: u64, last_tag: u64,
+        help: Mode, fav: Mode, diag: Mode, wrap: Mode, extra: Extra,
+        calls: [Rc<Cell<usize>>; 4],
+    }
+
+    let calls: [Rc<Cell<usize>>; 4] = std::array::from_fn(|_| Rc::new(Cell::new(0)));
+    let [hc0, fc0, wc0, cc0] = calls.clone();
+    let mut rt = Runtime::new(
+        State {
+            tick: 0, width: 520.0, with_code_frame: true, code_key: 0, last_tag: 0,
+            help: Mode::A(Some(0)), fav: Mode::A(Some(0)), diag: Mode::A(Some(0)), wrap: Mode::A(Some(0)),
+            extra: Extra::None, calls,
+        },
+        |s: &State, _| {
+            let _ = (s.tick, s.last_tag);
+            let st = MarkdownStyle::neutral(true).link_icons(14.0, 4.0).text_width(s.width);
+            let [hc, fc, wc, cc] = s.calls.clone();
+            let lk = 0u64;
+            let mut md = Markdown::borrowed()
+                .on_link(move |st: &mut State, _| st.last_tag = lk).on_link_key(lk)
+                .on_link_secondary(move |st: &mut State, _, _, _| st.last_tag = lk).on_link_secondary_key(lk)
+                .on_link_hover(|st: &mut State, _, _, _| st.last_tag = 3);
+            if s.with_code_frame {
+                md = md.code_frame(move |card, _| { cc.set(cc.get() + 1); card }).code_frame_key(s.code_key);
+            }
+            md = match s.help {
+                Mode::Off => md.link_help_key(0u64),
+                Mode::A(k) => keyed!(md.link_help(move |u| { hc.set(hc.get() + 1); Some(format!("a:{u}:{k:?}")) }), k, link_help_key),
+                Mode::B(k) => keyed!(md.link_help(move |u| { hc.set(hc.get() + 1); Some(format!("b:{u}:{k:?}")) }), k, link_help_key),
+            };
+            let px = rune::Pixels::new();
+            px.set(2, 2, vec![1u8; 16]);
+            md = match s.fav {
+                Mode::Off => md.link_favicon_key(0u64),
+                Mode::A(k) => keyed!(md.link_favicon(move |_| { let _ = k; fc.set(fc.get() + 1); Some(px.clone()) }), k, link_favicon_key),
+                Mode::B(k) => keyed!(md.link_favicon(move |_| { let _ = k; fc.set(fc.get() + 1); Some(px.clone()) }), k, link_favicon_key),
+            };
+            md = match s.diag {
+                Mode::Off => md.diagram_frame_key(0u64),
+                Mode::A(k) | Mode::B(k) => keyed!(md.diagram_frame(move |card, _| { let _ = k; card }), k, diagram_frame_key),
+            };
+            md = match s.wrap {
+                Mode::Off => md.code_wrap_key(0u64),
+                Mode::A(k) | Mode::B(k) => keyed!(md.code_wrap(move |_, _| { wc.set(wc.get() + 1); k == Some(1) }), k, code_wrap_key),
+            };
+            let tick = s.tick;
+            md = match s.extra {
+                Extra::None => md,
+                Extra::LinkStyle => md.link_style(move |_| { let _ = tick; None }),
+                Extra::CodeLink => md.code_link(Color::WHITE, move |_| { let _ = tick; None }),
+            };
+            col().w(s.width).child(md.render_str(&st, DOC).key("md"))
+        },
+        (560.0, 400.0),
+        Env::new(true, 1.0),
+    );
+
+    let mut t = 0.0f64;
+    let mut step = |rt: &mut Runtime<State>, mutate: fn(&mut State)| -> usize {
+        RENDERS.with(|n| n.set(0));
+        rt.update(|s, _| mutate(s));
+        t += 1.0 / 60.0;
+        rt.frame(t);
+        RENDERS.with(Cell::get)
+    };
+    let zero_calls = || { hc0.set(0); fc0.set(0); wc0.set(0); cc0.set(0); };
+
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    assert_eq!(RENDERS.with(Cell::get), 1);
+    assert!(hc0.get() > 0 && fc0.get() > 0 && wc0.get() > 0 && cc0.get() > 0);
+    zero_calls();
+
+    // Unchanged keyed callbacks hit root memo with zero hook invocations.
+    assert_eq!(step(&mut rt, |s| s.tick += 1), 0, "all keyed hooks must hit root memo");
+    assert_eq!((hc0.get(), fc0.get(), wc0.get(), cc0.get()), (0, 0, 0, 0));
+
+    // Removing each hook while keeping key `0` stays disjoint from `Some(0)`.
+    let toggle_cases: [(fn(&mut State), fn(&mut State), &str); 4] = [
+        (|s: &mut State| s.help = Mode::Off, |s: &mut State| s.help = Mode::A(Some(0)), "link_help"),
+        (|s: &mut State| s.fav = Mode::Off, |s: &mut State| s.fav = Mode::A(Some(0)), "link_favicon"),
+        (|s: &mut State| s.diag = Mode::Off, |s: &mut State| s.diag = Mode::A(Some(0)), "diagram_frame"),
+        (|s: &mut State| s.wrap = Mode::Off, |s: &mut State| s.wrap = Mode::A(Some(0)), "code_wrap"),
+    ];
+    for (off, on, name) in toggle_cases {
+        assert_eq!(step(&mut rt, off), 1, "removing {name} with key 0 must invalidate");
+        assert_eq!(step(&mut rt, |s| s.tick += 1), 0, "removed {name} must remain cached");
+        let _ = step(&mut rt, on);
+    }
+
+    // Flipping each key `0 -> 1` invalidates and re-runs the hook; TypeId swap invalidates too.
+    hc0.set(0);
+    assert_eq!(step(&mut rt, |s| s.help = Mode::A(Some(1))), 1, "link_help_key flip");
+    assert!(hc0.get() > 0);
+    fc0.set(0);
+    assert_eq!(step(&mut rt, |s| s.fav = Mode::A(Some(1))), 1, "link_favicon_key flip");
+    assert!(fc0.get() > 0);
+    assert_eq!(step(&mut rt, |s| s.diag = Mode::A(Some(1))), 1, "diagram_frame_key flip");
+    wc0.set(0);
+    assert_eq!(step(&mut rt, |s| s.wrap = Mode::A(Some(1))), 1, "code_wrap_key flip");
+    assert!(wc0.get() > 0);
+    cc0.set(0);
+    assert_eq!(step(&mut rt, |s| s.code_key = 1), 1, "code_frame_key flip");
+    assert!(cc0.get() > 0);
+    assert_eq!(step(&mut rt, |s| s.help = Mode::B(Some(1))), 1, "link_help TypeId swap");
+    assert_eq!(step(&mut rt, |s| s.fav = Mode::B(Some(1))), 1, "link_favicon TypeId swap");
+    assert_eq!(step(&mut rt, |s| s.tick += 1), 0);
+
+    // Without `code_frame`, `text_width` changes do not invalidate the remaining keyed hooks.
+    assert_eq!(step(&mut rt, |s| s.with_code_frame = false), 1);
+    assert_eq!(step(&mut rt, |s| s.width = 360.0), 0, "hooks without code_frame do not read text_width");
+    let _ = step(&mut rt, |s| s.with_code_frame = true);
+
+    // Unkeyed capturing hooks, `link_style`, and `code_link` must bypass root memo.
+    let unkeyed_cases: [(fn(&mut State), fn(&mut State), &str); 6] = [
+        (|s: &mut State| s.help = Mode::A(None), |s: &mut State| s.help = Mode::A(Some(1)), "link_help"),
+        (|s: &mut State| s.fav = Mode::A(None), |s: &mut State| s.fav = Mode::A(Some(1)), "link_favicon"),
+        (|s: &mut State| s.diag = Mode::A(None), |s: &mut State| s.diag = Mode::A(Some(1)), "diagram_frame"),
+        (|s: &mut State| s.wrap = Mode::A(None), |s: &mut State| s.wrap = Mode::A(Some(1)), "code_wrap"),
+        (|s: &mut State| s.extra = Extra::LinkStyle, |s: &mut State| s.extra = Extra::None, "link_style"),
+        (|s: &mut State| s.extra = Extra::CodeLink, |s: &mut State| s.extra = Extra::None, "code_link"),
+    ];
+    for (set_unkeyed, restore, name) in unkeyed_cases {
+        let _ = step(&mut rt, set_unkeyed);
+        assert_eq!(step(&mut rt, |s| s.tick += 1), 1, "unkeyed {name} must bypass root memo");
+        let _ = step(&mut rt, restore);
+    }
+
+    // Even a non-capturing `link_help` without a key must bypass root memo (may read global state).
+    let mut zst_rt = Runtime::new(0u32, |tick: &u32, _| {
+        let _ = tick;
+        let el = Markdown::borrowed().on_link(|_: &mut u32, _| {}).link_help(|_| None).render_str(&MarkdownStyle::neutral(true), DOC);
+        col().w(480.0).child(el.key("md"))
+    }, (520.0, 300.0), Env::new(true, 1.0));
+    zst_rt.frame(0.0);
+    RENDERS.with(|n| n.set(0));
+    zst_rt.update(|tick, _| *tick += 1);
+    zst_rt.frame(1.0 / 60.0);
+    assert_eq!(RENDERS.with(Cell::get), 1, "unkeyed non-capturing link_help must bypass root memo");
 }

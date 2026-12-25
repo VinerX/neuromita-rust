@@ -1,6 +1,8 @@
 //! Tests for web focus proxy semantic container projection (`co`, `cl`, `cms`, `cor`, `crc`,
 //! `ccc`, `rri`) and non-virtual / levelled ordered-set `[pos, size]` fallback.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;
@@ -588,7 +590,7 @@ fn web_focus_proxy_emits_css_bounds_across_controls_active_descendant_inline_lin
     assert_eq!(pal["r"], json!([16.0, 120.0, 160.0, 24.0]));
 
     // 3. Inline links emit the union of link_boxes_for for the focused link, distinct per link.
-    let para_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("para")).unwrap();
+    let para_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("para")).unwrap();
     rt.update(|_, tx| tx.focus("pal", true));
     rt.frame(0.0);
     let _ = rt.core().web_a11y_focus(&mut mirror);
@@ -660,8 +662,7 @@ fn web_focus_proxy_emits_css_bounds_across_controls_active_descendant_inline_lin
 
 #[test]
 fn web_focus_proxy_emits_explicit_text_owner_stable_id_and_updates_on_retained_pose_and_live_offset() {
-    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
-    use crate::{Color, GesturePhase, Live, TextEdit, WheelEvent, text_input};
+    use crate::{Live, TextEdit, text_input};
 
     struct State {
         unlabeled: TextEdit,
@@ -797,61 +798,115 @@ fn web_focus_proxy_emits_explicit_text_owner_stable_id_and_updates_on_retained_p
     assert_eq!(live1["r"], json!([228.0, 154.0, 80.0, 28.0]));
     assert!(rt.core().web_a11y_focus(&mut mirror).is_none());
 
-    // 6. PoseOnly retained-scroll frame updates web_a11y_focus bounds with zero commits.
-    fn retained_view(_: &(), _: &mut Cx<()>) -> El {
-        let retained_spec = RetainedLayerSpec::new(RetainedLayerId(42)).with_scroll(
-            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
-        );
-        el().w_full().h_full().fill(Color::BLACK).child(
-            col()
-                .key("ret-scroll")
-                .absolute(10.0, 10.0)
-                .size(220.0, 140.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .retained_layer(retained_spec)
-                .child(el().size(200.0, 48.0).fill(Color::BLACK))
-                .child(
-                    el().key("ret-btn")
-                        .role("button")
-                        .label("Retained")
-                        .focusable(true)
-                        .on_press(|_: &mut ()| {})
-                        .size(120.0, 28.0)
-                        .fill(Color::WHITE),
-                )
-                .child(el().size(200.0, 400.0).fill(Color::BLACK)),
-        )
+}
+
+#[test]
+fn web_focus_proxy_filters_modal_masked_active_descendant() {
+    use crate::{TextEdit, text_input};
+
+    struct State {
+        target: &'static str,
+        input: TextEdit,
     }
 
-    let mut pose_rt = Runtime::new((), retained_view, (240.0, 190.0), Env::new(true, 1.0));
-    pose_rt.frame(0.0);
-    pose_rt.update(|_, tx| tx.focus("ret-btn", true));
-    pose_rt.frame(0.0);
-    for _ in 0..16 {
-        if !pose_rt.frame(1.0 / 120.0) {
-            break;
-        }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("root")
+            .size(400.0, 300.0)
+            .child(
+                col()
+                    .key("bg-list")
+                    .role("listbox")
+                    .label("Background")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 60.0)
+                    .child(
+                        el().key("bg-opt")
+                            .role("option")
+                            .label("Secret Background Option")
+                            .size(160.0, 24.0),
+                    ),
+            )
+            .child(
+                col()
+                    .key("dlg")
+                    .role("dialog")
+                    .label("Modal")
+                    .absolute(20.0, 100.0)
+                    .size(260.0, 140.0)
+                    .modal(true, |_: &mut State| {})
+                    .child(
+                        text_input(&s.input, crate::tok::type_::BODY)
+                            .single_line()
+                            .key("dlg-input")
+                            .label("Search")
+                            .active_descendant(s.target)
+                            .size(200.0, 28.0)
+                            .on_edit(|s: &mut State| &mut s.input),
+                    )
+                    .child(
+                        col()
+                            .key("dlg-list")
+                            .role("listbox")
+                            .label("Results")
+                            .size(200.0, 40.0)
+                            .child(
+                                el().key("dlg-opt")
+                                    .role("option")
+                                    .label("Visible Modal Option")
+                                    .size(160.0, 24.0),
+                            ),
+                    ),
+            )
     }
-    let mut pose_mirror = A11yMirror::default();
-    let ret0: Value = rune_json::parse_owned(
-        pose_rt.core().web_a11y_focus(&mut pose_mirror).expect("initial retained focus"),
-    ).unwrap();
-    assert_eq!(ret0["r"], json!([10.0, 58.0, 120.0, 28.0]));
-    let _ = pose_rt.present_arm_pose_headless([240, 190]).expect("arm retained pose layer");
-    let pose_commits = pose_rt.core().commit.commits;
-    pose_rt.wheel_event(
-        WheelEvent::new(0.0, -32.0)
-            .at(100.0, 80.0)
-            .phase(GesturePhase::Began)
-            .precise(true)
-            .notch(false),
+
+    let mut rt = Runtime::new(
+        State {
+            target: "bg-opt",
+            input: TextEdit::default(),
+        },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
     );
-    let _ = pose_rt.present_step_pose_headless([240, 190]).expect("step retained PoseOnly scroll");
-    assert_eq!(pose_rt.core().commit.commits, pose_commits, "PoseOnly scroll must not commit tree");
-    let ret1: Value = rune_json::parse_owned(
-        pose_rt.core().web_a11y_focus(&mut pose_mirror).expect("PoseOnly scroll must emit updated focus bounds"),
-    ).unwrap();
-    assert_eq!(ret1["id"], ret0["id"], "PoseOnly scroll preserves focus id");
-    assert_eq!(ret1["r"], json!([10.0, 26.0, 120.0, 28.0]));
-    assert!(pose_rt.core().web_a11y_focus(&mut pose_mirror).is_none());
+    rt.set_full_keyboard_access(true);
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+
+    // Background option masked by the active modal must not leak through the focus proxy.
+    let masked = focus_of(&mut rt, &mut mirror, "dlg-input");
+    assert_eq!(masked["o"], json!("textbox"));
+    assert_eq!(masked["t"], json!("Search"));
+    assert!(
+        masked.get("f").is_none(),
+        "masked active_descendant must be filtered out: {masked}"
+    );
+    assert_eq!(masked["r"], json!([20.0, 100.0, 200.0, 28.0]));
+    assert!(!masked.to_string().contains("Secret Background Option"));
+
+    // Switching active_descendant to an option inside the modal still projects that option.
+    rt.update(|s, _| s.target = "dlg-opt");
+    rt.frame(0.0);
+    let visible = rune_json::parse_owned(
+        rt.core()
+            .web_a11y_focus(&mut mirror)
+            .expect("visible modal active_descendant must emit focus update"),
+    )
+    .expect("valid focus json");
+    assert_eq!(visible["o"], json!("option"));
+    assert_eq!(visible["t"], json!("Visible Modal Option"));
+    assert_eq!(visible["f"], json!("Search"));
+
+    // Pointing back at the masked background option falls back to the modal input again.
+    rt.update(|s, _| s.target = "bg-opt");
+    rt.frame(0.0);
+    let masked_again = rune_json::parse_owned(
+        rt.core()
+            .web_a11y_focus(&mut mirror)
+            .expect("returning to masked active_descendant must emit focus update"),
+    )
+    .expect("valid focus json");
+    assert_eq!(masked_again["o"], json!("textbox"));
+    assert_eq!(masked_again["t"], json!("Search"));
+    assert!(masked_again.get("f").is_none());
 }

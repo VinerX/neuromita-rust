@@ -4,7 +4,8 @@
 
 use core::fmt;
 use core::ops::{Bound, Deref, DerefMut, Range, RangeBounds};
-use std::sync::{Arc, Mutex};
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rune_objc::metal::MTLPurgeableState;
 
@@ -18,8 +19,7 @@ use crate::types::{
 use super::super::cache::PipelineCache as RawPipelineCache;
 use super::super::compute::ComputePipeline as RawComputePipeline;
 use super::super::layout::{
-    BindGroup as RawBindGroup, BindGroupLayout as RawBindGroupLayout,
-    PipelineLayout as RawPipelineLayout,
+    BindGroupLayout as RawBindGroupLayout, GroupRaw, PipelineLayout as RawPipelineLayout,
 };
 use super::super::pipeline::RenderPipeline as RawRenderPipeline;
 use super::super::query::QuerySet as RawQuerySet;
@@ -55,6 +55,8 @@ fn ranges_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
 pub(crate) struct MetalMapTracker {
     map_gen: u64,
     pending_map: bool,
+    pub(super) destroyed: bool,
+    pub(super) pending_commits: u32,
     mapped: Option<(MapMode, Range<u64>)>,
     active_reads: Vec<(u64, u64)>,
     active_writes: Vec<(u64, u64)>,
@@ -62,7 +64,39 @@ pub(crate) struct MetalMapTracker {
 
 impl MetalMapTracker {
     pub(crate) fn is_mapped_or_pending(&self) -> bool {
-        self.mapped.is_some() || self.pending_map
+        self.mapped.is_some()
+            || self.pending_map
+            || !self.active_reads.is_empty()
+            || !self.active_writes.is_empty()
+    }
+}
+
+/// Shared buffer mapping state pairing the tracker mutex with a lock-free `mapped_or_pending`
+/// mirror updated strictly while holding `tracker`.
+pub(crate) struct MetalMapState {
+    mapped_or_pending: AtomicBool,
+    tracker: Mutex<MetalMapTracker>,
+}
+
+impl MetalMapState {
+    fn new(tracker: MetalMapTracker) -> Self {
+        let mapped_or_pending = AtomicBool::new(tracker.is_mapped_or_pending());
+        Self { mapped_or_pending, tracker: Mutex::new(tracker) }
+    }
+
+    #[inline]
+    pub(crate) fn is_mapped_or_pending(&self) -> bool {
+        self.mapped_or_pending.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn lock(&self) -> MutexGuard<'_, MetalMapTracker> {
+        self.tracker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    fn sync_mapped_or_pending(&self, guard: &MutexGuard<'_, MetalMapTracker>) {
+        self.mapped_or_pending.store(guard.is_mapped_or_pending(), Ordering::Release);
     }
 }
 
@@ -70,7 +104,7 @@ impl MetalMapTracker {
 #[derive(Clone)]
 pub struct Buffer {
     pub(crate) raw: Arc<MetalBuffer>,
-    pub(crate) map_tracker: Arc<Mutex<MetalMapTracker>>,
+    pub(crate) map_tracker: Option<Arc<MetalMapState>>,
 }
 
 impl fmt::Debug for Buffer {
@@ -87,18 +121,18 @@ impl Eq for Buffer {}
 
 impl Buffer {
     pub(super) fn new(raw: MetalBuffer, mapped_at_creation: bool) -> Self {
-        let size = raw.store.size();
-        let tracker = MetalMapTracker {
-            map_gen: 0,
-            pending_map: false,
-            mapped: mapped_at_creation.then_some((MapMode::Write, 0..size)),
-            active_reads: Vec::new(),
-            active_writes: Vec::new(),
-        };
-        Self {
-            raw: Arc::new(raw),
-            map_tracker: Arc::new(Mutex::new(tracker)),
-        }
+        let map_tracker = (mapped_at_creation
+            || raw.usage.intersects(BufferUsages::MAP_READ | BufferUsages::MAP_WRITE))
+        .then(|| {
+            let size = raw.store.size();
+            let tracker = MetalMapTracker {
+                map_gen: 0, pending_map: false, destroyed: false, pending_commits: 0,
+                mapped: mapped_at_creation.then_some((MapMode::Write, 0..size)),
+                active_reads: Vec::new(), active_writes: Vec::new(),
+            };
+            Arc::new(MetalMapState::new(tracker))
+        });
+        Self { raw: Arc::new(raw), map_tracker }
     }
 
     #[inline] #[must_use] pub fn size(&self) -> BufferAddress { self.raw.store.size() }
@@ -154,14 +188,14 @@ impl Buffer {
     /// Returns `true` if this buffer is currently CPU-mapped or has a pending `map_async`.
     #[inline]
     pub(crate) fn is_mapped_or_pending(&self) -> bool {
-        self.map_tracker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_mapped_or_pending()
+        self.map_tracker.as_ref().is_some_and(|t| t.is_mapped_or_pending())
     }
 
     pub fn unmap(&self) {
-        let mut tracker = self.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map_tracker) = &self.map_tracker else {
+            return;
+        };
+        let mut tracker = map_tracker.lock();
         assert!(
             tracker.active_reads.is_empty() && tracker.active_writes.is_empty(),
             "Buffer::unmap called while mapped buffer views are still alive"
@@ -170,14 +204,47 @@ impl Buffer {
         tracker.map_gen = tracker.map_gen.wrapping_add(1);
         tracker.pending_map = false;
         tracker.mapped = None;
+        map_tracker.sync_mapped_or_pending(&tracker);
     }
 
     pub fn destroy(&self) {
-        let mut tracker = self.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map_tracker) = &self.map_tracker else {
+            self.raw.store.mark_destroyed();
+            return;
+        };
+        let mut tracker = map_tracker.lock();
+        tracker.destroyed = true;
+        self.raw.store.mark_destroyed();
         tracker.map_gen = tracker.map_gen.wrapping_add(1);
         tracker.pending_map = false;
         tracker.mapped = None;
+        map_tracker.sync_mapped_or_pending(&tracker);
     }
+}
+
+#[inline(never)]
+fn finish_map_after_work(
+    tracker: &MetalMapState,
+    my_gen: u64,
+    mode: MapMode,
+    range: Range<u64>,
+    res: Result<(), BufferAsyncError>,
+) -> Result<(), BufferAsyncError> {
+    let mut guard = tracker.lock();
+    if guard.destroyed || guard.map_gen != my_gen || guard.pending_commits > 0 {
+        // Cancelled by `unmap()` / `destroy()` or blocked by an active write commit (P0-2).
+        return Err(BufferAsyncError);
+    }
+    guard.pending_map = false;
+    let out = match res {
+        Ok(()) if guard.mapped.is_none() => {
+            guard.mapped = Some((mode, range));
+            Ok(())
+        }
+        _ => Err(BufferAsyncError),
+    };
+    tracker.sync_mapped_or_pending(&guard);
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -192,48 +259,38 @@ impl<'a> BufferSlice<'a> {
     #[inline] #[must_use] pub fn offset(&self) -> BufferAddress { self.offset }
     #[inline] #[must_use] pub fn size(&self) -> BufferAddress { self.size }
 
+    #[inline]
     pub fn map_async(
         &self,
         mode: MapMode,
         callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + 'static,
     ) {
-        if !self.buffer.raw.store.is_valid() {
+        let Some((tracker, my_gen, range)) = self.prepare_map_async() else {
             callback(Err(BufferAsyncError));
             return;
-        }
-        let end = self.offset.saturating_add(self.size);
-        let range = self.offset..end;
-        let tracker = Arc::clone(&self.buffer.map_tracker);
-        let my_gen = {
-            let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_mapped_or_pending() {
-                drop(guard);
-                callback(Err(BufferAsyncError));
-                return;
-            }
-            guard.map_gen = guard.map_gen.wrapping_add(1);
-            guard.pending_map = true;
-            guard.map_gen
         };
         self.buffer.raw.shared.map_after_work(Box::new(move |res| {
-            let mapped_res = {
-                let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.map_gen != my_gen {
-                    // Cancelled by `unmap()` or `destroy()` while pending (P0-2).
-                    Err(BufferAsyncError)
-                } else {
-                    guard.pending_map = false;
-                    match res {
-                        Ok(()) if guard.mapped.is_none() => {
-                            guard.mapped = Some((mode, range));
-                            Ok(())
-                        }
-                        _ => Err(BufferAsyncError),
-                    }
-                }
-            };
-            callback(mapped_res);
+            callback(finish_map_after_work(&tracker, my_gen, mode, range, res));
         }));
+    }
+
+    #[inline(never)]
+    fn prepare_map_async(&self) -> Option<(Arc<MetalMapState>, u64, Range<u64>)> {
+        if !self.buffer.raw.store.is_valid() || self.buffer.raw.store.is_destroyed() {
+            return None;
+        }
+        let map_tracker = self.buffer.map_tracker.as_ref()?;
+        let range = self.offset..self.offset.saturating_add(self.size);
+        let mut guard = map_tracker.lock();
+        if guard.destroyed || guard.is_mapped_or_pending() || guard.pending_commits > 0 {
+            return None;
+        }
+        guard.map_gen = guard.map_gen.wrapping_add(1);
+        guard.pending_map = true;
+        map_tracker.sync_mapped_or_pending(&guard);
+        let my_gen = guard.map_gen;
+        drop(guard);
+        Some((Arc::clone(map_tracker), my_gen, range))
     }
 
     pub fn get_mapped_range(&self) -> Result<BufferView, MapRangeError> {
@@ -241,9 +298,12 @@ impl<'a> BufferSlice<'a> {
             .offset
             .checked_add(self.size)
             .ok_or_else(|| MapRangeError("buffer range overflow".into()))?;
+        let Some(map_tracker) = &self.buffer.map_tracker else {
+            return Err(MapRangeError("Metal buffer is not mapped for requested range".into()));
+        };
         let span = (self.offset, end);
         {
-            let mut tracker = self.buffer.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = map_tracker.lock();
             match &tracker.mapped {
                 Some((_, r)) if self.offset >= r.start && end <= r.end => {}
                 _ => return Err(MapRangeError("Metal buffer is not mapped for requested range".into())),
@@ -255,7 +315,7 @@ impl<'a> BufferSlice<'a> {
             tracker.active_reads.push(span);
         }
         let Some(raw) = self.buffer.raw.store.current() else {
-            let mut tracker = self.buffer.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = map_tracker.lock();
             if let Some(pos) = tracker.active_reads.iter().rposition(|&r| r == span) {
                 tracker.active_reads.swap_remove(pos);
             }
@@ -263,7 +323,7 @@ impl<'a> BufferSlice<'a> {
         };
         Ok(BufferView {
             range: raw.range(self.offset..end),
-            tracker: Arc::clone(&self.buffer.map_tracker),
+            tracker: Arc::clone(map_tracker),
             span,
         })
     }
@@ -273,9 +333,12 @@ impl<'a> BufferSlice<'a> {
             .offset
             .checked_add(self.size)
             .ok_or_else(|| MapRangeError("buffer range overflow".into()))?;
+        let Some(map_tracker) = &self.buffer.map_tracker else {
+            return Err(MapRangeError("Metal buffer is not write-mapped for requested range".into()));
+        };
         let span = (self.offset, end);
         {
-            let mut tracker = self.buffer.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = map_tracker.lock();
             match &tracker.mapped {
                 Some((MapMode::Write, r)) if self.offset >= r.start && end <= r.end => {}
                 _ => return Err(MapRangeError("Metal buffer is not write-mapped for requested range".into())),
@@ -288,7 +351,7 @@ impl<'a> BufferSlice<'a> {
             tracker.active_writes.push(span);
         }
         let Some(raw) = self.buffer.raw.store.current() else {
-            let mut tracker = self.buffer.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = map_tracker.lock();
             if let Some(pos) = tracker.active_writes.iter().rposition(|&w| w == span) {
                 tracker.active_writes.swap_remove(pos);
             }
@@ -296,7 +359,7 @@ impl<'a> BufferSlice<'a> {
         };
         Ok(BufferViewMut {
             range: raw.range(self.offset..end),
-            tracker: Arc::clone(&self.buffer.map_tracker),
+            tracker: Arc::clone(map_tracker),
             span,
         })
     }
@@ -304,15 +367,16 @@ impl<'a> BufferSlice<'a> {
 
 pub struct BufferView {
     range: MappedRange,
-    tracker: Arc<Mutex<MetalMapTracker>>,
+    tracker: Arc<MetalMapState>,
     span: (u64, u64),
 }
 
 impl Drop for BufferView {
     fn drop(&mut self) {
-        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracker = self.tracker.lock();
         if let Some(pos) = tracker.active_reads.iter().rposition(|&r| r == self.span) {
             tracker.active_reads.swap_remove(pos);
+            self.tracker.sync_mapped_or_pending(&tracker);
         }
     }
 }
@@ -337,7 +401,7 @@ impl Deref for BufferView {
 
 pub struct BufferViewMut {
     range: MappedRange,
-    tracker: Arc<Mutex<MetalMapTracker>>,
+    tracker: Arc<MetalMapState>,
     span: (u64, u64),
 }
 
@@ -353,9 +417,10 @@ impl BufferViewMut {
 
 impl Drop for BufferViewMut {
     fn drop(&mut self) {
-        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracker = self.tracker.lock();
         if let Some(pos) = tracker.active_writes.iter().rposition(|&w| w == self.span) {
             tracker.active_writes.swap_remove(pos);
+            self.tracker.sync_mapped_or_pending(&tracker);
         }
     }
 }
@@ -394,24 +459,55 @@ pub struct QueueWriteBufferView<'a> {
     queue: &'a super::Queue,
     buffer: &'a Buffer,
     offset: BufferAddress,
-    bytes: Vec<u8>,
+    staging: Option<MappedRange>,
 }
 
 impl<'a> QueueWriteBufferView<'a> {
-    pub(super) fn new(queue: &'a super::Queue, buffer: &'a Buffer, offset: BufferAddress, len: usize) -> Self {
-        Self { queue, buffer, offset, bytes: vec![0u8; len] }
+    pub(super) fn new(
+        queue: &'a super::Queue,
+        buffer: &'a Buffer,
+        offset: BufferAddress,
+        staging: MappedRange,
+    ) -> Self {
+        Self { queue, buffer, offset, staging: Some(staging) }
     }
 }
 impl Deref for QueueWriteBufferView<'_> {
     type Target = [u8];
-    #[inline] fn deref(&self) -> &[u8] { &self.bytes }
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match &self.staging {
+            // SAFETY: `_raw` keeps the backing `BufferRaw` alive until `Drop`, and `at..at + len`
+            // (`len <= isize::MAX`) is an in-bounds, disjoint, initialized byte range (standalone
+            // buffer or upload-ring slice pinned until `ViewLease` drops and `active_leases == 0`).
+            Some(MappedRange::Live { at, len, .. }) => unsafe {
+                core::slice::from_raw_parts(at.as_ptr(), *len)
+            },
+            Some(MappedRange::Invalid(bytes)) => bytes,
+            None => &[],
+        }
+    }
 }
 impl DerefMut for QueueWriteBufferView<'_> {
-    #[inline] fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.staging {
+            // SAFETY: `_raw` keeps the backing `BufferRaw` alive until `Drop`, and `&mut self`
+            // grants exclusive access to the in-bounds, disjoint, initialized range `at..at + len`
+            // (standalone or upload-ring slice pinned until `ViewLease` drops and `active_leases == 0`).
+            Some(MappedRange::Live { at, len, .. }) => unsafe {
+                core::slice::from_raw_parts_mut(at.as_ptr(), *len)
+            },
+            Some(MappedRange::Invalid(bytes)) => bytes,
+            None => &mut [],
+        }
+    }
 }
 impl Drop for QueueWriteBufferView<'_> {
     fn drop(&mut self) {
-        self.queue.write_buffer(self.buffer, self.offset, &self.bytes);
+        if let Some(staging) = self.staging.take() {
+            self.queue.commit_write_buffer_view(self.buffer, self.offset, staging);
+        }
     }
 }
 
@@ -505,7 +601,7 @@ impl fmt::Debug for TextureView {
 
 #[derive(Clone)]
 pub struct Sampler {
-    pub(crate) raw: Arc<MetalSampler>,
+    pub(crate) raw: MetalSampler,
 }
 impl fmt::Debug for Sampler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -525,8 +621,7 @@ impl fmt::Debug for BindGroupLayout {
 
 #[derive(Clone)]
 pub struct BindGroup {
-    pub(crate) raw: Option<Arc<RawBindGroup>>,
-    pub(crate) buffers: Vec<Buffer>,
+    pub(crate) raw: Option<Arc<GroupRaw>>,
 }
 impl fmt::Debug for BindGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -537,7 +632,7 @@ impl fmt::Debug for BindGroup {
 #[derive(Clone)]
 pub struct PipelineLayout {
     pub(crate) raw: Option<Arc<RawPipelineLayout>>,
-    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+    pub(crate) layouts: Arc<[Option<BindGroupLayout>]>,
 }
 impl fmt::Debug for PipelineLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -590,7 +685,7 @@ impl PipelineCache {
 
 pub(crate) struct RenderPipelineInner {
     pub(crate) raw: Option<Arc<RawRenderPipeline>>,
-    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+    pub(crate) layouts: Arc<[Option<BindGroupLayout>]>,
 }
 #[derive(Clone)]
 pub struct RenderPipeline(pub(crate) Arc<RenderPipelineInner>);
@@ -599,7 +694,10 @@ impl PartialEq for RenderPipeline {
 }
 impl Eq for RenderPipeline {}
 impl RenderPipeline {
-    pub(crate) fn new(raw: Option<Arc<RawRenderPipeline>>, layouts: Vec<Option<BindGroupLayout>>) -> Self {
+    pub(crate) fn new(
+        raw: Option<Arc<RawRenderPipeline>>,
+        layouts: Arc<[Option<BindGroupLayout>]>,
+    ) -> Self {
         Self(Arc::new(RenderPipelineInner { raw, layouts }))
     }
     #[inline]
@@ -624,7 +722,7 @@ impl fmt::Debug for RenderPipeline {
 #[derive(Clone)]
 pub struct ComputePipeline {
     pub(crate) raw: Option<Arc<RawComputePipeline>>,
-    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+    pub(crate) layouts: Arc<[Option<BindGroupLayout>]>,
 }
 impl ComputePipeline {
     #[must_use]
@@ -679,7 +777,7 @@ fn opt_arc_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 }
 impl PartialEq for TextureView { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.raw, &o.raw) } }
 impl Eq for TextureView {}
-impl PartialEq for Sampler { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.raw, &o.raw) } }
+impl PartialEq for Sampler { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.raw.raw, &o.raw.raw) } }
 impl Eq for Sampler {}
 impl PartialEq for BindGroupLayout { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.raw, &o.raw) } }
 impl Eq for BindGroupLayout {}

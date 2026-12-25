@@ -1,5 +1,4 @@
 use super::{snap, snap_with};
-use crate::render::KIND_RECT;
 use crate::runtime::scroll::drawn::SnapEvent;
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
 
@@ -7,7 +6,7 @@ fn fills<S: 'static>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
     rt.core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0)
         .map(|i| i.rect)
         .collect()
 }
@@ -15,9 +14,7 @@ fn fills<S: 'static>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -186,7 +183,7 @@ fn sticky_top_header_underline_stays_identical_and_one_px_across_scroll_offsets(
             let mut rt = Runtime::new(0u32, view, (320.0, 300.0), Env::new(true, scale));
             rt.frame(0.0);
             if with_phase {
-                let sc_id = rt.core().tree.nodes[node_idx(&rt, "scroll")].id;
+                let sc_id = rt.core().tree.node(node_idx(&rt, "scroll")).id;
                 let prev_phase = rt
                     .core_mut()
                     .scroll
@@ -290,10 +287,10 @@ fn non_flush_sticky_header_pins_monotonically_with_nonzero_snap_phase() {
     rt.frame(0.0);
     let sc_idx = node_idx(&rt, "scroll");
     let hdr_idx = node_idx(&rt, "sticky-hdr");
-    assert_eq!(rt.core().tree.nodes[sc_idx].target[1], 10.375);
-    assert_eq!(rt.core().tree.nodes[hdr_idx].target[1], 110.625);
+    assert_eq!(rt.core().node_target(sc_idx)[1], 10.375);
+    assert_eq!(rt.core().node_target(hdr_idx)[1], 110.625);
 
-    let sc_id = rt.core().tree.nodes[sc_idx].id;
+    let sc_id = rt.core().tree.node(sc_idx).id;
     let prev_phase = rt
         .core_mut()
         .scroll
@@ -354,6 +351,7 @@ fn non_flush_sticky_header_pins_monotonically_with_nonzero_snap_phase() {
 
 #[test]
 fn non_flush_sticky_header_keeps_scroll_snap_until_reaching_edge() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let header = el()
             .key("sticky-hdr")

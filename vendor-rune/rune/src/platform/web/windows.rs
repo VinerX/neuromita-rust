@@ -5,10 +5,14 @@
 //! (`CpuPainter` + BGRA source-over) and GPU (WebGPU / WebGL2 via `Renderer::draw_over`) paths,
 //! and routes pointer, wheel, keyboard, and IME events to the topmost / focused in-canvas frame.
 
+use crate::platform::web::app::WebAppExt as _;
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
-use rune_window::event::{ElementState, WindowEvent};
+use rune_paint::SpatialNode;
+use rune_window::event::{ElementState, MouseScrollDelta, WindowEvent};
 use rune_window::event_loop::EventLoopProxy;
 use rune_window::window::Window;
 
@@ -20,7 +24,7 @@ use crate::Waker;
 use super::gpu::GpuSide;
 use super::web_math::in_canvas::{
     InCanvasManager, PendingWebOverlay, WebOverlayDefaults,
-    compose::{build_window_instances, composite_bgra_over, padded_shadow_bounds_px},
+    compose::{self, build_window_instances, composite_bgra_over, padded_shadow_bounds_px},
     machine::InCanvasRestOutcome,
 };
 use super::{Running, Wake, input, web_math};
@@ -109,10 +113,12 @@ pub(super) struct WebWindows {
     gpu: Vec<Option<SlotGpu>>,
     cpu: Vec<Option<SlotCpu>>,
     staged: Vec<Instance>,
+    spatial_scratch: Vec<SpatialNode>,
     /// True when the last `step_all` reported animating or pending redraw work.
     last_wants_redraw: bool,
     last_live_pending: bool,
     last_deadline: Option<f64>,
+    cpu_render_tier: Option<crate::RenderTier>,
     /// True for the primary canvas that drains global [`crate::open_window`] calls.
     pub(super) owns_global_opened: bool,
 }
@@ -144,27 +150,25 @@ impl WebWindows {
             gpu: Vec::new(),
             cpu: Vec::new(),
             staged: Vec::new(),
+            spatial_scratch: Vec::new(),
             last_wants_redraw: false,
             last_live_pending: false,
             last_deadline: None,
+            cpu_render_tier: None,
             owns_global_opened,
         }
     }
 
     pub(super) fn drop_slot_caches(&mut self, removed: &[usize]) {
         for &idx in removed {
-            if let Some(slot) = self.gpu.get_mut(idx) {
-                *slot = None;
-            }
-            if let Some(slot) = self.cpu.get_mut(idx) {
-                *slot = None;
-            }
+            if let Some(slot) = self.gpu.get_mut(idx) { *slot = None; }
+            if let Some(slot) = self.cpu.get_mut(idx) { *slot = None; }
         }
     }
 
     /// Releases retained CPU painter caches and BGRA buffers across all live slots on tab hide.
     pub(super) fn give_back_cpu(&mut self) {
-        let mut resident = std::collections::HashMap::new();
+        let mut resident = Default::default();
         let mut dropped_active = false;
         for slot in self.cpu.iter_mut().flatten() {
             dropped_active |= slot.painter.give_back(true, &mut resident);
@@ -177,6 +181,7 @@ impl WebWindows {
                 rt.invalidate();
             });
         }
+        self.spatial_scratch = Vec::new();
     }
 
     fn give_back_slot_renderers(&mut self, idx: usize, all: bool) -> bool {
@@ -270,6 +275,7 @@ impl WebWindows {
             });
         }
         self.staged = Vec::new();
+        self.spatial_scratch = Vec::new();
     }
 
     pub(super) fn poll_gpu_checks(&mut self, gpu: &crate::render::Gpu) -> bool {
@@ -280,15 +286,20 @@ impl WebWindows {
         settled
     }
 
-    pub(super) fn release_gpu(&mut self) {
+    pub(super) fn release_gpu(&mut self, cpu_tier: Option<crate::RenderTier>) {
         self.gpu.clear();
+        self.cpu_render_tier = cpu_tier;
         self.manager.for_each_rt_mut(|rt| {
             crate::window::cpu_takes_atlases_back(rt);
-            rt.set_renderer_kind(crate::RendererKind::Cpu);
-            rt.set_gpu_adapter_info(None);
+            super::draw::sync_rt_cpu(rt, cpu_tier);
             rt.reset_shader_statuses();
         });
         self.manager.sync_window_gpu_adapter_info(None, |_| false);
+    }
+
+    pub(super) fn set_cpu_render_tier(&mut self, tier: Option<crate::RenderTier>) -> bool {
+        self.cpu_render_tier = tier;
+        super::draw::sync_cpu_children(&mut self.manager, tier)
     }
 
     /// Drops GPU & CPU resources and marks every live window/overlay permanently closed.
@@ -296,6 +307,7 @@ impl WebWindows {
         self.gpu.clear();
         self.cpu.clear();
         self.staged.clear();
+        self.spatial_scratch.clear();
         self.manager.shutdown();
     }
 
@@ -304,14 +316,14 @@ impl WebWindows {
     pub(super) fn earliest_deadline(&self) -> Option<f64> { self.last_deadline }
     pub(super) fn has_live_renderer(&self, idx: usize) -> bool { self.gpu.get(idx).is_some_and(Option::is_some) }
     pub(super) fn sync_handover_gpu(&mut self, adapter_info: Option<Arc<rune_gpu::AdapterInfo>>) {
-        if !self.manager.has_visible() { return; }
+        self.cpu_render_tier = None; if !self.manager.has_visible() { return; }
         let gpu = &self.gpu;
         self.manager.for_each_slot_rt_mut(|idx, child| {
             let live = gpu.get(idx).is_some_and(Option::is_some);
             if child.renderer_kind() != crate::RendererKind::Gpu {
                 child.invalidate_text_atlas(); child.set_renderer_kind(crate::RendererKind::Gpu);
             }
-            child.set_gpu_adapter_info(live.then(|| adapter_info.clone()).flatten());
+            super::draw::sync_rt_gpu(child, live.then(|| adapter_info.clone()).flatten());
         });
         self.manager.sync_window_gpu_adapter_info(adapter_info.as_ref(), |idx| self.has_live_renderer(idx));
     }
@@ -341,7 +353,7 @@ impl WebWindows {
         if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 { return; }
         let (format, srgb_blend) = (side.renderer.format(), side.renderer.srgb_blend());
         let adapter_info = Arc::new(side.gpu.adapter.get_info());
-        let (gpu_slots, staged) = (&mut self.gpu, &mut self.staged);
+        let (gpu_slots, staged, spatial) = (&mut self.gpu, &mut self.staged, &mut self.spatial_scratch);
         self.manager.for_each_visible_draw(srgb_blend, |idx, style, rt| {
             if gpu_slots.len() <= idx { gpu_slots.resize_with(idx + 1, || None); }
             let needs_new = gpu_slots[idx]
@@ -359,12 +371,11 @@ impl WebWindows {
                         renderer.attach_text(&mut rt.text.atlas);
                         rt.set_outline_gliding(side.gpu.outline_gliding());
                         rt.invalidate_text_atlas();
-                        rt.set_renderer_kind(crate::RendererKind::Gpu);
-                        rt.set_gpu_adapter_info(Some(adapter_info.clone()));
+                        super::draw::sync_rt_gpu(rt, Some(adapter_info.clone()));
                         gpu_slots[idx] = Some(SlotGpu { renderer, format, srgb_blend });
                     }
                     Err(err) => {
-                        gpu_slots[idx] = None; rt.set_gpu_adapter_info(None);
+                        gpu_slots[idx] = None; rt.set_render_tier(None); rt.set_gpu_adapter_info(None);
                         let msg = format!("failed to build renderer for in-canvas window: {err}");
                         web_sys::console::warn_1(&format!("rune: {msg}").into());
                         rune_core::diagnostic::emit(
@@ -383,14 +394,11 @@ impl WebWindows {
                 slot_gpu.renderer.attach_text(&mut rt.text.atlas);
                 rt.set_outline_gliding(side.gpu.outline_gliding());
                 rt.invalidate_text_atlas();
-                rt.set_renderer_kind(crate::RendererKind::Gpu);
-                rt.set_gpu_adapter_info(Some(adapter_info.clone()));
+                super::draw::sync_rt_gpu(rt, Some(adapter_info.clone()));
             }
             slot_gpu.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
             slot_gpu.renderer.set_frame_wake(rt.live_wake());
-            for spec in rt.take_prewarm_shaders() {
-                slot_gpu.renderer.prewarm_shader(&side.gpu.device, &spec);
-            }
+            for spec in rt.take_prewarm_shaders() { slot_gpu.renderer.prewarm_shader(&side.gpu.device, &spec); }
             crate::frame::host_step::watch_element_shaders(&mut slot_gpu.renderer, &side.gpu, rt);
             build_window_instances(&rt.instances, style, staged);
             if staged.is_empty() { return; }
@@ -402,6 +410,8 @@ impl WebWindows {
             slot_gpu.renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
             slot_gpu.renderer.set_effect_backdrops(rt.effect_backdrops());
+            compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial);
+            slot_gpu.renderer.set_spatial_nodes(spatial);
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
@@ -418,30 +428,22 @@ impl WebWindows {
         dirty_out: &mut Vec<[u32; 4]>,
     ) -> bool {
         dirty_out.clear();
-        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 {
-            return false;
-        }
-        let cpu_slots = &mut self.cpu;
-        let staged = &mut self.staged;
-        let mut any = false;
+        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 { return false; }
+        let (cpu_slots, staged, spatial, cpu_tier) = (&mut self.cpu, &mut self.staged, &mut self.spatial_scratch, self.cpu_render_tier);
+        let (mut any, mut tier_changed) = (false, false);
         self.manager.for_each_visible_draw(true, |idx, mut style, rt| {
             let Some(bounds) = padded_shadow_bounds_px(style.outer, style.shadow, style.focused, style.scale, canvas_px) else {
                 return;
             };
             let bw = bounds[2].saturating_sub(bounds[0]);
             let bh = bounds[3].saturating_sub(bounds[1]);
-            if bw == 0 || bh == 0 {
-                return;
-            }
-            if cpu_slots.len() <= idx {
-                cpu_slots.resize_with(idx + 1, || None);
-            }
+            if bw == 0 || bh == 0 { return; }
+            if cpu_slots.len() <= idx { cpu_slots.resize_with(idx + 1, || None); }
             let slot_cpu = cpu_slots[idx].get_or_insert_with(SlotCpu::new);
             if rt.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(rt);
-                rt.set_renderer_kind(crate::RendererKind::Cpu);
-                rt.set_gpu_adapter_info(None);
-            }
+                tier_changed |= super::draw::sync_rt_cpu(rt, cpu_tier);
+            } else { tier_changed |= rt.set_render_tier(cpu_tier); }
             if slot_cpu.size != (bw, bh) {
                 slot_cpu.buffer.clear();
                 slot_cpu.buffer.resize(bw as usize * bh as usize * 4, 0);
@@ -457,12 +459,14 @@ impl WebWindows {
             style.content[1] -= oy_pt;
             slot_cpu.painter.fill_masks(&mut rt.text.atlas);
             build_window_instances(&rt.instances, style, staged);
-            let scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
+            compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial);
+            let mut scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
                 .srgb_blend(rt.srgb_blend())
                 .fade_stops(rt.fade_stops())
                 .backdrop_filters(rt.backdrop_filters())
                 .lcd(false)
                 .font_smoothing(rt.font_smoothing());
+            if !spatial.is_empty() { scene = scene.spatial_nodes(spatial); }
             let painted_ok = slot_cpu.painter.paint(&scene, &mut Target::new(&mut slot_cpu.buffer, bw, bh)).is_ok()
                 || slot_cpu.painter.paint(&scene.degraded(true), &mut Target::new(&mut slot_cpu.buffer, bw, bh)).is_ok();
             if painted_ok {
@@ -472,6 +476,7 @@ impl WebWindows {
             }
         });
         self.manager.sync_window_gpu_adapter_info(None, |_| false);
+        self.last_wants_redraw |= tier_changed;
         any
     }
 }
@@ -537,7 +542,7 @@ impl Running {
                     if matches!(out.action, Some(crate::input::host_events::ButtonAction::SecondaryDown))
                         && let Some((rt, _)) = self.in_canvas.manager.focused_rt()
                     {
-                        input::sync_secondary(&self.input.handle, rt.secondary_claim());
+                        input::sync_secondary(&self.input.handle, rt.secondary_claim_web());
                     }
                     if out.focus_text_field {
                         self.sync_input(true);
@@ -559,7 +564,7 @@ impl Running {
                 None
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
+                let points = self.input.wheel_line_points(self.app.rt().wheel_line(), matches!(delta, MouseScrollDelta::LineDelta(_, _)));
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
                 let wheel = crate::input::host_events::web_mouse_wheel_input_with_meta(
                     *delta,
@@ -615,8 +620,8 @@ impl Running {
         }
     }
 
-    /// Routes DOM bridge focus, leave, key, IME, and edit events when an in-canvas window owns
-    /// keyboard focus. Returns `Some(redraw)` when handled here.
+    /// Routes DOM bridge focus, leave, key, IME, edit, paste, and secondary-browser events when an
+    /// in-canvas window owns keyboard focus. Returns `Some(redraw)` when handled here.
     pub(super) fn in_canvas_bridge_event(
         &mut self,
         event: &mut rune_json::Value,
@@ -645,6 +650,22 @@ impl Running {
                     rt.web_edit(app, event, mirror);
                     let _ = rt.frame(app, 0.0);
                 });
+            }
+            "field_copy" | "field_cut" => {
+                let cut = kind == "field_cut";
+                let key = event["key"].as_str().unwrap_or_default();
+                let mirror = &mut self.input.mirror;
+                let text = self.in_canvas.manager.with_focused_driver(|rt, app, _| {
+                    let text = rt.web_field_clipboard(app, key, cut, mirror);
+                    let _ = rt.frame(app, 0.0);
+                    text
+                }).flatten();
+                if let Some(text) = text { input::sync_field_copy(&self.input.handle, &text); }
+            }
+            "paste" => if !self.in_canvas_paste(event) { return Some(false); },
+            "secondary_browser" => {
+                if let Some((rt, _)) = self.in_canvas.manager.focused_rt_mut() { rt.secondary_abandon(); }
+                return Some(false);
             }
             "ime" => {
                 let mirror = &mut self.input.mirror;

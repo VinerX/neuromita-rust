@@ -194,6 +194,10 @@ impl Renderer<'_> {
                 }
             }
         }
+        if has_table && let Some(w) = &self.table_wire {
+            if w.any_unkeyed() { return false; }
+            w.keys().hash(h);
+        }
         if self.block_reads_text_width(flags, has_table) {
             self.s.text_width.map(f32_bits).hash(h);
         }
@@ -276,6 +280,10 @@ impl Renderer<'_> {
                     }
                     (Block::Table(t), _) => {
                         if t.open && self.streaming { return false; }
+                        if let Some(w) = &self.table_wire {
+                            if w.any_unkeyed() { return false; }
+                            w.keys().hash(h);
+                        }
                         reads_text_width = true;
                         (10u8, t.open, t.align.len(), t.head.len(), t.rows.len()).hash(h);
                         for a in &t.align { hash_align(*a, h); }
@@ -315,6 +323,11 @@ impl Renderer<'_> {
         &self, item: &[Block], pre: Option<&PreItem>, imap: &[BlockMap],
         (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
     ) -> Option<(u64, u64)> {
+        if self.table_wire.is_some()
+            && pre.map_or_else(|| item.iter().any(super::has_table), PreItem::has_table)
+        {
+            return None;
+        }
         self.settled_common_digest(
             |h| (2u8, self.base_hash()).hash(h),
             |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
@@ -377,10 +390,19 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    pub(in crate::markdown) fn settled_code_card_digest(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool) -> Option<(u64, u64)> {
+    pub(in crate::markdown) fn settled_code_card_digest(
+        &self, code: &str, pre_digest: Option<(u64, u64)>, source: Option<&Source>, map: Option<&SpanMap>,
+        wrapped: bool, inline_lang: bool,
+    ) -> Option<(u64, u64)> {
         if !self.highlighter.is_builtin() || source.is_some_and(|s| s.open) { return None; }
+        // Matches `precompute_block` (`(3u8, code)`) so callers with and without `PreBlock` agree.
+        let digest = pre_digest.unwrap_or_else(|| {
+            let mut ch = PairHasher::new();
+            (3u8, code).hash(&mut ch);
+            ch.finish128()
+        });
         let mut h = PairHasher::new();
-        (3u8, self.base_hash(), wrapped, code).hash(&mut h);
+        (3u8, self.base_hash(), wrapped, inline_lang, digest).hash(&mut h);
         match source {
             Some(s) => (1u8, &s.lang, s.len, s.coloured, s.open).hash(&mut h),
             None => 0u8.hash(&mut h),
@@ -389,10 +411,18 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    pub(in crate::markdown) fn settled_diff_card_digest(&self, src: &str, open: bool, map: Option<&SpanMap>) -> Option<(u64, u64)> {
+    pub(in crate::markdown) fn settled_diff_card_digest(
+        &self, src: &str, pre_digest: Option<(u64, u64)>, open: bool, map: Option<&SpanMap>,
+    ) -> Option<(u64, u64)> {
         if open { return None; }
+        // Matches `precompute_block` (`(4u8, false, src)`) for settled diffs.
+        let digest = pre_digest.unwrap_or_else(|| {
+            let mut dh = PairHasher::new();
+            (4u8, false, src).hash(&mut dh);
+            dh.finish128()
+        });
         let mut h = PairHasher::new();
-        (6u8, self.base_hash(), src).hash(&mut h);
+        (6u8, self.base_hash(), digest).hash(&mut h);
         if !self.highlights.is_empty() && let Some(m) = map { hash_span_map(m, &mut h); }
         Some(h.finish128())
     }
@@ -469,7 +499,7 @@ impl Renderer<'_> {
         head_font: TextStyle,
         body_font: TextStyle,
         inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str),
-        epoch: u64,
+        metrics: crate::MetricsKey,
         cap: f32,
         head_pad: [f32; 2],
     ) -> Option<(u64, u64)> {
@@ -487,7 +517,8 @@ impl Renderer<'_> {
         (1u8, pb.digest, n, sampled, row_len, head_font, body_font).hash(&mut h);
         (
             inline_code_key,
-            epoch,
+            self.s.linked_code_chip.is_some(),
+            metrics,
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
             cap.to_bits(),
             self.s.table_pad.map(f32::to_bits),
@@ -505,14 +536,15 @@ impl Renderer<'_> {
 
     pub(in crate::markdown) fn table_row_width_key(
         &self, cells: &[Inline], pre: Option<&PreRow>, (n, is_head, cell_color): (usize, bool, Color),
-        fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str), epoch: u64,
+        fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str), metrics: crate::MetricsKey,
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (
             n,
             fkey,
             inline_code_key,
-            epoch,
+            self.s.linked_code_chip.is_some(),
+            metrics,
             cells.len().min(n),
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
         )

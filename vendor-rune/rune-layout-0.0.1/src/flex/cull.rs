@@ -1,22 +1,19 @@
 //! Iterative fail-closed offscreen child culling for definite-height vertical flex columns.
 
 use crate::geom::{AvailableSpace, Line, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
-use crate::scratch::{
-    compute_scrollable_overflow_contribution, resolve_self_alignment_safety, sum_axis_gaps,
-};
+use crate::scratch::{compute_scrollable_overflow_contribution, resolve_self_alignment_safety};
 use crate::solver::LayoutSolver;
 use crate::solver::StepOutcome;
 use crate::solver::aspect::{round_dim, round_lpa};
-use crate::store::SlotId;
+use crate::store::{SlotId, UNMOUNTED};
 use crate::types::{
-    AlignContentKeyword, AlignItems, AlignItemsKeyword, Baselines, BoxSizing, Direction, Display,
-    FlexWrap, Layout, LayoutInput, LayoutOutput, OofCandidates, OofPositioningArea, Position,
-    RequestedAxis, RunMode, SizingMode,
+    AlignContentKeyword, AlignItems, AlignItemsKeyword, Baselines, BoxSizing, Contain, Direction,
+    Display, FlexWrap, Layout, LayoutInput, LayoutOutput, OofCandidates, OofPositioningArea,
+    Overflow, Position, RequestedAxis, RunMode, SizingMode,
 };
 
-use super::fast_row::{
-    cross_pos_is_finite, is_finite_non_neg_rect, is_finite_rect, opt_is_finite, size_opt_is_finite,
-};
+use super::fast_row::{is_finite_non_neg_rect, is_finite_rect, opt_is_finite, size_opt_is_finite};
+use super::cull_cache::{resolve_or_cache_cull_scan, step_uniform_culled_run};
 use super::resolve_normal_alignment;
 
 /// Minimum direct child count before offscreen column culling engages.
@@ -103,12 +100,25 @@ pub struct ScrollCullResult {
     pub culled_count: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ResolvedRow {
+    pub(super) cw: f32,
+    pub(super) ch: f32,
+    pub(super) pad: Rect<f32>,
+    pub(super) border: Rect<f32>,
+    pub(super) margin: Rect<f32>,
+    pub(super) cov: Point<Overflow>,
+    pub(super) contain: Contain,
+    pub(super) cx: f32,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CullResumeState {
     pub(super) target_idx: usize,
     pub(super) child_start: u32,
     pub(super) count: u32,
     pub(super) cursor: u32,
+    pub(super) pin_cursor: u32,
     pub(super) waiting: bool,
     pub(super) whole_rows: bool,
     pub(super) outer_w: f32,
@@ -132,6 +142,7 @@ pub(crate) struct CullResumeState {
     pub(super) first_baseline: Option<f32>,
     pub(super) overflow_rect: Rect<f32>,
     pub(super) oof_candidates: OofCandidates,
+    pub(super) uniform_row: Option<ResolvedRow>,
 }
 
 #[inline]
@@ -171,12 +182,11 @@ fn fixed_or_auto_lpa(d: crate::length::LengthPercentageAuto) -> Option<Option<f3
 }
 
 #[inline]
-fn resolve_child_fixed(
+pub(super) fn resolve_child_fixed_vertical(
     cs: &crate::style::LayoutStyle,
-    inner_w: f32,
-    align_items: AlignItems,
+    inner_w: Option<f32>,
     whole_rows: bool,
-) -> Option<(f32, f32, Rect<f32>, Rect<f32>, Rect<f32>, AlignItems)> {
+) -> Option<(f32, Rect<f32>, Rect<f32>, Rect<f32>, f32)> {
     let pos = cs.position();
     let ins = cs.inset();
     let inset_all_auto = ins.left.is_auto() && ins.right.is_auto() && ins.top.is_auto() && ins.bottom.is_auto();
@@ -197,10 +207,21 @@ fn resolve_child_fixed(
     if rm.left.is_auto() || rm.right.is_auto() || rm.top.is_auto() || rm.bottom.is_auto() {
         return None;
     }
-    let margin = rm.resolve_or_zero(Some(inner_w));
+    // CSS percentage vertical margins resolve against the containing block's width; fail closed
+    // when probing vertical size with no known width. Also reject negative vertical margins,
+    // which general flex handles differently when `inner_flex_basis == 0` (`flex/basis.rs`).
+    if inner_w.is_none() && (!rm.top.into_raw().is_length() || !rm.bottom.into_raw().is_length()) {
+        return None;
+    }
+    let margin = rm.resolve_or_zero(inner_w);
     let margin_h = margin.horizontal_axis_sum();
     let margin_v = margin.vertical_axis_sum();
-    if !is_finite_rect(margin) || !margin_h.is_finite() || !margin_v.is_finite() {
+    if !is_finite_rect(margin)
+        || !margin_h.is_finite()
+        || !margin_v.is_finite()
+        || margin.top < 0.0
+        || margin.bottom < 0.0
+    {
         return None;
     }
     let pad = fixed_rect_lp(cs.padding())?;
@@ -222,15 +243,32 @@ fn resolve_child_fixed(
     }
     let min_h = fixed_or_auto_lpa(if whole_rows { round_lpa(cs.min_size().height) } else { cs.min_size().height })?;
     let max_h = fixed_or_auto_lpa(if whole_rows { round_lpa(cs.max_size().height) } else { cs.max_size().height })?;
-    if v < pb.height || min_h.is_some_and(|mn| mn > v) || max_h.is_some_and(|mx| mx < v) {
+    if v < pb.height
+        || min_h.is_some_and(|mn| mn > v)
+        || max_h.is_some_and(|mx| mx < v)
+        || !(v + margin_v).is_finite()
+    {
         return None;
     }
+    Some((v, pad, border, margin, pb.width))
+}
+
+#[inline]
+fn resolve_child_fixed(
+    cs: &crate::style::LayoutStyle,
+    inner_w: f32,
+    align_items: AlignItems,
+    whole_rows: bool,
+) -> Option<(f32, f32, Rect<f32>, Rect<f32>, Rect<f32>, AlignItems)> {
+    let (v, pad, border, margin, pb_w) = resolve_child_fixed_vertical(cs, Some(inner_w), whole_rows)?;
+    let margin_h = margin.horizontal_axis_sum();
+    let sz = cs.size();
     let aself = resolve_normal_alignment(cs.align_self().unwrap_or(align_items))
         .resolve_self_relative(Direction::Ltr, Direction::Ltr, true);
     let w = match sz.width.maybe_resolve(Some(inner_w)) {
         Some(w) if w.is_finite() => w,
         None if sz.width.is_auto() && aself.keyword == AlignItemsKeyword::Stretch => {
-            (inner_w - margin.horizontal_axis_sum()).max(0.0)
+            (inner_w - margin_h).max(0.0)
         }
         _ => return None,
     };
@@ -239,11 +277,38 @@ fn resolve_child_fixed(
     if !opt_is_finite(min_w) || !opt_is_finite(max_w) {
         return None;
     }
-    let cw = w.maybe_clamp(min_w, max_w).max(pb.width);
-    if !cw.is_finite() || !(cw + margin_h).is_finite() || !(v + margin_v).is_finite() {
+    let cw = w.maybe_clamp(min_w, max_w).max(pb_w);
+    if !cw.is_finite() || !(cw + margin_h).is_finite() {
         return None;
     }
     Some((cw, v, pad, border, margin, aself))
+}
+
+#[inline]
+pub(super) fn resolve_row(
+    cs: &crate::style::LayoutStyle,
+    inner_w: f32,
+    inset_left: f32,
+    align_items: AlignItems,
+    whole_rows: bool,
+) -> Option<ResolvedRow> {
+    let (cw, ch, pad, border, margin, aself) =
+        resolve_child_fixed(cs, inner_w, align_items, whole_rows)?;
+    let outer = cw + margin.horizontal_axis_sum();
+    let free_c = inner_w - outer;
+    if !outer.is_finite() || !free_c.is_finite() {
+        return None;
+    }
+    let off_c = match resolve_self_alignment_safety(aself, free_c < 0.0) {
+        AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
+        AlignItemsKeyword::Center => free_c * 0.5,
+        _ => 0.0,
+    };
+    let cx = inset_left + off_c + margin.left;
+    if !cx.is_finite() {
+        return None;
+    }
+    Some(ResolvedRow { cw, ch, pad, border, margin, cov: cs.overflow(), contain: cs.contain(), cx })
 }
 
 pub(super) fn try_enter_culled_column(
@@ -300,8 +365,32 @@ pub(super) fn try_enter_culled_column(
     if !size_opt_is_finite(known) {
         return None;
     }
-    let outer_w = known.width?;
-    if outer_w < inset_sum.width || known.height.is_some_and(|h| h < inset_sum.height) {
+    let vertical_only = known.width.is_none()
+        && inputs.run_mode == RunMode::ComputeSize
+        && inputs.axis == RequestedAxis::Vertical;
+    let outer_w_opt = match known.width {
+        Some(w) if w >= inset_sum.width => Some(w),
+        None if vertical_only => None,
+        _ => return None,
+    };
+    if vertical_only {
+        let raw_pad = st.padding();
+        let raw_border = st.border();
+        // General flex applies container `min-height`/`max-height` under `ContentSize`
+        // (`flex/basis.rs::commit_outer_main`), whereas this fast path only clamps under
+        // `InherentSize`; fail closed when either bound is non-auto so width-unknown vertical
+        // probes match unculled flex without disturbing existing fixed-width cull behavior.
+        if !raw_pad.top.into_raw().is_length()
+            || !raw_pad.bottom.into_raw().is_length()
+            || !raw_border.top.into_raw().is_length()
+            || !raw_border.bottom.into_raw().is_length()
+            || !st.min_size().height.is_auto()
+            || !st.max_size().height.is_auto()
+        {
+            return None;
+        }
+    }
+    if known.height.is_some_and(|h| h < inset_sum.height) {
         return None;
     }
     let min_sz = st.min_size().maybe_resolve(inputs.parent_size);
@@ -313,34 +402,23 @@ pub(super) fn try_enter_culled_column(
     if !list_margin_top.is_finite() {
         return None;
     }
-    let inner_w = (outer_w - inset_sum.width).max(0.0);
+    let inner_w_opt = outer_w_opt.map(|w| (w - inset_sum.width).max(0.0));
     let align_items = resolve_normal_alignment(st.align_items());
     let ov = st.overflow();
     let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
 
-    let mut total_h = 0.0f32;
-    let mut cur_y = inset.top;
-    for k in 0..count {
-        let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
-        let (cw, ch, _, _, margin, aself) = resolve_child_fixed(cs, inner_w, align_items, whole_rows)?;
-        if !cross_pos_is_finite(inset.left, inner_w, cw, margin.left, margin.right, aself) {
-            return None;
-        }
-        let gap_before = if k == 0 { 0.0 } else { gap };
-        let row_y = cur_y + gap_before + margin.top;
-        let row_end = row_y + ch;
-        let mv = margin.vertical_axis_sum();
-        cur_y += gap_before + mv + ch;
-        if !row_y.is_finite() || !row_end.is_finite() || !cur_y.is_finite() {
-            return None;
-        }
-        total_h += ch + mv;
-    }
-    total_h += sum_axis_gaps(gap, count);
-    let content_h = total_h + inset_sum.height;
-    if !content_h.is_finite() {
-        return None;
-    }
+    let (content_h, uniform_row) = resolve_or_cache_cull_scan(
+        solver.store,
+        node.0,
+        c_start,
+        count,
+        gap,
+        inset,
+        inset_sum.height,
+        inner_w_opt,
+        align_items,
+        whole_rows,
+    )?;
     let outer_h = match known.height {
         Some(h) => h,
         None if inputs.sizing_mode == SizingMode::InherentSize => {
@@ -352,8 +430,18 @@ pub(super) fn try_enter_culled_column(
         return None;
     }
     if inputs.run_mode == RunMode::ComputeSize {
-        return Some((None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }))));
+        // `CompactCache` encodes `RequestedAxis` in `SIGN_BIT_1 | SIGN_BIT_2` (`cache::key`), so
+        // returning `width: 0.0` for `RequestedAxis::Vertical` matches `flex::enter_flex` and is
+        // never served to a `Horizontal` or `Both` probe.
+        return Some((
+            None,
+            StepOutcome::Done(LayoutOutput::from_outer_size(Size {
+                width: outer_w_opt.unwrap_or(0.0),
+                height: outer_h,
+            })),
+        ));
     }
+    let (outer_w, inner_w) = (outer_w_opt?, inner_w_opt?);
 
     let t = &solver.store.scroll_cull_targets[target_idx];
     let is_direct = t.vp_slot == t.list_slot;
@@ -386,6 +474,7 @@ pub(super) fn try_enter_culled_column(
         child_start: c_start,
         count: count as u32,
         cursor: 0,
+        pin_cursor: 0,
         waiting: false,
         whole_rows,
         outer_w,
@@ -409,45 +498,74 @@ pub(super) fn try_enter_culled_column(
         first_baseline: None,
         overflow_rect: Rect::ZERO,
         oof_candidates: OofCandidates::new(),
+        uniform_row,
     };
     match step_culled_column(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => Some((None, done)),
-        push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => Some((Some(state), push)),
     }
 }
 
-pub(super) fn step_culled_column(
+pub(crate) fn step_culled_column(
     solver: &mut LayoutSolver<'_, '_>,
     s: &mut CullResumeState,
     mut child_out: Option<LayoutOutput>,
 ) -> StepOutcome {
+    let list_slot = if s.cursor < s.count { solver.store.scroll_cull_targets[s.target_idx].list_slot.0 } else { UNMOUNTED };
+    let mut last_style: Option<(usize, ResolvedRow)> = None;
     while s.cursor < s.count {
         let k = s.cursor;
         let child = SlotId(solver.store.curr_children[(s.child_start + k) as usize]);
         let ci = child.0 as usize;
-        let (cw, ch, pad, border, margin, aself, cov, contain) = {
-            let cs = &solver.store.styles[ci];
-            let (cw, ch, pad, border, margin, aself) =
-                resolve_child_fixed(cs, s.inner_w, s.align_items, s.whole_rows).expect("validated");
-            (cw, ch, pad, border, margin, aself, cs.overflow(), cs.contain())
+        let pinned = {
+            let pins = &solver.store.scroll_cull_targets[s.target_idx].pinned_children;
+            // Advance strictly past `k` so resuming the same `k` after `PushChild` stays pinned.
+            while let Some(&p) = pins.get(s.pin_cursor as usize) {
+                if p < k {
+                    s.pin_cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            pins.get(s.pin_cursor as usize) == Some(&k)
+        };
+        let ResolvedRow { cw, ch, pad, border, margin, cov, contain, cx } = if pinned {
+            resolve_row(
+                &solver.store.styles[ci],
+                s.inner_w,
+                s.inset.left,
+                s.align_items,
+                s.whole_rows,
+            )
+            .expect("validated")
+        } else if let Some(u) = s.uniform_row {
+            u
+        } else if let Some((pi, pr)) = last_style
+            && solver.store.styles[ci].bits_eq(&solver.store.styles[pi])
+        {
+            pr
+        } else {
+            let r = resolve_row(
+                &solver.store.styles[ci],
+                s.inner_w,
+                s.inset.left,
+                s.align_items,
+                s.whole_rows,
+            )
+            .expect("validated");
+            last_style = Some((ci, r));
+            r
         };
         let gap_before = if k == 0 { 0.0 } else { s.gap };
         let row_y = s.y + gap_before + margin.top;
         let row_end = row_y + ch;
         let intersects = row_end >= s.mat_y0 && row_y <= s.mat_y1;
-        let pinned = solver.store.scroll_cull_targets[s.target_idx].pinned_children.binary_search(&k).is_ok();
         let materialize = k == 0 || intersects || pinned;
-        let free_c = s.inner_w - (cw + margin.horizontal_axis_sum());
-        let off_c = match resolve_self_alignment_safety(aself, free_c < 0.0) {
-            AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
-            AlignItemsKeyword::Center => free_c * 0.5,
-            _ => 0.0,
-        };
-        let cx = s.inset.left + off_c + margin.left;
 
         if materialize {
             let mut lo = if s.waiting {
                 s.waiting = false;
+                solver.store.clear_cull_materializing_for(list_slot);
                 child_out.take().expect("culled child output")
             } else {
                 let inp = LayoutInput {
@@ -463,7 +581,9 @@ pub(super) fn step_culled_column(
                     },
                     vertical_margins_are_collapsible: Line::FALSE,
                 };
+                solver.store.note_cull_child_materializing(list_slot, child.0, k);
                 if let Some(out) = solver.try_eval_immediate(child, inp, s.whole_rows) {
+                    solver.store.clear_cull_materializing_for(list_slot);
                     out
                 } else {
                     s.waiting = true;
@@ -503,6 +623,9 @@ pub(super) fn step_culled_column(
                 contain,
                 s.is_scroll,
             ));
+        } else if let Some(u) = s.uniform_row {
+            step_uniform_culled_run(solver.store, s, list_slot, k, row_y, u);
+            continue;
         } else {
             s.culled_count += 1;
             solver.store.set_box_layout(
@@ -558,5 +681,400 @@ pub(super) fn step_culled_column(
         size: size - s.border.sum_axes(),
         offset: Point { x: s.border.left, y: s.border.top },
     });
+    if list_slot != UNMOUNTED {
+        solver.store.clear_cull_materializing_for(list_slot);
+    }
     StepOutcome::Done(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::*;
+    use crate::solver::leaf::compute_leaf_layout;
+
+    fn add_node(st: &mut LayoutStore, key: u64, idx: u32, s: LayoutStyle, kids: &[SlotId]) -> SlotId {
+        let m = st.begin_children();
+        for &k in kids {
+            st.push_child(k);
+        }
+        st.sync_node(key, idx, s, None, false, m, false).0
+    }
+
+    fn probe(
+        mut list_mut: impl FnMut(&mut LayoutStyle),
+        mut row0_mut: impl FnMut(&mut LayoutStyle),
+        run_mode: RunMode,
+        axis: RequestedAxis,
+        sizing_mode: SizingMode,
+    ) -> (Option<Size<f32>>, usize) {
+        let count = MIN_SCROLL_CULL_ROWS as u32;
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut rows = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+            rs.set_height(length(20.0));
+            if i == 0 {
+                row0_mut(&mut rs);
+            }
+            rows.push(add_node(&mut st, 100 + i as u64, 1 + i, rs, &[]));
+        }
+        let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
+        ls.set_width(percent(1.0));
+        ls.set_gap(0.0, 4.0);
+        list_mut(&mut ls);
+        let list = add_node(&mut st, 1, 0, ls, &rows);
+        st.finish_flatten();
+        st.set_scroll_cull_targets(vec![ScrollCullTarget::new(list, list, 0.0, 1.0, false, vec![])]);
+        let mut calls = 0usize;
+        let mut measure = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+            calls += 1;
+            compute_leaf_layout(inp, s, |_, _| Size::new(80.0, 12.0))
+        };
+        let mut solver = LayoutSolver {
+            store: &mut st,
+            measure: &mut measure,
+            leaf_parent_independent: false,
+            computed_nodes: 0,
+            completed: true,
+        };
+        let inp = LayoutInput {
+            run_mode,
+            sizing_mode,
+            axis,
+            known_dimensions: Size::NONE,
+            known_dimensions_are_definite: Size { width: false, height: false },
+            parent_size: Size::NONE,
+            available_space: Size::MAX_CONTENT,
+            vertical_margins_are_collapsible: Line::FALSE,
+        };
+        let res = try_enter_culled_column(&mut solver, list, inp, 0, false);
+        drop(solver);
+        let size = match res {
+            Some((None, StepOutcome::Done(out))) => Some(out.size),
+            None => None,
+            _ => panic!("expected synchronous Done or None"),
+        };
+        (size, calls)
+    }
+
+    #[test]
+    fn vertical_compute_size_without_width_answers_and_fails_closed() {
+        let count = MIN_SCROLL_CULL_ROWS as f32;
+        let expected_h = count * 20.0 + (count - 1.0) * 4.0;
+        for mode in [SizingMode::ContentSize, SizingMode::InherentSize] {
+            let (sz, calls) = probe(|_| {}, |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, mode);
+            assert_eq!(sz, Some(Size::new(0.0, expected_h)));
+            assert_eq!(calls, 0);
+        }
+        // Horizontal, Both, and PerformLayout with unknown width must still fail closed.
+        for (rm, ax) in [
+            (RunMode::ComputeSize, RequestedAxis::Horizontal),
+            (RunMode::ComputeSize, RequestedAxis::Both),
+            (RunMode::PerformLayout, RequestedAxis::Both),
+        ] {
+            assert_eq!(probe(|_| {}, |_| {}, rm, ax, SizingMode::ContentSize).0, None);
+        }
+        // Fixed container vertical padding and border add directly to outer_h with zero leaf calls.
+        assert_eq!(
+            probe(|ls| { ls.set_pad_top(6.0); ls.set_pad_bottom(4.0); ls.set_border([2.0, 0.0, 3.0, 0.0]); }, |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::InherentSize),
+            (Some(Size::new(0.0, expected_h + 15.0)), 0),
+        );
+        // Fail-closed counterexamples when width is unknown.
+        assert_eq!(probe(|ls| { let mut r = ls.to_style(); r.padding.top = percent(0.1); *ls = LayoutStyle::from_style(r); }, |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| { let mut r = ls.to_style(); r.border.bottom = percent(0.1); *ls = LayoutStyle::from_style(r); }, |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| ls.set_gap_size(Size { width: length(0.0), height: percent(0.1) }), |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_margin(Rect { left: length(0.0), right: length(0.0), top: percent(0.1), bottom: length(0.0) }), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| { let mut r = rs.to_style(); r.min_size.height = percent(0.1); *rs = LayoutStyle::from_style(r); }, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_aspect_ratio(Some(2.0)), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_display(Display::None), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_position(Position::Absolute), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_height(auto()), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| ls.set_min_height(length(2000.0)), |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| ls.set_max_height(length(500.0)), |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| ls.set_gap(0.0, -4.0), |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_margin_top(-5.0), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_margin_bottom(-5.0), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+    }
+
+    fn run_cull_parity(
+        label: &str,
+        count: u32,
+        scroll_y: f32,
+        pins: &[u32],
+        mut make_row_style: impl FnMut(u32) -> LayoutStyle,
+    ) {
+        let mut build = |arm_cull: bool| {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let mut rows = Vec::with_capacity(count as usize);
+            let mut leaves = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let mut leaf_s = LayoutStyle::rune_base(FlexDirection::Row);
+                leaf_s.set_size(Size::new(length(40.0), length(10.0)));
+                let leaf = add_node(&mut st, 10_000 + i as u64, 1_000 + i, leaf_s, &[]);
+                let row = add_node(&mut st, 1_000 + i as u64, 10 + i, make_row_style(i), &[leaf]);
+                leaves.push(leaf);
+                rows.push(row);
+            }
+            let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
+            ls.set_size(Size::new(length(400.0), length(200.0)));
+            ls.set_gap(0.0, 2.0);
+            ls.set_pad_left(8.0);
+            ls.set_pad_right(8.0);
+            ls.set_pad_top(4.0);
+            ls.set_overflow(Overflow::Clip, Overflow::Scroll);
+            let list = add_node(&mut st, 1, 0, ls, &rows);
+            st.finish_flatten();
+            if arm_cull {
+                st.set_scroll_cull_targets(vec![ScrollCullTarget::new(
+                    list,
+                    list,
+                    scroll_y,
+                    0.0,
+                    false,
+                    pins.to_vec(),
+                )]);
+            }
+            st.compute_layout(list, Size::MAX_CONTENT, |inp, _ctx, s| {
+                compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+            });
+            (st, list, rows, leaves)
+        };
+        let (culled, c_list, c_rows, c_leaves) = build(true);
+        let (full, f_list, f_rows, f_leaves) = build(false);
+        let res = culled.scroll_cull_targets()[0].result.expect(label);
+        assert!(res.culled_count > 0, "{label}: expected offscreen rows to be culled");
+        assert!(culled.box_layout(c_list).bit_eq(&full.box_layout(f_list)), "{label}: list");
+        for i in 0..count as usize {
+            assert!(
+                culled.box_layout(c_rows[i]).bit_eq(&full.box_layout(f_rows[i])),
+                "{label}: row {i}"
+            );
+        }
+        for &p in pins {
+            let i = p as usize;
+            assert!(
+                culled.box_layout(c_leaves[i]).bit_eq(&full.box_layout(f_leaves[i])),
+                "{label}: pinned leaf {i}"
+            );
+        }
+    }
+
+    fn entered_uniform_row(mut make_row_style: impl FnMut(u32) -> LayoutStyle) -> bool {
+        let count = MIN_SCROLL_CULL_ROWS as u32;
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut rows = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let leaf = add_node(
+                &mut st,
+                10_000 + i as u64,
+                1_000 + i,
+                LayoutStyle::rune_base(FlexDirection::Row),
+                &[],
+            );
+            rows.push(add_node(&mut st, 1_000 + i as u64, 10 + i, make_row_style(i), &[leaf]));
+        }
+        let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
+        ls.set_size(Size::new(length(400.0), length(200.0)));
+        ls.set_overflow(Overflow::Clip, Overflow::Scroll);
+        let list = add_node(&mut st, 1, 0, ls, &rows);
+        st.finish_flatten();
+        st.set_scroll_cull_targets(vec![ScrollCullTarget::new(
+            list,
+            list,
+            0.0,
+            0.0,
+            false,
+            vec![],
+        )]);
+        let mut measure = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+            compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+        };
+        let mut solver = LayoutSolver {
+            store: &mut st,
+            measure: &mut measure,
+            leaf_parent_independent: false,
+            computed_nodes: 0,
+            completed: true,
+        };
+        let inp = LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            sizing_mode: SizingMode::ContentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: Size { width: Some(400.0), height: Some(200.0) },
+            known_dimensions_are_definite: Size { width: true, height: true },
+            parent_size: Size::NONE,
+            available_space: Size::MAX_CONTENT,
+            vertical_margins_are_collapsible: Line::FALSE,
+        };
+        match try_enter_culled_column(&mut solver, list, inp, 0, false) {
+            Some((Some(state), StepOutcome::PushChild { .. })) => state.uniform_row.is_some(),
+            _ => panic!("expected suspended culled column"),
+        }
+    }
+
+    #[test]
+    fn style_cache_and_uniform_row_match_unculled_layout() {
+        let mut uniform = LayoutStyle::rune_base(FlexDirection::Row);
+        uniform.set_width(percent(1.0));
+        uniform.set_height(length(34.0));
+        uniform.set_pad_left(12.0);
+        uniform.set_pad_right(12.0);
+        uniform.set_gap(10.0, 0.0);
+
+        run_cull_parity("uniform", 80, 0.0, &[], |_| uniform.clone());
+        run_cull_parity("uniform_pinned_resume", 80, 900.0, &[70, 5, 5, 2], |_| uniform.clone());
+        run_cull_parity("mixed_miss_recovery", 80, 0.0, &[60], |i| {
+            if i == 25 {
+                let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+                s.set_width(length(180.0));
+                s.set_height(length(40.0));
+                s.set_align_self(Some(AlignSelf::CENTER));
+                s.set_pad_left(4.0);
+                s.set_overflow(Overflow::Hidden, Overflow::Visible);
+                s
+            } else if i >= 55 {
+                let mut s = uniform.clone();
+                s.set_height(length(28.0));
+                s
+            } else {
+                uniform.clone()
+            }
+        });
+        run_cull_parity("mixed_cold_extra", 80, 0.0, &[65], |i| {
+            let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+            s.set_width(percent(1.0));
+            s.set_height(length(24.0));
+            if i % 7 == 0 {
+                s.set_margin_x(6.0);
+                s.set_border([1.0, 2.0, 1.0, 2.0]);
+                s.set_contain(Contain::LAYOUT);
+            }
+            s
+        });
+        let mut cold = uniform.clone();
+        cold.set_margin_x(4.0);
+        run_cull_parity("all_cold_shared_rc", 80, 0.0, &[], |_| cold.clone());
+        run_cull_parity("alternating_heights", 80, 300.0, &[72], |i| {
+            let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+            if i % 2 == 0 {
+                s.set_height(length(20.0));
+            } else {
+                s.set_width(length(200.0));
+                s.set_height(length(32.0));
+                s.set_align_self(Some(AlignSelf::FLEX_END));
+            }
+            s
+        });
+
+        assert!(entered_uniform_row(|_| uniform.clone()));
+        assert!(!entered_uniform_row(|i| {
+            let mut s = uniform.clone();
+            if i == 17 {
+                s.set_height(length(28.0));
+            }
+            s
+        }));
+        assert!(!entered_uniform_row(|_| cold.clone()));
+    }
+
+    #[test]
+    fn cull_cache_hits_across_probes_and_vertical_mixed_sets_all_same_false() {
+        let count = MIN_SCROLL_CULL_ROWS as u32;
+        let build = |mixed: bool| {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let mut rows = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let mut leaf_s = LayoutStyle::rune_base(FlexDirection::Row);
+                leaf_s.set_size(Size::new(length(20.0), length(10.0)));
+                let leaf = add_node(&mut st, 10_000 + i as u64, 1_000 + i, leaf_s, &[]);
+                let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+                rs.set_width(percent(1.0));
+                rs.set_height(length(if mixed && i == 17 { 28.0 } else { 20.0 }));
+                rows.push(add_node(&mut st, 1_000 + i as u64, 10 + i, rs, &[leaf]));
+            }
+            let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
+            ls.set_width(percent(1.0));
+            ls.set_overflow(Overflow::Clip, Overflow::Scroll);
+            let list = add_node(&mut st, 1, 0, ls, &rows);
+            st.finish_flatten();
+            st.set_scroll_cull_targets(vec![ScrollCullTarget::new(
+                list,
+                list,
+                0.0,
+                0.0,
+                false,
+                vec![],
+            )]);
+            (st, list)
+        };
+
+        // 1. Uniform list: vertical-only probe sets `all_same = true`, then MaxContent, MinContent,
+        //    and PerformLayout (plus width toggle 960 -> 1280) all hit the cached entry.
+        let (mut st, list) = build(false);
+        let run_probe = |st: &mut LayoutStore, run_mode: RunMode, axis: RequestedAxis, kw: Option<f32>, kh: Option<f32>, avail_h: AvailableSpace| {
+            let mut measure = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+                compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+            };
+            let mut solver = LayoutSolver {
+                store: st,
+                measure: &mut measure,
+                leaf_parent_independent: false,
+                computed_nodes: 0,
+                completed: true,
+            };
+            let inp = LayoutInput {
+                run_mode,
+                sizing_mode: SizingMode::ContentSize,
+                axis,
+                known_dimensions: Size { width: kw, height: kh },
+                known_dimensions_are_definite: Size { width: kw.is_some(), height: kh.is_some() },
+                parent_size: Size { width: kw, height: kh },
+                available_space: Size { width: AvailableSpace::MaxContent, height: avail_h },
+                vertical_margins_are_collapsible: Line::FALSE,
+            };
+            try_enter_culled_column(&mut solver, list, inp, 0, false).is_some()
+        };
+        assert!(run_probe(&mut st, RunMode::ComputeSize, RequestedAxis::Vertical, None, None, AvailableSpace::MaxContent));
+        assert!(st.cull_column_caches[0].all_same);
+        assert_eq!(st.cull_column_caches[0].cached_inner_w_bits, None);
+        assert!(run_probe(&mut st, RunMode::ComputeSize, RequestedAxis::Vertical, Some(960.0), None, AvailableSpace::MaxContent));
+        assert!(run_probe(&mut st, RunMode::ComputeSize, RequestedAxis::Vertical, Some(960.0), None, AvailableSpace::MinContent));
+        assert!(run_probe(&mut st, RunMode::PerformLayout, RequestedAxis::Both, Some(1280.0), Some(200.0), AvailableSpace::Definite(200.0)));
+        // Dropping `LayoutSolver` while suspended on `PushChild` resets `materializing_slot`.
+        assert_eq!(st.cull_column_caches[0].materializing_slot, crate::store::UNMOUNTED);
+        // Fast path A hit without rewriting `cached_inner_w_bits`.
+        assert_eq!(st.cull_column_caches[0].cached_inner_w_bits, None);
+
+        // 2. Mixed list: vertical-only probe must set `all_same = false` so PerformLayout never
+        //    reuses row 0's height for all rows.
+        let (mut st_mix, list_mix) = build(true);
+        let mut measure = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+            compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+        };
+        let mut solver = LayoutSolver {
+            store: &mut st_mix,
+            measure: &mut measure,
+            leaf_parent_independent: false,
+            computed_nodes: 0,
+            completed: true,
+        };
+        let inp = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::ContentSize,
+            axis: RequestedAxis::Vertical,
+            known_dimensions: Size::NONE,
+            known_dimensions_are_definite: Size { width: false, height: false },
+            parent_size: Size::NONE,
+            available_space: Size::MAX_CONTENT,
+            vertical_margins_are_collapsible: Line::FALSE,
+        };
+        assert!(try_enter_culled_column(&mut solver, list_mix, inp, 0, false).is_some());
+        drop(solver);
+        assert!(!st_mix.cull_column_caches[0].all_same);
+    }
 }

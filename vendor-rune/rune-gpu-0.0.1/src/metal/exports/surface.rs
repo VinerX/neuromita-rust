@@ -4,8 +4,10 @@
 #![allow(unsafe_code)]
 
 use core::fmt;
+use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use rune_alloc::SmallBuf;
 use rune_objc::AnyObject;
 
 use crate::types::{
@@ -15,11 +17,53 @@ use crate::types::{
 };
 
 use super::super::queue::MetalQueue;
+use super::super::resource::{BufferRaw, MappedRange};
 use super::super::submit::Callback;
 use super::super::surface::{MetalOutput, MetalSurface};
+use super::super::upload_ring::RING_MAX_SLICE;
+use super::super::write_check::{BufferSide, check_write_buffer};
 use super::command::CommandBuffer;
-use super::resources::{Buffer, QueueWriteBufferView, Texture};
+use super::resources::{Buffer, MetalMapState, QueueWriteBufferView, Texture};
 use super::{Adapter, Device};
+
+/// Stack-inline capacity for multi-CB submit batches and deferred callback lists.
+pub(crate) const INLINE_SUBMIT_BATCH: usize = 4;
+
+const MAPPED_SUBMIT_ERR: &str =
+    "Queue::submit: command buffer references a mapped or pending-map buffer";
+
+enum WriteCommitError {
+    Destroyed,
+    Mapped,
+}
+
+struct WriteCommitGuard<'a>(&'a MetalMapState);
+
+impl Drop for WriteCommitGuard<'_> {
+    fn drop(&mut self) {
+        let mut tracker = self.0.lock();
+        tracker.pending_commits = tracker.pending_commits.saturating_sub(1);
+    }
+}
+
+fn begin_write_commit(buffer: &Buffer) -> Result<Option<WriteCommitGuard<'_>>, WriteCommitError> {
+    let Some(map_tracker) = &buffer.map_tracker else {
+        return if buffer.raw.store.is_destroyed() {
+            Err(WriteCommitError::Destroyed)
+        } else {
+            Ok(None)
+        };
+    };
+    let mut tracker = map_tracker.lock();
+    if tracker.destroyed || buffer.raw.store.is_destroyed() {
+        return Err(WriteCommitError::Destroyed);
+    }
+    if tracker.is_mapped_or_pending() {
+        return Err(WriteCommitError::Mapped);
+    }
+    tracker.pending_commits = tracker.pending_commits.saturating_add(1);
+    Ok(Some(WriteCommitGuard(map_tracker)))
+}
 
 #[derive(Clone)]
 pub struct Queue(pub(super) Arc<MetalQueue>);
@@ -49,11 +93,172 @@ impl Queue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<QueueWriteBufferView<'a>> {
-        let len = usize::try_from(size.get()).ok()?;
-        if offset.checked_add(size.get())? > buffer.size() {
+        let bytes = size.get();
+        if usize::try_from(bytes).ok().is_none_or(|n| n > isize::MAX as usize)
+            || offset.checked_add(bytes).is_none_or(|end| end > buffer.size())
+        {
             return None;
         }
-        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+        let store = &buffer.raw.store;
+        if !store.is_valid() || store.is_destroyed() {
+            return None;
+        }
+        let shared = &self.0.0;
+        if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
+            return None;
+        }
+        if !Arc::ptr_eq(shared, &buffer.raw.shared) {
+            shared.report(
+                ErrorFilter::Validation,
+                "Queue::write_buffer_with: buffer does not belong to this queue's device".into(),
+            );
+            return None;
+        }
+        let mapped = match &buffer.map_tracker {
+            Some(map_tracker) => {
+                let tracker = map_tracker.lock();
+                if tracker.destroyed {
+                    return None;
+                }
+                tracker.is_mapped_or_pending()
+            }
+            None => false,
+        };
+        if mapped {
+            shared.report(
+                ErrorFilter::Validation,
+                "Queue::write_buffer_with: cannot write to a mapped or pending-map buffer".into(),
+            );
+            return None;
+        }
+        if let Err(err) = check_write_buffer(
+            BufferSide { size: store.size(), usage: buffer.raw.usage },
+            offset,
+            bytes,
+        ) {
+            shared.report(
+                ErrorFilter::Validation,
+                format!(
+                    "Queue::write_buffer_with: invalid write ({err:?}), which wgpu reports as a validation error"
+                ),
+            );
+            return None;
+        }
+        // Keep standalone allocations for full-buffer zero-copy swaps (`Store::try_replace_full`)
+        // and slices above `RING_MAX_SLICE`; suballocate partial/pinned writes from the ring.
+        let full_replaceable = offset == 0 && bytes == store.size() && !store.pinned();
+        let staged = if !full_replaceable && bytes <= RING_MAX_SLICE {
+            shared.trim.upload_ring.lease_range(shared, bytes, crate::types::COPY_BUFFER_ALIGNMENT)
+        } else {
+            BufferRaw::new(shared, bytes, Some("rune metal write_buffer_with"))
+                .map(|raw| (Arc::new(raw).range(0..bytes), 0usize))
+        };
+        let Some((range, zero_len)) = staged else {
+            shared.report(
+                ErrorFilter::OutOfMemory,
+                format!(
+                    "Queue::write_buffer_with: Metal could not allocate {bytes}-byte staging buffer"
+                ),
+            );
+            return None;
+        };
+        let mut view = QueueWriteBufferView::new(self, buffer, offset, range);
+        if zero_len > 0 && let Some(stale) = view.get_mut(..zero_len) {
+            stale.fill(0);
+        }
+        Some(view)
+    }
+
+    pub(super) fn commit_write_buffer_view(
+        &self,
+        buffer: &Buffer,
+        offset: BufferAddress,
+        staging: MappedRange,
+    ) {
+        let MappedRange::Live { at, len, _raw: staging } = staging else {
+            return;
+        };
+        let shared = &self.0.0;
+        let mut ring_lease = shared.trim.upload_ring.take_view_lease(&staging, at.as_ptr().addr(), len);
+        if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
+            return;
+        }
+        let _commit_guard = match begin_write_commit(buffer) {
+            Ok(guard) => guard,
+            Err(WriteCommitError::Destroyed) => return,
+            Err(WriteCommitError::Mapped) => {
+                drop(ring_lease);
+                drop(staging);
+                shared.report(
+                    ErrorFilter::Validation,
+                    "Queue::write_buffer_with: cannot write to a mapped or pending-map buffer".into(),
+                );
+                return;
+            }
+        };
+        let store = &buffer.raw.store;
+        if !store.is_valid() || store.is_destroyed() {
+            return;
+        }
+        let staging = if ring_lease.is_none()
+            && offset == 0
+            && len as u64 == store.size()
+            && !store.pinned()
+        {
+            match store.try_replace_full(shared, staging, || {
+                shared.recording.load(Ordering::Acquire) == 0
+            }) {
+                Ok(()) => return,
+                Err(staging) => staging,
+            }
+        } else {
+            staging
+        };
+        if store.is_destroyed() {
+            return;
+        }
+        {
+            // SAFETY: `at..at + len` (`len <= isize::MAX`) is an in-bounds, not-yet-submitted
+            // range of shared Metal buffer storage, exclusively owned either as a standalone
+            // `BufferRaw` or as the disjoint upload-ring slice pinned by `ring_lease`.
+            let data = unsafe { core::slice::from_raw_parts(at.as_ptr(), len) };
+            let wrote = if store.pinned() {
+                store.write_idle(shared, offset, data)
+            } else {
+                store.write_ahead(shared, offset, data, || {
+                    shared.recording.load(Ordering::Acquire) == 0
+                })
+            };
+            if wrote {
+                return;
+            }
+        }
+        let Some(target) = store.gpu_write() else {
+            return;
+        };
+        let src_offset = ring_lease.as_ref().map_or(0, |lease| lease.offset() as usize);
+        shared.upload(
+            "write_buffer",
+            |blit| {
+                // SAFETY: both ranges are in bounds, checked by `check_write_buffer` on creation
+                // and `MetalUploadRing::lease_range` for suballocated slices.
+                unsafe {
+                    blit.copy_from_buffer_to_buffer(
+                        &staging.raw,
+                        src_offset,
+                        &target.raw,
+                        offset as usize,
+                        len,
+                    )
+                }
+                if let Some(lease) = ring_lease.as_mut() {
+                    shared.trim.upload_ring.mark_encoded(lease.slab_id());
+                    lease.mark_committed();
+                }
+            },
+            [staging.clone() as _, target.clone() as _],
+            None,
+        );
     }
 
     pub fn write_texture(
@@ -74,63 +279,81 @@ impl Queue {
         );
     }
 
+    #[inline]
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        const MAPPED_ERR: &str =
-            "Queue::submit: command buffer references a mapped or pending-map buffer";
-
         let mut iter = command_buffers.into_iter();
         let Some(first) = iter.next() else {
             return SubmissionIndex::new(0);
         };
         let Some(second) = iter.next() else {
-            if first.used_buffers.iter().any(Buffer::is_mapped_or_pending) {
-                // Drop `work_done` (rejected batch never executed) and fail deferred maps BEFORE
-                // `report()`, because an uncaptured validation error panics.
-                drop(first.work_done);
-                for (_, _, _, map_cb) in first.deferred_maps {
-                    map_cb(Err(BufferAsyncError));
-                }
-                self.0.0.report(ErrorFilter::Validation, MAPPED_ERR.into());
-                return SubmissionIndex::new(0);
-            }
-            let last = self.0.submit_direct_no_drain(first.raw);
-            for (buf, mode, range, map_cb) in first.deferred_maps {
-                buf.slice(range).map_async(mode, map_cb);
-            }
-            for done in first.work_done {
-                self.0.0.after(Callback::Done(done));
-            }
-            self.0.drain_callbacks();
-            return last;
+            drop(iter);
+            return self.submit_one(first);
         };
-
-        let mut batch = Vec::with_capacity(iter.size_hint().0.saturating_add(2));
+        let mut batch: SmallBuf<CommandBuffer, INLINE_SUBMIT_BATCH> =
+            SmallBuf::with_capacity(iter.size_hint().0.saturating_add(2));
         batch.push(first);
         batch.push(second);
         batch.extend(iter);
+        self.submit_batch(batch)
+    }
+
+    #[inline(never)]
+    fn submit_one(&self, mut first: CommandBuffer) -> SubmissionIndex {
+        if first.used_buffers.iter().any(|m| m.is_mapped_or_pending()) {
+            // Drop `work_done` (rejected batch never executed) and fail deferred maps BEFORE
+            // `report()`, because an uncaptured validation error panics.
+            first.work_done.clear();
+            let deferred_maps = core::mem::take(&mut first.deferred_maps);
+            drop(first);
+            for (_, _, _, map_cb) in deferred_maps {
+                map_cb(Err(BufferAsyncError));
+            }
+            self.0.0.report(ErrorFilter::Validation, MAPPED_SUBMIT_ERR.into());
+            return SubmissionIndex::new(0);
+        }
+        let raw = first.raw.take().expect("CommandBuffer not dropped");
+        let deferred_maps = core::mem::take(&mut first.deferred_maps);
+        let work_done = core::mem::take(&mut first.work_done);
+        let last = self.0.submit_direct_no_drain(raw);
+        drop(first);
+        for (buf, mode, range, map_cb) in deferred_maps {
+            buf.slice(range).map_async(mode, map_cb);
+        }
+        for done in work_done {
+            self.0.0.after(Callback::Done(done));
+        }
+        self.0.drain_callbacks();
+        last
+    }
+
+    #[inline(never)]
+    fn submit_batch(&self, batch: SmallBuf<CommandBuffer, INLINE_SUBMIT_BATCH>) -> SubmissionIndex {
         if batch
             .iter()
-            .any(|cb| cb.used_buffers.iter().any(Buffer::is_mapped_or_pending))
+            .any(|cb| cb.used_buffers.iter().any(|m| m.is_mapped_or_pending()))
         {
             // Drop `work_done` (rejected batch never executed) and fail all deferred maps BEFORE
             // `report()`, because an uncaptured validation error panics.
-            for cb in batch {
-                drop(cb.work_done);
-                for (_, _, _, map_cb) in cb.deferred_maps {
+            for mut cb in batch {
+                cb.work_done.clear();
+                let deferred_maps = core::mem::take(&mut cb.deferred_maps);
+                drop(cb);
+                for (_, _, _, map_cb) in deferred_maps {
                     map_cb(Err(BufferAsyncError));
                 }
             }
-            self.0.0.report(ErrorFilter::Validation, MAPPED_ERR.into());
+            self.0.0.report(ErrorFilter::Validation, MAPPED_SUBMIT_ERR.into());
             return SubmissionIndex::new(0);
         }
 
         let mut last = SubmissionIndex::new(0);
-        let mut deferred_maps = Vec::new();
-        let mut work_done = Vec::new();
-        for cb in batch {
-            last = self.0.submit_direct_no_drain(cb.raw);
-            deferred_maps.extend(cb.deferred_maps);
-            work_done.extend(cb.work_done);
+        let mut deferred_maps: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+        let mut work_done: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+        for mut cb in batch {
+            let raw = cb.raw.take().expect("CommandBuffer not dropped");
+            last = self.0.submit_direct_no_drain(raw);
+            deferred_maps.extend(core::mem::take(&mut cb.deferred_maps));
+            work_done.extend(core::mem::take(&mut cb.work_done));
         }
         // Schedule deferred maps strictly before `work_done` after every CB commits, then drain
         // once so no callback can re-enter mid-batch and map callbacks finish ahead of `work_done`.
@@ -187,6 +410,13 @@ impl fmt::Debug for SurfaceTexture {
 }
 
 impl SurfaceTexture {
+    /// Direct borrow of the underlying `CAMetalDrawable` (conforming to `MTLDrawable`), if live.
+    #[inline]
+    #[must_use]
+    pub fn drawable(&self) -> Option<&AnyObject> {
+        self.output.as_ref()?.drawable.as_deref().map(|d| d.as_any_object())
+    }
+
     /// Presents this drawable via the native Metal queue (`MTLCommandBuffer::presentDrawable:`
     /// or synchronous Core Animation transaction).
     pub fn present(mut self) {
@@ -406,3 +636,79 @@ pub mod util {
 #[cfg(test)]
 #[path = "mapped_submit_tests.rs"]
 mod mapped_submit_tests;
+
+#[cfg(test)]
+mod submit_iter_drop_tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::metal::exports;
+    use crate::types::{
+        BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter,
+        InstanceDescriptor, MapMode, RequestAdapterOptions,
+    };
+
+    #[test]
+    fn submit_drops_iterator_before_rejected_map_callbacks() {
+        let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = rune_core::task::block_on(
+            instance.request_adapter(&RequestAdapterOptions::default()),
+        ) else {
+            return;
+        };
+        let Ok((device, queue)) =
+            rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let src = device.create_buffer(&BufferDescriptor {
+            label: Some("iter_drop_mapped"),
+            size: 16,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        let dst = device.create_buffer(&BufferDescriptor {
+            label: Some("iter_drop_dst"),
+            size: 16,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        for count in [1usize, 2] {
+            let lock = Arc::new(Mutex::new(0usize));
+            let seen_err = Arc::new(AtomicBool::new(false));
+            let mut pending = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut enc =
+                    device.create_command_encoder(&CommandEncoderDescriptor::default());
+                if i == 0 {
+                    enc.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(16));
+                    let (lock_cb, err_cb) = (Arc::clone(&lock), Arc::clone(&seen_err));
+                    enc.map_buffer_on_submit(&dst, MapMode::Read, .., move |res| {
+                        assert!(res.is_err());
+                        assert!(
+                            lock_cb.try_lock().is_ok(),
+                            "iterator guard must be dropped before deferred map callback runs"
+                        );
+                        err_cb.store(true, Ordering::Release);
+                    });
+                }
+                pending.push(enc.finish());
+            }
+            let mut guard = lock.lock().unwrap();
+            let scope = device.push_error_scope(ErrorFilter::Validation);
+            assert_eq!(
+                queue
+                    .submit(core::iter::from_fn(move || {
+                        *guard += 1;
+                        pending.pop()
+                    }))
+                    .index,
+                0
+            );
+            assert!(rune_core::task::block_on(scope.pop()).is_some());
+            assert!(seen_err.load(Ordering::Acquire));
+        }
+        src.unmap();
+    }
+}

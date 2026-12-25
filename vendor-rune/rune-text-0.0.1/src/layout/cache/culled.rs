@@ -44,10 +44,9 @@ impl Drop for CulledShapeCache {
 
 impl CulledShapeCache {
     fn with_tracker(tracker: LayoutTrackerHandle) -> Self {
-        Self {
-            inner: Cache::with_tracker(tracker),
-            clock: 0,
-        }
+        let mut inner = Cache::with_tracker(tracker);
+        inner.disable_prob_ring();
+        Self { inner, clock: 0 }
     }
 
     #[inline]
@@ -280,7 +279,7 @@ impl TextSystem {
             TextLayout::Paragraphs(_) | TextLayout::Custom(_) => return,
         };
         let shape_key = rc.cache_shape_key.get();
-        if shape_key == 0 || !rc.has_styles_or_lines() {
+        if shape_key == 0 || rc.redacted.get() || !rc.has_styles_or_lines() {
             return;
         }
         self.layouts

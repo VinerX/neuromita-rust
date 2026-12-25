@@ -3,7 +3,7 @@
 //! Component libraries can accept concrete handle types (`TxHandler`, `BoolHandler`, `KeyHandler`,
 //! `DragHandler`, `LayoutHandler`, `StepHandler`, `ValueHandler`, `EditLens`, `SecretEditLens`,
 //! `PointerHandler`, `PointerLockHandler`, `PhysicalInputHandler`, `WheelHandler`,
-//! `MagnifyHandler`, `A11yActionHandler`, `BackGestureHandler`) instead of monomorphizing
+//! `MagnifyHandler`, `A11yActionHandler`, `MagicTapHandler`, `BackGestureHandler`) instead of monomorphizing
 //! widget builders over an application state type `S` or double-wrapping closures in a second
 //! `Rc`. Each handle stores the exact `Rc<dyn Fn(...)>` representation that `El` already keeps
 //! internally, so installing a handle moves or clones that single `Rc` directly into the element's
@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use crate::edit::{SecretInput, TextEdit};
 use crate::el::{
-    A11yActionFn, BackGestureFn, Drag, DragFn, EditFn, InputKeyFn, LayoutTxFn, PointerEvent,
-    PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, Tx, WindowFocusFn,
+    A11yActionFn, BackGestureFn, Drag, DragFn, EditFn, InputKeyFn, LayoutTxFn, MagicTapFn,
+    PointerEvent, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, Tx, WindowFocusFn,
 };
 use crate::input::canvas_input::{MagnifyFn, WheelFn};
 use crate::input::physical_input::Handler as PhysicalInputFn;
@@ -36,19 +36,57 @@ macro_rules! impl_erased_handler_tail {
         rune_core::render_used::mark_layer_isolation();
     };
     (@reg readonly) => {};
-    (@ $mode:ident $State:ident $ro:literal $article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
+    (@new [plain $Inner:ty] $Name:ident $S:ident $cast:ident $f:ident ($($arg:ident),*)) => {
+        std::rc::Rc::new(move |s $(, $arg)*| $f(crate::states::$cast::<$S>(s) $(, $arg)*))
+    };
+    (@new [cached $Inner:ty] $Name:ident $S:ident $cast:ident $f:ident ($($arg:ident),*)) => {
+        <$Inner as crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<
+            ($Name, crate::el::handlers::zst_cache::HandleNew),
+            $S,
+            _,
+        >($f, |f| -> $Inner {
+            std::rc::Rc::new(move |s $(, $arg)*| f(crate::states::$cast::<$S>(s) $(, $arg)*))
+        })
+    };
+    (@any [plain $Inner:ty] $Name:ident $f:ident ($($arg:ident),*)) => {
+        std::rc::Rc::new(move |_ $(, $arg)*| $f($($arg),*))
+    };
+    (@any [cached $Inner:ty] $Name:ident $f:ident ($($arg:ident),*)) => {
+        <$Inner as crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<
+            ($Name, crate::el::handlers::zst_cache::HandleAny),
+            (),
+            _,
+        >($f, |f| -> $Inner { std::rc::Rc::new(move |_ $(, $arg)*| f($($arg),*)) })
+    };
+    (@from_erased [plain $Inner:ty] $Name:ident $State:ident $f:ident ($($arg:ident),*)) => {
+        std::rc::Rc::new(move |s $(, $arg)*| $f(crate::states::$State::new(s) $(, $arg)*))
+    };
+    (@from_erased [cached $Inner:ty] $Name:ident $State:ident $f:ident ($($arg:ident),*)) => {
+        <$Inner as crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<
+            ($Name, crate::el::handlers::zst_cache::HandleFromErased),
+            (),
+            _,
+        >($f, |f| -> $Inner {
+            std::rc::Rc::new(move |s $(, $arg)*| f(crate::states::$State::new(s) $(, $arg)*))
+        })
+    };
+    (@ [$cache:ident $Inner:ty] $mode:ident $State:ident $ro:literal $article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
         #[doc = concat!("Creates a state-independent `", stringify!($Name), "` that works in any app.")]
         #[inline]
         pub fn any(f: impl Fn($($ArgTy),*) $(-> $Ret)? + 'static) -> Self {
             crate::el::handlers::handles::impl_erased_handler_tail! { @reg $mode }
-            Self(std::rc::Rc::new(move |_ $(, $arg)*| f($($arg),*)))
+            Self(crate::el::handlers::handles::impl_erased_handler_tail! {
+                @any [$cache $Inner] $Name f ($($arg),*)
+            })
         }
 
         #[doc = concat!("Creates ", $article, " `", stringify!($Name), "` operating directly on ", $ro, "[`", stringify!($State), "`](crate::", stringify!($State), ").")]
         #[inline]
         pub fn from_erased(f: impl Fn(crate::states::$State<'_> $(, $ArgTy)*) $(-> $Ret)? + 'static) -> Self {
             crate::el::handlers::handles::impl_erased_handler_tail! { @reg $mode }
-            Self(std::rc::Rc::new(move |s $(, $arg)*| f(crate::states::$State::new(s) $(, $arg)*)))
+            Self(crate::el::handlers::handles::impl_erased_handler_tail! {
+                @from_erased [$cache $Inner] $Name $State f ($($arg),*)
+            })
         }
 
         #[doc = concat!("Invokes this handler using an active [`", stringify!($State), "`](crate::", stringify!($State), ") (for composing synthesized handlers).")]
@@ -64,13 +102,16 @@ macro_rules! impl_erased_handler_tail {
         }
     };
     ($article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
-        crate::el::handlers::handles::impl_erased_handler_tail!(@ mutable StateAccess "" $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
+        crate::el::handlers::handles::impl_erased_handler_tail!(@ [plain ()] mutable StateAccess "" $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
+    };
+    (@cached($Inner:ty) $article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
+        crate::el::handlers::handles::impl_erased_handler_tail!(@ [cached $Inner] mutable StateAccess "" $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
     };
 }
 
-// Shared body of `define_erased_handler` (`&mut S`) and `define_erased_ref_handler` (`&S`).
+// Shared body of `define_erased_handler`, `define_erased_cached_handler` (`&mut S`), and `define_erased_ref_handler` (`&S`).
 macro_rules! define_erased {
-    (($Ref:ty) $mode:ident $cast:ident $ref_doc:literal $State:ident $ro:literal $(
+    ($cache:ident ($Ref:ty) $mode:ident $cast:ident $ref_doc:literal $State:ident $ro:literal $(
         $(#[$meta:meta])*
         $article:literal $Name:ident ($Inner:ty) : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?;
     )*) => {
@@ -84,10 +125,12 @@ macro_rules! define_erased {
                 #[inline]
                 pub fn new<S: 'static>(f: impl Fn($Ref $(, $ArgTy)*) $(-> $Ret)? + 'static) -> Self {
                     crate::el::handlers::handles::impl_erased_handler_tail! { @reg $mode }
-                    Self(std::rc::Rc::new(move |s $(, $arg)*| f(crate::states::$cast::<S>(s) $(, $arg)*)))
+                    Self(crate::el::handlers::handles::impl_erased_handler_tail! {
+                        @new [$cache $Inner] $Name S $cast f ($($arg),*)
+                    })
                 }
 
-                crate::el::handlers::handles::impl_erased_handler_tail!(@ $mode $State $ro $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
+                crate::el::handlers::handles::impl_erased_handler_tail!(@ [$cache $Inner] $mode $State $ro $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
             }
 
             crate::el::handlers::handles::impl_erased_handler_debug!($Name);
@@ -97,27 +140,43 @@ macro_rules! define_erased {
 
 macro_rules! define_erased_handler {
     ($($body:tt)*) => {
-        crate::el::handlers::handles::define_erased!((&mut S) mutable downcast "&mut S" StateAccess "" $($body)*);
+        crate::el::handlers::handles::define_erased!(plain (&mut S) mutable downcast "&mut S" StateAccess "" $($body)*);
+    };
+}
+
+macro_rules! define_erased_cached_handler {
+    ($($body:tt)*) => {
+        crate::el::handlers::handles::define_erased!(cached (&mut S) mutable downcast "&mut S" StateAccess "" $($body)*);
     };
 }
 
 macro_rules! define_erased_ref_handler {
     ($($body:tt)*) => {
-        crate::el::handlers::handles::define_erased!((&S) readonly downcast_ref "&S" StateRef "read-only " $($body)*);
+        crate::el::handlers::handles::define_erased!(plain (&S) readonly downcast_ref "&S" StateRef "read-only " $($body)*);
+    };
+}
+
+macro_rules! define_erased_cached_ref_handler {
+    ($($body:tt)*) => {
+        crate::el::handlers::handles::define_erased!(cached (&S) readonly downcast_ref "&S" StateRef "read-only " $($body)*);
     };
 }
 
 pub(crate) use {
-    define_erased, define_erased_handler, define_erased_ref_handler, impl_erased_handler_debug,
+    define_erased, define_erased_cached_handler, define_erased_cached_ref_handler,
+    define_erased_handler, define_erased_ref_handler, impl_erased_handler_debug,
     impl_erased_handler_tail,
 };
 
 /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Tx)`.
 ///
 /// Fits every `El` slot backed by that signature (`on_press`, `set_on_press`, `chain_on_press`,
-/// `on_background_press`, `on_double_press`, `on_middle_press`, `on_hover_handler`,
+/// `on_background_press`, `chain_on_background_press`, `on_double_press`, `on_middle_press`,
+/// `chain_on_middle_press`, `on_hover_handler`,
+/// `chain_on_hover_handler`,
 /// `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`, `on_unmount_handler`,
-/// `on_growth_settled_handler`, `on_focus_lost_handler`, `on_submit_handler`,
+/// `on_growth_settled_handler`, `on_focus_lost_handler`, `chain_on_focus_lost_handler`,
+/// `on_submit_handler`,
 /// `chain_on_submit_handler`, `on_input_change_handler`, `chain_on_input_change_handler`,
 /// `on_input_selection_handler`, `chain_on_input_selection_handler`, `chain_on_escape_handler`,
 /// `modal_handler`, and `a11y_action_handler`).
@@ -141,7 +200,9 @@ impl TxHandler {
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        Self(super::zst_cache::cached_press::<super::zst_cache::PressTx, S, _>(f, |f| -> PressFn {
+            Rc::new(move |s, tx| f(downcast::<S>(s), tx))
+        }))
     }
 
     /// Creates a `TxHandler` using a checked cast to `&mut S` ([`StateAccess::cast`]), silently
@@ -150,14 +211,19 @@ impl TxHandler {
     #[inline]
     pub fn try_new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |s, tx| {
-            if let Some(s) = s.cast::<S>() {
-                f(s, tx);
-            }
-        }))
+        Self(super::zst_cache::cached_press::<super::zst_cache::PressTryTx, S, _>(
+            f,
+            |f| -> PressFn {
+                Rc::new(move |s, tx| {
+                    if let Some(s) = s.cast::<S>() {
+                        f(s, tx);
+                    }
+                })
+            },
+        ))
     }
 
-    impl_erased_handler_tail!("a" TxHandler: fn(tx: &mut Tx));
+    impl_erased_handler_tail!(@cached(PressFn) "a" TxHandler: fn(tx: &mut Tx));
 }
 
 impl_erased_handler_debug!(TxHandler);
@@ -188,7 +254,10 @@ impl EditLens {
     #[inline]
     pub fn new<S: 'static>(f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s))))))
+        Self(super::zst_cache::cached_edit::<super::zst_cache::EditNew, S, _>(
+            f,
+            |f| -> EditFn { Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s))))) },
+        ))
     }
 
     /// Creates a fallible `EditLens` for state type `S`. Returning `None` declines the event or
@@ -201,7 +270,10 @@ impl EditLens {
         f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
     ) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(edit_fn(move |s| f(downcast::<S>(s)))))
+        Self(super::zst_cache::cached_edit::<super::zst_cache::EditNewOpt, S, _>(
+            f,
+            |f| -> EditFn { Rc::new(edit_fn(move |s| f(downcast::<S>(s)))) },
+        ))
     }
 
     /// Creates an `EditLens` directly over [`StateAccess`], tying the returned `&'a mut TextEdit`
@@ -209,7 +281,10 @@ impl EditLens {
     #[inline]
     pub fn from_erased(f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut TextEdit + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s))))))
+        Self(super::zst_cache::cached_edit::<super::zst_cache::EditFromErased, (), _>(
+            f,
+            |f| -> EditFn { Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s))))) },
+        ))
     }
 
     /// Creates a fallible `EditLens` directly over [`StateAccess`], tying the returned
@@ -219,7 +294,10 @@ impl EditLens {
         f: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut TextEdit> + 'static,
     ) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(edit_fn(move |s| f(StateAccess::new(s)))))
+        Self(super::zst_cache::cached_edit::<super::zst_cache::EditFromErasedOpt, (), _>(
+            f,
+            |f| -> EditFn { Rc::new(edit_fn(move |s| f(StateAccess::new(s)))) },
+        ))
     }
 
     /// Projects the mutable [`TextEdit`] from `state`, preserving the `'a` borrow lifetime.
@@ -228,7 +306,7 @@ impl EditLens {
     ///
     /// Panics if a fallible lens (created with [`Self::new_opt`] or [`Self::from_erased_opt`])
     /// returns `None`. Use [`Self::try_call`] when the lens may decline.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[inline]
     pub fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut TextEdit {
         let Some(edit) = self.try_call(state) else {
@@ -253,7 +331,7 @@ impl EditLens {
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn edit_lens_none_panic() -> ! {
     panic!("EditLens returned None; use EditLens::try_call for fallible lenses");
 }
@@ -294,7 +372,12 @@ impl SecretEditLens {
     ) -> Self {
         crate::el::used::mark_edit();
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s)).as_secure_edit_mut()))))
+        Self(super::zst_cache::cached_edit::<super::zst_cache::SecretEditNew, S, _>(
+            f,
+            |f| -> EditFn {
+                Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s)).as_secure_edit_mut())))
+            },
+        ))
     }
 
     /// Creates a fallible `SecretEditLens` for state type `S`. Returning `None` declines the
@@ -309,7 +392,12 @@ impl SecretEditLens {
     ) -> Self {
         crate::el::used::mark_edit();
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(edit_fn(move |s| f(downcast::<S>(s)).map(SecretInput::as_secure_edit_mut))))
+        Self(super::zst_cache::cached_edit::<super::zst_cache::SecretEditNewOpt, S, _>(
+            f,
+            |f| -> EditFn {
+                Rc::new(edit_fn(move |s| f(downcast::<S>(s)).map(SecretInput::as_secure_edit_mut)))
+            },
+        ))
     }
 
     /// Creates a `SecretEditLens` directly over [`StateAccess`], tying the returned
@@ -320,7 +408,12 @@ impl SecretEditLens {
     ) -> Self {
         crate::el::used::mark_edit();
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s)).as_secure_edit_mut()))))
+        Self(super::zst_cache::cached_edit::<super::zst_cache::SecretEditFromErased, (), _>(
+            f,
+            |f| -> EditFn {
+                Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s)).as_secure_edit_mut())))
+            },
+        ))
     }
 
     /// Creates a fallible `SecretEditLens` directly over [`StateAccess`], tying the returned
@@ -331,9 +424,14 @@ impl SecretEditLens {
     ) -> Self {
         crate::el::used::mark_edit();
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(edit_fn(move |s| {
-            f(StateAccess::new(s)).map(SecretInput::as_secure_edit_mut)
-        })))
+        Self(super::zst_cache::cached_edit::<super::zst_cache::SecretEditFromErasedOpt, (), _>(
+            f,
+            |f| -> EditFn {
+                Rc::new(edit_fn(move |s| {
+                    f(StateAccess::new(s)).map(SecretInput::as_secure_edit_mut)
+                }))
+            },
+        ))
     }
 
     /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
@@ -360,17 +458,21 @@ impl PhysicalInputHandler {
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &PhysicalInput, &mut Tx) -> bool + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |s, event, tx| {
-            s.cast::<S>().is_some_and(|s| f(s, event, tx))
+        Self(<PhysicalInputFn as super::zst_cache::CachedHandler>::get_or_init::<
+            (Self, super::zst_cache::HandleNew),
+            S,
+            _,
+        >(f, |f| -> PhysicalInputFn {
+            Rc::new(move |s, event, tx| s.cast::<S>().is_some_and(|s| f(s, event, tx)))
         }))
     }
 
-    impl_erased_handler_tail!("a" PhysicalInputHandler: fn(event: &PhysicalInput, tx: &mut Tx) -> bool);
+    impl_erased_handler_tail!(@cached(PhysicalInputFn) "a" PhysicalInputHandler: fn(event: &PhysicalInput, tx: &mut Tx) -> bool);
 }
 
 impl_erased_handler_debug!(PhysicalInputHandler);
 
-define_erased_handler! {
+define_erased_cached_handler! {
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, bool, &mut Tx)`.
     ///
     /// Fits `on_focus_change_handler`, `chain_on_focus_change_handler`,
@@ -385,12 +487,13 @@ define_erased_handler! {
     ///
     /// Fits `on_key_handler`, `chain_on_key_handler`, `on_key_preview_handler`,
     /// `chain_on_key_preview_handler`, `on_key_up_handler`, `on_input_key_handler`,
-    /// `on_menu_bar_key_handler`, `key_layer_handler`, and `key_layer_up_handler`.
+    /// `on_menu_bar_key_handler`, `chain_on_menu_bar_key_handler`, `key_layer_handler`, and
+    /// `key_layer_up_handler`.
     "a" KeyHandler(InputKeyFn): fn(event: &KeyEvent, tx: &mut Tx) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Drag, &mut Tx)`.
     ///
-    /// Fits `on_drag_handler` and `on_edge_drag_handler`.
+    /// Fits `on_drag_handler`, `chain_on_drag_handler`, and `on_edge_drag_handler`.
     "a" DragHandler(DragFn): fn(drag: &mut Drag, tx: &mut Tx);
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, [f32; 4], &mut Tx)`.
@@ -398,16 +501,6 @@ define_erased_handler! {
     /// Fits `on_layout_handler`, `chain_on_layout_handler`, `on_screen_layout_handler`,
     /// `on_drawn_layout_handler`, and `chain_on_drawn_layout_handler`.
     "a" LayoutHandler(LayoutTxFn): fn(rect: [f32; 4], tx: &mut Tx);
-
-    /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, i32, &mut Tx)`.
-    ///
-    /// Fits `on_step_handler`.
-    "a" StepHandler(StepFn): fn(delta: i32, tx: &mut Tx);
-
-    /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, f64, &mut Tx)`.
-    ///
-    /// Fits `on_set_value_handler`.
-    "a" ValueHandler(SetValueFn): fn(value: f64, tx: &mut Tx);
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, PointerEvent, &mut Tx)`.
     ///
@@ -421,6 +514,18 @@ define_erased_handler! {
     ///
     /// Fits `on_wheel_handler`.
     "a" WheelHandler(WheelFn): fn(event: WheelEvent, tx: &mut Tx) -> bool;
+}
+
+define_erased_cached_handler! {
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, i32, &mut Tx)`.
+    ///
+    /// Fits `on_step_handler`.
+    "a" StepHandler(StepFn): fn(delta: i32, tx: &mut Tx);
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, f64, &mut Tx)`.
+    ///
+    /// Fits `on_set_value_handler`.
+    "a" ValueHandler(SetValueFn): fn(value: f64, tx: &mut Tx);
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, MagnifyEvent, &mut Tx) -> bool`.
@@ -433,6 +538,12 @@ define_erased_handler! {
     ///
     /// Fits `on_a11y_action_handler`.
     "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: crate::a11y::Action, tx: &mut Tx) -> bool;
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Tx) -> bool`.
+    ///
+    /// Fits `on_magic_tap_handler` and `chain_on_magic_tap_handler`. Return `true` to consume the
+    /// Magic Tap gesture or `false` to decline and let it bubble.
+    "a" MagicTapHandler(MagicTapFn): fn(tx: &mut Tx) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, BackGestureEvent, &mut Tx) -> bool`.

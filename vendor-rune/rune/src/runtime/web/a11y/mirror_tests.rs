@@ -1,6 +1,8 @@
 //! Headless tests for web DOM accessibility mirror container roles, disabled/busy states,
 //! treeitems with nested actions, range controls (`slider`/`spinbutton`), and focus proxy parity.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;
@@ -519,7 +521,7 @@ fn live_text_updates_web_a11y_patch_snapshot_focus_and_schedule_without_commit()
     assert_eq!(rt.stats.commits, commits, "LiveText::set must not commit");
     let ev = rt.core().web_a11y_frame_event(&mut patch_mirror, crate::time::now(), false);
     assert!(
-        matches!(ev, crate::runtime::web_a11y::schedule::ScheduleEvent::Frame { dirty: true, scrolling: false, .. }),
+        matches!(ev, crate::runtime::web_a11y::schedule::ScheduleEvent::Frame { dirty: true, motion: false, .. }),
         "expected dirty frame event after LiveText change, got {ev:?}",
     );
     let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut patch_mirror).expect("clock patch")).unwrap();
@@ -955,5 +957,34 @@ fn secure_editable_combobox_strips_combobox_metadata_suggestions_and_focus_deleg
     );
     for forbidden in ["v", "ac", "fac", "f", "hp", "ct", "ow", "x"] {
         assert_eq!(focus.get(forbidden), None, "focused secure combobox must not expose {forbidden}: {focus}");
+    }
+}
+
+#[test]
+fn web_a11y_mirror_and_focus_emit_modal_flag_for_modal_dialogs_only() {
+    fn view(mode: &u8, _: &mut Cx<u8>) -> El {
+        let child = crate::col().size(200.0, 120.0).focusable(true);
+        let surface = match *mode {
+            0 => child.key("dlg").role("dialog").label("Modal").modal(true, |_: &mut u8| {}),
+            1 => child.key("dlg").role("dialog").label("Plain"),
+            2 => child.key("dlg").role("menu").label("Menu").modal(true, |_: &mut u8| {}),
+            _ => child.key("dlg").role("dialog").label("Proxy").a11y_modal(),
+        };
+        crate::col().size(400.0, 300.0).child(surface)
+    }
+    for (mode, expect_modal) in [(0, true), (1, false), (2, false), (3, true)] {
+        let mut rt = Runtime::new(mode, view, (400.0, 300.0), Env::default());
+        rt.update(|_, tx| tx.focus("dlg", true));
+        rt.frame(0.0);
+        let mut mirror = A11yMirror::default();
+        let raw = rt.core().web_a11y(&mut mirror).expect("mirror json");
+        let parsed: Value = rune_json::parse_owned(raw).unwrap();
+        let items = parsed.as_array().or_else(|| parsed["items"].as_array()).expect("mirror items");
+        let item = items.iter().find(|it| it["p"].as_str().is_some_and(|p| p.ends_with("dlg"))).expect("dlg item");
+        let expected = expect_modal.then_some(json!(true));
+        assert_eq!(item.get("mo").cloned(), expected, "mode={mode} item={item}");
+        let focus_raw = rt.core().web_a11y_focus(&mut mirror).expect("focus json");
+        let focus: Value = rune_json::parse_owned(focus_raw).unwrap();
+        assert_eq!(focus.get("mo").cloned(), expected, "mode={mode} focus={focus}");
     }
 }

@@ -1,5 +1,9 @@
-use super::{TreeState, reserve_quarter_octave};
+use super::{
+    NodeFlags, NodeGeomFlags, NodeKey, NodePath, NodeTables, ParentIdx, TreeState,
+    reserve_quarter_octave,
+};
 use crate::runtime::types::Node;
+use rune_layout::SlotId;
 use rune_motion::NodeId;
 
 #[test]
@@ -64,7 +68,7 @@ fn quarter_octave_monotonic_amortized_o1_and_150k_cap() {
         "unexpected quarter-octave steps: {byte_steps:?}"
     );
 
-    // 3. `built_ids` and `Node` bulk reserve at 150_003 elements stay <= 163_840.
+    // 3. `NodeId` and `Node` bulk reserve at 150_003 elements stay <= 163_840.
     let mut ids: Vec<NodeId> = Vec::new();
     reserve_quarter_octave(&mut ids, 150_003);
     assert!(ids.capacity() >= 150_003 && ids.capacity() <= 163_840);
@@ -72,11 +76,68 @@ fn quarter_octave_monotonic_amortized_o1_and_150k_cap() {
     let mut nodes: Vec<Node> = Vec::new();
     reserve_quarter_octave(&mut nodes, 150_003);
     assert!(nodes.capacity() >= 150_003 && nodes.capacity() <= 163_840);
+}
 
-    // 4. TreeState::note_built preserves quarter-octave cap on built_ids.
+fn test_node(id: u64) -> Node {
+    Node {
+        id: NodeId(id),
+        path: NodePath::empty(),
+        key: NodeKey::NONE,
+        handlers: Default::default(),
+        cold: Default::default(),
+        vis: crate::el::Visual::default(),
+        taffy: SlotId(0),
+        epoch: 0,
+        flags: NodeFlags::default(),
+        parent_idx: ParentIdx::from_option(None),
+        role_tag: crate::el::RoleTag::GROUP,
+        vis_flags: crate::el::VisualFlags::default(),
+        layout_flags: Default::default(),
+        hover_within_idx: NodeTables::NO_HOVER_WITHIN,
+        motion_idx: NodeTables::DEFAULT_MOTION,
+        geom_flags: NodeGeomFlags::ZERO,
+        lang_idx: NodeTables::NO_LANG,
+    }
+}
+
+#[test]
+fn built_matches_caches_true_and_false_until_invalidated() {
     let mut tree = TreeState::new();
-    tree.nodes.reserve_exact(150_003);
-    assert!(tree.nodes.capacity() >= 150_003);
-    reserve_quarter_octave(&mut tree.built_ids, 150_003);
-    assert!(tree.built_ids.capacity() >= 150_003 && tree.built_ids.capacity() <= 163_840);
+    for id in 1..=6 {
+        tree.push_node_for_test(test_node(id));
+    }
+    tree.note_built();
+    assert_eq!(tree.built_matches_scans(), 0);
+    assert!(tree.built_matches());
+    assert_eq!(tree.built_matches_scans(), 0);
+
+    tree.nodes_changed();
+    for _ in 0..3 {
+        assert!(tree.built_matches());
+    }
+    assert_eq!(tree.built_matches_scans(), 0);
+
+    tree.swap_slots_for_test(1, 4);
+    tree.nodes_changed();
+    for _ in 0..3 {
+        assert!(!tree.built_matches());
+    }
+    assert_eq!(tree.built_matches_scans(), 0);
+
+    tree.swap_slots_for_test(1, 4);
+    tree.nodes_changed();
+    for _ in 0..3 {
+        assert!(tree.built_matches());
+    }
+    assert_eq!(tree.built_matches_scans(), 0);
+
+    tree.note_built();
+    assert!(tree.built_matches());
+    assert_eq!(tree.built_matches_scans(), 0);
+
+    tree.truncate_slots_for_test(tree.slot_cap() - 1);
+    tree.nodes_changed();
+    assert!(!tree.built_matches());
+    assert!(!tree.built_matches());
+    assert_eq!(tree.built_matches_scans(), 0);
 }

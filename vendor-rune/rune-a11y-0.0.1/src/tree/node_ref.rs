@@ -184,10 +184,20 @@ impl<'a> NodeRef<'a> {
             .filter(Rect::is_finite)
     }
 
+    #[inline]
     pub(crate) fn hit_test(
         &self,
         point: Point,
         filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
+    ) -> Option<(NodeRef<'a>, Point)> {
+        self.hit_test_inner(point, filter)
+    }
+
+    #[inline(never)]
+    fn hit_test_inner(
+        &self,
+        point: Point,
+        filter: &dyn Fn(&NodeRef<'_>) -> FilterResult,
     ) -> Option<(NodeRef<'a>, Point)> {
         if !point.is_finite() {
             return None;
@@ -207,7 +217,10 @@ impl<'a> NodeRef<'a> {
                 }
                 Frame::Visit(node, pt) => {
                     let res = filter(&node);
-                    if res == FilterResult::ExcludeSubtree {
+                    if res == FilterResult::ExcludeSubtree
+                        || (node.clips_children()
+                            && node.raw_bounds().is_some_and(|r| !r.contains(pt)))
+                    {
                         continue;
                     }
                     if res == FilterResult::Include {
@@ -231,12 +244,13 @@ impl<'a> NodeRef<'a> {
         None
     }
 
+    #[inline]
     pub fn node_at_point(
         &self,
         point: Point,
         filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
     ) -> Option<NodeRef<'a>> {
-        self.hit_test(point, filter).map(|(n, _)| n)
+        self.hit_test_inner(point, filter).map(|(n, _)| n)
     }
 
     pub(crate) fn fetch_inherited_property<T>(&self, getter: fn(&'a Node) -> Option<T>) -> Option<T> {
@@ -322,7 +336,9 @@ impl<'a> NodeRef<'a> {
         )
     }
 
-    #[inline] pub fn is_multiline(&self) -> bool { self.role() == Role::MultilineTextInput }
+    #[inline] pub fn is_multiline(&self) -> bool { self.role() == Role::MultilineTextInput || self.node.is_multiline() }
+
+    #[inline] pub fn is_text_runs_suppressed(&self) -> bool { self.node.is_text_runs_suppressed() }
 
     #[inline] pub fn is_password_input(&self) -> bool { self.role() == Role::PasswordInput }
 
@@ -397,9 +413,10 @@ impl<'a> NodeRef<'a> {
     pub fn is_invocable(&self, filter: &impl Fn(&NodeRef<'_>) -> FilterResult) -> bool {
         self.is_clickable(filter)
             && !self.is_text_input()
-            && !matches!(self.role(), Role::Document | Role::Terminal)
+            && !matches!(self.role(), Role::Document | Role::RootWebArea | Role::Terminal)
             && !self.supports_toggle()
-            && !self.supports_expand_collapse()
+            && (!self.supports_expand_collapse()
+                || matches!(self.role(), Role::Button | Role::DefaultButton))
             && self.is_selected().is_none()
     }
 
@@ -544,6 +561,11 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn author_id(&self) -> Option<&'a str> { self.node.author_id() }
 
+    #[inline]
+    pub fn keyboard_shortcut(&self) -> Option<&'a str> {
+        self.node.keyboard_shortcut().map(str::trim).filter(|s| !s.is_empty())
+    }
+
     #[inline] pub fn raw_value(&self) -> Option<&'a str> { self.node.value() }
 
     #[inline]
@@ -634,7 +656,13 @@ impl<'a> NodeRef<'a> {
         self.write_value(&mut out).ok()?.then_some(out)
     }
 
+    #[inline]
     pub fn write_value<W: fmt::Write>(&self, mut writer: W) -> Result<bool, fmt::Error> {
+        self.write_value_inner(&mut writer)
+    }
+
+    #[inline(never)]
+    fn write_value_inner(&self, writer: &mut dyn fmt::Write) -> Result<bool, fmt::Error> {
         if let Some(value) = self.node.value() {
             if self.is_password_input() {
                 self.write_password_value(value, writer)?;
@@ -650,7 +678,8 @@ impl<'a> NodeRef<'a> {
         }
     }
 
-    fn write_password_value<W: fmt::Write>(&self, value: &str, mut writer: W) -> fmt::Result {
+    #[inline(never)]
+    fn write_password_value(&self, value: &str, writer: &mut dyn fmt::Write) -> fmt::Result {
         let count = if self.supports_text_ranges() {
             if !self.text_runs_need_masking() {
                 return writer.write_str(value);
@@ -674,6 +703,15 @@ impl<'a> NodeRef<'a> {
         let tree = self.tree;
         self.node
             .controls()
+            .iter()
+            .filter_map(move |&id| tree.node_by_id(id))
+    }
+
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    pub(crate) fn labelled_by(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
+        let tree = self.tree;
+        self.node
+            .labelled_by()
             .iter()
             .filter_map(move |&id| tree.node_by_id(id))
     }

@@ -1,7 +1,5 @@
 //! Deterministic unit tests for `CpuPainter`'s bounded `El::cache()` offscreen layer raster cache.
 
-use std::collections::HashMap;
-
 use bytemuck::Zeroable;
 
 use super::{CpuPainter, Scene, Target, paint};
@@ -45,7 +43,7 @@ fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
 }
 
 fn reference_paint(scene: &Scene<'_>) -> Vec<u8> {
-    let (w, h) = scene.size;
+    let (w, h) = scene.size();
     let mut out = vec![0u8; w as usize * h as usize * 4];
     let _report = paint(scene, &mut Target::new(&mut out, w, h), 1).expect("reference paint");
     out
@@ -465,7 +463,7 @@ fn lru_budget_cap_eviction_and_rest_trim_cleanup() {
     // Each 32x32 BGRA8 layer is 4096 bytes. Cap at 8192 bytes (holds exactly 2 layers).
     painter.set_cache_budget(8192);
     let mut buf = vec![0u8; 128 * 64 * 4];
-    let mut resident = HashMap::new();
+    let mut resident = Default::default();
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     let card = |node: u64, x: f32, color: [f32; 4]| {
@@ -726,7 +724,7 @@ fn elided_cache_hit_survives_dirty_image_degraded_atlas_reset_and_fade_stops() {
         let mut scene = Scene::new(&elided, &text.atlas, &images, (64, 64), clear)
             .degraded(degraded)
             .fade_stops(stops);
-        scene.atlas_resets = resets;
+        scene.set_atlas_resets(resets);
         painter.paint(&scene, &mut Target::new(&mut buf, 64, 64)).unwrap();
         let ix = (12 + dx as usize) * 4 + 12 * 64 * 4;
         let rx = (32 + dx as usize) * 4 + 12 * 64 * 4;
@@ -745,7 +743,7 @@ fn layer_with_inner_backdrop_blur_or_degraded_modifiers_is_not_cached() {
     let images = ImageAtlas::default();
     let mut painter = CpuPainter::new(1);
     let mut buf = vec![0u8; 64 * 64 * 4];
-    let mut resident = HashMap::new();
+    let mut resident = Default::default();
     let clear = [0.1, 0.2, 0.3, 1.0];
 
     // 1. Inner `BackdropBlur` painted in degraded mode must NOT be cached or marked resident.
@@ -893,7 +891,7 @@ fn evict_lru_preserves_inactive_warm_entries_when_active_plus_needed_exceeds_bud
     let mut ac = a.clone();
     ac.extend_from_slice(&c);
     painter.paint(&Scene::new(&ac, &text.atlas, &images, (128, 64), clear), &mut Target::new(&mut buf, 128, 64)).unwrap();
-    let mut resident = HashMap::new();
+    let mut resident = Default::default();
     painter.sync_resident_caches(&mut resident);
     assert!(resident.contains_key(&1), "active A kept");
     assert!(resident.contains_key(&2), "inactive warm B must NOT be evicted when C cannot fit");
@@ -921,6 +919,7 @@ fn cpu_takes_atlases_back_invalidates_runtime_when_resident_caches_were_nonempty
 #[test]
 fn warm_frame_with_elided_scope_does_not_poison_gpu_cache() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
+    rune_render_fx::layers::register_layer_effects();
     let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let size = (64u32, 64u32);
     let mut renderer = crate::render::Renderer::new(&gpu.device, format);

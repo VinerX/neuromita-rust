@@ -210,6 +210,7 @@ impl Walk {
     fn new() -> Self {
         let mut rt = Runtime::new((), view, (300.0, 120.0), Env::new(true, 1.0));
         rt.double_click_interval = 0.3;
+        rt.set_text_drag_and_drop(false);
         let mut walk = Self { rt, dev: Dev::new(), top: true, at: Spot::HiStart };
         walk.settle();
         walk
@@ -220,7 +221,6 @@ impl Walk {
             if !self.rt.frame(1.0 / 60.0) { break; }
         }
         self.rt.clock = 0.0;
-        self.rt.present_shutdown();
         self.rt.frame(0.0);
     }
 
@@ -237,7 +237,6 @@ impl Walk {
         self.rt.frame.queue.retain(|_| false);
         if !self.top { self.scroll(true); }
         self.rt.clock = 0.0;
-        self.rt.present_shutdown();
         self.rt.frame(0.0);
         self.dev = Dev::new();
         self.at = Spot::HiStart;

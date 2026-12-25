@@ -2,12 +2,15 @@
 
 #![allow(unsafe_code)]
 
+mod ext_cache;
+
 use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Mutex;
+
+use self::ext_cache::ExtensionCache;
 
 use super::errors::{
     ConnectError, ConnectionError, ErrorKind, ParseError, ReplyError, ReplyOrIdError, X11Error,
@@ -17,7 +20,9 @@ use super::ffi::{
     XCB_REQUEST_CHECKED, XCB_REQUEST_REPLY_FDS, XcbGenericError, XcbLib, XcbMallocBuf,
     XcbVoidCookie, libxcb, send_slices, xcb_connection_t,
 };
+use super::props::{local_hostname, resource_manager};
 use super::setup::Setup;
+use super::xproto::{AtomEnum, GetPropertyReply, QueryExtensionReply};
 
 /// Cached metadata for one queried X11 extension (`QueryExtension`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,38 +46,6 @@ pub struct ExtensionSet {
     pub dri3: Option<ExtensionInformation>,
 }
 
-#[derive(Default)]
-struct ExtensionCache {
-    entries: Vec<(&'static str, Option<ExtensionInformation>)>,
-    snapshot: ExtensionSet,
-}
-
-impl ExtensionCache {
-    fn get(&self, name: &str) -> Option<Option<ExtensionInformation>> {
-        self.entries.iter().find(|&&(n, _)| n == name).map(|&(_, v)| v)
-    }
-
-    fn insert(&mut self, name: &'static str, info: Option<ExtensionInformation>) {
-        if let Some((_, slot)) = self.entries.iter_mut().find(|(n, _)| *n == name) {
-            *slot = info;
-        } else {
-            self.entries.push((name, info));
-        }
-        match name {
-            "RANDR" => self.snapshot.randr = info,
-            "XInputExtension" => self.snapshot.xinput = info,
-            "XFIXES" => self.snapshot.xfixes = info,
-            "SYNC" => self.snapshot.sync = info,
-            "SHAPE" => self.snapshot.shape = info,
-            "MIT-SHM" => self.snapshot.shm = info,
-            "RENDER" => self.snapshot.render = info,
-            "XKEYBOARD" => self.snapshot.xkb = info,
-            "DRI3" => self.snapshot.dri3 = info,
-            _ => {}
-        }
-    }
-}
-
 /// Unified X11 connection backed by a real `xcb_connection_t*` from `libxcb.so.1`.
 ///
 /// Supports both owned connections ([`XcbConn::connect`]) and non-owning borrows
@@ -84,11 +57,11 @@ pub struct XcbConn {
     owning: bool,
     setup: Setup,
     max_req_bytes: usize,
-    exts: Mutex<ExtensionCache>,
+    exts: ExtensionCache,
 }
 
 // SAFETY: `libxcb` internally synchronizes `xcb_connection_t` with pthread mutexes, and
-// `self.exts` is guarded by a `Mutex`.
+// `self.exts` synchronizes known slots via atomics/seqlock and overflow entries via a `Mutex`.
 unsafe impl Send for XcbConn {}
 // SAFETY: See above.
 unsafe impl Sync for XcbConn {}
@@ -184,7 +157,7 @@ impl XcbConn {
             owning,
             setup,
             max_req_bytes,
-            exts: Mutex::new(ExtensionCache::default()),
+            exts: ExtensionCache::default(),
         })
     }
 
@@ -241,26 +214,110 @@ impl XcbConn {
         &self,
         name: &'static str,
     ) -> Result<Option<ExtensionInformation>, ConnectionError> {
-        {
-            let cache = self.exts.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = cache.get(name) {
-                return Ok(hit);
-            }
+        if let Some(hit) = self.exts.get(name) {
+            return Ok(hit);
         }
         let reply = self
             .query_extension(name.as_bytes())?
             .reply()
-            .map_err(|e| match e {
-                ReplyError::ConnectionError(c) => c,
-                ReplyError::X11Error(_) => ConnectionError::UnknownError,
-            })?;
-        let info = reply.present.then_some(ExtensionInformation {
-            major_opcode: reply.major_opcode,
-            first_event: reply.first_event,
-            first_error: reply.first_error,
-        });
-        self.exts.lock().unwrap_or_else(|e| e.into_inner()).insert(name, info);
+            .map_err(reply_err_to_connection)?;
+        let info = extension_info_from_reply(reply);
+        self.exts.insert(name, info);
         Ok(info)
+    }
+
+    /// Pipelined `QueryExtension` prefetch for every uncached entry in `names`.
+    ///
+    /// Deduplicates `names`, sends all uncached `QueryExtension` requests and calls
+    /// [`Self::flush`] before awaiting any reply, and never holds the extension-cache mutex across
+    /// socket I/O. Missing extensions are cached as `None` identically to
+    /// [`Self::extension_information`]. Earlier unawaited cookies stay buffered in `libxcb` by
+    /// sequence number, and any unawaited cookies dropped on early return are discarded via
+    /// [`ReplyCookie`]'s `Drop` implementation.
+    pub fn prefetch_extensions(&self, names: &[&'static str]) -> Result<(), ConnectionError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut pending = Vec::new();
+        for &name in names {
+            if !pending.contains(&name) && self.exts.get(name).is_none() {
+                pending.push(name);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut cookies = Vec::with_capacity(pending.len());
+        for name in pending {
+            cookies.push((name, self.query_extension(name.as_bytes())?));
+        }
+        self.flush()?;
+        let mut resolved = Vec::with_capacity(cookies.len());
+        let mut first_err = None;
+        for (name, cookie) in cookies {
+            match cookie.reply() {
+                Ok(reply) => resolved.push((name, extension_info_from_reply(reply))),
+                Err(err) => {
+                    let conn_err = reply_err_to_connection(err);
+                    let closed = matches!(conn_err, ConnectionError::ConnectionClosed);
+                    if first_err.is_none() {
+                        first_err = Some(conn_err);
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+            }
+        }
+        self.exts.insert_batch(&resolved);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Enqueues the root `RESOURCE_MANAGER` property fetch used by
+    /// [`resource_manager::new_from_default`] so callers can pipeline it with other startup
+    /// requests. Returns `Ok(None)` when the connection setup exposes no root screens.
+    pub fn query_resource_manager(
+        &self,
+    ) -> Result<Option<ReplyCookie<'_, GetPropertyReply>>, ConnectionError> {
+        let Some(screen) = self.setup.roots.first() else {
+            return Ok(None);
+        };
+        self.get_property(
+            false,
+            screen.root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            0,
+            1 << 20,
+        )
+        .map(Some)
+    }
+
+    /// Builds the default `RESOURCE_MANAGER` / `.Xresources` [`resource_manager::Database`] from a
+    /// completed [`Self::query_resource_manager`] reply, preserving the Xlib fallback order of
+    /// [`resource_manager::new_from_default`].
+    pub fn resource_database_from_reply(
+        reply: Option<&GetPropertyReply>,
+    ) -> resource_manager::Database {
+        let rm_bytes = match reply {
+            Some(r) if r.format == 8 && r.type_ == u32::from(AtomEnum::STRING) => {
+                r.value.as_slice()
+            }
+            _ => &[],
+        };
+        let home = std::env::var_os("HOME");
+        let xenv = std::env::var_os("XENVIRONMENT");
+        let host = if xenv.is_none() { local_hostname() } else { None };
+        resource_manager::load_default_sources(
+            rm_bytes,
+            home.as_deref(),
+            xenv.as_deref(),
+            host.as_deref(),
+            |p| std::fs::read(p).ok(),
+        )
     }
 
     pub(crate) fn ext_opcode(&self, name: &'static str) -> Result<u8, ConnectionError> {
@@ -270,7 +327,7 @@ impl XcbConn {
     }
 
     pub(crate) fn extension_snapshot(&self) -> ExtensionSet {
-        self.exts.lock().unwrap_or_else(|e| e.into_inner()).snapshot
+        self.exts.snapshot()
     }
 
     /// Non-blockingly polls the next X11 event already queued in `libxcb` or readable on the socket.
@@ -605,6 +662,29 @@ impl<R> Drop for FdReplyCookie<'_, R> {
     }
 }
 
+fn reply_err_to_connection(err: ReplyError) -> ConnectionError {
+    match err {
+        ReplyError::ConnectionError(c) => c,
+        ReplyError::X11Error(_) => ConnectionError::UnknownError,
+    }
+}
+
+fn extension_info_from_reply(reply: QueryExtensionReply) -> Option<ExtensionInformation> {
+    if reply.present {
+        Some(ExtensionInformation {
+            major_opcode: reply.major_opcode,
+            first_event: reply.first_event,
+            first_error: reply.first_error,
+        })
+    } else {
+        None
+    }
+}
+
 /// Marker helper for unused type parameters in internal wire adapters.
 #[allow(dead_code)]
 pub(crate) type _UnusedPhantom<T> = PhantomData<T>;
+
+#[cfg(test)]
+#[path = "conn_fast_tests.rs"]
+mod conn_fast_tests;

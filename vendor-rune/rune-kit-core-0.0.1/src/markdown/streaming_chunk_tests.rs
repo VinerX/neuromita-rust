@@ -277,6 +277,7 @@ fn chunk_memos_invalidate_on_options_prefix_edit_truncation_and_late_ref_def() {
 
 #[test]
 fn two_identical_streaming_markdown_widgets_do_not_collide_or_warn() {
+    let _verify = rune::memo::verify::guard_region_verify(rune::memo::MemoVerifyMode::WARN);
     let base = numbered_paragraphs(70);
     let mut rt = Runtime::new(
         (base.clone(), base),
@@ -450,4 +451,362 @@ fn markdown_grapheme_reveal_and_trailing_caret_track_across_styled_runs_and_para
         cjk_done[1] > cjk_early[1],
         "grapheme-mode Markdown caret advances across wrapped CJK lines: {cjk_early:?} -> {cjk_done:?}"
     );
+}
+
+fn numbered_list_items(n: usize) -> String {
+    let mut src = String::new();
+    for i in 0..n {
+        if i > 0 {
+            src.push('\n');
+        }
+        src.push_str(&format!("- Item {i:04}"));
+    }
+    src
+}
+
+fn find_a11y_list(node: &rune::rune_json::Value) -> Option<&rune::rune_json::Value> {
+    if node["role"] == "list" {
+        return Some(node);
+    }
+    node["children"].as_array()?.iter().find_map(find_a11y_list)
+}
+
+#[test]
+fn streaming_list_chunks_into_two_level_groups_and_reuses_settled_items() {
+    let measure = |count: usize| -> (usize, usize, String, String, bool) {
+        let mut rt = Runtime::new(
+            numbered_list_items(count),
+            |s: &String, _| {
+                let md = Markdown::new(s.as_str())
+                    .streaming(true)
+                    .autolink(false)
+                    .reveal(0.0)
+                    .build(&Kit::neutral(true))
+                    .key("md");
+                col().w(680.0).child(md)
+            },
+            (720.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let first_path = find_by_key(&rt, "i0").path;
+        let last_key = format!("i{}", count - 1);
+        let last_path = find_by_key(&rt, &last_key).path;
+        let open_set_size_null = find_a11y_list(&rt.accessibility_json())
+            .expect("list node in a11y tree")["setSize"]
+            .is_null();
+
+        reset_block_builds();
+        reset_memo_lookups();
+        rt.update(|s, tx| {
+            s.push_str(" tail");
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        (block_builds(), memo_lookups(), first_path, last_path, open_set_size_null)
+    };
+
+    // 100 items: 3 full settled 32-item leaves (c0..c2) + 4 tail items in c3 (i99 open).
+    let (b100, l100, p0_100, p99_100, null_100) = measure(100);
+    assert!(p0_100.ends_with("/md/b0/g0/c0/i0"), "got {p0_100}");
+    assert!(p99_100.ends_with("/md/b0/g0/c3/i99"), "got {p99_100}");
+    assert!(null_100, "open streaming list omits provisional setSize on settled items");
+    assert_eq!(b100, 0, "100-item list must rebuild 0 settled items on tail token");
+    assert_eq!(l100, 3, "100-item list hits 3 leaf chunk memos");
+
+    // 1,100 items: 1 full 1,024-item group (g0) + 2 full leaves (g1/c0, g1/c1) + partial g1/c2.
+    let (b1100, l1100, p0_1100, p1099_1100, null_1100) = measure(1100);
+    assert!(p0_1100.ends_with("/md/b0/g0/c0/i0"), "got {p0_1100}");
+    assert!(p1099_1100.ends_with("/md/b0/g1/c2/i1099"), "got {p1099_1100}");
+    assert!(null_1100, "open 1,100-item streaming list omits provisional setSize");
+    assert_eq!(b1100, 0, "1,100-item list must rebuild 0 settled items on tail token");
+    assert_eq!(l1100, 3, "1,100-item list hits 1 group + 2 leaf chunk memos");
+}
+
+#[test]
+fn streaming_list_chunked_layout_matches_flat_and_restores_set_size_on_close() {
+    let mut ord = String::new();
+    for i in 0..70 {
+        if i > 0 {
+            ord.push('\n');
+        }
+        ord.push_str(&format!("{}. Entry {i}", i + 1));
+    }
+    let build_rt = |src: &str, streaming: bool| {
+        let mut rt = Runtime::new(
+            (src.to_owned(), streaming),
+            |(s, st), _| {
+                let md = Markdown::new(s.as_str())
+                    .streaming(*st)
+                    .reveal(0.0)
+                    .build(&Kit::neutral(true))
+                    .key("md");
+                col().w(680.0).child(md)
+            },
+            (720.0, 4000.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    };
+    let flat = build_rt(&ord, false);
+    let chunked = build_rt(&ord, true);
+    for i in [0, 31, 32, 63, 64, 69] {
+        let key = format!("i{i}");
+        let fr = find_by_key(&flat, &key).rect;
+        let cr = find_by_key(&chunked, &key).rect;
+        for axis in 0..4 {
+            assert!((fr[axis] - cr[axis]).abs() < 0.01, "{key} rect[{axis}]: flat={fr:?} chunked={cr:?}");
+        }
+    }
+
+    // Open streaming list -> closed mid-stream by trailing paragraph -> streaming false -> truncated.
+    let mut rt = build_rt(&numbered_list_items(40), true);
+    assert!(find_by_key(&rt, "i0").path.ends_with("/md/b0/g0/c0/i0"));
+    assert!(find_a11y_list(&rt.accessibility_json()).unwrap()["setSize"].is_null());
+
+    rt.update(|(s, _), _| s.push_str("\n\nAfter list"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(find_a11y_list(&rt.accessibility_json()).unwrap()["setSize"], 40);
+
+    rt.update(|(s, st), _| {
+        *s = numbered_list_items(40);
+        *st = false;
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(find_by_key(&rt, "i0").path.ends_with("/md/b0/i0"));
+    assert_eq!(find_a11y_list(&rt.accessibility_json()).unwrap()["setSize"], 40);
+
+    rt.update(|(s, st), _| {
+        *s = numbered_list_items(10);
+        *st = true;
+    });
+    rt.frame(3.0 / 60.0);
+    assert!(find_by_key(&rt, "i0").path.ends_with("/md/b0/i0"));
+    assert!(find_a11y_list(&rt.accessibility_json()).unwrap()["setSize"].is_null());
+}
+
+#[test]
+fn streaming_list_chunks_preserve_task_and_source_counters_across_hits() {
+    let mut src = String::new();
+    for i in 0..40 {
+        if i % 5 == 0 {
+            src.push_str(&format!("- Code {i}\n\n  ```rust\n  let v = {i};\n  ```\n\n"));
+        } else {
+            let mark = match i % 3 { 0 => "x", 1 => "~", _ => " " };
+            src.push_str(&format!("- [{mark}] Task {i}\n"));
+        }
+    }
+    src.push_str("- [ ] Open tail");
+
+    let mut rt = Runtime::new(
+        src,
+        |s: &String, _| {
+            let md = Markdown::new(s.as_str())
+                .streaming(true)
+                .reveal(0.0)
+                .on_task(|_: &mut String, _, _, _| {})
+                .tasks_read_only()
+                .build(&Kit::neutral(true))
+                .key("md");
+            col().w(680.0).child(md)
+        },
+        (720.0, 4000.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(find_by_key(&rt, "i0").path.ends_with("/md/b0/g0/c0/i0"));
+    assert!(find_by_key(&rt, "i32").path.ends_with("/md/b0/g0/c1/i32"));
+
+    reset_block_builds();
+    reset_memo_lookups();
+    rt.update(|s, _| s.push_str(" updated"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(block_builds(), 0, "settled mixed task/code leaf must hit memo");
+    assert_eq!(memo_lookups(), 1, "first 32 settled mixed items coalesce into 1 leaf memo");
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Open tail updated")));
+}
+
+fn collect_a11y_lists<'a>(node: &'a rune::rune_json::Value, out: &mut Vec<&'a rune::rune_json::Value>) {
+    if node["role"] == "list" {
+        out.push(node);
+    }
+    if let Some(children) = node["children"].as_array() {
+        for child in children {
+            collect_a11y_lists(child, out);
+        }
+    }
+}
+
+#[test]
+fn nested_and_quoted_streaming_lists_stay_flat_while_outer_list_chunks() {
+    let mut src = String::new();
+    for i in 0..40 {
+        if i > 0 {
+            src.push('\n');
+        }
+        src.push_str(&format!("- Outer {i:02}"));
+    }
+    for j in 0..40 {
+        src.push_str(&format!("\n  - Sub {j:02}"));
+    }
+    let mut rt = Runtime::new(
+        src,
+        |s: &String, _| {
+            let md = Markdown::new(s.as_str())
+                .streaming(true)
+                .reveal(0.0)
+                .build(&Kit::neutral(true))
+                .key("md");
+            col().w(680.0).child(md)
+        },
+        (720.0, 4000.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let paths: Vec<String> = rt.elements().into_iter().filter(|e| !e.exiting).map(|e| e.path).collect();
+    assert!(paths.iter().any(|p| p.ends_with("/md/b0/g0/c0/i0")), "outer list is chunked");
+    assert!(paths.iter().any(|p| p.ends_with("/md/b0/g0/c1/i39")), "outer tail is chunked");
+    assert!(paths.iter().any(|p| p.ends_with("/md/b0/g0/c1/i39/#1/b1/i0")), "nested list stays flat");
+    assert!(paths.iter().any(|p| p.ends_with("/md/b0/g0/c1/i39/#1/b1/i39")), "nested tail stays flat");
+
+    let tree = rt.accessibility_json();
+    let mut lists = Vec::new();
+    collect_a11y_lists(&tree, &mut lists);
+    assert_eq!(lists.len(), 2);
+    assert!(lists[0]["setSize"].is_null(), "open outer list omits setSize");
+    assert!(lists[1]["setSize"].is_null(), "open nested list omits setSize");
+
+    // Appending a new outer item closes the nested list while keeping the outer list open.
+    rt.update(|s, _| s.push_str("\n- Outer 40"));
+    rt.frame(1.0 / 60.0);
+    let tree = rt.accessibility_json();
+    let mut lists = Vec::new();
+    collect_a11y_lists(&tree, &mut lists);
+    assert_eq!(lists.len(), 2);
+    assert!(lists[0]["setSize"].is_null(), "outer list still open");
+    assert_eq!(lists[1]["setSize"], 40, "closed nested list restores setSize");
+
+    // Appending a trailing paragraph closes the outer list too.
+    rt.update(|s, _| s.push_str("\n\nDone"));
+    rt.frame(2.0 / 60.0);
+    let tree = rt.accessibility_json();
+    let mut lists = Vec::new();
+    collect_a11y_lists(&tree, &mut lists);
+    assert_eq!(lists.len(), 2);
+    assert_eq!(lists[0]["setSize"], 41, "closed outer list restores setSize");
+    assert_eq!(lists[1]["setSize"], 40);
+
+    // A quoted 40-item list stays flat so quoted nesting depth is unaffected.
+    let quoted: String = (0..40).map(|i| format!("> - Q {i:02}\n")).collect();
+    rt.update(|s, _| *s = quoted);
+    rt.frame(3.0 / 60.0);
+    assert!(
+        rt.elements().into_iter().any(|e| !e.exiting && e.path.ends_with("/md/b0/#1/b0/i0")),
+        "quoted list must remain flat"
+    );
+}
+
+fn assert_scrolled_fence_survives(paragraphs: usize, append: bool) {
+    struct Doc {
+        text: String,
+        live: bool,
+    }
+    let line = "x".repeat(500);
+    let mut rt = Runtime::new(
+        Doc { text: format!("~~~txt\n{line}\n~~~{}", "\n\np".repeat(paragraphs)), live: true },
+        |s: &Doc, _| {
+            let style = MarkdownStyle::neutral(true).code_scroll_bar(crate::ScrollBarStyle::neutral(true).always_visible());
+            let md = Markdown::new(s.text.as_str())
+                .streaming(s.live)
+                .stable_block_paths(true)
+                .streaming_motion(false)
+                .selectable(true)
+                .scroll_wide(true)
+                .wrap_code(false)
+                .render(&style)
+                .key("reply");
+            col().w(260.0).child(md)
+        },
+        (260.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let body = |rt: &Runtime<Doc>| {
+        rt.elements().into_iter().find(|e| !e.exiting && e.text.as_deref() == Some(line.as_str())).unwrap()
+    };
+    let initial = body(&rt);
+    let view = find_by_key(&rt, "scroll");
+    assert_eq!(view.scroll_axes, [true, false]);
+    rt.update(|_, tx| tx.scroll_to_x(&view.path, 151.0));
+    rt.frame(1.0 / 120.0);
+    let x = rt.scroll_offset_f64("scroll").expect("panned code").0;
+    assert!(x > 140.0, "fixture never scrolled: {x}");
+    let before = body(&rt);
+    assert!((initial.rect[0] - before.rect[0] - x as f32).abs() < 0.01);
+    rt.update(|doc, _| {
+        if append { doc.text.push_str("\n\nq"); } else { doc.live = false; }
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 120.0);
+        let at = rt.scroll_offset_f64("scroll").expect("code viewport").0;
+        assert!((at - x).abs() < 0.01, "lost horizontal position: {x} -> {at}");
+        assert_eq!(find_by_key(&rt, "scroll").path, view.path);
+        let after = body(&rt);
+        assert_eq!(after.path, before.path);
+        assert!((after.rect[0] - before.rect[0]).abs() < 0.01);
+    }
+}
+
+#[test]
+fn appending_block_33_keeps_the_scrolled_code_fence() {
+    assert_scrolled_fence_survives(31, true);
+}
+
+#[test]
+fn settling_a_chunked_reply_keeps_the_scrolled_code_fence() {
+    assert_scrolled_fence_survives(32, false);
+}
+
+#[test]
+fn streaming_selection_keeps_its_source_through_block_33_and_completion() {
+    let mut rt = Runtime::new(
+        (numbered_paragraphs(31), true),
+        |(src, live): &(String, bool), _| {
+            col().w(600.0).child(
+                Markdown::new(src.as_str())
+                    .streaming(*live)
+                    .stable_block_paths(true)
+                    .streaming_motion(false)
+                    .selectable(true)
+                    .copy_source(true)
+                    .build(&Kit::neutral(true))
+                    .key("md"),
+            )
+        },
+        (600.0, 2200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let a = find_by_key(&rt, "b1").rect;
+    let b = find_by_key(&rt, "b2").rect;
+    rt.pointer_down(a[0] + 1.0, a[1] + a[3] * 0.5);
+    rt.pointer_move(b[0] + b[2] - 1.0, b[1] + b[3] * 0.5);
+    rt.pointer_up(b[0] + b[2] - 1.0, b[1] + b[3] * 0.5);
+    rt.frame(1.0 / 120.0);
+    for step in 0..=2 {
+        if step == 1 {
+            rt.update(|(s, _), _| s.push_str("\n\nMore"));
+        } else if step == 2 {
+            rt.update(|(_, live), _| *live = false);
+        }
+        rt.frame(1.0 / 120.0);
+        // A fresh clipboard must be populated by the still-active selection.
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+        rt.frame(1.0 / 120.0);
+        let expected = "P0001: Check **Markdown** text and keep the original content.\n\nP0002: Check **Markdown** text and keep the original content.";
+        assert_eq!(clipboard.text().as_ref().map(|s| s.as_str()), Some(expected), "copy step {step}");
+    }
 }

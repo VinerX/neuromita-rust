@@ -1,10 +1,14 @@
 //! Unit tests for zero-shift (`delta == 0`) `VersionedShapeSlot` splicing under tree-order
 //! reordering (`paint_order`, `sticky`, `.raise()`, lifted anchors) and open layers.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
+use crate::render::Instance;
 use crate::{Align, Color, Cx, Cycle, El, Env, Runtime, ScrollSpec, Side, col, el, icon, row};
 
 pub(super) const DT: f64 = 1.0 / 60.0;
@@ -43,9 +47,7 @@ static TEST_SPINNER: crate::Icon = crate::Icon {
 fn node_idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -176,7 +178,7 @@ fn loop_step_zero_shift_shape_splice_succeeds_under_paint_order_sticky_raise_and
     assert!(checked.core().tree.has_sticky);
     assert!(checked.core().tree.has_raise);
     assert!(checked.core().paint.has_lifted_anchors());
-    assert!(checked.core().paint.fast.last_build_tree_order);
+    assert!(checked.core().paint.fast.or_init().last_build_tree_order);
 
     // Virtual-clock `loop_step_checked` matches ordinary paint bit-for-bit.
     rev_c.set(1);
@@ -391,12 +393,12 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                 .core()
                 .instances
                 .iter()
-                .any(|q| q.params[1] == KIND_LAYER),
+                .any(|q| q.kind() == Some(crate::render::Kind::Layer)),
             "{label}: test scene must emit KIND_LAYER"
         );
-        let chart_id = checked.core().tree.nodes[node_idx_of(&checked, "chart")].id;
+        let chart_id = checked.core().tree.node(node_idx_of(&checked, "chart")).id;
         assert!(
-            checked.core().paint.fast.shape_slots[&chart_id].in_open_layer,
+            checked.core().paint.fast.or_init().shape_slots[&chart_id].in_open_layer,
             "{label}: chart slot must record in_open_layer == true"
         );
         rev_c.set(1);
@@ -453,18 +455,18 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                     !rt.core()
                         .instances
                         .iter()
-                        .any(|q| q.params[1] == KIND_LAYER),
+                        .any(|q| q.kind() == Some(crate::render::Kind::Layer)),
                     "{label}: single-primitive opacity layer must fold during build"
                 );
                 assert!(
-                    !rt.core().paint.keep.recs[chart_idx].keep(),
+                    !rt.core().paint.keep.or_init().recs[chart_idx].keep(),
                     "{label}: folded single-primitive chart must have rec.keep == false"
                 );
             }
             Case::WrappedSingleCutout => {
                 let chart_idx = node_idx_of(&rt, "chart");
-                let rec = rt.core().paint.keep.recs[chart_idx];
-                let slot = rt.core().paint.fast.shape_slots[&rec.id];
+                let rec = rt.core().paint.keep.or_init().recs[chart_idx];
+                let slot = rt.core().paint.fast.or_init().shape_slots[&rec.id];
                 let start = (rec.inst_start + slot.rel_inst[0]) as usize;
                 let end = (rec.inst_start + slot.rel_inst[1]) as usize;
                 assert!(
@@ -472,18 +474,18 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                     "{label}: cutout-wrapped chart must keep rec.keep == true"
                 );
                 assert_eq!(end - start, 1, "{label}: expected 1-primitive chart");
-                assert_eq!(rt.core().instances[start - 1].params[1], KIND_LAYER);
-                assert_eq!(rt.core().instances[end].params[1], KIND_LAYER_END);
+                assert_eq!(rt.core().instances[start - 1].kind(), Some(crate::render::Kind::Layer));
+                assert_eq!(rt.core().instances[end].kind(), Some(crate::render::Kind::LayerEnd));
             }
             Case::InsideRaise | Case::InsideLiftedAnchor => {
                 let chart_idx = node_idx_of(&rt, "chart");
-                let chart_id = rt.core().tree.nodes[chart_idx].id;
+                let chart_id = rt.core().tree.node(chart_idx).id;
                 assert!(
-                    !rt.core().paint.keep.recs[chart_idx].keep(),
+                    !rt.core().paint.keep.or_init().recs[chart_idx].keep(),
                     "{label}: Pass-1 lifted chart must have rec.keep == false"
                 );
                 assert!(
-                    !rt.core().paint.fast.shape_slots.contains_key(&chart_id),
+                    !rt.core().paint.fast.or_init().shape_slots.contains_key(&chart_id),
                     "{label}: Pass-1 lifted chart must not populate shape_slots"
                 );
             }
@@ -503,4 +505,328 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
             "{label}: declined splice must not mutate instances"
         );
     }
+}
+
+#[test]
+fn loop_step_recycles_staged_shape_spares_and_restores_on_decline_and_rest() {
+    use std::cell::RefCell;
+
+    use crate::Shape;
+    use crate::el::PassiveShapeMode;
+    use crate::runtime::RuntimeCore;
+
+    struct State {
+        rev: Rc<Cell<u64>>,
+        extra_bar: Rc<Cell<bool>>,
+        show_chart: bool,
+        builds: Rc<Cell<usize>>,
+        seen_in_caps: Rc<RefCell<Vec<usize>>>,
+        seen_ops_ptrs: Rc<RefCell<Vec<usize>>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rev = Rc::clone(&s.rev);
+        let extra_bar = Rc::clone(&s.extra_bar);
+        let builds = Rc::clone(&s.builds);
+        let seen_in_caps = Rc::clone(&s.seen_in_caps);
+        let seen_ops_ptrs = Rc::clone(&s.seen_ops_ptrs);
+        let mut root = col().key("root").size(200.0, 80.0).gap(8.0).child(
+            icon(&TEST_SPINNER, 16.0)
+                .key("spin")
+                .color(Color::WHITE)
+                .looping(rune_motion::LoopSpec::rotation(1.0)),
+        );
+        if s.show_chart {
+            root = root.child(el().key("chart").size(120.0, 24.0).shape_with_rev(
+                Rc::clone(&rev),
+                move |[_w, h], _, mut sh| {
+                    builds.set(builds.get() + 1);
+                    seen_in_caps.borrow_mut().push(sh.ops.capacity());
+                    if sh.ops.capacity() < 32 {
+                        sh = Shape::with_capacity(32);
+                    }
+                    seen_ops_ptrs.borrow_mut().push(sh.ops.as_ptr() as usize);
+                    let r = rev.get() as f32;
+                    let sh = sh
+                        .rect([0.0, 0.0, 12.0 + r * 4.0, h], BAR_A)
+                        .rect([50.0, 0.0, 14.0 + r * 2.0, h], BAR_B);
+                    if extra_bar.get() {
+                        sh.rect([90.0, 0.0, 8.0, h], BAR_A)
+                    } else {
+                        sh
+                    }
+                },
+            ));
+        }
+        root
+    }
+
+    let rev = Rc::new(Cell::new(0u64));
+    let extra_bar = Rc::new(Cell::new(false));
+    let builds = Rc::new(Cell::new(0usize));
+    let seen_in_caps = Rc::new(RefCell::new(Vec::new()));
+    let seen_ops_ptrs = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        State {
+            rev: Rc::clone(&rev),
+            extra_bar: Rc::clone(&extra_bar),
+            show_chart: true,
+            builds: Rc::clone(&builds),
+            seen_in_caps: Rc::clone(&seen_in_caps),
+            seen_ops_ptrs: Rc::clone(&seen_ops_ptrs),
+        },
+        view,
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    rt.core_mut().wall_start = Some(crate::time::now());
+    let chart_id = rt.core().tree.node(node_idx_of(&rt, "chart")).id;
+    let ptr_a = seen_ops_ptrs.borrow()[0];
+
+    // Step 1 allocates buffer B for staging and stores evicted buffer A in staged_shape_spares.
+    rev.set(1);
+    rt.core_mut().loop_step(DT).expect("step 1 splice");
+    let ptr_b = seen_ops_ptrs.borrow()[1];
+    assert_eq!(seen_in_caps.borrow()[1], 0);
+    assert!(
+        rt.core()
+            .paint
+            .fast
+            .or_init()
+            .staged_shape_spares
+            .get(&chart_id)
+            .is_some_and(|sp| sp.is_empty() && sp.ops.as_ptr() as usize == ptr_a),
+        "evicted buffer A must be cleared and stored as spare"
+    );
+
+    // Steps 2 and 3 ping-pong cleanly between buffer A and buffer B without reallocating ops.
+    rev.set(2);
+    rt.core_mut().loop_step(DT).expect("step 2 splice");
+    assert!(seen_in_caps.borrow()[2] >= 32);
+    assert_eq!(seen_ops_ptrs.borrow()[2], ptr_a);
+
+    rev.set(3);
+    rt.core_mut().loop_step(DT).expect("step 3 splice");
+    assert!(seen_in_caps.borrow()[3] >= 32);
+    assert_eq!(seen_ops_ptrs.borrow()[3], ptr_b);
+
+    // Declined speculative splice (arity change) leaves ShapeBuilder::cached at rev 3 and returns
+    // the cleared spare (buffer A) to staged_shape_spares.
+    extra_bar.set(true);
+    rev.set(4);
+    assert_eq!(
+        rt.core_mut().loop_step(DT),
+        Err("versioned shape changed"),
+        "arity change must decline loop_step splice"
+    );
+    assert_eq!(seen_ops_ptrs.borrow()[4], ptr_a);
+    let spare_rc_bytes = {
+        let fast = rt.core().paint.fast.or_init();
+        let spare = fast
+            .staged_shape_spares
+            .get(&chart_id)
+            .expect("declined splice must return staged spare to pool");
+        assert!(spare.is_empty(), "returned spare must be cleared");
+        assert_eq!(spare.ops.as_ptr() as usize, ptr_a);
+        spare.retained_bytes()
+    };
+    let builds_after_decline = builds.get();
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| {
+            r.frame(DT);
+        },
+    );
+    assert_eq!(
+        builds.get(),
+        builds_after_decline,
+        "Hold pass after declined splice must still hit rev-3 ShapeBuilder cache"
+    );
+
+    // trim_unused clears and shrinks staged_shape_spares and drops its retained_bytes count.
+    let bytes_before_trim = rt.core().paint.fast.or_init().retained_bytes();
+    assert!(bytes_before_trim >= spare_rc_bytes);
+    rt.core_mut().trim_unused();
+    {
+        let fast = rt.core().paint.fast.or_init();
+        assert!(fast.staged_shape_spares.is_empty());
+        assert_eq!(fast.staged_shape_spares.capacity(), 0);
+        assert!(
+            fast.retained_bytes() <= bytes_before_trim.saturating_sub(spare_rc_bytes),
+            "retained_bytes must stop counting cleared staged shape spares"
+        );
+    }
+
+    // Re-seed a spare, verify loop_step_checked returns it cleared without advancing cached rev,
+    // and verify unmounting prunes it via prune_versioned_shape_slots.
+    extra_bar.set(false);
+    rt.frame(DT);
+    rev.set(5);
+    rt.core_mut().loop_step(DT).expect("re-seed splice");
+    let seeded_ptr = rt
+        .core()
+        .paint
+        .fast
+        .or_init()
+        .staged_shape_spares
+        .get(&chart_id)
+        .expect("re-seeded spare")
+        .ops
+        .as_ptr() as usize;
+    rev.set(6);
+    rt.core_mut().wall_start = None;
+    assert_eq!(
+        rt.core_mut().loop_step_checked(DT),
+        Err("checked against an ordinary frame")
+    );
+    assert!(
+        rt.core()
+            .paint
+            .fast
+            .or_init()
+            .staged_shape_spares
+            .get(&chart_id)
+            .is_some_and(|sp| sp.is_empty() && sp.ops.as_ptr() as usize == seeded_ptr),
+        "loop_step_checked prediction discard must return cleared spare to pool"
+    );
+    rt.frame(DT);
+    assert_eq!(rt.core_mut().loop_checked(), Some((0, 0.0)));
+    rt.update(|s, tx| {
+        tx.instant();
+        s.show_chart = false;
+    });
+    rt.frame(DT);
+    assert!(
+        rt.core().paint.fast.or_init().staged_shape_spares.is_empty(),
+        "unmounting versioned shape must prune its staged spare"
+    );
+}
+
+#[test]
+fn delta_splice_skips_dead_and_unrecorded_overflow_recs() {
+    use rune_motion::NodeId;
+    use rune_runtime_paint::runtime::paint::keep::{INST_LEN_OVERFLOW, PaintRec, RANGE_GLYPHS};
+
+    use crate::el::PassiveShapeMode;
+    use crate::runtime::RuntimeCore;
+    use crate::{Spring, region};
+
+    struct State {
+        rev: Rc<Cell<u64>>,
+        extra_bar: Rc<Cell<bool>>,
+        show_parked: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rev = Rc::clone(&s.rev);
+        let extra = Rc::clone(&s.extra_bar);
+        let mut root = col()
+            .key("root")
+            .size(200.0, 100.0)
+            .fill(BG)
+            .motion(Spring::NONE);
+        if s.show_parked {
+            root = root.child(region("parked-box", || {
+                col()
+                    .key("parked-inner")
+                    .child(el().key("parked-leaf").size(10.0, 10.0).fill(SIBLING))
+            }));
+        }
+        root.child(el().key("chart").size(120.0, 24.0).shape_with_rev(
+            Rc::clone(&s.rev),
+            move |[_w, h], _, sh| {
+                let _ = rev.get();
+                let sh = sh
+                    .rect([0.0, 0.0, 12.0, h], BAR_A)
+                    .rect([48.0, 0.0, 10.0, h], BAR_B);
+                if extra.get() {
+                    sh.rect([96.0, 0.0, 8.0, h], BAR_A)
+                } else {
+                    sh
+                }
+            },
+        ))
+        .child(el().key("live-unrec").size(10.0, 10.0))
+        .child(el().key("tail").size(20.0, 14.0).fill(SIBLING))
+    }
+
+    let rev = Rc::new(Cell::new(0u64));
+    let extra = Rc::new(Cell::new(false));
+    let mut rt = Runtime::new(
+        State {
+            rev: Rc::clone(&rev),
+            extra_bar: Rc::clone(&extra),
+            show_parked: true,
+        },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Park the region so the slot table retains at least one dead (`!is_alive`) slot.
+    rt.update(|s, tx| {
+        s.show_parked = false;
+        tx.instant();
+    });
+    rt.frame(DT);
+    let dead_slot = (0..rt.core().tree.slot_cap())
+        .find(|&s| !rt.core().tree.is_alive(s))
+        .expect("expected a parked dead slot");
+    let unrec_slot = node_idx_of(&rt, "live-unrec");
+    let tail_slot = node_idx_of(&rt, "tail");
+
+    // Stage a length-growing passive shape update (`delta = +1`, `old_len > 0`).
+    extra.set(true);
+    rev.set(1);
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| {
+            r.frame(DT);
+        },
+    );
+
+    // Inject synthetic stale `INST_LEN_OVERFLOW` entries pointing at sentinel `rec_extras` slots.
+    let (tail_start_before, dead_extra, unrec_extra, sentinel_start) = {
+        let k = rt.core_mut().paint.keep.or_insert();
+        let tail_start = k.recs[tail_slot].inst_start;
+        let dead_extra = k.rec_extras.len() as u32;
+        k.rec_extras.push([99, 777]);
+        let unrec_extra = k.rec_extras.len() as u32;
+        k.rec_extras.push([88, 666]);
+        let sentinel_start = tail_start.saturating_add(16);
+        k.recs[dead_slot] = PaintRec {
+            id: NodeId(4242),
+            inst_start: sentinel_start,
+            inst_len: INST_LEN_OVERFLOW,
+            range_mask: RANGE_GLYPHS,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(dead_extra, 0),
+            ..PaintRec::default()
+        };
+        k.recs[unrec_slot] = PaintRec {
+            id: NodeId(u64::MAX),
+            inst_start: sentinel_start,
+            inst_len: INST_LEN_OVERFLOW,
+            range_mask: RANGE_GLYPHS,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(unrec_extra, 0),
+            ..PaintRec::default()
+        };
+        (tail_start, dead_extra as usize, unrec_extra as usize, sentinel_start)
+    };
+
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+    assert!(rt.core().last_repaint_spliced(), "growing shape update must splice in place");
+
+    let k = rt.core().paint.keep.or_init();
+    assert_eq!(k.recs[tail_slot].inst_start, tail_start_before + 1, "live trailing sibling must shift");
+    assert_eq!(k.recs[dead_slot].inst_start, sentinel_start, "dead slot inst_start must stay untouched");
+    assert_eq!(k.rec_extras[dead_extra], [99, 777], "dead slot must not mutate rec_extras");
+    assert_eq!(k.recs[unrec_slot].inst_start, sentinel_start, "unrecorded slot inst_start must stay untouched");
+    assert_eq!(k.rec_extras[unrec_extra], [88, 666], "unrecorded slot must not mutate rec_extras");
 }

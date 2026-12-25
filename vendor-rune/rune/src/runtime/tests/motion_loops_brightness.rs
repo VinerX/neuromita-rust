@@ -6,7 +6,7 @@
 use super::*;
 use crate::color::{Color, srgb_decode};
 use crate::el::{Shadow, col, el};
-use crate::render::{KIND_RECT, KIND_SHADOW, cpu_boot};
+use crate::render::cpu_boot;
 use rune_motion::{Anim, Beat, Easing, LoopSpec, Sequence, ShadowBeat, ShadowSequence};
 
 fn approx(a: f32, b: f32, eps: f32) -> bool {
@@ -110,18 +110,18 @@ fn motion_looping_shadow_keyframes_animate_expand_damage_bounds_and_respect_redu
 
     let mut rt = Runtime::new(S { ringing: true }, view, (120.0, 120.0), Env::new(true, 1.0));
     assert!(rt.frame(0.0), "repeating shadow loop requests frames");
-    let sh0 = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).expect("shadow at t=0");
+    let sh0 = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).expect("shadow at t=0");
     let b0 = sh0.damage_quad_bounds().expect("damage bounds at t=0");
     let alpha0 = sh0.fill[3];
 
     assert!(rt.frame(0.5));
-    let sh_mid = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).expect("shadow at t=0.5");
+    let sh_mid = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).expect("shadow at t=0.5");
     let b_mid = sh_mid.damage_quad_bounds().expect("damage bounds at t=0.5");
     assert!(b_mid.0 < b0.0 - 5.0 && b_mid.2 > b0.2 + 5.0, "damage bounds expand horizontally: {b0:?} -> {b_mid:?}");
     assert!(b_mid.1 < b0.1 - 5.0 && b_mid.3 > b0.3 + 5.0, "damage bounds expand vertically: {b0:?} -> {b_mid:?}");
     assert!(sh_mid.fill[3] < alpha0 - 0.1, "shadow alpha fades across pulse: {alpha0} -> {}", sh_mid.fill[3]);
 
-    let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("avatar")).unwrap();
+    let idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("avatar")).unwrap();
     let presented = rt.core().presented_shadows_at(idx);
     assert!(approx(presented[0].spread, 5.0, 0.25), "presented spread: {:?}", presented[0]);
     assert!(approx(presented[0].blur, 7.0, 0.25), "presented blur: {:?}", presented[0]);
@@ -188,7 +188,7 @@ fn motion_brightness_filter_clamps_inherits_hovers_presses_and_renders_cpu_pixel
         let rect_at = |rt: &Runtime<BState>, y: f32| {
             rt.instances
                 .iter()
-                .find(|i| i.params[1] == KIND_RECT && (i.rect[1] - y).abs() < 1.0)
+                .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.rect[1] - y).abs() < 1.0)
                 .copied()
                 .unwrap_or_else(|| panic!("missing rect at y={y} (srgb={srgb})"))
         };
@@ -239,7 +239,7 @@ fn motion_brightness_filter_clamps_inherits_hovers_presses_and_renders_cpu_pixel
     rt.set_srgb_blend(true);
     rt.frame(0.0);
     let mut pixels = vec![0u8; 64 * 96 * 4];
-    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 96), [0.0, 0.0, 0.0, 1.0]);
+    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 96), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt.spatial_nodes());
     let mut target = cpu_boot::Target::new(&mut pixels, 64, 96);
     cpu_boot::paint(&scene, &mut target, 1).expect("CPU painter renders brightness scene");
 

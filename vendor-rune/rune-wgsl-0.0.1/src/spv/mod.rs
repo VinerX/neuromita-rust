@@ -4,13 +4,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast::*;
 use super::check::{Scalar, Type, ValidatedModule, round_up};
 use super::{WgslError, WgslStage};
 
 mod calls;
+mod f16;
 mod fn_emit;
 mod image;
 mod layout;
@@ -20,6 +21,7 @@ mod texture;
 pub(crate) use fn_emit::{emit_io_var, field_binding_is_flat};
 use image::{PrivConstCtx, reject_runtime_array, validate_storage_runtime_array};
 pub(crate) use image::resolve_ast_type;
+pub(crate) use layout::{push_inst, push_inst_parts, push_inst_repeat, push_inst_str};
 pub(crate) use texture::{is_ast_depth_array_2d, is_ast_ms_2d, spv_sampled_scalar};
 use texture::storage_format_info;
 #[cfg(test)]
@@ -30,7 +32,14 @@ pub(crate) use matrix::{
 #[cfg(test)]
 mod builtins_tests;
 #[cfg(test)]
+mod entry_point_tests;
+#[cfg(test)]
+mod f16_tests;
+#[cfg(test)]
 mod soundness_tests;
+#[cfg(test)]
+#[path = "spv_stream_fast_tests.rs"]
+mod spv_stream_fast_tests;
 #[cfg(test)]
 mod texture_tests;
 #[cfg(test)]
@@ -202,6 +211,9 @@ pub struct SpvOptions {
     pub overrides: BTreeMap<String, f64>,
     /// Optional single entry point to emit (all entry points emitted when `None`).
     pub entry_point: Option<String>,
+    /// Emit native SPIR-V 16-bit floating-point (`OpTypeFloat 16`) and 16-bit storage capabilities
+    /// instead of widening `f16` to `f32`.
+    pub shader_f16: bool,
 }
 
 /// Compiles a validated WGSL module to a Vulkan 1.1-conformant SPIR-V 1.3 binary word vector.
@@ -245,10 +257,11 @@ pub(crate) enum SpvType {
     I32,
     U32,
     F32,
+    F16,
     Vec(u8, Scalar),
     Mat(u8, u8, Scalar),
-    /// Non-block struct of `c` `vec2<f32>` columns for `array<matCx2, N>` inside std140 uniform buffers.
-    UniformMatCols(u8),
+    /// Non-block struct of `c` `vecR<S>` columns for std140 uniform matrices whose column stride is `< 16`.
+    UniformMatCols(u8, u8, Scalar),
     Array { elem: Box<SpvType>, len: Option<u32>, stride: Option<u32> },
     Struct { name: String, mode: StructLayoutMode },
     /// Wrapper block struct for a buffer global whose WGSL type is a non-struct (e.g. `array<u32>`).
@@ -287,9 +300,18 @@ pub(crate) struct IoField {
     pub(crate) sample_mask: bool,
 }
 
+/// Pre-indexed module-scope symbols with logical `f16` type (empty when `!has_f16`).
+#[derive(Default)]
+pub(crate) struct HalfSymbols<'a> {
+    pub(crate) values: HashSet<&'a str>,
+    pub(crate) funcs: HashSet<&'a str>,
+}
+
 pub(crate) struct SpvBuilder<'a> {
     pub(crate) module: &'a ValidatedModule,
     pub(crate) opts: &'a SpvOptions,
+    pub(crate) has_f16: bool,
+    pub(crate) half_syms: HalfSymbols<'a>,
     next_id: u32,
     pub(crate) glsl_ext_id: u32,
     pub(crate) need_sample_rate_shading: bool,
@@ -298,41 +320,31 @@ pub(crate) struct SpvBuilder<'a> {
     pub(crate) need_storage_ext_formats: bool,
     pub(crate) need_storage_read_without_fmt: bool,
     pub(crate) need_storage_write_without_fmt: bool,
+    pub(crate) f16_caps: f16::F16Caps,
     pub(crate) entry_points: Vec<u32>,
     pub(crate) exec_modes: Vec<u32>,
     pub(crate) decorations: Vec<u32>,
     pub(crate) types_consts: Vec<u32>,
     pub(crate) functions: Vec<u32>,
     pub(crate) type_ids: HashMap<SpvType, u32>,
+    pub(crate) const_u32_lo: [u32; 16],
     pub(crate) const_u32: HashMap<u32, u32>,
+    pub(crate) const_i32_lo: [u32; 16],
     pub(crate) const_i32: HashMap<i32, u32>,
     pub(crate) const_f32: HashMap<u32, u32>,
-    pub(crate) const_bool: HashMap<bool, u32>,
+    pub(crate) const_f16: HashMap<u16, u32>,
+    pub(crate) const_bool: [u32; 2],
     pub(crate) globals: HashMap<String, GlobalHandle>,
     pub(crate) helper_fns: HashMap<String, (u32, Type, Vec<Type>)>,
-}
-
-pub(crate) fn push_inst(buf: &mut Vec<u32>, op: u16, words: &[u32]) {
-    let wc = (words.len() + 1) as u32;
-    buf.push((wc << 16) | u32::from(op));
-    buf.extend_from_slice(words);
-}
-
-pub(crate) fn encode_str(s: &str) -> Vec<u32> {
-    let bytes = s.as_bytes();
-    let word_count = (bytes.len() + 4) / 4;
-    let mut out = vec![0u32; word_count];
-    for (i, &b) in bytes.iter().enumerate() {
-        out[i / 4] |= u32::from(b) << ((i % 4) * 8);
-    }
-    out
+    pub(crate) reachable_globals: Option<HashSet<&'a str>>,
 }
 
 impl<'a> SpvBuilder<'a> {
     fn new(module: &'a ValidatedModule, opts: &'a SpvOptions) -> Self {
+        let has_f16 = f16::module_has_f16(module);
+        let half_syms = if has_f16 { HalfSymbols::new(module) } else { HalfSymbols::default() };
         Self {
-            module,
-            opts,
+            module, opts, has_f16, half_syms,
             next_id: 2, // id 1 reserved for GLSL.std.450 OpExtInstImport
             glsl_ext_id: 1,
             need_sample_rate_shading: false,
@@ -341,18 +353,23 @@ impl<'a> SpvBuilder<'a> {
             need_storage_ext_formats: false,
             need_storage_read_without_fmt: false,
             need_storage_write_without_fmt: false,
+            f16_caps: f16::F16Caps::default(),
             entry_points: Vec::new(),
             exec_modes: Vec::new(),
             decorations: Vec::new(),
             types_consts: Vec::new(),
             functions: Vec::new(),
             type_ids: HashMap::new(),
+            const_u32_lo: [0; 16],
             const_u32: HashMap::new(),
+            const_i32_lo: [0; 16],
             const_i32: HashMap::new(),
             const_f32: HashMap::new(),
-            const_bool: HashMap::new(),
+            const_f16: HashMap::new(),
+            const_bool: [0; 2],
             globals: HashMap::new(),
             helper_fns: HashMap::new(),
+            reachable_globals: None,
         }
     }
 
@@ -381,13 +398,8 @@ impl<'a> SpvBuilder<'a> {
     }
 
     pub(crate) fn spv_type_with_mode(&self, ty: &Type, mode: StructLayoutMode) -> Result<SpvType, WgslError> {
-        let in_block = mode.is_block();
-        if in_block
-            && matches!(
-                ty,
-                Type::Scalar(Scalar::F16) | Type::Vec(_, Scalar::F16) | Type::Mat(_, _, Scalar::F16)
-            )
-        {
+        let (in_block, native_f16) = (mode.is_block(), self.native_f16());
+        if in_block && !native_f16 && matches!(ty, Type::Scalar(Scalar::F16) | Type::Vec(_, Scalar::F16) | Type::Mat(_, _, Scalar::F16)) {
             return Err(WgslError::msg(F16_BLOCK_ERR));
         }
         let child_mode = mode.child();
@@ -396,25 +408,22 @@ impl<'a> SpvBuilder<'a> {
             Type::Scalar(Scalar::Bool) => SpvType::Bool,
             Type::Scalar(Scalar::I32) | Type::Atomic(Scalar::I32) => SpvType::I32,
             Type::Scalar(Scalar::U32) | Type::Atomic(Scalar::U32) => SpvType::U32,
-            Type::Scalar(Scalar::F32) | Type::Scalar(Scalar::F16) => SpvType::F32,
-            Type::Vec(n, s) => SpvType::Vec(*n, if *s == Scalar::F16 { Scalar::F32 } else { *s }),
-            Type::Mat(c, r, s) => SpvType::Mat(*c, *r, if *s == Scalar::F16 { Scalar::F32 } else { *s }),
+            Type::Scalar(Scalar::F32) => SpvType::F32,
+            Type::Scalar(Scalar::F16) => if native_f16 { SpvType::F16 } else { SpvType::F32 },
+            Type::Vec(n, s) => SpvType::Vec(*n, self.spv_scalar(*s)),
+            Type::Mat(c, r, s) => SpvType::Mat(*c, *r, self.spv_scalar(*s)),
             Type::Array { elem, len, stride } if mode.is_uniform() => {
-                if let Type::Mat(c, 2, s) = **elem {
-                    if s == Scalar::F16 {
-                        return Err(WgslError::msg(F16_BLOCK_ERR));
-                    }
+                if let Type::Mat(c, r, s) = **elem && matrix::is_split_uniform_mat(r, s) {
+                    if s == Scalar::F16 && !native_f16 { return Err(WgslError::msg(F16_BLOCK_ERR)); }
+                    let spv_s = self.spv_scalar(s);
+                    let min_bytes = u32::from(c) * matrix::mat_col_stride(r, spv_s);
                     SpvType::Array {
-                        elem: Box::new(SpvType::UniformMatCols(c)),
+                        elem: Box::new(SpvType::UniformMatCols(c, r, spv_s)),
                         len: *len,
-                        stride: Some(round_up((*stride).max(u32::from(c) * 8), 16)),
+                        stride: Some(round_up((*stride).max(min_bytes), 16)),
                     }
                 } else {
-                    SpvType::Array {
-                        elem: Box::new(self.spv_type_with_mode(elem, child_mode)?),
-                        len: *len,
-                        stride: Some(*stride),
-                    }
+                    SpvType::Array { elem: Box::new(self.spv_type_with_mode(elem, child_mode)?), len: *len, stride: Some(*stride) }
                 }
             }
             Type::Array { elem, len, stride } => SpvType::Array {
@@ -424,8 +433,9 @@ impl<'a> SpvBuilder<'a> {
             },
             Type::Struct(name) => {
                 if mode.is_uniform()
+                    && !native_f16
                     && let Some(sl) = self.module.struct_layout_for(name, true)
-                    && sl.fields.iter().any(|f| matches!(f.ty, Type::Mat(_, 2, Scalar::F16)))
+                    && sl.fields.iter().any(|f| matches!(f.ty, Type::Mat(_, _, Scalar::F16)))
                 {
                     return Err(WgslError::msg(F16_BLOCK_ERR));
                 }
@@ -475,12 +485,19 @@ impl<'a> SpvBuilder<'a> {
                 push_inst(&mut self.types_consts, OP_TYPE_FLOAT, &[id, 32]);
                 id
             }
+            SpvType::F16 => {
+                self.f16_caps.float16 = true;
+                let id = self.alloc_id();
+                push_inst(&mut self.types_consts, OP_TYPE_FLOAT, &[id, 16]);
+                id
+            }
             SpvType::Vec(n, s) => {
-                let elem = self.intern_type(match s {
+                let elem = self.intern_type(match self.spv_scalar(*s) {
                     Scalar::Bool => SpvType::Bool,
                     Scalar::I32 => SpvType::I32,
                     Scalar::U32 => SpvType::U32,
-                    Scalar::F32 | Scalar::F16 => SpvType::F32,
+                    Scalar::F16 => SpvType::F16,
+                    Scalar::F32 => SpvType::F32,
                 })?;
                 let id = self.alloc_id();
                 push_inst(&mut self.types_consts, OP_TYPE_VECTOR, &[id, elem, u32::from(*n)]);
@@ -509,7 +526,7 @@ impl<'a> SpvBuilder<'a> {
                 }
                 id
             }
-            SpvType::UniformMatCols(c) => self.intern_uniform_mat_cols(*c)?,
+            SpvType::UniformMatCols(c, r, s) => self.intern_uniform_mat_cols(*c, *r, *s)?,
             SpvType::Struct { name, mode } => self.intern_struct_type(name, *mode)?,
             SpvType::WrapBlock { elem, non_writable, uniform } => {
                 self.intern_wrap_block(elem, *non_writable, *uniform)?
@@ -525,6 +542,9 @@ impl<'a> SpvBuilder<'a> {
             }
             SpvType::SampledImage(img) => self.intern_sampled_image((**img).clone())?,
             SpvType::Ptr(sc, inner) => {
+                if self.native_f16() && self.spv_type_contains_f16(inner) {
+                    self.record_f16_storage_class(*sc);
+                }
                 let inner_id = self.intern_type((**inner).clone())?;
                 let id = self.alloc_id();
                 push_inst(&mut self.types_consts, OP_TYPE_POINTER, &[id, *sc, inner_id]);
@@ -532,14 +552,18 @@ impl<'a> SpvBuilder<'a> {
             }
             SpvType::Fn(ret, params) => {
                 let ret_id = self.intern_type((**ret).clone())?;
-                let mut words = Vec::with_capacity(2 + params.len());
                 let id = self.alloc_id();
-                words.push(id);
-                words.push(ret_id);
-                for p in params {
-                    words.push(self.intern_type(p.clone())?);
+                let (mut stack, mut heap) = ([0u32; 8], Vec::new());
+                let pids = if params.len() <= stack.len() {
+                    &mut stack[..params.len()]
+                } else {
+                    heap.resize(params.len(), 0);
+                    heap.as_mut_slice()
+                };
+                for (slot, p) in pids.iter_mut().zip(params) {
+                    *slot = self.intern_type(p.clone())?;
                 }
-                push_inst(&mut self.types_consts, OP_TYPE_FUNCTION, &words);
+                push_inst_parts(&mut self.types_consts, OP_TYPE_FUNCTION, &[id, ret_id], pids);
                 id
             }
         };
@@ -548,24 +572,23 @@ impl<'a> SpvBuilder<'a> {
     }
 
     pub(crate) fn intern_const_u32(&mut self, v: u32) -> Result<u32, WgslError> {
-        if let Some(&id) = self.const_u32.get(&v) {
-            return Ok(id);
-        }
+        if v < 16 && self.const_u32_lo[v as usize] != 0 { return Ok(self.const_u32_lo[v as usize]); }
+        if v >= 16 && let Some(&id) = self.const_u32.get(&v) { return Ok(id); }
         let ty = self.intern_type(SpvType::U32)?;
         let id = self.alloc_id();
         push_inst(&mut self.types_consts, OP_CONSTANT, &[ty, id, v]);
-        self.const_u32.insert(v, id);
+        if v < 16 { self.const_u32_lo[v as usize] = id; } else { self.const_u32.insert(v, id); }
         Ok(id)
     }
 
     pub(crate) fn intern_const_i32(&mut self, v: i32) -> Result<u32, WgslError> {
-        if let Some(&id) = self.const_i32.get(&v) {
-            return Ok(id);
-        }
+        let lo = (0..16).contains(&v);
+        if lo && self.const_i32_lo[v as usize] != 0 { return Ok(self.const_i32_lo[v as usize]); }
+        if !lo && let Some(&id) = self.const_i32.get(&v) { return Ok(id); }
         let ty = self.intern_type(SpvType::I32)?;
         let id = self.alloc_id();
         push_inst(&mut self.types_consts, OP_CONSTANT, &[ty, id, v as u32]);
-        self.const_i32.insert(v, id);
+        if lo { self.const_i32_lo[v as usize] = id; } else { self.const_i32.insert(v, id); }
         Ok(id)
     }
 
@@ -582,28 +605,25 @@ impl<'a> SpvBuilder<'a> {
     }
 
     pub(crate) fn intern_const_bool(&mut self, v: bool) -> Result<u32, WgslError> {
-        if let Some(&id) = self.const_bool.get(&v) {
-            return Ok(id);
-        }
+        let slot = usize::from(v);
+        if self.const_bool[slot] != 0 { return Ok(self.const_bool[slot]); }
         let ty = self.intern_type(SpvType::Bool)?;
         let id = self.alloc_id();
-        push_inst(
-            &mut self.types_consts,
-            if v { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE },
-            &[ty, id],
-        );
-        self.const_bool.insert(v, id);
+        let op = if v { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE };
+        push_inst(&mut self.types_consts, op, &[ty, id]);
+        self.const_bool[slot] = id;
         Ok(id)
     }
 
     fn build(&mut self) -> Result<(), WgslError> {
-        // 1. Emit global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private).
+        // 1. Emit reachable global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private, Workgroup).
         let module = self.module;
-        let reachable = self.opts.entry_point.as_deref().map(|ep| ptr_wg::collect_reachable(module, ep));
-        let globals = module.globals().to_vec();
+        let (rf, rg) = self.opts.entry_point.as_deref().map(|ep| ptr_wg::collect_reachable(module, ep)).unzip();
+        self.reachable_globals = rg;
         let mut priv_consts = PrivConstCtx::default();
-        for g in &globals {
-            let mut decorate_non_writable = false;
+        for g in module.globals() {
+            if self.reachable_globals.as_ref().is_some_and(|rg| !rg.contains(g.name.as_str())) { continue; }
+            let (mut decorate_non_writable, mut arrayed, mut ms) = (false, false, false);
             let mut init_id = None;
             let (sc, block_ty, wrapped) = match g.space {
                 AddressSpace::Uniform => {
@@ -663,7 +683,8 @@ impl<'a> SpvBuilder<'a> {
                             }
                         }
                     }
-                    let inner = self.handle_spv_type(&g.ty, self.global_is_depth_array_2d(&g.name), self.global_is_ms_2d(&g.name))?;
+                    (arrayed, ms) = (self.global_is_depth_array_2d(&g.name), self.global_is_ms_2d(&g.name));
+                    let inner = self.handle_spv_type(&g.ty, arrayed, ms)?;
                     (SC_UNIFORM_CONSTANT, inner, false)
                 }
                 AddressSpace::Private => {
@@ -681,7 +702,6 @@ impl<'a> SpvBuilder<'a> {
                     (SC_PRIVATE, inner, false)
                 }
                 AddressSpace::Workgroup => {
-                    if reachable.as_ref().is_some_and(|(_, rg)| !rg.contains(g.name.as_str())) { continue; }
                     reject_runtime_array(module, &g.ty)?;
                     (SC_WORKGROUP, self.spv_type_for(&g.ty, false)?, false)
                 }
@@ -714,8 +734,6 @@ impl<'a> SpvBuilder<'a> {
                     AccessMode::ReadWrite => {}
                 }
             }
-            let arrayed = sc == SC_UNIFORM_CONSTANT && self.global_is_depth_array_2d(&g.name);
-            let ms = sc == SC_UNIFORM_CONSTANT && self.global_is_ms_2d(&g.name);
             self.globals.insert(
                 g.name.clone(),
                 GlobalHandle { var_id, storage_class: sc, ty: g.ty.clone(), wrapped_block: wrapped, arrayed, ms },
@@ -723,20 +741,20 @@ impl<'a> SpvBuilder<'a> {
         }
 
         // 2. Emit helper functions first so entry points can call them.
-        let funcs = self.module.ast.functions.clone();
-        for f in topo_sorted_helpers(&funcs) {
-            if reachable.as_ref().is_some_and(|(rf, _)| !rf.contains(f.name.as_str())) { continue; }
+        for f in topo_sorted_helpers(&module.ast.functions) {
+            if rf.as_ref().is_some_and(|fns| !fns.contains(f.name.as_str())) { continue; }
             expr::emit_helper_fn(self, f)?;
         }
 
         // 3. Emit entry points.
-        for f in &funcs {
+        for f in &module.ast.functions {
             if let Some(stage) = entry_stage(&f.attrs) {
-                if self.opts.entry_point.as_deref().is_some_and(|n| n != f.name) {
-                    continue;
-                }
+                if self.opts.entry_point.as_deref().is_some_and(|n| n != f.name) { continue; }
                 expr::emit_entry_point(self, f, stage)?;
             }
+        }
+        if self.entry_points.is_empty() && let Some(ep) = self.opts.entry_point.as_deref() {
+            return Err(WgslError::msg(format!("SPIR-V: entry point '{ep}' not found")));
         }
         Ok(())
     }
@@ -754,25 +772,14 @@ impl<'a> SpvBuilder<'a> {
         // Capabilities
         push_inst(&mut out, OP_CAPABILITY, &[1]); // Shader
         if self.need_sample_rate_shading { push_inst(&mut out, OP_CAPABILITY, &[CAP_SAMPLE_RATE_SHADING]); }
-        if self.need_storage_ext_formats {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_EXTENDED_FORMATS]);
-        }
-        if self.need_image_query {
-            push_inst(&mut out, OP_CAPABILITY, &[50]); // ImageQuery
-        }
-        if self.need_derivative_control {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_DERIVATIVE_CONTROL]);
-        }
-        if self.need_storage_read_without_fmt {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]);
-        }
-        if self.need_storage_write_without_fmt {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
-        }
+        if self.need_storage_ext_formats { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_EXTENDED_FORMATS]); }
+        if self.need_image_query { push_inst(&mut out, OP_CAPABILITY, &[50]); } // ImageQuery
+        if self.need_derivative_control { push_inst(&mut out, OP_CAPABILITY, &[CAP_DERIVATIVE_CONTROL]); }
+        if self.need_storage_read_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]); }
+        if self.need_storage_write_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]); }
+        self.emit_f16_capabilities(&mut out);
         // GLSL.std.450 import
-        let mut ext_words = vec![self.glsl_ext_id];
-        ext_words.extend_from_slice(&encode_str("GLSL.std.450"));
-        push_inst(&mut out, OP_EXT_INST_IMPORT, &ext_words);
+        push_inst_str(&mut out, OP_EXT_INST_IMPORT, &[self.glsl_ext_id], "GLSL.std.450", &[]);
         // MemoryModel Logical(0) GLSL450(1)
         push_inst(&mut out, OP_MEMORY_MODEL, &[0, 1]);
         out.extend_from_slice(&self.entry_points);

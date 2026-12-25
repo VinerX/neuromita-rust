@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use crate::win_com::d3d12::*;
 use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
+use super::cache::{Dx12PipelineCache, format_pso_name, hash_compute_pso, hash_graphics_pso};
 use super::Dx12PipelineLayout;
 use crate::dx12::command::pass_state::MAX_VERTEX_BUFFERS;
-use crate::dx12::shader::{Dx12ShaderModule, ShaderStageKind};
+use crate::dx12::shader::{Dx12ShaderModule, Dx12ShaderRef, ShaderStageKind};
 use crate::dx12::{
     Dx12Error, borrow_interface_temporarily, map_blend_factor, map_blend_op, map_compare_function,
     map_stencil_op, map_texture_format, map_topology, map_vertex_format, set_debug_name,
@@ -55,6 +56,30 @@ pub struct Dx12RenderPipelineDescriptor<'a> {
     pub fragment: Option<Dx12FragmentState<'a>>,
 }
 
+pub(crate) struct Dx12VertexStageRef<'a> {
+    pub(crate) module: Dx12ShaderRef<'a>,
+    pub(crate) entry_point: &'a str,
+    pub(crate) buffers: &'a [Option<types::VertexBufferLayout<'a>>],
+    pub(crate) constants: &'a [(&'a str, f64)],
+}
+
+pub(crate) struct Dx12FragmentStageRef<'a> {
+    pub(crate) module: Dx12ShaderRef<'a>,
+    pub(crate) entry_point: &'a str,
+    pub(crate) targets: &'a [Option<types::ColorTargetState>],
+    pub(crate) constants: &'a [(&'a str, f64)],
+}
+
+pub(crate) struct Dx12RenderPipelineRef<'a> {
+    pub(crate) label: types::Label<'a>,
+    pub(crate) layout: &'a Dx12PipelineLayout,
+    pub(crate) vertex: Dx12VertexStageRef<'a>,
+    pub(crate) primitive: types::PrimitiveState,
+    pub(crate) depth_stencil: Option<types::DepthStencilState>,
+    pub(crate) multisample: types::MultisampleState,
+    pub(crate) fragment: Option<Dx12FragmentStageRef<'a>>,
+}
+
 /// Concrete zero-vtable DX12 graphics pipeline state.
 ///
 /// Drops all shader bytecode/IR immediately after `CreateGraphicsPipelineState` returns.
@@ -64,12 +89,49 @@ pub struct Dx12RenderPipeline {
     pub layout: Arc<Dx12PipelineLayout>,
     pub topology: D3D_PRIMITIVE_TOPOLOGY,
     pub vertex_strides: Arc<[u32]>,
+    pub(crate) required_vertex_slots: u32,
 }
 
 impl Dx12RenderPipeline {
+    #[allow(dead_code)]
     pub(crate) fn new(
         device: &ID3D12Device,
         desc: &Dx12RenderPipelineDescriptor<'_>,
+    ) -> Result<Self, Dx12Error> {
+        Self::new_with_cache(device, desc, None)
+    }
+
+    pub(crate) fn new_with_cache(
+        device: &ID3D12Device,
+        desc: &Dx12RenderPipelineDescriptor<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Self, Dx12Error> {
+        let ref_desc = Dx12RenderPipelineRef {
+            label: desc.label,
+            layout: desc.layout,
+            vertex: Dx12VertexStageRef {
+                module: Dx12ShaderRef::Module(desc.vertex.module),
+                entry_point: desc.vertex.entry_point,
+                buffers: desc.vertex.buffers,
+                constants: desc.vertex.constants,
+            },
+            primitive: desc.primitive,
+            depth_stencil: desc.depth_stencil.clone(),
+            multisample: desc.multisample,
+            fragment: desc.fragment.as_ref().map(|f| Dx12FragmentStageRef {
+                module: Dx12ShaderRef::Module(f.module),
+                entry_point: f.entry_point,
+                targets: f.targets,
+                constants: f.constants,
+            }),
+        };
+        Self::new_with_cache_ref(device, &ref_desc, cache)
+    }
+
+    pub(crate) fn new_with_cache_ref(
+        device: &ID3D12Device,
+        desc: &Dx12RenderPipelineRef<'_>,
+        cache: Option<&Dx12PipelineCache>,
     ) -> Result<Self, Dx12Error> {
         let vs_pre = desc.vertex.module.try_resolve_precompiled(
             desc.vertex.entry_point,
@@ -121,11 +183,13 @@ impl Dx12RenderPipeline {
         }
         let mut input_elements = Vec::new();
         let mut vertex_strides = Vec::with_capacity(desc.vertex.buffers.len());
+        let mut required_vertex_slots = 0u32;
         for (slot, opt_buf) in desc.vertex.buffers.iter().enumerate() {
             let Some(vbuf) = opt_buf else {
                 vertex_strides.push(0);
                 continue;
             };
+            required_vertex_slots |= 1u32 << slot;
             let stride = u32::try_from(vbuf.array_stride).map_err(|_| {
                 Dx12Error::InvalidArgument(format!(
                     "vertex buffer slot {slot} array_stride {} exceeds u32::MAX",
@@ -317,11 +381,41 @@ impl Dx12RenderPipeline {
             ..Default::default()
         };
 
+        let cache_name = cache.filter(|c| c.is_valid()).map(|_| {
+            // SAFETY: every `SemanticName` in `input_elements` is static NUL-terminated `c"LOC"`.
+            let digest = unsafe {
+                hash_graphics_pso(
+                    &desc.layout.root_signature_hash,
+                    &vs_bytes,
+                    fs_bytes.as_deref(),
+                    &pso_desc,
+                    &input_elements,
+                )
+            };
+            format_pso_name(&digest)
+        });
+
         // Serialize raw PSO creation process-wide to prevent `dxilconv.dll+0xB28E5` crash!
         let raw: ID3D12PipelineState = {
             let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: all pointers inside `pso_desc` remain valid through the synchronous FFI call.
-            unsafe { device.CreateGraphicsPipelineState(&pso_desc) }
+            let cached = match (cache, cache_name.as_ref()) {
+                (Some(c), Some(name)) => {
+                    // SAFETY: `name` is NUL-terminated and all pointers inside `pso_desc` remain
+                    // valid through the synchronous `LoadGraphicsPipeline` call.
+                    unsafe { c.load_graphics(name, &pso_desc) }
+                }
+                _ => None,
+            };
+            if let Some(hit) = cached {
+                Ok(hit)
+            } else {
+                // SAFETY: all pointers inside `pso_desc` remain valid through the synchronous FFI call.
+                let created = unsafe { device.CreateGraphicsPipelineState(&pso_desc) };
+                if let (Ok(pso), Some(c), Some(name)) = (&created, cache, cache_name.as_ref()) {
+                    c.store(name, pso);
+                }
+                created
+            }
         }
         .map_err(|e| Dx12Error::from_win("CreateGraphicsPipelineState", &e))?;
         set_debug_name(&raw, desc.label);
@@ -332,6 +426,7 @@ impl Dx12RenderPipeline {
             layout: Arc::new(desc.layout.clone()),
             topology,
             vertex_strides: vertex_strides.into(),
+            required_vertex_slots,
         })
     }
 }
@@ -345,6 +440,14 @@ pub struct Dx12ComputePipelineDescriptor<'a> {
     pub constants: &'a [(&'a str, f64)],
 }
 
+pub(crate) struct Dx12ComputePipelineRef<'a> {
+    pub(crate) label: types::Label<'a>,
+    pub(crate) layout: &'a Dx12PipelineLayout,
+    pub(crate) module: Dx12ShaderRef<'a>,
+    pub(crate) entry_point: &'a str,
+    pub(crate) constants: &'a [(&'a str, f64)],
+}
+
 /// Concrete zero-vtable DX12 compute pipeline state (zero retained shader IR).
 #[derive(Clone)]
 pub struct Dx12ComputePipeline {
@@ -353,9 +456,33 @@ pub struct Dx12ComputePipeline {
 }
 
 impl Dx12ComputePipeline {
+    #[allow(dead_code)]
     pub(crate) fn new(
         device: &ID3D12Device,
         desc: &Dx12ComputePipelineDescriptor<'_>,
+    ) -> Result<Self, Dx12Error> {
+        Self::new_with_cache(device, desc, None)
+    }
+
+    pub(crate) fn new_with_cache(
+        device: &ID3D12Device,
+        desc: &Dx12ComputePipelineDescriptor<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Self, Dx12Error> {
+        let ref_desc = Dx12ComputePipelineRef {
+            label: desc.label,
+            layout: desc.layout,
+            module: Dx12ShaderRef::Module(desc.module),
+            entry_point: desc.entry_point,
+            constants: desc.constants,
+        };
+        Self::new_with_cache_ref(device, &ref_desc, cache)
+    }
+
+    pub(crate) fn new_with_cache_ref(
+        device: &ID3D12Device,
+        desc: &Dx12ComputePipelineRef<'_>,
+        cache: Option<&Dx12PipelineCache>,
     ) -> Result<Self, Dx12Error> {
         let cs_bytes = desc
             .module
@@ -376,10 +503,30 @@ impl Dx12ComputePipeline {
             NodeMask: 0,
             ..Default::default()
         };
+        let cache_name = cache.filter(|c| c.is_valid()).map(|_| {
+            let digest = hash_compute_pso(&desc.layout.root_signature_hash, &cs_bytes, &pso_desc);
+            format_pso_name(&digest)
+        });
         let raw: ID3D12PipelineState = {
             let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: all pointers inside `pso_desc` remain valid through the synchronous FFI call.
-            unsafe { device.CreateComputePipelineState(&pso_desc) }
+            let cached = match (cache, cache_name.as_ref()) {
+                (Some(c), Some(name)) => {
+                    // SAFETY: `name` is NUL-terminated and all pointers inside `pso_desc` remain
+                    // valid through the synchronous `LoadComputePipeline` call.
+                    unsafe { c.load_compute(name, &pso_desc) }
+                }
+                _ => None,
+            };
+            if let Some(hit) = cached {
+                Ok(hit)
+            } else {
+                // SAFETY: all pointers inside `pso_desc` remain valid through the synchronous FFI call.
+                let created = unsafe { device.CreateComputePipelineState(&pso_desc) };
+                if let (Ok(pso), Some(c), Some(name)) = (&created, cache, cache_name.as_ref()) {
+                    c.store(name, pso);
+                }
+                created
+            }
         }
         .map_err(|e| Dx12Error::from_win("CreateComputePipelineState", &e))?;
         set_debug_name(&raw, desc.label);

@@ -1,8 +1,8 @@
 //! Node-level AT-SPI2 role, state, attribute, interface, bounds, and change-diff mapping.
 
-use std::collections::HashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
-use crate::filter::{FilterResult, common_filter as filter};
+use crate::filter::{FilterResult, VisibleClip, common_filter as filter, visible_clip_rect};
 use crate::geometry::{Affine, Point, Rect};
 use crate::long_text::long_text;
 use crate::model::NodeId;
@@ -10,7 +10,9 @@ use crate::roles::{Action, AriaCurrent, CustomAction, Live, Orientation, Role, T
 use crate::tree::NodeRef;
 
 use super::adapter::TreeAdapter;
-use super::table::is_table_cell;
+use super::collection::is_collection_role;
+use super::hypertext::has_links as has_hypertext_links;
+use super::table::{is_table_cell, is_table_role};
 use super::wire::{
     AtspiRole, CacheNode, CoordType, DocumentEvent, Interface, InterfaceSet, NodeIdOrRoot,
     ObjectEvent, Politeness, Property, State, StateSet, WindowBounds,
@@ -76,6 +78,7 @@ impl NodeWrapper<'_> {
         match self.0.role() {
             Role::Alert => AtspiRole::Notification,
             Role::AlertDialog => AtspiRole::Alert,
+            Role::Application => AtspiRole::Embedded,
             Role::Comment => AtspiRole::Section,
             Role::Article => AtspiRole::Article,
             Role::Banner | Role::Header => AtspiRole::Landmark,
@@ -197,7 +200,9 @@ impl NodeWrapper<'_> {
         }
         if filter(self.0) == FilterResult::Include {
             atspi_state.insert(State::Visible);
-            atspi_state.insert(State::Showing);
+            if !matches!(visible_clip_rect(self.0), VisibleClip::Hidden) {
+                atspi_state.insert(State::Showing);
+            }
         }
         if state.is_required() {
             atspi_state.insert(State::Required);
@@ -292,10 +297,13 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn attributes(&self) -> HashMap<&'static str, String> {
-        let mut attributes = HashMap::new();
+    pub(crate) fn attributes(&self) -> FxHashMap<&'static str, String> {
+        let mut attributes = FxHashMap::default();
         if let Some(placeholder) = self.0.placeholder() {
             attributes.insert("placeholder-text", placeholder.to_string());
+        }
+        if let Some(value_text) = self.value_text() {
+            attributes.insert("valuetext", value_text.to_string());
         }
         if let Some(position_in_set) = self.position_in_set() {
             attributes.insert("posinset", position_in_set);
@@ -305,6 +313,9 @@ impl NodeWrapper<'_> {
         }
         if let Some(current) = self.aria_current() {
             attributes.insert("current", current.to_string());
+        }
+        if let Some(shortcut) = self.0.keyboard_shortcut() {
+            attributes.insert("keyshortcuts", shortcut.to_owned());
         }
         if self.0.role() == Role::Heading {
             attributes.insert(
@@ -335,20 +346,30 @@ impl NodeWrapper<'_> {
         self.0.is_clickable(&filter) || !self.custom_actions().is_empty()
     }
 
+    pub(crate) fn supports_collection(&self) -> bool {
+        is_collection_role(self.0.role())
+    }
+
     pub(crate) fn supports_component(&self) -> bool {
         self.0.raw_bounds().is_some() || self.is_root()
     }
 
     pub(crate) fn supports_document(&self) -> bool {
-        self.0.role() == Role::RootWebArea
+        matches!(self.0.role(), Role::Document | Role::RootWebArea)
     }
 
     pub(crate) fn supports_editable_text(&self) -> bool {
         self.0.is_text_input() && self.supports_text()
     }
 
+    /// Expose `Hyperlink` on all `Role::Link` nodes (including href-less action links) so every
+    /// target returned by `Hypertext::GetLink` serves `org.a11y.atspi.Hyperlink`.
     pub(crate) fn supports_hyperlink(&self) -> bool {
-        self.0.supports_url()
+        self.0.role() == Role::Link
+    }
+
+    pub(crate) fn supports_hypertext(&self) -> bool {
+        self.supports_text() && has_hypertext_links(self.0)
     }
 
     pub(crate) fn supports_image(&self) -> bool {
@@ -372,6 +393,9 @@ impl NodeWrapper<'_> {
         if self.supports_action() {
             interfaces.insert(Interface::Action);
         }
+        if self.supports_collection() {
+            interfaces.insert(Interface::Collection);
+        }
         if self.supports_component() {
             interfaces.insert(Interface::Component);
         }
@@ -384,17 +408,24 @@ impl NodeWrapper<'_> {
         if self.supports_hyperlink() {
             interfaces.insert(Interface::Hyperlink);
         }
+        let supports_text = self.supports_text();
+        if supports_text && has_hypertext_links(self.0) {
+            interfaces.insert(Interface::Hypertext);
+        }
         if self.supports_image() {
             interfaces.insert(Interface::Image);
         }
         if self.supports_selection() {
             interfaces.insert(Interface::Selection);
         }
-        if self.supports_text() {
+        if supports_text {
             interfaces.insert(Interface::Text);
         }
         if self.supports_value() {
             interfaces.insert(Interface::Value);
+        }
+        if is_table_role(self.0.role()) {
+            interfaces.insert(Interface::Table);
         }
         if is_table_cell(self.0) {
             interfaces.insert(Interface::TableCell);
@@ -430,6 +461,14 @@ impl NodeWrapper<'_> {
             .unwrap_or_default()
     }
 
+    pub(crate) fn get_action_key_binding(&self, index: i32) -> String {
+        if index == 0 && self.0.is_clickable(&filter) {
+            self.0.keyboard_shortcut().unwrap_or_default().to_owned()
+        } else {
+            String::new()
+        }
+    }
+
     fn raw_bounds_and_transform(&self) -> (Option<Rect>, Affine) {
         (self.0.raw_bounds(), self.0.direct_transform())
     }
@@ -463,8 +502,8 @@ impl NodeWrapper<'_> {
         })
     }
 
-    pub(crate) fn document_attributes(&self) -> HashMap<&'static str, String> {
-        let mut attributes = HashMap::new();
+    pub(crate) fn document_attributes(&self) -> FxHashMap<&'static str, String> {
+        let mut attributes = FxHashMap::default();
         if let Some(title) = self.0.label() {
             attributes.insert("Title", title);
         }
@@ -483,6 +522,16 @@ impl NodeWrapper<'_> {
 
     pub(crate) fn current_value(&self) -> Option<f64> {
         self.0.numeric_value().filter(|v| v.is_finite())
+    }
+
+    /// Human-readable value text (`valuetext` / `Value.Text`) for nodes exposing `Value`.
+    /// Excludes password inputs (never leak raw values) and label-from-value nodes, and reads
+    /// `raw_value()` directly so controls without an explicit value string do not echo text runs.
+    pub(crate) fn value_text(&self) -> Option<&str> {
+        if !self.supports_value() || self.0.is_password_input() || self.0.label_comes_from_value() {
+            return None;
+        }
+        self.0.raw_value().filter(|v| !v.is_empty())
     }
 
     pub(crate) fn notify_changes(
@@ -550,7 +599,7 @@ impl NodeWrapper<'_> {
             adapter.emit_object_event(self.id(), ObjectEvent::PropertyChanged(Property::Role(role)));
         }
         if let Some(value) = self.current_value()
-            && Some(value) != old.current_value()
+            && (Some(value) != old.current_value() || self.value_text() != old.value_text())
         {
             adapter.emit_object_event(
                 self.id(),
@@ -579,16 +628,55 @@ impl NodeWrapper<'_> {
     }
 
     fn notify_children_changes(&self, adapter: &TreeAdapter, old: &NodeWrapper<'_>) {
-        let old_filtered_children: Vec<NodeId> = old.filtered_child_ids().collect();
-        let new_filtered_children: Vec<NodeId> = self.filtered_child_ids().collect();
-        for (index, child) in new_filtered_children.iter().enumerate() {
-            if !old_filtered_children.contains(child) {
-                adapter.emit_object_event(self.id(), ObjectEvent::ChildAdded(index, *child));
+        const LINEAR_DIFF_LIMIT: usize = 16;
+        let mut old_iter = old.filtered_child_ids();
+        let mut new_iter = self.filtered_child_ids();
+        let mut prefix = 0;
+        let (first_old, first_new) = loop {
+            match (old_iter.next(), new_iter.next()) {
+                (Some(a), Some(b)) if a == b => prefix += 1,
+                (None, None) => return,
+                pair => break pair,
+            }
+        };
+        let old_tail: Vec<NodeId> = first_old.into_iter().chain(old_iter).collect();
+        let new_tail: Vec<NodeId> = first_new.into_iter().chain(new_iter).collect();
+        let suffix = old_tail
+            .iter()
+            .rev()
+            .zip(new_tail.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old_mid = &old_tail[..old_tail.len() - suffix];
+        let new_mid = &new_tail[..new_tail.len() - suffix];
+        let id = self.id();
+        if old_mid.is_empty()
+            || new_mid.is_empty()
+            || (old_mid.len() <= LINEAR_DIFF_LIMIT && new_mid.len() <= LINEAR_DIFF_LIMIT)
+        {
+            for (offset, &child) in new_mid.iter().enumerate() {
+                if !old_mid.contains(&child) {
+                    adapter.emit_object_event(id, ObjectEvent::ChildAdded(prefix + offset, child));
+                }
+            }
+            for &child in old_mid {
+                if !new_mid.contains(&child) {
+                    adapter.emit_object_event(id, ObjectEvent::ChildRemoved(child));
+                }
+            }
+            return;
+        }
+        let old_set: FxHashSet<NodeId> = old_mid.iter().copied().collect();
+        for (offset, &child) in new_mid.iter().enumerate() {
+            if !old_set.contains(&child) {
+                adapter.emit_object_event(id, ObjectEvent::ChildAdded(prefix + offset, child));
             }
         }
-        for child in old_filtered_children {
-            if !new_filtered_children.contains(&child) {
-                adapter.emit_object_event(self.id(), ObjectEvent::ChildRemoved(child));
+        drop(old_set);
+        let new_set: FxHashSet<NodeId> = new_mid.iter().copied().collect();
+        for &child in old_mid {
+            if !new_set.contains(&child) {
+                adapter.emit_object_event(id, ObjectEvent::ChildRemoved(child));
             }
         }
     }

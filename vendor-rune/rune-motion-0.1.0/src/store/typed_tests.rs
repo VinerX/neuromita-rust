@@ -592,3 +592,308 @@ fn release_flushes_due_sanitizes_bounds_sets_logical_end_and_clears_scene_owned(
     assert_eq!(rtid, stid);
     assert!(!scene.store().is_scene_owned(rtid));
 }
+
+#[test]
+fn touch_log_preserves_settled_and_set_touches_across_ticks_and_overflows_cleanly() {
+    let mut store = AnimationStore::new();
+    let n1 = NodeId(41);
+    let n2 = NodeId(42);
+    assert_eq!(store.touch_seq(), 0);
+    assert_eq!(store.touches_since(0), Some((&[][..], &[][..])));
+    assert_eq!(store.touches_since(5), None);
+
+    // Direct `set` is logged on `tick` and survives later idle ticks that clear `touched`.
+    store.set(n1, TEST_X, 5.0);
+    store.tick();
+    let s1 = store.touch_seq();
+    assert_eq!(s1, 1);
+    store.tick();
+    assert_eq!(store.touched().count(), 0);
+    assert_eq!(store.touches_since(0), Some((&[(n1, TEST_X.id)][..], &[][..])));
+
+    // Non-spatial settlements (e.g. >256 opacity/rotation/blur/presence-opacity) never enter or
+    // overflow the ring, preserving prior spatial touches intact.
+    for k in 0..300u64 {
+        store.set(NodeId(1_000 + k), prop::OPACITY, 0.5);
+        store.set(NodeId(2_000 + k), prop::ROTATION, 1.0);
+        store.set(NodeId(3_000 + k), prop::PRESENCE_OPACITY, 0.25);
+    }
+    store.tick();
+    assert_eq!(store.touch_seq(), s1);
+    assert_eq!(store.touches_since(0), Some((&[(n1, TEST_X.id)][..], &[][..])));
+
+    // Running animation does not spam the ring mid-flight, then logs once on settle.
+    store.set(n2, TEST_X, 0.0);
+    store.tick();
+    let s2 = store.touch_seq();
+    store.animate(n2, TEST_X, 10.0, Curve::linear(1.0));
+    store.tick_at(0.5);
+    assert_eq!(store.touch_seq(), s2, "mid-flight tick must not log a retirement");
+    store.tick_at(1.5);
+    let s3 = store.touch_seq();
+    assert_eq!(s3, s2 + 1);
+    store.tick_at(2.0);
+    assert_eq!(store.touched().count(), 0);
+    assert_eq!(store.touches_since(s2), Some((&[(n2, TEST_X.id)][..], &[][..])));
+
+    // Exceeding ring capacity wraps cleanly: stale cursor overflows, wrap-spanning cursor stays exact.
+    for k in 0..257u64 {
+        store.set(NodeId(100 + k), TEST_X, k as f32);
+        store.tick();
+    }
+    assert_eq!(store.touches_since(s3), None);
+    let cur = store.touch_seq();
+    let (a, b) = store.touches_since(cur - 6).expect("recent cursor within ring");
+    assert!(!a.is_empty() && !b.is_empty(), "expected wrap-spanning slices: {a:?} / {b:?}");
+    let got: Vec<_> = a.iter().chain(b).copied().collect();
+    assert_eq!(
+        got,
+        (251..257u64).map(|k| (NodeId(100 + k), TEST_X.id)).collect::<Vec<_>>()
+    );
+    assert_eq!(store.touches_since(cur + 1), None);
+
+    // Custom filter excludes non-spatial custom `PropClass::Spatial` props (e.g. dash phase).
+    const PAINT_ONLY: Prop<f32> = Prop::custom(94, PropClass::Spatial);
+    store.set_touch_log_filter(|p| p == TEST_X.id);
+    for k in 0..300u64 {
+        store.set(NodeId(4_000 + k), PAINT_ONLY, k as f32);
+    }
+    store.tick();
+    assert_eq!(store.touch_seq(), cur);
+    assert!(store.touches_since(cur - 6).is_some());
+}
+
+#[test]
+fn node_tracks_fingerprint_is_order_independent_and_distinguishes_absent_zero_and_nan() {
+    const P_A: Prop<f32> = Prop::custom(110, PropClass::Opacity);
+    const P_B: Prop<f32> = Prop::custom(111, PropClass::Spatial);
+    let mut s = AnimationStore::new();
+    let n1 = NodeId(1);
+    let n2 = NodeId(2);
+    assert_eq!(s.node_tracks_fingerprint(n1), (0, 0));
+
+    s.set(n1, P_A, 0.0);
+    let fp_zero = s.node_tracks_fingerprint(n1);
+    assert_eq!(fp_zero.0, 1);
+    assert_ne!(fp_zero, (0, 0));
+
+    s.set(n1, P_A, f32::from_bits(u32::MAX));
+    let fp_nan = s.node_tracks_fingerprint(n1);
+    assert_eq!(fp_nan.0, 1);
+    assert_ne!(fp_nan, fp_zero);
+
+    s.set(n1, P_A, 1.5);
+    s.set(n1, P_B, -2.25);
+    s.set(n2, P_B, -2.25);
+    s.set(n2, P_A, 1.5);
+    assert_eq!(s.node_tracks_fingerprint(n1), s.node_tracks_fingerprint(n2));
+    assert_eq!(s.node_tracks_fingerprint(n1).0, 2);
+
+    s.remove_node(n1);
+    assert_eq!(s.node_tracks_fingerprint(n1), (0, 0));
+}
+
+fn pulse_fade() -> Anim {
+    use crate::{curve::Velocity, easing::Easing};
+    Anim { blend: Blend::Merge, velocity: Velocity::Zero, ..Anim::new(Curve::tween(0.2, Easing::EASE)) }
+}
+
+#[test]
+fn repeated_pulse_preserves_in_flight_merge_enter_and_reaches_waiting() {
+    use crate::curve::AnimExt;
+    let (fade, mut store, n) = (pulse_fade(), AnimationStore::new(), NodeId(201));
+    let id = store.set(n, prop::OPACITY, 0.0);
+    let t = id.index_usize();
+    store.pulse(n, prop::OPACITY, 1.0, fade, 0.0, fade.delay(0.8));
+    let settle0 = store.t_settle_at[t];
+    assert!((settle0 - f64::from(0.2_f32)).abs() < 1e-9);
+    store.tick();
+    let (mut prev, mut waiting_frame) = (0.0_f32, None);
+    for frame in 1..=20_u32 {
+        store.set_time(f64::from(frame) / 60.0);
+        store.pulse(n, prop::OPACITY, 1.0, fade, 0.0, fade.delay(0.8));
+        assert_eq!(store.t_settle_at[t], settle0, "frame {frame}: enter tween restarted");
+        store.tick();
+        let v = store.get(n, prop::OPACITY).unwrap();
+        assert!(prev <= v && v <= 1.0, "frame {frame}: prev={prev} v={v}");
+        prev = v;
+        if matches!(store.mode(t), tracks::Mode::Waiting { .. }) { waiting_frame.get_or_insert(frame); }
+    }
+    let last_due = 20.0 / 60.0 + f64::from(0.8_f32);
+    assert_eq!(waiting_frame, Some(13));
+    assert_eq!(store.get(n, prop::OPACITY), Some(1.0));
+    assert!(!store.is_moving(n, prop::OPACITY));
+    assert!(matches!(store.mode(t), tracks::Mode::Waiting { due } if (due - last_due).abs() < 1e-9));
+    assert!((store.waiting_until().unwrap() - last_due).abs() < 1e-9);
+}
+
+#[test]
+fn scene_pulse_during_hold_plateau_extends_waiting_until_and_fades_after_silence() {
+    use crate::{curve::AnimExt, scene::{Mount, NodeSpec, Scene}, value::Rect};
+    let (fade, mut scene, n) = (pulse_fade(), Scene::new(), NodeId(202));
+    scene.insert(n, NodeSpec::new(Rect::new(0.0, 0.0, 8.0, 40.0)).opacity(0.0), Mount::Initial);
+    scene.frame_at(0.0);
+    scene.pulse(NodeId(999), prop::OPACITY, 1.0, fade, 0.0, fade.delay(0.8));
+    scene.pulse(n, prop::OPACITY, 1.0, fade, 0.0, fade.delay(0.8));
+    scene.frame_at(0.25);
+    let t = scene.store().track_id(n, prop::OPACITY).unwrap().index_usize();
+    assert_eq!(scene.get(n, prop::OPACITY), Some(1.0));
+    for now in [0.4, 0.6, 0.9] {
+        scene.set_time(now);
+        scene.pulse(n, prop::OPACITY, 1.0, fade, 0.0, fade.delay(0.8));
+        let want = now + f64::from(0.8_f32);
+        assert_eq!(scene.store().get(n, prop::OPACITY), Some(1.0));
+        assert!(matches!(scene.store().mode(t), tracks::Mode::Waiting { due } if (due - want).abs() < 1e-9));
+        assert!((scene.store().waiting_until().unwrap() - want).abs() < 1e-9);
+        scene.frame();
+        assert_eq!(scene.presented(n).unwrap().opacity, 1.0);
+    }
+    scene.frame_at(1.2);
+    assert!(scene.changed().is_empty());
+    scene.frame_at(1.8);
+    let mid = scene.presented(n).unwrap().opacity;
+    assert!(mid > 0.0 && mid < 1.0, "mid={mid}");
+    scene.frame_at(1.95);
+    assert_eq!(scene.presented(n).unwrap().opacity, 0.0);
+    assert!(!scene.store().is_animating(n, prop::OPACITY) && scene.store().waiting_until().is_none());
+}
+
+#[test]
+fn pulse_during_fade_out_restarts_enter_and_equal_targets_cancel_pending() {
+    use crate::curve::AnimExt;
+    let (fade, mut store, n) = (pulse_fade(), AnimationStore::new(), NodeId(203));
+    let id = store.set(n, prop::OPACITY, 0.0);
+    let t = id.index_usize();
+    let l = store.t_lane0[t] as usize;
+    store.pulse(n, prop::OPACITY, 1.0, fade, 0.0, fade.delay(0.8));
+    store.tick_at(0.9);
+    let mid = store.get(n, prop::OPACITY).unwrap();
+    assert!(mid > 0.0 && mid < 1.0 && store.l_target[l] == 0.0, "mid={mid}");
+    store.pulse(n, prop::OPACITY, 1.0, fade, 0.0, fade.delay(0.8));
+    assert!(store.l_target[l] == 1.0 && store.is_moving(n, prop::OPACITY));
+    assert!((store.t_settle_at[t] - (0.9 + f64::from(0.2_f32))).abs() < 1e-9);
+    assert!((store.t_next_due[t] - (0.9 + f64::from(0.8_f32))).abs() < 1e-9);
+    store.tick_at(1.0);
+    let rising = store.get(n, prop::OPACITY).unwrap();
+    assert!(rising > mid && rising < 1.0, "rising={rising} mid={mid}");
+    store.tick_at(1.15);
+    assert_eq!(store.get(n, prop::OPACITY), Some(1.0));
+    store.pulse(n, prop::OPACITY, 1.0, fade, 0.0, fade.delay(0.8).completion(77));
+    store.pulse(n, prop::OPACITY, 1.0, fade, 1.0, fade.delay(0.8));
+    assert_eq!(store.t_next_due[t], f64::INFINITY);
+    assert_eq!(store.waiting_until(), None);
+    store.tick_at(1.2);
+    assert!(store.is_settled(id));
+    assert!(store.events().iter().any(|e| matches!(e, MotionEvent::Completed { token: 77, finished: false, .. })));
+}
+
+#[test]
+fn prop_mask_tracks_insert_remove_collision_and_compact() {
+    const P_LOW: Prop<f32> = Prop::custom(64, PropClass::Opacity);
+    const P_COLLIDE: Prop<f32> = Prop::custom(64 + 128, PropClass::Opacity);
+    let mut s = AnimationStore::new();
+    let (n1, n2) = (NodeId(1), NodeId(2));
+
+    assert_eq!(s.prop_mask, 0);
+    assert!(!s.has_prop_bucket(P_LOW.id));
+    assert!(!s.has_prop_bucket(prop::OPACITY.id));
+
+    let t1 = s.set(n1, P_LOW, 0.25);
+    assert!(s.has_prop_bucket(P_LOW.id));
+    assert!(!s.has_prop_bucket(prop::OPACITY.id), "64 and 0 stay in disjoint 128-bit buckets");
+    assert_eq!(s.prop_counts[64], 1);
+
+    // Overwriting an existing `(node, prop)` entry must not double-count its bucket.
+    s.set(n1, P_LOW, 0.75);
+    assert_eq!(s.prop_counts[64], 1);
+
+    // A second property sharing bucket `64` (`64 + 128`) increments the bucket count.
+    let t2 = s.set(n2, P_COLLIDE, 1.0);
+    s.set_scene_owned(t1, true);
+    s.set_scene_owned(t2, true);
+    assert_eq!(s.prop_counts[64], 2);
+    assert_eq!(s.get(n1, P_LOW), Some(0.75));
+    assert_eq!(s.get(n2, P_COLLIDE), Some(1.0));
+    assert_eq!(s.get(n1, prop::OPACITY), None);
+
+    // Force slab sparsity (> 64 free slots) so `compact_with_remap` runs the live rebuild path.
+    for k in 10..210_u64 {
+        let tk = s.set(NodeId(k), prop::SCALE, 1.0);
+        s.set_scene_owned(tk, true);
+    }
+    assert!(s.has_prop_bucket(prop::SCALE.id));
+    for k in 10..210_u64 {
+        s.remove_node(NodeId(k));
+    }
+    assert!(!s.has_prop_bucket(prop::SCALE.id));
+
+    // Removing one colliding track keeps the bucket bit set for the survivor.
+    s.remove_node(n1);
+    assert_eq!(s.prop_counts[64], 1);
+    assert!(s.has_prop_bucket(P_COLLIDE.id));
+    assert_eq!(s.get(n1, P_LOW), None);
+    assert_eq!(s.get(n2, P_COLLIDE), Some(1.0));
+
+    // Live-track compaction must return `Some(remap)` and preserve the colliding bucket.
+    let remap = s.compact_with_remap().expect("sparse scene-owned store must compact live tracks");
+    assert!(!remap.is_empty());
+    assert_eq!(s.prop_counts[64], 1);
+    assert!(s.has_prop_bucket(P_COLLIDE.id));
+    assert_eq!(s.get(n2, P_COLLIDE), Some(1.0));
+
+    // Force sparsity again and remove the final track so the empty-reset branch returns `Some(vec![])`.
+    for k in 300..500_u64 {
+        let tk = s.set(NodeId(k), P_LOW, 0.5);
+        s.set_scene_owned(tk, true);
+    }
+    for k in 300..500_u64 {
+        s.remove_node(NodeId(k));
+    }
+    s.remove_node(n2);
+    assert_eq!(s.prop_counts[64], 0);
+    assert_eq!(s.prop_mask, 0);
+    assert_eq!(s.get(n2, P_COLLIDE), None);
+    assert_eq!(s.compact_with_remap(), Some(Vec::new()));
+    assert_eq!(s.prop_mask, 0);
+}
+
+#[test]
+fn is_node_animating_and_fused_fingerprint_match_across_active_counts() {
+    let mut store = AnimationStore::new();
+    let probe = NodeId(99);
+    assert!(!store.is_node_animating(probe));
+    assert_eq!(store.node_animating_and_fingerprint_except(probe, prop::FRAME.id), (false, (0, 0)));
+
+    // Step across the `active.len() <= 4` linear-scan threshold (1..=6 active tracks).
+    for k in 1..=6_u64 {
+        let id = NodeId(k);
+        store.set(id, TEST_X, 0.0);
+        store.animate(id, TEST_X, 10.0 * k as f32, Spring::SMOOTH);
+        store.set(id, prop::FRAME, crate::value::Rect::new(0.0, 0.0, 10.0, 10.0));
+        for check in 1..=8_u64 {
+            let cid = NodeId(check);
+            let expected_anim = check <= k;
+            assert_eq!(store.is_node_animating(cid), expected_anim, "k={k} check={check}");
+            assert_eq!(
+                store.node_animating_and_fingerprint_except(cid, prop::FRAME.id),
+                (expected_anim, store.node_tracks_fingerprint_except(cid, prop::FRAME.id)),
+                "k={k} check={check}"
+            );
+        }
+    }
+
+    // Animating only `skip_prop` still sets `is_animating == true` while omitting it from fingerprint.
+    let frame_only = NodeId(50);
+    store.set(frame_only, prop::FRAME, crate::value::Rect::new(0.0, 0.0, 10.0, 10.0));
+    store.animate(frame_only, prop::FRAME, crate::value::Rect::new(5.0, 0.0, 10.0, 10.0), Spring::SMOOTH);
+    assert_eq!(
+        store.node_animating_and_fingerprint_except(frame_only, prop::FRAME.id),
+        (true, (0, 0))
+    );
+    store.set(frame_only, TEST_X, 3.5);
+    let fp = store.node_tracks_fingerprint_except(frame_only, prop::FRAME.id);
+    assert_eq!(fp.0, 1);
+    assert_eq!(store.node_animating_and_fingerprint_except(frame_only, prop::FRAME.id), (true, fp));
+    store.remove(frame_only, prop::FRAME);
+    assert_eq!(store.node_animating_and_fingerprint_except(frame_only, prop::FRAME.id), (false, fp));
+}

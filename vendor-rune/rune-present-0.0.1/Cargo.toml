@@ -19,24 +19,16 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Zero-GPU, zero-windowing independent presentation engine, retained-layer composition bridge, and frame-timing/pacing state machines for Rune."
+description = "Zero-GPU, zero-windowing frame-timing, pose-telemetry, and pacing state machines for Rune."
 readme = false
 license = "MIT"
 
 [features]
-default = ["retained-layers"]
-retained-layers = []
+default = []
 
 [lib]
 name = "rune_present"
 path = "src/lib.rs"
-
-[dependencies.bytemuck]
-version = "1.25"
-features = ["min_const_generics"]
-
-[dependencies.procwatch]
-path = '..\procwatch'
 
 [dependencies.rune-core]
 path = '..\rune-core'
@@ -44,9 +36,6 @@ default-features = false
 
 [dependencies.rune-motion]
 path = '..\rune-motion'
-
-[dependencies.rune-paint]
-path = '..\rune-paint'
 
 [lints.clippy]
 assertions_on_constants = "allow"

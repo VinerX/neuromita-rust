@@ -318,11 +318,15 @@ impl TextGeometryLine {
 }
 
 /// A text field bound to a [`TextEdit`] in app state.
-#[derive(Clone)]
+///
+/// The detached [`TextEdit`] snapshot lives behind [`crate::cold::SharedBox`] so cloning a
+/// non-secure `InputSpec` during borrowed `memo`/`region` flattening shares the backing buffer
+/// (and preserves its `(ptr, len)` edit hint and certified hash) while keeping per-node styling
+/// and override flags independent. Secure snapshots are always deep-cloned on clone/flatten.
 pub struct InputSpec {
     /// Text edits are immediate, but dependent layout (e.g. filtered results) may animate.
     pub animate_layout: bool,
-    pub edit: TextEdit,
+    pub edit: crate::cold::SharedBox<TextEdit>,
     pub placeholder: String,
     pub placeholder_color: Color,
     /// [`El::placeholder_font`]: the placeholder's own style, as CSS's `::placeholder`; else the field's.
@@ -392,6 +396,8 @@ pub struct InputSpec {
     pub selection_change: Option<PressFn>,
     #[doc(hidden)] pub paste: Option<InputPasteFn>,
     pub copy: Option<InputCopyFn>,
+    /// [`El::on_adaptive_glyph`]: inline adaptive image glyph (e.g. iOS 18.0+ Genmoji) callback.
+    #[doc(hidden)] pub adaptive_glyph: Option<InputAdaptiveGlyphFn>,
     #[doc(hidden)] pub field_menu: Option<(FieldMenuBuildFn, FieldMenuPickFn)>,
     /// [`El::without_field_menu`]: suppress the built-in context menu while keeping secondary-click editing.
     #[doc(hidden)] pub field_menu_disabled: bool,
@@ -409,6 +415,10 @@ pub struct InputSpec {
     #[doc(hidden)] pub drag_selection: bool,
     /// [`El::accepts_text_drop`]: built-in plain-text drag-and-drop insertion into this field.
     #[doc(hidden)] pub accepts_text_drop: bool,
+    /// [`El::indent_with_tab`]: unmodified `Tab` / `Shift+Tab` indent or outdent rich code blocks and list items.
+    #[doc(hidden)] pub indent_with_tab: bool,
+    /// [`El::coalesce_edits`]: caller guarantees plain edits keep binding and edit policy stable.
+    #[doc(hidden)] pub coalesce_edits: bool,
     /// [`El::multi_caret_click`]: modifier key mode for additive pointer multi-caret clicks/drags.
     #[doc(hidden)] pub multi_caret_click: MultiCaretClick,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
@@ -417,7 +427,7 @@ pub struct InputSpec {
     #[doc(hidden)] pub selectable: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
     #[doc(hidden)] pub local_only: bool,
-    /// `El::secure`: mirrors inherited secure ancestry onto offscreen virtual inputs.
+    /// `El::secure`: mirrors inherited secure ancestry onto flattened and offscreen virtual inputs.
     #[doc(hidden)] pub secure: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     #[doc(hidden)] pub selection_style: Option<SelectionStyle>,
@@ -431,6 +441,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub autocapitalize: Option<Autocapitalize>,
     /// [`El::autocorrect`]: virtual keyboard autocorrection, suggestions, and smart punctuation override.
     #[doc(hidden)] pub autocorrect: Option<bool>,
+    /// [`El::writing_tools`]: system Writing Tools (proofread, rewrite, summarize) behavior.
+    #[doc(hidden)] pub writing_tools: WritingTools,
     /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
     /// [`El::text_replacement`]: explicit text-substitution settings (`None` leaves the model's
     /// own `TextEdit::substitutions` untouched, off by default).
@@ -442,6 +454,18 @@ pub struct InputSpec {
 }
 
 impl InputSpec {
+    /// Effective Writing Tools policy after clamping [`El::secure`] fields (including inherited
+    /// secure ancestry) and non-prose [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`,
+    /// `Tel`, `None`) to [`WritingTools::None`].
+    #[inline]
+    #[doc(hidden)] pub fn effective_writing_tools(&self) -> WritingTools {
+        if self.secure || self.edit.is_secure() || !matches!(self.input_mode, InputMode::Text | InputMode::Search) {
+            WritingTools::None
+        } else {
+            self.writing_tools
+        }
+    }
+
     /// Effective text-substitution flags after enforcing automatic suppression on secure/password
     /// fields and non-prose input modes (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
     #[inline]
@@ -563,12 +587,34 @@ impl From<bool> for MultiCaretClick {
     }
 }
 
+/// System Writing Tools (proofread, rewrite, summarize) behavior for a [`text_input`]
+/// ([`El::writing_tools`]).
+///
+/// Mirrors UIKit's `UIWritingToolsBehavior` and AppKit's `NSWritingToolsBehavior`. Defaults to
+/// [`WritingTools::Default`], letting the platform pick the experience. Automatically clamped to
+/// [`WritingTools::None`] on [`El::secure`] fields (including fields inside a secure subtree) and
+/// on non-prose [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+/// Ignored on platforms without system Writing Tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WritingTools {
+    /// Let the platform choose the appropriate Writing Tools experience (the default).
+    #[default]
+    Default,
+    /// Disable Writing Tools for this field (for example code, identifiers, or tokens).
+    None,
+    /// Request the limited overlay-panel Writing Tools experience when available.
+    Limited,
+    /// Request the complete inline Writing Tools experience when available.
+    Complete,
+}
+
 impl InputSpec {
     #[doc(hidden)] pub fn new(edit: TextEdit, model_flags: InputModelFlags) -> Self {
         crate::el::used::mark_edit();
+        let writing_tools = if edit.is_secure() { WritingTools::None } else { WritingTools::Default };
         Self {
             animate_layout: false,
-            edit,
+            edit: crate::cold::SharedBox::new(edit),
             placeholder: String::new(),
             placeholder_color: Color::WHITE.alpha(0.4),
             placeholder_style: None,
@@ -618,6 +664,7 @@ impl InputSpec {
             selection_change: None,
             paste: None,
             copy: None,
+            adaptive_glyph: None,
             field_menu: None,
             field_menu_disabled: false,
             spellcheck: false,
@@ -626,6 +673,8 @@ impl InputSpec {
             select_all_on_focus: false,
             drag_selection: true,
             accepts_text_drop: true,
+            indent_with_tab: true,
+            coalesce_edits: false,
             multi_caret_click: MultiCaretClick::Off,
             read_only: false,
             selectable: false,
@@ -637,6 +686,7 @@ impl InputSpec {
             autofill: None,
             autocapitalize: None,
             autocorrect: None,
+            writing_tools,
             substitutions_override: None,
             text_replacements: None,
             geometry: None,
@@ -644,95 +694,11 @@ impl InputSpec {
     }
 }
 
-impl InputSpec {
-    /// Resets every non-`edit` field to match [`InputSpec::new`], dropping all closures, vectors,
-    /// and overrides strictly outside any pool borrow while keeping `edit.text`'s heap capacity.
-    /// Returns `false` if `self.edit.is_secure()` so secure specs drop and wipe immediately.
-    #[doc(hidden)] pub fn reset_for_pool(&mut self) -> bool {
-        if self.secure || !self.edit.reset_for_non_secure_pool() {
-            return false;
-        }
-        self.animate_layout = false;
-        self.placeholder = String::new();
-        self.placeholder_color = Color::WHITE.alpha(0.4);
-        self.placeholder_style = None;
-        self.caret = Color::WHITE;
-        self.selection = DEFAULT_SELECTION;
-        self.single_line = false;
-        self.input_budget = None;
-        self.placeholder_inked = false;
-        self.caret_inked = false;
-        self.caret_blink = true;
-        self.caret_style = None;
-        self.selection_inked = false;
-        self.model_flags = InputModelFlags::default();
-        self.revealed_override = None;
-        self.line_home_end_override = None;
-        self.return_inserts_newline_override = None;
-        self.concealed_override = None;
-        self.replacements_override = None;
-        self.byte_order_override = None;
-        self.viewport_text_fill = None;
-        self.decorations = SharedSpans::EMPTY;
-        self.decoration_strikes = Vec::new();
-        self.decoration_double_strikes = Vec::new();
-        self.decoration_double_underlines = Vec::new();
-        self.decoration_overlines = Vec::new();
-        self.decoration_lines = Vec::new();
-        self.highlights = Vec::new();
-        self.line_fills = Vec::new();
-        self.line_widgets = Vec::new();
-        self.line_layouts = Vec::new();
-        self.no_wrap_ranges = Vec::new();
-        self.span_styles = Vec::new();
-        self.rich_style = crate::edit::RichStyle::default();
-        self.code_block_style = crate::edit::CodeBlockStyle::DEFAULT;
-        self.pill_icon = None;
-        self.pill_image = None;
-        self.pill_inline_image = None;
-        self.pill_style = None;
-        self.pill_copy_text = None;
-        self.on_pill_press = None;
-        self.on_pill_secondary = None;
-        self.on_input_press = None;
-        self.access = None;
-        self.submit = None;
-        self.key = None;
-        self.change = None;
-        self.selection_change = None;
-        self.paste = None;
-        self.copy = None;
-        self.field_menu = None;
-        self.field_menu_disabled = false;
-        self.spellcheck = false;
-        self.spellcheck_skip = Vec::new();
-        self.reveal_caret_on_focus = false;
-        self.select_all_on_focus = false;
-        self.drag_selection = true;
-        self.accepts_text_drop = true;
-        self.multi_caret_click = MultiCaretClick::Off;
-        self.read_only = false;
-        self.selectable = false;
-        self.local_only = false;
-        self.secure = false;
-        self.selection_style = None;
-        self.input_mode = InputMode::Text;
-        self.enter_key_hint = None;
-        self.autofill = None;
-        self.autocapitalize = None;
-        self.autocorrect = None;
-        self.substitutions_override = None;
-        self.text_replacements = None;
-        self.geometry = None;
-        true
-    }
-}
-
 impl std::fmt::Debug for InputSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InputSpec")
             .field("animate_layout", &self.animate_layout)
-            .field("edit", &self.edit)
+            .field("edit", &*self.edit)
             .field("placeholder", &self.placeholder)
             .field("placeholder_color", &self.placeholder_color)
             .field("caret", &self.caret)

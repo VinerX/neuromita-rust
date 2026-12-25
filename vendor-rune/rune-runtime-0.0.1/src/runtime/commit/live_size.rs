@@ -8,6 +8,7 @@
 
 use super::*;
 
+mod cold;
 #[doc(hidden)] pub mod indices;
 #[doc(hidden)] pub mod reflow;
 #[doc(hidden)] pub use indices::LiveSizeScratch;
@@ -15,14 +16,28 @@ use super::*;
 
 /// Upper clamp (logical points) for `El::live_width` and `El::live_height`, keeping `f32`
 /// arithmetic accurate even at 4× display scale without overflowing Taffy or pixel snapping.
-#[doc(hidden)] pub const MAX_LIVE_SIZE: f32 = 1_000_000.0;
+#[doc(hidden)]
+pub use crate::live::MAX_LIVE_SIZE;
 
-fn set_node_style(taffy: &mut LayoutEngine, nodes: &[Node], idx: usize, style: CompactStyle) {
-    if let Some(n) = nodes.get(idx) {
+struct SolveEnv<'a> {
+    taffy: &'a mut LayoutEngine,
+    scratch: &'a mut LiveSizeScratch,
+    root_slot: usize,
+    root_id: SlotId,
+    use_indices: bool,
+    reuse_text: bool,
+}
+
+fn set_node_style(taffy: &mut LayoutEngine, tree: &types::TreeState, idx: usize, style: CompactStyle) {
+    if tree.is_present(idx) {
+        let n = tree.node(idx);
         taffy.set_style_and_mark_ancestors(
             n.taffy,
             style,
-            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
+            std::iter::successors(n.parent().filter(|&p| tree.is_present(p)), |&p| {
+                tree.parent_of(p).filter(|&q| tree.is_present(q))
+            })
+            .map(|p| tree.node(p).taffy),
         );
     }
 }
@@ -46,7 +61,28 @@ fn set_node_style(taffy: &mut LayoutEngine, nodes: &[Node], idx: usize, style: C
 #[doc(hidden)] pub struct LiveSizePatch {
     #[doc(hidden)] pub id: NodeId,
     #[doc(hidden)] pub is_height: bool,
+    /// Logical-point length (`0.0..=MAX_LIVE_SIZE`), or `f32::NAN` to restore `Dimension::auto()`.
     #[doc(hidden)] pub value: f32,
+}
+
+impl LiveSizePatch {
+    #[inline]
+    #[doc(hidden)]
+    pub const fn auto(id: NodeId, is_height: bool) -> Self {
+        Self {
+            id,
+            is_height,
+            value: f32::NAN,
+        }
+    }
+    #[inline]
+    fn dim(self) -> Dimension {
+        if self.value.is_nan() {
+            Dimension::auto()
+        } else {
+            length(self.value)
+        }
+    }
 }
 
 /// Outcome of [`RuntimeCore::apply_live_sizes`].
@@ -97,30 +133,44 @@ impl RuntimeCore {
             return LiveSizeResult::default();
         }
         let lists = self.node_lists();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut any_running = false;
-        let store = self.scene.store();
         for &i in &lists.live {
-            if i >= present_len {
+            if !self.tree.is_present(i) {
                 continue;
             }
-            let Some(n) = self.tree.nodes.get(i) else { continue };
-            let Some(cold) = n.cold.get() else { continue };
-            for b in &cold.live {
-                if b.enter.is_none() {
-                    continue;
+            let id = self.tree.node(i).id;
+            let mut collapse: Option<bool> = None;
+            if let Some(cold) = self.tree.node(i).cold.get() {
+                for b in &cold.live {
+                    if b.enter.is_none() {
+                        continue;
+                    }
+                    let (is_height, prop) = match b.property {
+                        crate::live::Property::Width => (false, P_LIVE_W),
+                        crate::live::Property::Height => (true, P_LIVE_H),
+                        _ => continue,
+                    };
+                    let animating = self.scene.store().is_animating(id, prop);
+                    any_running |= animating;
+                    if b.is_auto_open() && !animating {
+                        self.frame
+                            .live_size_patches
+                            .push(LiveSizePatch::auto(id, is_height));
+                        collapse = Some(false);
+                    } else if let Some(v) = self.scene_get_at(i, id, prop).and_then(sanitize_live_size) {
+                        self.frame.live_size_patches.push(LiveSizePatch {
+                            id,
+                            is_height,
+                            value: v,
+                        });
+                        if b.is_auto_size() {
+                            collapse = Some(true);
+                        }
+                    }
                 }
-                let (is_height, prop) = match b.property {
-                    crate::live::Property::Width => (false, P_LIVE_W),
-                    crate::live::Property::Height => (true, P_LIVE_H),
-                    _ => continue,
-                };
-                if store.is_animating(n.id, prop) {
-                    any_running = true;
-                }
-                if let Some(v) = self.scene.get(n.id, prop).and_then(sanitize_live_size) {
-                    self.frame.live_size_patches.push(LiveSizePatch { id: n.id, is_height, value: v });
-                }
+            }
+            if let Some(c) = collapse {
+                self.tree.node_mut(i).set_collapsing(c);
             }
         }
         self.frame.live_size_springs = any_running;
@@ -135,17 +185,16 @@ impl RuntimeCore {
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub fn sync_live_sizes_for_check(&mut self, app: &dyn ViewDriver) -> bool {
         let lists = self.node_lists();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let clock = self.clock;
         for &i in &lists.live {
-            if i >= present_len {
+            if !self.tree.is_present(i) {
                 continue;
             }
-            let Some(id) = self.tree.nodes.get(i).map(|n| n.id) else { continue };
-            if !self.scene.contains(id) || self.is_exiting(id) {
+            let id = self.tree.node(i).id;
+            if !self.scene_contains_at(i, id) || self.is_exiting(id) {
                 continue;
             }
-            let n = &mut self.tree.nodes[i];
+            let n = self.tree.node_mut(i);
             if !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, n)
                 && let Some(ex) = n.cold.extra_mut()
                 && let Some(tn) = ex.text.as_mut()
@@ -190,10 +239,16 @@ impl RuntimeCore {
         patches: &[LiveSizePatch],
         reflows: &[LiveTextReflow],
     ) -> LiveSizeResult {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        if present_len == 0 || self.commit.commits == 0 {
+        let Some(root_slot) = self.tree.root_slot().filter(|&r| self.tree.is_present(r)) else {
+            return LiveSizeResult::default();
+        };
+        if self.tree.present_count() == 0 || self.commit.commits == 0 {
             return LiveSizeResult::default();
         }
+        if !self.tree.topo_is_synced() {
+            self.tree.sync_topo();
+        }
+        self.tree.ensure_origins();
         let fits_w = self.host.content_sizing.fits_width();
         let fits_h = self.host.content_sizing.fits_height();
 
@@ -201,9 +256,9 @@ impl RuntimeCore {
         // touching `prev_above_fit` or running layout.
         let mut would_dirty = false;
         for &patch in patches {
-            let Some(idx) = self.mounted_live_patch_node(patch, present_len, fits_w, fits_h) else { continue };
-            let n = &self.tree.nodes[idx];
-            let dim = length(patch.value);
+            let Some(idx) = self.mounted_live_patch_node(patch, fits_w, fits_h) else { continue };
+            let n = self.tree.node(idx);
+            let dim = patch.dim();
             let cur = self
                 .commit
                 .reuse
@@ -217,13 +272,14 @@ impl RuntimeCore {
                 break;
             }
         }
-        let has_live_reflow = reflows.iter().any(|r| !r.snap_only && self.mounted_live_node(r.id, present_len).is_some());
+        let has_live_reflow = reflows.iter().any(|r| !r.snap_only && self.mounted_live_node(r.id).is_some());
         if !would_dirty && !has_live_reflow {
+            let geom = self.tree.geom(&self.commit.layout);
             for r in reflows.iter().filter(|r| r.snap_only) {
                 reflow::snap_reflow_chain(
                     &self.commit.layout,
-                    &self.tree.nodes[..present_len],
-                    &self.tree.node_index,
+                    &self.tree,
+                    geom,
                     &self.commit.virtuals,
                     &mut self.scene,
                     r.id,
@@ -237,7 +293,7 @@ impl RuntimeCore {
             && self.commit.virtuals.is_empty()
             && self.commit.virtual_items.is_empty()
             && self.motion.stacks.is_empty()
-            && let Some(res) = self.try_reflow_subtree(present_len, reflows)
+            && let Some(res) = self.try_reflow_subtree(reflows)
         {
             return res;
         }
@@ -248,6 +304,7 @@ impl RuntimeCore {
             self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
         );
 
+        let sizing = (content_sizing, content_limits);
         let has_virtual_lists = !self.commit.virtuals.is_empty();
         let has_virtual_items = !self.commit.virtual_items.is_empty();
         // Record previous `v.before` per growth-row virtual list by `NodeId` (inline up to 8 lists:
@@ -255,74 +312,68 @@ impl RuntimeCore {
         let mut prev_before_inline = [(NodeId(0), 0.0f64); 8];
         let mut prev_before_len = 0usize;
         let mut prev_before_extra: Vec<(NodeId, f64)> = Vec::new();
-        if has_virtual_lists {
-            for (p, v) in &self.commit.virtuals {
-                if !v.uses_growth_rows() {
-                    continue;
-                }
-                let Some(&lid) = self.tree.path_ids.get(p.as_str()) else { continue };
-                let tb = v.scene_before();
-                if prev_before_len < prev_before_inline.len() {
-                    prev_before_inline[prev_before_len] = (lid, tb);
-                    prev_before_len += 1;
-                } else {
-                    prev_before_extra.push((lid, tb));
-                }
-            }
-        }
-        // Reuse `Measurement::anchor_virtuals` before swapping `self.tree.nodes` out.
-        if has_virtual_lists {
-            self.light_measurement(app, content_sizing, content_limits).anchor_virtuals();
-        }
+        let has_growth_virtuals = has_virtual_lists
+            && self.capture_growth_virtuals(app, sizing, &mut prev_before_inline, &mut prev_before_len, &mut prev_before_extra);
 
+        let (commit_gen, nodes_gen, live_paint_text_gen, cull_gen) = (
+            self.commit.commit_gen(),
+            self.tree.nodes_gen(),
+            self.frame.live_paint_text_gen,
+            self.commit.eager_scroll_cull.mutation_gen(),
+        );
+        let layout_clean = self.commit.layout.boxes_clean_since_apply() && !self.commit.layout.has_any_box_written();
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
-        scratch.snapshot(&self.tree.nodes[..present_len], &self.tree.tables, self.commit.commit_gen());
+        let prev_reused = scratch.prepare(
+            &self.tree,
+            self.tree.geom(&self.commit.layout),
+            commit_gen,
+            nodes_gen,
+            layout_clean,
+            live_paint_text_gen,
+            !self.motion.reflow_widths.is_empty(),
+            cull_gen,
+        );
 
         let mut prev_above_fit = std::mem::take(&mut self.commit.reuse.above_fit_styles);
         // Restore authored unclamped styles on fitted anchored overlays *before* patching
         // `live_width`/`live_height`, so a live-sized `anchored_fit` popover keeps its new size.
-        for (i, orig) in &prev_above_fit {
-            set_node_style(&mut self.commit.layout, &self.tree.nodes[..present_len], *i, orig.clone());
+        if !prev_above_fit.is_empty() {
+            cold::restore_above_fit_styles(&mut self.commit.layout, &self.tree, &prev_above_fit);
         }
 
         // Apply the live dimension patches onto the restored Taffy styles.
         for &patch in patches {
-            let Some(idx) = self.mounted_live_patch_node(patch, present_len, fits_w, fits_h) else { continue };
-            let dim = length(patch.value);
-            let cur = self.commit.layout.style(self.tree.nodes[idx].taffy);
+            let Some(idx) = self.mounted_live_patch_node(patch, fits_w, fits_h) else { continue };
+            let dim = patch.dim();
+            let cur = self.commit.layout.style(self.tree.node(idx).taffy);
             if if patch.is_height { cur.size().height == dim } else { cur.size().width == dim } {
                 continue;
             }
             let mut style = cur.clone();
             if patch.is_height { style.set_height(dim); } else { style.set_width(dim); }
-            set_node_style(&mut self.commit.layout, &self.tree.nodes[..present_len], idx, style);
+            set_node_style(&mut self.commit.layout, &self.tree, idx, style);
         }
         for r in reflows {
-            if !r.snap_only && let Some(idx) = self.mounted_live_node(r.id, present_len) {
-                reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], idx, 0);
+            if !r.snap_only && let Some(idx) = self.mounted_live_node(r.id) {
+                reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree, idx, root_slot);
             }
         }
 
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
-        let mut all_nodes = std::mem::take(&mut self.tree.nodes);
-
-        let scale = self.env.scale;
-        let viewport = self.viewport;
-        let root_id = all_nodes[0].taffy;
+        let (scale, viewport, root_id) = (self.env.scale, self.viewport, self.tree.node(root_slot).taffy);
         let orig_root_style = fits_w.then(|| taffy.style(root_id).clone());
 
         let mut text_epoch = self.text.text_epoch();
         {
-            let present = &all_nodes[..present_len];
-            let use_indices = scratch.can_use_indices(present, self.commit.commit_gen());
+            let use_indices = scratch.can_use_indices_for_gen(&self.tree, commit_gen, nodes_gen);
             indices::reset_aspect_fit_nodes(
                 &mut taffy,
-                present,
+                &self.tree,
                 use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
             );
             indices::mark_stale_text_dirty(
                 &mut taffy,
-                present,
+                &self.tree,
                 use_indices.then_some(scratch.text_nodes.as_slice()),
                 text_epoch,
             );
@@ -340,376 +391,172 @@ impl RuntimeCore {
         let mut any_kept = false;
         scratch.released_text.clear();
         for attempt in 0..2 {
-            let nodes = &mut all_nodes[..present_len];
-            let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
-            let mut trailing_sizes = if !use_indices || scratch.has_trailing {
-                indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &mut scratch.released_text, reuse_text)
-            } else {
-                Vec::new()
-            };
+            let use_indices = scratch.can_use_indices_for_gen(&self.tree, commit_gen, nodes_gen);
             {
+                let mut env = SolveEnv { taffy: &mut taffy, scratch: &mut scratch, root_slot, root_id, use_indices, reuse_text };
+                self.measure_live_trailing(&mut env);
                 let _layout_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
-                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
-                for _ in 0..2 {
-                    let now_epoch = self.text.text_epoch();
-                    if now_epoch == text_epoch {
-                        break;
-                    }
-                    text_epoch = now_epoch;
-                    indices::mark_all_text_dirty(
-                        &mut taffy,
-                        nodes,
-                        use_indices.then_some(scratch.text_nodes.as_slice()),
-                    );
-                    trailing_sizes = if !use_indices || scratch.has_trailing {
-                        indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &mut scratch.released_text, reuse_text)
-                    } else {
-                        Vec::new()
-                    };
-                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                self.solve_live_layout(&mut env, room);
+                if self.text.text_epoch() != text_epoch {
+                    self.retry_text_epoch(&mut env, room, &mut text_epoch);
                 }
-                let mut solve_room = room;
-                if fits_w
-                    && let Some((max_w, _)) = content_limits.1
-                    && max_w.is_finite()
-                    && max_w > 0.0
-                    && taffy.box_layout(root_id).size().width >= max_w - 0.5
-                {
-                    let mut style = taffy.style(root_id).clone();
-                    style.set_width(length(max_w));
-                    taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
-                    solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                let solve_room = if fits_w { self.clamp_content_width(&mut env, room, content_limits.1) } else { room };
+                if indices::fit_aspect_fit_nodes(env.taffy, &self.tree, env.use_indices.then_some(env.scratch.aspect_fit_nodes.as_slice())) {
+                    self.solve_live_layout(&mut env, solve_room);
                 }
-                if indices::fit_aspect_fit_nodes(
-                    &mut taffy,
-                    nodes,
-                    use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
-                ) {
-                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
-                }
-                if !use_indices || scratch.has_auto_line_widgets {
-                    for _ in 0..3 {
-                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
-                            break;
-                        }
-                        indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
-                    }
+                if !env.use_indices || env.scratch.has_auto_line_widgets {
+                    self.run_auto_line_widgets(&mut env, solve_room);
                 }
             }
             self.stats.layout_nodes = taffy.last_computed_nodes();
             #[cfg(debug_assertions)]
-            layout_diagnostics::collapsed_scrolls(&taffy, nodes);
+            layout_diagnostics::collapsed_scrolls(&taffy, &self.tree);
+
+            let allow_fast_text = attempt == 0 && prev_reused && !scratch.prev_had_zero_inline();
+            if allow_fast_text && !self.tree.local_overrides.is_empty() {
+                scratch.next_overrides.clone_from(&self.tree.local_overrides);
+            } else {
+                scratch.next_overrides.clear();
+            }
 
             above_fit_styles.clear();
+            let may_have_fit_above = !use_indices || scratch.has_fit_above;
             let refit_above = {
-                let mut m = self.light_measurement(app, content_sizing, content_limits);
-                m.place(&taffy, nodes);
-                m.fit_anchored(&mut taffy, nodes, &mut above_fit_styles)
+                let mut m = self.light_measurement(app, sizing.0, sizing.1);
+                m.place(&taffy);
+                may_have_fit_above && m.fit_anchored(&mut taffy, &mut above_fit_styles)
             };
             if refit_above {
-                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
-                if !use_indices || scratch.has_auto_line_widgets {
-                    for _ in 0..3 {
-                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
-                            break;
-                        }
-                        indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
-                    }
+                let mut env = SolveEnv { taffy: &mut taffy, scratch: &mut scratch, root_slot, root_id, use_indices, reuse_text };
+                self.refit_anchored_above(app, &mut env, room, sizing);
+            }
+            if self.tree.has_exiting() && self.tree.node_index.len() < self.tree.live_len() {
+                for k in 0..self.tree.exiting_count() {
+                    let s = self.tree.exiting_slots_slice()[k];
+                    let id = self.tree.node(s).id;
+                    self.tree.node_index.insert(id, s);
                 }
-                let mut m = self.light_measurement(app, content_sizing, content_limits);
-                m.place(&taffy, nodes);
             }
+            self.tree.ensure_origins();
 
-            // Re-insert any retained exiting nodes past `present_len` into `node_index`.
-            for (i, n) in all_nodes.iter().enumerate().skip(present_len) {
-                self.tree.node_index.insert(n.id, i);
-            }
-
-            let nodes = &mut all_nodes[..present_len];
             let cur_epoch = self.text.text_epoch();
-            let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
+            let use_indices = scratch.can_use_indices_for_gen(&self.tree, commit_gen, nodes_gen);
             any_kept = indices::relayout_text_nodes(
-                &mut taffy,
-                &mut self.text,
-                nodes,
-                &mut self.tree.tables,
-                &scratch.prev,
+                &mut taffy, &mut self.text, &mut self.tree, &scratch.next_overrides, &scratch.prev,
                 use_indices.then_some(scratch.text_nodes.as_slice()),
-                reuse_text.then_some(&mut scratch.released_text),
-                cur_epoch,
-                scale,
+                allow_fast_text, scratch.has_inline,
+                reuse_text.then_some(&mut scratch.released_text), cur_epoch, scale,
             );
             #[cfg(any(test, feature = "test-helpers"))]
             if attempt == 0 && std::mem::take(&mut scratch.bump_epoch_once_in_relayout) {
                 self.text.invalidate_measurements();
             }
-
-            if self.text.text_epoch() == text_epoch || attempt == 1 {
-                break;
-            }
+            if self.text.text_epoch() == text_epoch || attempt == 1 { break; }
             text_epoch = self.text.text_epoch();
-            if let Some(orig) = &orig_root_style {
-                taffy.set_style_and_mark_ancestors(root_id, orig.clone(), std::iter::empty());
-            }
-            for (i, orig) in above_fit_styles.drain(..) {
-                set_node_style(&mut taffy, nodes, i, orig);
-            }
             #[cfg(any(test, feature = "test-helpers"))]
-            {
-                scratch.retry_merge_runs += 1;
-            }
-            indices::reset_aspect_fit_and_mark_text_dirty(
-                &mut taffy,
-                nodes,
-                use_indices.then_some((
-                    scratch.aspect_fit_nodes.as_slice(),
-                    scratch.text_nodes.as_slice(),
-                )),
+            { scratch.retry_merge_runs += 1; }
+            cold::reset_for_epoch_retry(
+                &mut taffy, &self.tree, root_id, orig_root_style.as_ref(), &mut above_fit_styles,
+                use_indices.then_some((scratch.aspect_fit_nodes.as_slice(), scratch.text_nodes.as_slice())),
             );
         }
 
         if has_virtual_lists || has_virtual_items {
-            self.tree.node_index.clear_solve_meta();
-            let mut m = self.light_measurement(app, content_sizing, content_limits);
-            let retry = has_virtual_lists && m.measure_virtuals(&all_nodes[..present_len], false, None);
-            if retry || m.windows_move(&all_nodes[..present_len]) {
-                needs_virtual_commit = true;
-            }
+            needs_virtual_commit |= self.sync_virtual_windows(app, &taffy, sizing, has_virtual_lists);
+        }
+        if !self.motion.stacks.is_empty() {
+            self.sync_growth_stacks(&taffy, &mut scratch);
         }
 
-        // Sync growth stack row heights, margins and top offsets when rows rewrap during live resize.
-        if !self.motion.stacks.is_empty() {
-            let mut rows = Vec::new();
-            let mut resolved = Vec::new();
-            for (&cid, stack) in &mut self.motion.stacks {
-                let Some(&ci) = self.tree.node_index.get(&cid) else { continue };
-                if ci >= present_len {
-                    continue;
-                }
-                let ctop = all_nodes[ci].target[1];
-                let width = all_nodes[ci].local.w;
-                let resized = (width - stack.width).abs() > 0.01;
-                stack.width = width;
-                stack.gap = crate::el::virtual_list::gap_y(taffy.style(all_nodes[ci].taffy));
-                if let Some(v) = self.commit.virtuals.get(all_nodes[ci].path.as_str()) {
-                    stack.viewport_height = v.viewport;
-                }
-                let c_inset = self.tree.tables.node_inset(&all_nodes[ci]);
-                let margin_basis = (width - c_inset[0] - c_inset[2]).max(0.0);
-                let mut needs_margins = !stack.margins.is_empty();
-                if !needs_margins {
-                    let mut prev_y1: Option<f32> = None;
-                    for j in ci + 1..present_len {
-                        let Some(p) = all_nodes[j].parent() else { break };
-                        if p < ci { break; }
-                        if p != ci || !all_nodes[j].in_flow() { continue; }
-                        let m = CoreStyle::margin(taffy.style(all_nodes[j].taffy));
-                        let (mt, mt_auto) = apply::resolve_margin_len(m.top.into_raw(), margin_basis);
-                        let (mb, mb_auto) = apply::resolve_margin_len(m.bottom.into_raw(), margin_basis);
-                        if mt != 0.0 || mb != 0.0 || mt_auto || mb_auto {
-                            needs_margins = true;
-                            break;
-                        }
-                        if let Some(y1) = prev_y1
-                            && ((all_nodes[j].target[1] - y1) - stack.gap).abs() > 1e-4_f32
-                        {
-                            needs_margins = true;
-                            break;
-                        }
-                        prev_y1 = Some(all_nodes[j].target[3]);
-                    }
-                }
-                if !needs_margins {
-                    let mut first_row = None;
-                    let mut last_row = None;
-                    for j in ci + 1..present_len {
-                        let Some(p) = all_nodes[j].parent() else { break };
-                        if p < ci { break; }
-                        if p != ci || !all_nodes[j].in_flow() { continue; }
-                        if first_row.is_none() { first_row = Some(j); }
-                        last_row = Some(j);
-                        let id = all_nodes[j].id;
-                        let h = all_nodes[j].target[3] - all_nodes[j].target[1];
-                        stack.tops.insert(id, all_nodes[j].target[1] - ctop);
-                        if let Some(g) = self.motion.grows.get_mut(&id)
-                            && !g.shut()
-                            && (h - g.target).abs() > 1e-4
-                        {
-                            if resized || !all_nodes[j].streaming() {
-                                *g = g.restarted(h);
-                                stack.pending_heights.remove(&id);
-                                stack.slides.land(id);
-                            } else {
-                                g.retarget(h);
-                            }
-                        }
-                    }
-                    let pad_top = first_row.map_or(stack.pad_top, |j| all_nodes[j].target[1] - ctop);
-                    stack.pad_bottom = last_row.map_or(
-                        all_nodes[ci].target[3] - ctop - pad_top,
-                        |j| all_nodes[ci].target[3] - all_nodes[j].target[3],
-                    );
-                    stack.pad_top = pad_top;
-                    continue;
-                }
-                rows.clear();
-                for j in ci + 1..present_len {
-                    let Some(p) = all_nodes[j].parent() else { break };
-                    if p < ci { break; }
-                    if p != ci || !all_nodes[j].in_flow() { continue; }
-                    rows.push(j);
-                }
-                let (pad_top, pad_bottom) = apply::resolve_stack_margins(
-                    ci,
-                    &rows,
-                    &all_nodes[..present_len],
-                    &taffy,
-                    &self.tree.tables,
-                    stack.gap,
-                    stack.pad_top,
-                    true,
-                    &mut resolved,
-                );
-                stack.pad_top = pad_top;
-                stack.pad_bottom = pad_bottom;
-                for (k, &j) in rows.iter().enumerate() {
-                    let id = all_nodes[j].id;
-                    let h = all_nodes[j].target[3] - all_nodes[j].target[1];
-                    stack.tops.insert(id, all_nodes[j].target[1] - ctop);
-                    let mut snapped = false;
-                    if let Some(g) = self.motion.grows.get_mut(&id)
-                        && !g.shut()
-                        && (h - g.target).abs() > 1e-4
-                    {
-                        if resized || !all_nodes[j].streaming() {
-                            *g = g.restarted(h);
-                            stack.pending_heights.remove(&id);
-                            stack.slides.land(id);
-                            snapped = true;
-                        } else {
-                            g.retarget(h);
-                        }
-                    }
-                    let (mt, mb) = resolved.get(k).copied().unwrap_or((0.0, 0.0));
-                    if mt == 0.0 && mb == 0.0 {
-                        if !stack.margins.is_empty() {
-                            stack.margins.remove(&id);
-                        }
-                    } else {
-                        let row_margin = if snapped {
-                            RowMargin::settled(mt, mb)
-                        } else if !stack.margins.is_empty()
-                            && let Some(prev) = stack.margins.get(&id).copied()
-                            && prev.scale_ref_h > 1e-4
-                            && let Some(g) = self.motion.grows.get(&id)
-                            && g.h < prev.scale_ref_h - 1e-4
-                            && (g.moving() || stack.pending_heights.contains_key(&id))
-                        {
-                            RowMargin::scaling(
-                                mt,
-                                mb,
-                                prev.start_top,
-                                prev.start_bottom,
-                                prev.start_h,
-                                prev.scale_ref_h,
-                            )
-                        } else {
-                            RowMargin::settled(mt, mb)
-                        };
-                        stack.margins.insert(id, row_margin);
-                    }
-                }
-            }
-        }
+        let use_indices = scratch.can_use_indices_for_gen(&self.tree, commit_gen, nodes_gen);
+        let final_geom = types::NodeGeom::curr(&taffy, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes, &self.tree.root_origins);
+        // Land bottom-follow slack before the frame-sync pass updates `scratch.prev` in place.
+        indices::land_moved_scroll_slack(&self.tree, final_geom, &scratch.prev, use_indices.then_some(scratch.scroll_nodes.as_slice()), &mut self.scroll.scrolls, viewport);
 
         // Sync only changed node frames (and direct children of growth-row virtual lists whose
         // `before` spacer shifted) so unrelated in-flight frame springs stay untouched.
-        let animate_reflow = !would_dirty
-            && has_live_reflow
-            && reflows.iter().any(|r| !r.instant)
-            && !self.reduced_motion
-            && !self.settled;
-        let mut any_rect_changed = false;
-        for i in 0..present_len {
-            let n = &all_nodes[i];
+        let animate_reflow = !would_dirty && has_live_reflow && reflows.iter().any(|r| !r.instant) && !self.reduced_motion && !self.settled;
+        let update_prev = use_indices;
+        let force_prev_update = !prev_reused || !taffy.boxes_clean_since_apply() || scratch.prev_had_zero_inline();
+        let (mut next_has_zero_inline, mut any_rect_changed) = (false, false);
+        let mut last_vp: (usize, Option<(&crate::el::virtual_list::VirtualList, bool)>) = (usize::MAX, None);
+        let mut to_mount_frames: Vec<(usize, NodeId, MRect, MRect, Option<LayoutAnim>)> = Vec::new();
+        let slots = self.tree.slots_slice();
+        for (i, n) in self.tree.walk_present_nodes() {
+            if update_prev && scratch.has_inline && n.geom_flags.is_zero_box() && !n.deferred_offscreen() {
+                next_has_zero_inline = true;
+            }
             if n.has_live_rect() {
+                if update_prev { scratch.prev[i] = indices::read_local_inset(final_geom, slots, n); }
                 continue;
             }
-            let mut scene_rect = n.local;
+            let nl = final_geom.local_of(slots, n);
+            let mut scene_rect = nl;
             let mut before_changed = false;
-            if has_virtual_lists
-                && let Some(p) = n.parent()
-                && let Some(v) = self.commit.virtuals.get(all_nodes[p].path.as_str())
-                && v.uses_growth_rows()
-            {
-                let tb = v.scene_before();
-                scene_rect.y = v.scene_y(scene_rect.y);
-                let pid = all_nodes[p].id;
-                let prev_b = prev_before_inline[..prev_before_len]
-                    .iter()
-                    .chain(&prev_before_extra)
-                    .find(|&&(id, _)| id == pid)
-                    .map(|&(_, b)| b);
-                before_changed = prev_b.is_none_or(|old_b| old_b.to_bits() != tb.to_bits());
-            }
-            if n.local != scratch.prev[i].0 || before_changed {
-                any_rect_changed = true;
-                if animate_reflow {
-                    let anim = reflow::reflow_frame_anim(
-                        &all_nodes[..present_len],
-                        &self.tree.tables,
-                        i,
-                        &self.commit.virtuals,
-                        &self.scene,
-                        scene_rect,
-                    );
-                    self.scene.set_frame(n.id, scene_rect, anim);
+            if has_growth_virtuals && let Some(p) = n.parent() {
+                if slots[p].virtual_list() {
+                    if last_vp.0 != p {
+                        last_vp = (p, indices::lookup_growth_virtual(&slots[p], &self.commit.virtuals, &prev_before_inline[..prev_before_len], &prev_before_extra));
+                    }
+                    if let Some((v, changed)) = last_vp.1 {
+                        scene_rect.y = v.scene_y(scene_rect.y);
+                        before_changed = changed;
+                    }
                 } else {
-                    self.scene.land_frame(n.id, scene_rect);
+                    debug_assert!(self.commit.virtuals.get(slots[p].path.as_str()).is_none(), "commit.virtuals entry on non-virtual node {p}");
                 }
             }
+            let prev_rect = scratch.prev[i].0;
+            if nl != prev_rect || before_changed {
+                any_rect_changed = true;
+                let nid = n.id;
+                if animate_reflow {
+                    let anim = reflow::reflow_frame_anim(&self.tree, i, &self.commit.virtuals, &self.scene, scene_rect);
+                    if self.tree.is_implicit_static(i) {
+                        to_mount_frames.push((i, nid, prev_rect, scene_rect, Some(anim)));
+                    } else {
+                        self.scene.set_frame(nid, scene_rect, anim);
+                    }
+                } else if self.tree.is_implicit_static(i) {
+                    if scene_rect == nl {
+                        crate::runtime::hooks::paint::record_moved_one(&mut self.paint, nid);
+                        if nl.x.to_bits() != prev_rect.x.to_bits() || nl.y.to_bits() != prev_rect.y.to_bits() {
+                            crate::runtime::hooks::paint::record_origin_moved_one(&mut self.paint, nid);
+                        }
+                    } else {
+                        to_mount_frames.push((i, nid, prev_rect, scene_rect, None));
+                    }
+                } else {
+                    self.scene.land_frame(nid, scene_rect);
+                }
+            }
+            if update_prev && (force_prev_update || !types::rect_bits_eq(nl, prev_rect) || !n.geom_flags.is_empty() || taffy.is_box_written(n.taffy)) {
+                scratch.prev[i] = (nl, final_geom.inset(n));
+            }
         }
+        for (i, nid, prev_rect, scene_rect, anim) in to_mount_frames {
+            scene_access::ensure_scene_mounted_with_rect(&mut self.tree, &taffy, &mut self.scene, i, prev_rect);
+            match anim {
+                Some(a) => self.scene.set_frame(nid, scene_rect, a),
+                None => self.scene.land_frame(nid, scene_rect),
+            }
+        }
+        let final_geom = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides);
         if !animate_reflow {
             for r in reflows.iter().filter(|r| r.instant) {
-                reflow::snap_reflow_chain(
-                    &taffy,
-                    &all_nodes[..present_len],
-                    &self.tree.node_index,
-                    &self.commit.virtuals,
-                    &mut self.scene,
-                    r.id,
-                );
+                reflow::snap_reflow_chain(&taffy, &self.tree, final_geom, &self.commit.virtuals, &mut self.scene, r.id);
             }
         }
 
-        // Land bottom-follow slack only on scroll viewports whose own box or direct content changed.
-        if !self.scroll.scrolls.is_empty() {
-            for i in 0..present_len {
-                if all_nodes[i].scroll.is_none() {
-                    continue;
-                }
-                let moved = all_nodes[i].local != scratch.prev[i].0
-                    || (i + 1..present_len)
-                        .take_while(|&j| all_nodes[j].parent().is_some_and(|p| p >= i))
-                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != scratch.prev[j].0);
-                if moved
-                    && let Some(st) = self.scroll.scrolls.get_mut(&all_nodes[i].id)
-                {
-                    st.slack = scroll_bottom::Slack::landed(viewport);
-                }
-            }
-        }
-
-        let root_size = (all_nodes[0].local.w, all_nodes[0].local.h);
-        self.tree.nodes = all_nodes;
+        let root_size = final_geom.size(self.tree.node(root_slot));
+        taffy.clear_box_written();
         self.commit.layout = taffy;
         self.commit.reuse.above_fit_styles = above_fit_styles;
-        scratch.clear();
+        scratch.end_pass(use_indices, update_prev, live_paint_text_gen, !self.motion.reflow_widths.is_empty(), next_has_zero_inline, cull_gen);
         self.frame.live_size_scratch = scratch;
 
         if content_sizing.fits_any() {
-            self.fit_window(root_size, &Tx::default(), false);
+            self.fit_window_content(root_size);
         }
         if any_kept {
             self.text.touch_kept_layouts();
@@ -730,20 +577,44 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn mounted_live_node(&self, id: NodeId, present_len: usize) -> Option<usize> {
-        let &idx = self.tree.node_index.get(&id)?;
-        (idx < present_len
-            && self.tree.nodes[idx].id == id
-            && self.scene.contains(id)
+    fn mounted_live_node(&self, id: NodeId) -> Option<usize> {
+        let idx = self.tree.node_index.get(&id)?;
+        (self.tree.is_present(idx)
+            && self.tree.node(idx).id == id
+            && self.scene_contains_at(idx, id)
             && !self.is_exiting(id)
             && self.commit.layout.mounted_node_index(id.0) == Some(idx))
         .then_some(idx)
     }
 
     #[inline]
-    fn mounted_live_patch_node(&self, patch: LiveSizePatch, present_len: usize, fits_w: bool, fits_h: bool) -> Option<usize> {
-        let idx = self.mounted_live_node(patch.id, present_len)?;
-        (idx != 0 || if patch.is_height { fits_h } else { fits_w }).then_some(idx)
+    fn mounted_live_patch_node(&self, patch: LiveSizePatch, fits_w: bool, fits_h: bool) -> Option<usize> {
+        let idx = self.mounted_live_node(patch.id)?;
+        (Some(idx) != self.tree.root_slot() || if patch.is_height { fits_h } else { fits_w }).then_some(idx)
+    }
+
+    #[inline(never)]
+    fn solve_live_layout(&mut self, env: &mut SolveEnv<'_>, room: Size<AvailableSpace>) {
+        let text_nodes = env.use_indices.then_some(env.scratch.text_nodes.as_slice());
+        indices::compute_layout(
+            env.taffy, env.root_id, room, false, &mut self.tree, Some(env.root_slot),
+            text_nodes, &mut self.text, self.env.scale, &env.scratch.trailing_sizes,
+            &mut env.scratch.released_text, &mut env.scratch.measure, env.reuse_text,
+        );
+    }
+
+    #[inline(never)]
+    fn measure_live_trailing(&mut self, env: &mut SolveEnv<'_>) {
+        if !env.use_indices || env.scratch.has_trailing {
+            let trailing = env.use_indices.then_some(env.scratch.trailing_nodes.as_slice());
+            indices::measure_trailing_into(
+                env.taffy, &mut self.tree, &mut self.text, self.env.scale,
+                &mut env.scratch.released_text, env.reuse_text, trailing,
+                &mut env.scratch.trailing_sizes,
+            );
+        } else {
+            env.scratch.trailing_sizes.clear();
+        }
     }
 
     /// Zero-allocation `Measurement` view used only for `anchor_virtuals`, `place`, `fit_anchored`,

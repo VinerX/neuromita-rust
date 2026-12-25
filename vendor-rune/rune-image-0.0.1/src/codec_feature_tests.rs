@@ -461,6 +461,19 @@ fn svg_rgba_with_options_gates_text_fonts_behind_svg_text_feature() {
         fallback_err.0.contains("`svg-text`"),
         "expected `svg-text` in fallback_family error: {fallback_err}"
     );
+
+    crate::ImageCache::set_default_svg_fonts(&crate::SvgRasterOptions::new(0))
+        .expect("clearing default SVG fonts succeeds without `svg-text`");
+    let cache_font_err = crate::ImageCache::set_default_svg_fonts(
+        &crate::SvgRasterOptions::new(0).font_bytes(&b"dummy-font"[..]),
+    )
+    .expect_err("set_default_svg_fonts must require `svg-text`");
+    assert!(cache_font_err.0.contains("`svg-text`"));
+    let cache_fb_err = crate::ImageCache::set_default_svg_fonts(
+        &crate::SvgRasterOptions::new(0).fallback_family("SlideSans"),
+    )
+    .expect_err("set_default_svg_fonts fallback must require `svg-text`");
+    assert!(cache_fb_err.0.contains("`svg-text`"));
 }
 
 #[cfg(not(feature = "svg"))]
@@ -470,6 +483,9 @@ fn svg_rgba_with_options_reports_svg_feature_when_svg_is_disabled() {
     let err = crate::svg_rgba_with_options(vector_svg, &crate::SvgRasterOptions::new(16))
         .expect_err("svg_rgba_with_options must fail when `svg` is disabled");
     assert!(err.0.contains("`svg`"), "expected `svg` in error: {err}");
+    let cache_err = crate::ImageCache::set_default_svg_fonts(&crate::SvgRasterOptions::new(0))
+        .expect_err("set_default_svg_fonts must fail when `svg` is disabled");
+    assert!(cache_err.0.contains("`svg`"), "expected `svg` in error: {cache_err}");
 }
 #[test]
 fn web_browser_feature_gates_manifest_deps_and_js_snippets() {
@@ -549,7 +565,7 @@ fn web_browser_feature_gates_manifest_deps_and_js_snippets() {
         }
     }
     module_sites.sort();
-    assert_eq!(module_sites, vec!["from_url.rs", "svg/header.rs"]);
+    assert_eq!(module_sites, vec!["from_url.rs", "svg/header.rs", "transform/web.rs"]);
 }
 
 #[cfg(all(feature = "runtime", not(feature = "web-browser")))]
@@ -613,6 +629,7 @@ fn runtime_disabled_stubs_preserve_pixels_urls_and_font_file() {
     assert!(!crate::heif_available());
     assert!(crate::downsample_rgba(1, 1, &[0; 4], 1, 1).is_err());
     assert!(crate::probe_raster(b"", crate::ImageLimits::new()).is_err());
+    let _ = (crate::CropRect::new(0, 0, 1, 1), crate::EncodeFormat::jpeg(80));
     let mut atlas = crate::pixels::ImageAtlas::default();
     assert!(atlas.pages.is_empty());
     assert_eq!(atlas.place(&from, [1.0, 1.0]), None);

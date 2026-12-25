@@ -2,6 +2,8 @@
 //! `El::on_input_change` dispatch path, strict scoping to `on_input_change`, panic-safe reset,
 //! and `Tx` size budget.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData};
 use rune_json::json;
 
@@ -105,8 +107,7 @@ fn make_rt(initial: &str) -> Runtime<Harness> {
 
 fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node by key")
         .path
@@ -361,6 +362,7 @@ fn text_drag_drop_insert_and_source_delete_report_drop() {
             target_path: dst_path,
             drop_offset: 5,
             copy: false,
+            plain_text: None,
         },
         &mut tx,
     );

@@ -101,7 +101,7 @@ impl NodePath {
         header
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn as_str(&self) -> &str {
         let Some(ptr) = self.0 else {
@@ -172,8 +172,22 @@ impl Clone for NodePath {
 
 impl Drop for NodePath {
     #[inline]
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
+        if self.0.is_some() {
+            self.drop_heap();
+        }
+    }
+}
+
+impl NodePath {
+    /// Outlined slow path for dropping a non-empty heap-allocated [`NodePath`].
+    ///
+    /// Kept out of line so container `drop_in_place` glue only emits the `Option` tag check
+    /// instead of duplicating refcount updates, deallocation, and retired-path tracking.
+    #[cold]
+    #[inline(never)]
+    #[allow(unsafe_code)]
+    fn drop_heap(&mut self) {
         let Some(ptr) = self.0.take() else {
             return;
         };
@@ -241,7 +255,7 @@ impl Borrow<str> for NodePath {
 }
 
 impl PartialEq for NodePath {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(unsafe_code)]
     fn eq(&self, other: &Self) -> bool {
         if self.0 == other.0 {

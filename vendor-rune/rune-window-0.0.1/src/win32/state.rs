@@ -11,7 +11,8 @@ use rune_win32::Win32::Foundation::{HWND, RECT};
 use rune_win32::Win32::Graphics::Gdi::InvalidateRgn;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
-    GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
+    GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
+    IsZoomed,
     MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
@@ -33,10 +34,11 @@ pub(crate) use self::cursor_sync::{OsCursorSyncPlan, RectTuple, plan_os_cursor_s
 
 use super::dll;
 use super::event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID;
-use super::fullscreen::apply_fullscreen_diff;
+use super::fullscreen::{apply_fullscreen_diff, fullscreen_swp_activate_flag};
 use super::icon::{SelectedCursor, WinIcon};
 use super::show_plan::{
     execute_maximize_action, plan_apply_diff_show, show_window_maximized_no_activate,
+    show_window_with_startup_recovery,
 };
 
 /// Saved pre-fullscreen window geometry for atomic restoration.
@@ -71,6 +73,22 @@ bitflags! {
     }
 }
 
+/// Deferred client-area `HTCAPTION` drag awaiting pointer travel past `(SM_CXDRAG, SM_CYDRAG)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingOsDrag {
+    pub(crate) origin: (i32, i32),
+    pub(crate) threshold: (u32, u32),
+}
+
+impl PendingOsDrag {
+    /// Returns whether `pos` has reached or crossed `SM_CXDRAG` or `SM_CYDRAG` from `origin`.
+    #[inline]
+    pub(crate) const fn exceeded_by(self, pos: (i32, i32)) -> bool {
+        pos.0.abs_diff(self.origin.0) >= self.threshold.0
+            || pos.1.abs_diff(self.origin.1) >= self.threshold.1
+    }
+}
+
 /// Per-window pointer cursor, grab, and capture-count state.
 #[derive(Clone)]
 pub(crate) struct MouseProperties {
@@ -84,6 +102,8 @@ pub(crate) struct MouseProperties {
     pub(crate) os_cursor_gen: u64,
     pub(crate) os_cursor_destroyed: bool,
     pub(crate) last_position: Option<PhysicalPosition<f64>>,
+    pub(crate) left_down_position: Option<(i32, i32)>,
+    pub(crate) left_move_position: Option<(i32, i32)>,
 }
 
 impl MouseProperties {
@@ -102,6 +122,8 @@ impl MouseProperties {
     pub(crate) fn clear_capture_tracking(&mut self) {
         self.capture_count = 0;
         self.pressed_buttons = 0;
+        self.left_down_position = None;
+        self.left_move_position = None;
     }
 
     pub(crate) fn set_cursor_flags_unlocked<F>(
@@ -252,6 +274,11 @@ pub(crate) struct WindowState {
     pub(crate) is_focused: bool,
     pub(crate) redraw_requested: bool,
     pub(crate) dragging: bool,
+    pub(crate) pending_drag: Option<PendingOsDrag>,
+    pub(crate) active_pointer_down: Option<(u32, (i32, i32))>,
+    pub(crate) promoted_drag_pointer: Option<u32>,
+    pub(crate) active_rune_pointers: Vec<u32>,
+    pub(crate) forwarded_drag_pointers: Vec<u32>,
     pub(crate) skip_taskbar: bool,
 }
 
@@ -261,12 +288,54 @@ impl WindowState {
     /// ahead of the balancing `WM_LBUTTONUP` posted by `WM_EXITSIZEMOVE`.
     #[inline]
     pub(crate) fn begin_os_drag_tracking(&mut self) -> bool {
+        self.pending_drag = None;
         if self.dragging {
             return false;
         }
         self.dragging = true;
         self.mouse.clear_capture_tracking();
         true
+    }
+
+    /// Starts an OS caption drag immediately (`true`) unless the primary mouse button is held
+    /// within `threshold` (`(SM_CXDRAG, SM_CYDRAG)`) of its press origin, in which case the drag
+    /// stays parked in `pending_drag` and returns `false` until `WM_MOUSEMOVE` crosses it.
+    pub(crate) fn begin_or_defer_caption_drag(
+        &mut self,
+        left_held: bool,
+        threshold: (u32, u32),
+    ) -> bool {
+        if self.dragging {
+            self.pending_drag = None;
+            return false;
+        }
+        if left_held && let Some(origin) = self.mouse.left_down_position {
+            let current = self.mouse.left_move_position.unwrap_or(origin);
+            let pending = self
+                .pending_drag
+                .unwrap_or(PendingOsDrag { origin, threshold });
+            if !pending.exceeded_by(current) {
+                self.pending_drag = Some(pending);
+                return false;
+            }
+        }
+        self.begin_os_drag_tracking()
+    }
+
+    /// Advances a deferred client-area caption drag on `WM_MOUSEMOVE`, returning `true` when
+    /// `pos` crosses `SM_CXDRAG` or `SM_CYDRAG` and active drag tracking has been claimed.
+    pub(crate) fn advance_pending_drag(&mut self, pos: (i32, i32), left_down: bool) -> bool {
+        let Some(pending) = self.pending_drag else {
+            return false;
+        };
+        if !left_down || self.dragging {
+            self.pending_drag = None;
+            return false;
+        }
+        if !pending.exceeded_by(pos) {
+            return false;
+        }
+        self.begin_os_drag_tracking()
     }
 
     pub(crate) fn new(
@@ -288,6 +357,8 @@ impl WindowState {
                 os_cursor_gen: 0,
                 os_cursor_destroyed: false,
                 last_position: None,
+                left_down_position: None,
+                left_move_position: None,
             },
             min_size: attributes.min_inner_size,
             max_size: attributes.max_inner_size,
@@ -308,6 +379,11 @@ impl WindowState {
             is_focused: false,
             redraw_requested: false,
             dragging: false,
+            pending_drag: None,
+            active_pointer_down: None,
+            promoted_drag_pointer: None,
+            active_rune_pointers: Vec::new(),
+            forwarded_drag_pointers: Vec::new(),
             skip_taskbar: false,
         }
     }
@@ -368,6 +444,26 @@ impl WindowState {
         let old_flags = self.window_flags;
         f(&mut self.window_flags);
         self.finish_window_flags_update(old_flags);
+    }
+
+    /// Updates cached `WindowFlags::VISIBLE` and `atomics.visible` from a Win32 visibility message,
+    /// then reconciles the OS cursor without holding `state`.
+    pub(crate) fn sync_external_visibility(state: &Mutex<Self>, window: HWND, visible: bool) {
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.set_window_flags_in_place(|f| f.set(WindowFlags::VISIBLE, visible));
+        }
+        MouseProperties::sync_os_cursor_for_window(state, window, !visible);
+    }
+
+    /// Reconciles cached visibility with live `WS_VISIBLE` before applying `ShowWindow` on delta,
+    /// dropping `state` inside `set_window_flags` before Win32 dispatches synchronous messages.
+    pub(crate) fn apply_set_visible(state: &Mutex<Self>, window: HWND, visible: bool) {
+        // SAFETY: queries live `WS_VISIBLE` on `window` without holding `state`.
+        let live_visible = unsafe { IsWindowVisible(window) } != 0;
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_window_flags_in_place(|f| f.set(WindowFlags::VISIBLE, live_visible));
+        Self::set_window_flags(guard, window, |f| f.set(WindowFlags::VISIBLE, visible));
     }
 
     #[inline]
@@ -450,7 +546,9 @@ impl WindowFlags {
             style_ex &= !WS_EX_APPWINDOW;
         }
         if self.intersects(Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN) {
-            style &= !WS_OVERLAPPEDWINDOW;
+            // `WS_OVERLAPPEDWINDOW` excludes `WS_MAXIMIZE`; strip it too so entering fullscreen
+            // from a maximized window clears `IsZoomed(hwnd)` while fullscreen.
+            style &= !(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE);
             style_ex &=
                 !(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
         }
@@ -466,11 +564,11 @@ impl WindowFlags {
             return;
         }
 
-        let activate = self.contains(Self::MARKER_ACTIVATE);
+        let activate = self.contains(Self::MARKER_ACTIVATE) && !new.contains(Self::NO_ACTIVATE);
         let plan = plan_apply_diff_show(self, new, diff);
         if let Some(cmd) = plan.show_before_z_order {
             // SAFETY: `window` is a valid HWND owned by this UI thread.
-            crate::win32::ignore(unsafe { ShowWindow(window, cmd) });
+            unsafe { show_window_with_startup_recovery(window, new, cmd, activate) };
         }
 
         if diff.intersects(Self::ALWAYS_ON_TOP | Self::ALWAYS_ON_BOTTOM) {
@@ -499,7 +597,7 @@ impl WindowFlags {
         }
 
         // SAFETY: executes planned maximize/restore transitions on the UI thread.
-        unsafe { execute_maximize_action(window, plan.maximize) };
+        unsafe { execute_maximize_action(window, new, plan.maximize, !self.contains(Self::VISIBLE)) };
 
         if diff.contains(Self::MINIMIZED) {
             if new.contains(Self::VISIBLE) {
@@ -593,14 +691,11 @@ impl WindowFlags {
                     crate::win32::ignore(SetWindowPlacement(window, &placement));
                 }
             }
-            let mut swp = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
-            if !new.contains(Self::VISIBLE)
-                || !new.intersects(
-                    Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN,
-                )
-            {
-                swp |= SWP_NOACTIVATE;
-            }
+            let swp = SWP_NOZORDER
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_FRAMECHANGED
+                | fullscreen_swp_activate_flag(new);
             crate::win32::ignore(SetWindowPos(window, ptr::null_mut(), 0, 0, 0, 0, swp));
             crate::win32::ignore(SendMessageW(
                 window,

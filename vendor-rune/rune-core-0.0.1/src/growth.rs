@@ -235,8 +235,14 @@ pub struct GrowTrack {
     pub(crate) motion: Motion,
     /// Where the glide stops, when it stops short of the target.
     pub(crate) stage: Stage,
+    /// Height where a `ride_up_within` lift ramp begins (`h + spare`), kept across deferred
+    /// streaming retargets even when the slope is tiny or `target` briefly equals `stage`.
+    pub(crate) stage_lift_start: Option<f32>,
     /// How the contents draw against the height.
     pub(crate) lift: Lift,
+    /// Upper bound on `Lift::Easing` after a shrinking retarget (`d < 0`) so braking momentum past
+    /// the starting height does not push lifted contents further upward.
+    pub(crate) lift_cap: Option<f32>,
     /// Points of lifted contents put back above the row as its glide landed whole, for its
     /// viewport's offset to take up (`Runtime::restore_above`).
     #[doc(hidden)]
@@ -278,7 +284,7 @@ fn with_safe_duration(spring: Spring, dur: f32) -> Spring {
 impl GrowTrack {
     pub fn settled(h: f32) -> GrowTrack {
         let h = if h.is_finite() { h } else { 0.0 };
-        GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, lift: Lift::None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, rest_age: 0.0, rested_at: None, was_moving: false, h_exact: f64::from(h) }
+        GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, stage_lift_start: None, lift: Lift::None, lift_cap: None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, rest_age: 0.0, rested_at: None, was_moving: false, h_exact: f64::from(h) }
     }
 
     #[inline] #[doc(hidden)]
@@ -300,6 +306,18 @@ impl GrowTrack {
 
     pub fn moving(&self) -> bool {
         !self.at_rest((f64::from(self.target) - self.exact_h()) as f32) || self.mask > 0.01
+    }
+
+    /// Whether [`Self::step_by`] is a bit-exact no-op (for finite `dt > 0` and `edge.shrink >= 0`).
+    #[inline]
+    pub fn is_fully_idle(&self) -> bool {
+        let zero_bits = self.v.to_bits() | self.a.to_bits() | self.mask.to_bits()
+            | self.raw_rate.to_bits() | self.rate.to_bits() | self.rest_age.to_bits();
+        self.target.is_finite() && self.h.to_bits() == self.target.to_bits()
+            && self.h_exact.to_bits() == f64::from(self.target).to_bits()
+            && self.age.is_finite() && self.age >= 0.0 && zero_bits == 0
+            && self.rested_at.is_none() && !self.paced() && !self.stage.is_set()
+            && (self.shut() || (matches!(self.lift, Lift::None) && self.lift_cap.is_none()))
     }
 
     fn at_rest(&self, remaining: f32) -> bool {
@@ -336,6 +354,9 @@ impl GrowTrack {
         match &mut self.stage {
             Stage::Free => {}
             Stage::StopAt(at) | Stage::RideTo(at) => *at = shift(*at),
+        }
+        if let Some(start) = &mut self.stage_lift_start {
+            *start = shift(*start);
         }
         let dy = self.h - old_h;
         match &mut self.lift {
@@ -377,9 +398,17 @@ impl GrowTrack {
                     *active = 0.0;
                 }
             }
+            let was_deferred = self.is_deferred_stage();
+            if was_deferred && self.retarget_deferred_stage(target, lift) {
+                return;
+            }
+            if was_deferred {
+                self.activate_deferred_stream();
+            }
             self.target = target;
             self.span = (target - self.h).abs();
             self.stage = Stage::Free;
+            self.stage_lift_start = None;
             self.give = None;
             let fold_limit = match &mut self.motion {
                 Motion::Fold { limit, shut, .. } => { *shut = target < self.h; Some(*limit) }
@@ -388,8 +417,15 @@ impl GrowTrack {
             if let Some(limit) = fold_limit {
                 // Only what shows of a long fold moves: shutting, the part below the window goes
                 // first; opening, it lands once the spring has carried the row to the window's edge.
-                if target < self.h && self.h > limit {
-                    self.set_exact_h(f64::from(limit.max(target)));
+                if target < self.h {
+                    // Collapsing a fold supersedes a trailing streaming climb so `step_by` runs the
+                    // fold's own spring instead of throttling collapse through `brake_rewrap`.
+                    if !self.streaming && self.paced() {
+                        self.reset_pace();
+                    }
+                    if self.h > limit {
+                        self.set_exact_h(f64::from(limit.max(target)));
+                    }
                 } else if target > self.h && target > limit {
                     self.stage = Stage::StopAt(limit.max(self.h));
                 }
@@ -399,11 +435,13 @@ impl GrowTrack {
             // by N points and reopened by exactly N draws on its bottom edge by arithmetic, with
             // a slope of exactly -1.0: that's still an easing, and its edge still feathers.
             let d = target - self.h;
-            self.lift = if lift > 1.0 / 64.0 && d.abs() > 1.0 / 64.0 {
-                Lift::Easing { a: lift * target / d, b: -lift / d }
+            if lift > 1.0 / 64.0 && d.abs() > 1.0 / 64.0 {
+                self.lift = Lift::Easing { a: lift * target / d, b: -lift / d };
+                self.lift_cap = (d < 0.0).then_some(lift);
             } else {
-                Lift::None
-            };
+                self.lift = Lift::None;
+                self.lift_cap = None;
+            }
         }
     }
 
@@ -413,7 +451,10 @@ impl GrowTrack {
         match self.lift {
             Lift::None => 0.0,
             Lift::Riding { pinned } => (pinned - self.h).max(0.0),
-            Lift::Easing { a, b } => (a + b * self.h).max(0.0),
+            Lift::Easing { a, b } => {
+                let raw = (a + b * self.h).max(0.0);
+                self.lift_cap.map_or(raw, |cap| raw.min(cap))
+            }
         }
     }
 
@@ -442,6 +483,7 @@ impl GrowTrack {
         self.set_exact_h(self.exact_h() - f64::from(cut));
         self.span = (self.target - self.h).abs();
         self.lift = Lift::Riding { pinned };
+        self.lift_cap = None;
         cut
     }
 
@@ -453,6 +495,7 @@ impl GrowTrack {
         self.set_exact_h((self.exact_h() - f64::from(cut)).max(f64::from(self.target)));
         self.span = (self.target - self.h).abs();
         self.lift = Lift::None;
+        self.lift_cap = None;
         cut
     }
 
@@ -484,6 +527,8 @@ impl GrowTrack {
         let lift_d = stage - lift_start;
         let b = if lift_d > 1.0 / 64.0 { (end - from) / lift_d } else { 0.0 };
         self.lift = Lift::Easing { a: if lift_d > 1.0 / 64.0 { from - b * lift_start } else { end }, b };
+        self.lift_cap = None;
+        self.stage_lift_start = Some(lift_start);
         self.stage = if from <= 1.0 / 64.0 && sweep.is_finite() {
             Stage::RideTo(stage)
         } else {
@@ -505,6 +550,7 @@ impl GrowTrack {
     #[doc(hidden)]
     pub fn forget_folded(&mut self) {
         self.lift = Lift::None;
+        self.lift_cap = None;
         if let Motion::Fold { shut, .. } = &mut self.motion {
             *shut = false;
         }
@@ -543,49 +589,6 @@ impl GrowTrack {
         }
     }
 
-    /// The same row kind, restarted at `h` with nothing else carried over.
-    #[doc(hidden)]
-    pub fn restarted(&self, h: f32) -> GrowTrack {
-        GrowTrack {
-            streaming: self.streaming,
-            whole: self.whole,
-            motion: match self.motion {
-                Motion::Fold { spring, feather, limit, .. } => Motion::Fold { spring, feather, limit, shut: false },
-                other => other,
-            },
-            ..GrowTrack::settled(h)
-        }
-    }
-
-    /// The row's `El::streaming`, `El::arrives_whole` and `El::fold_glide` (which streaming
-    /// overrides) with the height at which its bottom leaves the window.
-    #[doc(hidden)]
-    pub fn set_kind(&mut self, streaming: bool, whole: bool, glide: Option<(FoldGlide, f32)>) {
-        self.streaming = streaming;
-        self.whole = whole;
-        if streaming {
-            // `paced |= streaming`: a row already off its stream climbs again from where it was.
-            match &mut self.pace {
-                Pace::Rest => {
-                    let restart = if self.h <= 1e-4 { pace::RESTART_DECAY } else { 0.0 };
-                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, quiet: 0.0, superseded: false, cadence: cadence::Cadence::Off };
-                }
-                Pace::Climbing { superseded, .. } => *superseded = false,
-            }
-        }
-        let glide = glide.filter(|_| !streaming);
-        let shut = self.shut();
-        self.motion = match glide {
-            Some((g, limit)) => Motion::Fold { spring: g.spring, feather: g.feather, limit, shut },
-            None => {
-                // A glide's stop at the window's edge goes with it: the row it hands over to
-                // carries on from where it is, rather than landing the rest at once.
-                self.stage = Stage::Free;
-                Motion::Spring
-            }
-        };
-    }
-
     /// Advance one fixed substep.
     pub fn step(&mut self, spring: Spring, edge: &StreamEdge, carrying_tail: bool) {
         self.step_by(SUBSTEP, spring, edge, carrying_tail, false);
@@ -594,7 +597,10 @@ impl GrowTrack {
     /// [`Self::step`] for `dt` seconds, at most a `SUBSTEP`.
     #[doc(hidden)]
     pub fn step_by(&mut self, dt: f32, spring: Spring, edge: &StreamEdge, carrying_tail: bool, superseded: bool) {
-        if !dt.is_finite() || dt <= 0.0 {
+        if !dt.is_finite()
+            || dt <= 0.0
+            || (self.is_fully_idle() && (edge.shrink >= 0.0 || edge.shrink.is_nan()))
+        {
             return;
         }
         if !self.target.is_finite() {
@@ -611,6 +617,7 @@ impl GrowTrack {
         }
         let prev_h = self.h;
         self.set_superseded(superseded);
+        let snap = spring == Spring::NONE && edge.mask_max == 0.0 && !self.streaming;
         let base_dur = if self.duration.is_finite() { spring.duration.max(self.duration) } else { spring.duration };
         let dur_mul = if edge.duration.is_finite() { edge.duration.max(0.05) } else { 1.0 };
         let spring = with_safe_duration(spring, base_dur * dur_mul);
@@ -634,28 +641,28 @@ impl GrowTrack {
             _ => if (self.target - aim).abs() <= 1e-4 { SETTLE } else { 1.0 },
         };
         if self.stage.is_set() && rem.abs() < stage_eps {
-            // The glide carried the row to the window's edge: the rest lands at once, out of view,
-            // and contents still lifted come back above it.
-            self.restore += self.lift();
-            self.lift = Lift::None;
-            self.set_exact_h(target64);
-            self.v = 0.0;
-            self.a = 0.0;
-            self.rest_age = 0.0;
-            self.stage = Stage::Free;
+            self.land_stage(target64);
         } else if !self.stage.is_set() && self.at_rest(rem) {
             self.set_exact_h(target64);
-            self.v = 0.0;
-            self.a = 0.0;
+            (self.v, self.a) = (0.0, 0.0);
+            if snap { self.mask = 0.0; }
             // Time still passes while a paced row rests, so a word after a pause can tell the
             // pause from a steady stream's next word and cool the arrival-rate filter.
             self.decay_rest_step(dt);
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem > 0.0 {
             self.rest_age = 0.0;
             self.climb(dt, edge, superseded);
-        } else if matches!(self.pace, Pace::Climbing { .. }) && rem <= 0.0 {
+        } else if matches!(self.pace, Pace::Climbing { .. })
+            && rem <= 0.0
+            && !(!self.streaming && matches!(self.motion, Motion::Fold { .. }))
+        {
             self.brake_rewrap(dt, spring, h64, target64);
-        } else if !self.streaming && let Motion::Fold { spring: own, .. } = self.motion {
+        } else if (!self.streaming || self.stage.is_set())
+            && let Motion::Fold { spring: own, .. } = self.motion
+        {
+            if !self.streaming && self.paced() && rem <= 0.0 {
+                self.reset_pace();
+            }
             // A fold: its own spring for its own time, however far, from the velocity it has.
             // Opening from rest at a pinned end (`Stage::RideTo`) bounds opening acceleration to
             // `WHOLE_REACH` so long glides into spare room never lurch. Sample displacement from
@@ -671,6 +678,11 @@ impl GrowTrack {
             self.rest_age = 0.0;
             self.set_exact_h(if landed { aim64 } else { next64 });
             self.v = if landed { 0.0 } else { v };
+            self.age += dt;
+        } else if snap {
+            // `Spring::NONE` + unfeathered edge lands in one step instead of ramping from `caps::START`.
+            self.set_exact_h(target64);
+            (self.v, self.mask, self.rest_age) = (0.0, 0.0, 0.0);
             self.age += dt;
         } else if self.whole {
             // Content that arrived complete has nothing to read as it opens: one critically
@@ -729,7 +741,9 @@ impl GrowTrack {
         } else {
             0.0
         };
-        if !self.streaming && let Motion::Fold { feather, .. } = self.motion {
+        if (!self.streaming || self.stage.is_set())
+            && let Motion::Fold { feather, .. } = self.motion
+        {
             // A fold's edge feathers both ways, opening and shutting: it softens as the spring
             // picks up (at most FOLD_FEATHER_GROW/s), holds through a reversal, and goes crisp
             // as the glide lands. A live-tail row entering or adding a line (`linear_edge`)
@@ -756,29 +770,14 @@ impl GrowTrack {
             let shrink = if self.streaming && left > 0.5 { edge.shrink * 0.4 } else { edge.shrink };
             self.mask = (self.mask - shrink * dt).max(aim);
         }
-        if !matches!(self.pace, Pace::Climbing { .. }) {
+        if !matches!(self.pace, Pace::Climbing { .. })
+            && (self.raw_rate.to_bits() | self.rate.to_bits()) != 0
+        {
             self.raw_rate *= (-dt / pace::TAU_RATE).exp();
             self.rate += (self.raw_rate - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
         }
         if !self.moving() {
-            if self.stage.is_set() {
-                self.restore += self.lift();
-                self.lift = Lift::None;
-                self.stage = Stage::Free;
-            }
-            self.set_exact_h(target64);
-            self.v = 0.0;
-            self.a = 0.0;
-            // A glide that shut keeps its contents lifted until what it folded away has left.
-            if !self.shut() { self.lift = Lift::None; }
-            if !self.streaming {
-                self.pace = Pace::Rest;
-                self.rate = 0.0;
-                self.raw_rate = 0.0;
-                self.a = 0.0;
-                self.rest_age = 0.0;
-                self.rested_at = None;
-            }
+            self.finish_at_rest(target64);
         }
     }
 }
@@ -786,9 +785,12 @@ impl GrowTrack {
 #[cfg(test)]
 mod cadence_tests;
 #[cfg(test)]
+mod handoff_tests;
+#[cfg(test)]
 mod nested_tests;
 #[cfg(test)]
+mod snap_tests;
+#[cfg(test)]
 mod tests;
-
 #[cfg(test)]
 mod walk;

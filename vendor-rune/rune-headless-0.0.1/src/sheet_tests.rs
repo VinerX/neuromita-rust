@@ -319,3 +319,48 @@ fn directly_mutated_config_and_metrics_never_panic_or_invert() {
     assert_eq!(nan_layout.large_height, 0.0);
     assert_eq!(nan_layout.max_height, 0.0);
 }
+
+#[test]
+fn record_velocity_ignores_non_monotonic_timestamps() {
+    let mut s = SheetState::new();
+    let m = phone_metrics();
+    drop(s.open());
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 1.0 }));
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 1.02 }));
+    let v_before = match s.phase() {
+        SheetPhase::Dragging { velocity_y, .. } => velocity_y,
+        other => panic!("expected dragging, got {other:?}"),
+    };
+    assert!((v_before - 1000.0).abs() < 1e-2);
+    assert_eq!(s.last_time, 1.02);
+    assert_eq!(s.last_dy, 20.0);
+
+    // Backward and NaN timestamps (mapped to 0.0) must not rewind `last_time` or corrupt velocity.
+    drop(s.step(SheetEvent::DragMove { dy: 35.0, metrics: m, now: 0.5 }));
+    drop(s.step(SheetEvent::DragMove { dy: 40.0, metrics: m, now: f64::NAN }));
+    assert_eq!(s.last_time, 1.02);
+    assert_eq!(s.last_dy, 20.0);
+    let v_after = match s.phase() {
+        SheetPhase::Dragging { velocity_y, .. } => velocity_y,
+        other => panic!("expected dragging, got {other:?}"),
+    };
+    assert_eq!(v_after, v_before);
+    assert_eq!(s.record_velocity(50.0, f64::NAN, v_before), v_before);
+    assert_eq!(s.last_time, 1.02);
+}
+#[test]
+fn sheet_records_last_release_velocity_and_clears_on_cancel_or_open() {
+    let m = SheetMetrics::new((400.0, 800.0), [0.0; 4], 0.0);
+    let mut s = SheetState::new();
+    drop(s.open());
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 1.0 }));
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 1.04 }));
+    drop(s.step(SheetEvent::DragEnd { dy: 25.0, metrics: m, now: 1.06 }));
+    assert!(s.last_release_velocity() > 100.0 && s.last_release_velocity().is_finite());
+
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 2.0 }));
+    assert_eq!(s.last_release_velocity(), 0.0);
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 2.02 }));
+    drop(s.step(SheetEvent::DragCancel));
+    assert_eq!(s.last_release_velocity(), 0.0);
+}

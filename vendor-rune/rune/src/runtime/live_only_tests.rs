@@ -169,7 +169,7 @@ fn live_only_does_not_cancel_poll_update_or_later_event_commits() {
         rt.frame(0.0);
         assert_eq!(rt.state.count, 1);
         assert!(rt.stats.commits > before);
-        assert_eq!(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("count")).unwrap().text().unwrap().content, "1");
+        assert_eq!(rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("count")).unwrap().text().unwrap().content, "1");
     }
 }
 
@@ -209,9 +209,9 @@ fn debug_check_does_not_blame_live_only_for_layout_feedback_before_a_key() {
     rt.frame(0.5);
     // A layout callback changed view state, then a checked event, then another key
     // forces the queue's mid-frame commit rather than the final commit.
-    rt.tree.nodes[0].handlers.on_layout = Some(Rc::new(|s, _, _| s.cast::<S>().unwrap().count += 1));
+    rt.tree.node_mut(0).handlers.on_layout = Some(Rc::new(|s, _, _| s.cast::<S>().unwrap().count += 1));
     rt.core_mut().nodes_replaced();
-    rt.frame.queue.push(Action::Layout(rt.tree.nodes[0].path.to_string(), [0.0; 4]));
+    rt.frame.queue.push(Action::Layout(rt.tree.node(0).path.clone(), [0.0; 4]));
     rt.key_up(KeyEvent { key: Key::Right, mods: Mods::default() });
     rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
     rt.frame(0.0);
@@ -222,8 +222,8 @@ fn debug_check_does_not_blame_live_only_for_layout_feedback_before_a_key() {
 fn retained_exit_pruning_does_not_change_the_view_print() {
     let mut rt = app(false);
     let before = rt.view_print();
-    let id = rt.tree.nodes.last().unwrap().id;
-    rt.scene.remove(id);
+    let id = rt.tree.iter_nodes().last().unwrap().id;
+    rt.core_mut().scene_remove(id);
     let exiting = rt.view_print();
     assert!(before.first_difference(&exiting).is_some());
     rt.scene.set_time(10.0); rt.scene.frame(); rt.prune_exited();
@@ -247,7 +247,7 @@ fn live_only_keeps_clipboard_scroll_and_wake_requests() {
     rt.key(KeyEvent { key: Key::Right, mods: Mods::default() }); rt.frame(0.0);
     assert_eq!(rt.stats.commits, before);
     assert_eq!(rt.copy_request.as_ref().unwrap().content().text(), "copied");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
     assert_eq!(rt.scroll.scrolls[&id].offset, 300.0);
     // The scroll armed a 33 ms hover hold whose wake comes first; the 1 s request stands after it.
     rt.frame(1.0 / 20.0);
@@ -265,7 +265,7 @@ fn local_points_follow_scroll_offsets_in_windows_and_overlays() {
         rt.host.native_overlay = overlay;
         rt.frame(0.0);
         rt.update(|_, tx| tx.scroll_to_y("scroll", 100.0)); rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("target")).unwrap();
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("target")).unwrap();
         let r = rt.paint.drawn[i];
         let p = rt.pointer_event(i, r[0] + 15.0, r[1] + 30.0);
         assert_eq!((p.x, p.y), (10.0, 20.0));
@@ -282,7 +282,7 @@ fn live_transform_refreshes_hover_paint_without_a_handler() {
     rt.frame(0.0); rt.pointer_move(20.0, 20.0); rt.frame(0.0);
     rt.state.set([0.0, 0.0]);
     assert!(rt.frame(0.0), "changed hover paint must schedule its sample frame");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("moving")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("moving")).unwrap().id;
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.scene.get(id, P_HOVER), Some(1.0));
 }

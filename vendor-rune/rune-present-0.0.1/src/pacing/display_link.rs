@@ -22,8 +22,10 @@ pub use machine::{
     PROMOTION_WATCHDOG_HEALTHY_PERIOD_NS, PROMOTION_WATCHDOG_MAX_REBUILDS,
     PROMOTION_WATCHDOG_MIN_SCREEN_HZ, PromotionWatchdog, PromotionWatchdogEffect,
     PromotionWatchdogEvent, THERMAL_CRITICAL_AMBIENT_FRAME, THERMAL_CRITICAL_STEERED_FRAME,
-    THERMAL_SERIOUS_AMBIENT_FRAME, ThermalState, UrgentAdmission, UrgentEffect, UrgentEvent,
-    keep_alive_ticks, power_poll_due, step, step_promotion_watchdog, step_urgent,
+    THERMAL_SERIOUS_AMBIENT_FRAME, ThermalState, UNPHASED_SCROLL_GRACE_MAX,
+    UNPHASED_SCROLL_GRACE_MIN, UNPHASED_SCROLL_GRACE_MULTIPLIER, UnphasedScrollAction,
+    UrgentAdmission, UrgentEffect, UrgentEvent, classify_unphased_scroll, keep_alive_ticks,
+    power_poll_due, step, step_promotion_watchdog, step_urgent, unphased_scroll_grace,
 };
 pub use rules::{
     Opportunity, PacingSkip, defers_start, min_tick_lead, pacing_of, rested, tick_is_fresh,
@@ -32,6 +34,9 @@ pub use rules::{
 #[doc(hidden)]
 pub use rules::{opportunity, permits};
 
+/// Maximum age of a recorded hardware vsync anchor used to defer rested wakes near a vsync.
+const VSYNC_ANCHOR_MAX_AGE: Duration = Duration::from_secs(10);
+
 /// Saved pre-claim pacing state returned by [`DisplayLinkCore::rollback_snapshot`] /
 /// [`DisplayLinkCore::claim_with_rollback`] so an unchanged quiet display tick can release its
 /// tentative vsync slot without presenting.
@@ -39,6 +44,7 @@ pub use rules::{opportunity, permits};
 pub struct ClaimRollback {
     last_target: Option<Instant>,
     last_tick: Option<(Instant, Instant)>,
+    vsync_anchor: Option<(Instant, Instant)>,
     urgent: UrgentAdmission,
     drain_phase: DrainPhase,
 }
@@ -54,8 +60,16 @@ pub struct DisplayLinkCore {
     /// drain skip, hard `stop`, or a frame whose own work (`at - claimed_at`) reached `period`,
     /// and preserved across slight target overruns from delayed callback delivery and `Coasting`.
     last_tick: Option<(Instant, Instant)>,
+    /// Most recent hardware display-link tick `(target, seen_now)` used to defer rested wakes
+    /// landing less than `period / 4` before the next projected vsync.
+    vsync_anchor: Option<(Instant, Instant)>,
+    /// Whether the current screen uses a fixed refresh rate (retaining `vsync_anchor` across stops
+    /// for up to 10 s); defaults to `false` (variable or unknown refresh).
+    fixed_refresh: bool,
     /// Active precise trackpad scroll window (`PixelDelta` direct/momentum deltas).
     precise_scroll_until: Option<Instant>,
+    /// Short pacing-only grace hold after an unphased continuous (`PixelDelta`) wheel event.
+    unphased_scroll_hold_until: Option<Instant>,
     period: Duration,
     capped: bool,
     thermal: ThermalState,
@@ -79,7 +93,10 @@ impl DisplayLinkCore {
             last_present: None,
             last_target: None,
             last_tick: None,
+            vsync_anchor: None,
+            fixed_refresh: false,
             precise_scroll_until: None,
+            unphased_scroll_hold_until: None,
             period,
             capped: false,
             thermal: ThermalState::Nominal,
@@ -156,8 +173,23 @@ impl DisplayLinkCore {
         if !period.is_zero() {
             if self.period.abs_diff(period) > Duration::from_millis(1) {
                 self.drain.reset_for_display();
+                self.vsync_anchor = None;
             }
             self.period = period;
+        }
+    }
+
+    /// Sets whether the window's current screen runs at a fixed refresh rate.
+    ///
+    /// Fixed-refresh screens retain the last hardware vsync anchor across `stop()`,
+    /// `coast_immediate()`, and expired coasting stops for up to 10 s so rested wakes just before
+    /// a vsync wait for that tick. Variable- or unknown-refresh screens (`false`, the default)
+    /// clear the anchor whenever the link stops.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn set_fixed_refresh(&mut self, fixed: bool) {
+        self.fixed_refresh = fixed;
+        if !fixed && !self.state.hardware_running() {
+            self.vsync_anchor = None;
         }
     }
 
@@ -213,17 +245,48 @@ impl DisplayLinkCore {
     /// Updates active precise trackpad scroll state (`PixelDelta` direct/momentum deltas) at `at`.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub fn note_precise_scroll(&mut self, at: Instant, active: bool) {
-        self.precise_scroll_until = if active {
-            at.checked_add(PRECISE_SCROLL_WINDOW)
+        if active {
+            self.precise_scroll_until = at.checked_add(PRECISE_SCROLL_WINDOW);
         } else {
-            None
-        };
+            self.precise_scroll_until = None;
+            self.unphased_scroll_hold_until = None;
+        }
+    }
+
+    /// Extends the pacing-only grace window after an unphased continuous (`PixelDelta`) wheel
+    /// event at `at` (3 hardware refreshes, clamped to 24–50 ms).
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn note_unphased_precise_scroll(&mut self, at: Instant) {
+        self.unphased_scroll_hold_until = at.checked_add(unphased_scroll_grace(self.period));
+    }
+
+    /// Clears any active unphased continuous-scroll pacing hold immediately.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn clear_unphased_precise_scroll(&mut self) {
+        self.unphased_scroll_hold_until = None;
+    }
+
+    /// Returns the expiry deadline while an unphased continuous-scroll pacing hold is active at
+    /// `now` (`now < until`), or `None` once expired or cleared.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn unphased_scroll_hold_deadline(&self, now: Instant) -> Option<Instant> {
+        self.unphased_scroll_hold_until.filter(|&until| now < until)
+    }
+
+    /// Whether an unphased continuous-scroll pacing hold is active at `now`.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn has_unphased_precise_scroll_hold(&self, now: Instant) -> bool {
+        self.unphased_scroll_hold_deadline(now).is_some()
     }
 
     /// Whether a precise trackpad scroll gesture/momentum stream is active at `now`.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub fn is_precise_scrolling(&self, now: Instant) -> bool {
         self.precise_scroll_until.is_some_and(|until| now <= until)
+    }
+
+    fn is_interactive(&self, now: Instant) -> bool {
+        self.steering.is_steered(now) || self.is_precise_scrolling(now)
     }
 
     #[doc(hidden)]
@@ -253,8 +316,12 @@ impl DisplayLinkCore {
     /// Pauses an active or coasting link immediately (`LinkEvent::CoastImmediate`) for backends
     /// whose hardware link pauses and resumes synchronously on the main run loop (macOS 14+
     /// `CADisplayLink`), preserving pacing history (`last_tick`, `precise_scroll_until`, `drain`,
-    /// `urgent`) without arming `KEEP_ALIVE` coasting ticks.
+    /// `urgent`) without arming `KEEP_ALIVE` coasting ticks. Clears `vsync_anchor` on
+    /// variable-refresh screens.
     pub fn coast_immediate(&mut self) -> Effects<LinkEffect> {
+        if !self.fixed_refresh {
+            self.vsync_anchor = None;
+        }
         step(&mut self.state, LinkEvent::CoastImmediate)
     }
 
@@ -267,7 +334,11 @@ impl DisplayLinkCore {
         if callback_expired && matches!(self.state, LinkState::Coasting { .. }) {
             self.state = LinkState::Coasting { ticks_left: 0 };
         }
-        step(&mut self.state, LinkEvent::StopIfExpired)
+        let effects = step(&mut self.state, LinkEvent::StopIfExpired);
+        if !self.fixed_refresh && !effects.is_empty() {
+            self.vsync_anchor = None;
+        }
+        effects
     }
 
     /// Arms one-shot urgent admission so the next `claim` may bypass `Opportunity::Wait`
@@ -290,7 +361,11 @@ impl DisplayLinkCore {
     pub fn stop(&mut self) -> Effects<LinkEffect> {
         let _ = self.take_urgent();
         self.last_tick = None;
+        if !self.fixed_refresh {
+            self.vsync_anchor = None;
+        }
         self.precise_scroll_until = None;
+        self.unphased_scroll_hold_until = None;
         self.drain.reset_queue();
         step(&mut self.state, LinkEvent::Stop)
     }
@@ -331,6 +406,7 @@ impl DisplayLinkCore {
 
     pub fn reset_display_drain(&mut self) {
         self.drain.reset_for_display();
+        self.vsync_anchor = None;
     }
 
     #[inline]
@@ -349,6 +425,7 @@ impl DisplayLinkCore {
         ClaimRollback {
             last_target: self.last_target,
             last_tick: self.last_tick,
+            vsync_anchor: self.vsync_anchor,
             urgent: self.urgent,
             drain_phase: self.drain.phase(),
         }
@@ -372,8 +449,28 @@ impl DisplayLinkCore {
     pub fn unclaim(&mut self, rollback: ClaimRollback) {
         self.last_target = rollback.last_target;
         self.last_tick = rollback.last_tick;
+        self.vsync_anchor = rollback.vsync_anchor;
         self.urgent = rollback.urgent;
         self.drain.restore_phase(rollback.drain_phase);
+    }
+
+    /// Whether the next projected hardware vsync (`anchor + k * period > now`) is less than
+    /// `period / 4` away from `now` using a non-expired (`<= 10 s`) recorded anchor.
+    fn near_vsync(&self, now: Instant) -> bool {
+        let Some((anchor, seen_now)) = self.vsync_anchor else {
+            return false;
+        };
+        let period_ns = self.period.as_nanos();
+        if period_ns == 0 || now.saturating_duration_since(seen_now) > VSYNC_ANCHOR_MAX_AGE {
+            return false;
+        }
+        let until_ns = if let Some(ahead) = anchor.checked_duration_since(now) {
+            let rem = ahead.as_nanos() % period_ns;
+            if rem == 0 { period_ns } else { rem }
+        } else {
+            period_ns - (now.saturating_duration_since(anchor).as_nanos() % period_ns)
+        };
+        until_ns < period_ns / 4
     }
 
     pub fn claim(&mut self, tick: Option<Instant>, now: Instant) -> Opportunity {
@@ -388,6 +485,9 @@ impl DisplayLinkCore {
         stale_tick: bool,
         now: Instant,
     ) -> (Opportunity, Option<PacingSkip>) {
+        if let Some(target) = tick {
+            self.vsync_anchor = Some((target, now));
+        }
         let period = self.frame_period_at(now);
         let urgent = self.take_urgent();
         let (candidate, rejected_reason) = match tick {
@@ -402,24 +502,36 @@ impl DisplayLinkCore {
             ) {
                 Ok(()) => (Opportunity::Tick(target), None),
                 Err(reason) if rested(self.last_present, self.last_target, now, period) => {
-                    (Opportunity::Now, Some(reason))
+                    let opp = if !urgent && self.near_vsync(now) {
+                        Opportunity::Wait
+                    } else {
+                        Opportunity::Now
+                    };
+                    (opp, Some(reason))
                 }
                 Err(reason) => (Opportunity::Wait, Some(reason)),
             },
             None if rested(self.last_present, self.last_target, now, period) => {
-                (Opportunity::Now, None)
+                let opp = if !urgent && self.near_vsync(now) {
+                    Opportunity::Wait
+                } else {
+                    Opportunity::Now
+                };
+                (opp, None)
             }
             None => (Opportunity::Wait, stale_tick.then_some(PacingSkip::Stale)),
         };
         let (next, skip) = match candidate {
             Opportunity::Tick(target) => {
                 let was_rested = rested(self.last_present, self.last_target, now, self.period);
-                match self.drain.on_tick_opportunity(
+                let interactive = self.is_interactive(now);
+                match self.drain.on_tick_opportunity_with_input(
                     self.last_target,
                     target,
                     self.period,
                     was_rested,
                     urgent,
+                    interactive,
                 ) {
                     TickDecision::Draw => (Opportunity::Tick(target), None),
                     TickDecision::Skip => {
@@ -529,6 +641,10 @@ impl DisplayLinkCore {
         let _ = step_steering(&mut self.steering, SteeringEvent::Presented { at });
     }
 }
+
+#[cfg(test)]
+#[path = "display_link_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "display_link_urgent_tests.rs"]

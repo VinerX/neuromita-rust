@@ -43,11 +43,11 @@ impl RuntimeCore {
         let pos = (!self.pointer.left()).then_some(self.pointer.pos).flatten();
         let secondary_check = pos.filter(|_| self.pointer.secondary_held()).and_then(|(x, y)| {
             let i = self.pointer.captured_path().and_then(|p| self.tree.index_of_path(p))?;
-            Some((self.tree.nodes[i].id, self.node_contains(i, x, y)))
+            Some((self.tree.node(i).id, self.node_contains(i, x, y)))
         });
         let tint_check = pos.and_then(|(x, y)| {
             let i = self.pointer.tint_path().and_then(|p| self.tree.index_of_path(p))?;
-            Some((self.tree.nodes[i].id, self.node_contains(i, x, y)))
+            Some((self.tree.node(i).id, self.node_contains(i, x, y)))
         });
         self.pointer.hover_hold.carried.secondary_check = secondary_check;
         self.pointer.hover_hold.carried.tint_check = tint_check;
@@ -160,13 +160,13 @@ impl RuntimeCore {
             let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
             let pointer_away = !self.pointer.hovers() && !self.kbd.focus.keyboard();
             for f in carried.drain(..) {
-                let Some(&i) = self.tree.node_index.get(&f.id) else {
+                let Some(i) = self.tree.slot_of_id(f.id) else {
                     continue;
                 };
                 if self.subtree_exiting(i) || (f.on && pointer_away) {
                     continue;
                 }
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let (target, anim) = match f.kind {
                     FlipKind::Hover => {
                         if f.on
@@ -222,7 +222,7 @@ impl RuntimeCore {
                         let curves = vc
                             .and_then(|c| c.group_motion.as_deref())
                             .copied()
-                            .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion(&self.tree.tables)))
+                            .or_else(|| group_idx.and_then(|g| self.tree.node(g).hover_motion(&self.tree.tables)))
                             .or_else(|| n.hover_motion(&self.tree.tables));
                         let anim = hover_scale_anim(curves, f.on);
                         (target, anim)
@@ -232,11 +232,11 @@ impl RuntimeCore {
                     track_active_id(&mut active_tracks, f.id);
                 }
                 let (prop, rest) = (f.kind.prop(), f.kind.rest());
-                if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, target) {
+                if self.scene_ready_from_rest_at(i, f.id, prop, rest, target) {
                     if f.snap_unseen {
-                        self.scene.set(f.id, prop, target);
+                        self.scene_set_at(i, f.id, prop, target);
                     } else {
-                        self.scene.animate(f.id, prop, target, anim);
+                        self.scene_animate_at(i, f.id, prop, target, anim);
                     }
                 }
             }
@@ -248,7 +248,7 @@ impl RuntimeCore {
     }
 
     fn carried_press_contains(&self, i: usize, snap: Option<(NodeId, bool)>) -> bool {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         if let Some((snap_id, inside)) = snap && snap_id == id {
             return inside;
         }
@@ -262,7 +262,20 @@ impl RuntimeCore {
         {
             return false;
         }
-        let n = &self.tree.nodes[i];
+        let target = if self.tree.node(i).is_group_press()
+            && let Some(g) = self.press_group_above(i)
+        {
+            if self.subtree_exiting(g)
+                || !self.allowed(g)
+                || (self.tree.has_disabled && self.node_disabled(g))
+            {
+                return false;
+            }
+            g
+        } else {
+            i
+        };
+        let n = self.tree.node(target);
         let path = n.path.as_str();
         let captured = self.pointer.captured_path() == Some(path);
         let capture_inside = if !captured {
@@ -272,13 +285,13 @@ impl RuntimeCore {
                 && !self.pointer.press_held().is_some_and(|h| h.modified_press.is_some())
         } else if self.pointer.secondary_held() {
             !self.pointer.left()
-                && self.carried_press_contains(i, self.pointer.hover_hold.carried.secondary_check)
+                && self.carried_press_contains(target, self.pointer.hover_hold.carried.secondary_check)
         } else {
             false
         };
         let tinted = !self.pointer.left()
             && self.pointer.tint_path() == Some(path)
-            && self.carried_press_contains(i, self.pointer.hover_hold.carried.tint_check);
+            && self.carried_press_contains(target, self.pointer.hover_hold.carried.tint_check);
         capture_inside || tinted
     }
 
@@ -293,7 +306,7 @@ impl RuntimeCore {
         let prev_len = active_tracks.len();
         for k in 0..prev_len {
             let id = active_tracks[k];
-            let Some(&i) = self.tree.node_index.get(&id) else {
+            let Some(i) = self.tree.slot_of_id(id) else {
                 continue;
             };
             if self.subtree_exiting(i) {
@@ -306,18 +319,31 @@ impl RuntimeCore {
         let tint_idx = self.pointer.tint_path().and_then(|p| self.tree.index_of_path(p));
         let targets = [captured_idx, tint_idx.filter(|&t| Some(t) != captured_idx)];
         for i in targets.into_iter().flatten() {
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             if active_tracks[..prev_len].contains(&id) || self.subtree_exiting(i) {
                 continue;
             }
             let down = self.carried_press_down(i);
             self.apply_node_press_tracks(i, down, &mut active_tracks);
+            if self.tree.node(i).is_press_group() {
+                let i_present = self.tree.is_present(i);
+                let mut next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, i);
+                while let Some(j) = next {
+                    next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, j);
+                    let cid = self.tree.node(j).id;
+                    let is_member = self.tree.node(j).is_group_press();
+                    if is_member && !active_tracks[..prev_len].contains(&cid) && !self.subtree_exiting(j) {
+                        let cdown = self.carried_press_down(j);
+                        self.apply_node_press_tracks(j, cdown, &mut active_tracks);
+                    }
+                }
+            }
         }
         let mut changed = false;
         active_tracks.retain(|&id| {
-            self.tree.node_index.get(&id).copied().is_some_and(|i| {
+            self.tree.slot_of_id(id).is_some_and(|i| {
                 let ex = self.subtree_exiting(i);
-                retain_active_track(&mut self.scene, &self.tree.nodes[i], ex, id, &mut changed)
+                { let geom = self.tree.geom(&self.commit.layout); let n = self.tree.node(i); retain_active_track(&mut self.scene, n, geom.target_of(n, geom.origin(i)), ex, id, &mut changed) }
             })
         });
         let _ = changed;
@@ -337,44 +363,64 @@ impl RuntimeCore {
         }
         let pointer_away = !self.pointer.hovers() && !self.kbd.focus.keyboard();
         let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
-        for i in 0..self.tree.nodes.len() {
-            let Some((enter, _)) = self.tree.nodes[i]
-                .vis
-                .cold
-                .get()
-                .and_then(|c| c.group_motion.as_deref())
-                .copied()
-            else {
-                continue;
-            };
-            let id = self.tree.nodes[i].id;
-            if self.scene.store().has(id, P_GROUP_LIT)
-                || self.subtree_exiting(i)
-                || !self.allowed(i)
-            {
-                continue;
+        if self.tree.fresh_node_lists(self.commit.commit_gen()).is_some() {
+            let lists = self.node_lists();
+            for &i in &lists.hover_group_members {
+                self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
             }
-            let focused = group_focused(
-                self.kbd.focus.keyboard(),
-                self.kbd.focus.path(),
-                &self.tree.nodes[i],
-            );
-            let lit = !pointer_away
-                && self.group_above(i).is_some_and(|g| {
-                    self.scene
-                        .store()
-                        .target(self.tree.nodes[g].id, P_HOVER)
-                        .unwrap_or(0.0)
-                        > 0.0
-                });
-            if !(focused || lit) {
-                continue;
-            }
-            track_active_id(&mut active_tracks, id);
-            if paint_tracks::ready_from_rest(&mut self.scene, id, P_GROUP_LIT, 0.0, 1.0) {
-                self.scene.animate(id, P_GROUP_LIT, 1.0, enter);
+        } else {
+            for i in 0..self.tree.slot_cap() {
+                if self.tree.is_alive(i) {
+                    self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
+                }
             }
         }
         self.pointer.hover_hold.active_tracks = active_tracks;
+    }
+
+    fn seed_mounted_group_motion_node(
+        &mut self,
+        i: usize,
+        pointer_away: bool,
+        active_tracks: &mut Vec<NodeId>,
+    ) {
+        let Some((enter, _)) = self
+            .tree
+            .node(i)
+            .vis
+            .cold
+            .get()
+            .and_then(|c| c.group_motion.as_deref())
+            .copied()
+        else {
+            return;
+        };
+        let id = self.tree.node(i).id;
+        if self.scene.store().has(id, P_GROUP_LIT)
+            || self.subtree_exiting(i)
+            || !self.allowed(i)
+        {
+            return;
+        }
+        let focused = group_focused(
+            self.kbd.focus.keyboard(),
+            self.kbd.focus.path(),
+            self.tree.node(i),
+        );
+        let lit = !pointer_away
+            && self.group_above(i).is_some_and(|g| {
+                self.scene
+                    .store()
+                    .target(self.tree.node(g).id, P_HOVER)
+                    .unwrap_or(0.0)
+                    > 0.0
+            });
+        if !(focused || lit) {
+            return;
+        }
+        track_active_id(active_tracks, id);
+        if self.scene_ready_from_rest_at(i, id, P_GROUP_LIT, 0.0, 1.0) {
+            self.scene_animate_at(i, id, P_GROUP_LIT, 1.0, enter);
+        }
     }
 }

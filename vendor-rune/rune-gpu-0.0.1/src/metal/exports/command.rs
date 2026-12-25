@@ -7,11 +7,12 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::num::NonZeroU32;
 use core::ops::{Range, RangeBounds};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
 use rune_objc::NSRange;
-use rune_objc::metal::{MTLEvent, MTLScissorRect, MTLViewport};
+use rune_objc::metal::MTLEvent;
 
 use crate::types::{
     BindGroupLayoutEntry, BufferAddress, BufferAsyncError, BufferSize, BufferTransition, Color,
@@ -24,11 +25,15 @@ use crate::types::{
 use super::super::compute::MetalComputePass;
 use super::super::encode::{MetalCommandBuffer, MetalEncoder};
 use super::super::pass::MetalPass;
+use super::super::pass::begin::{
+    DirectColorAttachment, DirectDepthStencilAttachment, DirectRenderPassDesc,
+};
 use super::resources::{
-    BindGroup, BindGroupLayout, Buffer, BufferSlice, ComputePipeline, ExternalTexture,
+    BindGroup, BindGroupLayout, Buffer, BufferSlice, ComputePipeline, ExternalTexture, MetalMapState,
     PipelineCache, PipelineLayout, QuerySet, RenderPipeline, Sampler, ShaderModule, Texture,
     TextureView, resolve_bounds,
 };
+use super::{ExportsEncoderScratch, ExportsScratchPool};
 
 #[derive(Clone, Debug)]
 pub struct BindGroupLayoutDescriptor<'a> {
@@ -162,10 +167,20 @@ pub(crate) type DeferredMapFn = Box<dyn FnOnce(Result<(), BufferAsyncError>) + S
 pub(crate) type DeferredWorkFn = Box<dyn FnOnce() + Send + 'static>;
 
 pub struct CommandBuffer {
-    pub(crate) raw: MetalCommandBuffer,
-    pub(crate) used_buffers: Vec<Buffer>,
+    pub(crate) raw: Option<MetalCommandBuffer>,
+    pub(crate) used_buffers: Vec<Arc<MetalMapState>>,
     pub(crate) deferred_maps: Vec<(Buffer, MapMode, Range<u64>, DeferredMapFn)>,
     pub(crate) work_done: Vec<DeferredWorkFn>,
+    scratch: Option<Arc<ExportsEncoderScratch>>,
+    pool: Option<Arc<ExportsScratchPool>>,
+}
+
+impl Drop for CommandBuffer {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(scratch)) = (self.pool.take(), self.scratch.take()) {
+            pool.release(scratch, core::mem::take(&mut self.used_buffers));
+        }
+    }
 }
 
 impl fmt::Debug for CommandBuffer {
@@ -177,10 +192,18 @@ impl fmt::Debug for CommandBuffer {
 pub struct CommandEncoder {
     pub(crate) shared: Arc<super::super::device::Shared>,
     pub(crate) raw: MetalEncoder,
-    pub(crate) active_pass: Arc<AtomicBool>,
-    pub(crate) used_buffers: Arc<Mutex<Vec<Buffer>>>,
+    scratch: Option<Arc<ExportsEncoderScratch>>,
+    pool: Option<Arc<ExportsScratchPool>>,
     pub(crate) deferred_maps: Vec<(Buffer, MapMode, Range<u64>, DeferredMapFn)>,
     pub(crate) work_done: Mutex<Vec<DeferredWorkFn>>,
+}
+
+impl Drop for CommandEncoder {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(scratch)) = (self.pool.take(), self.scratch.take()) {
+            pool.release(scratch, Vec::new());
+        }
+    }
 }
 
 impl fmt::Debug for CommandEncoder {
@@ -205,41 +228,62 @@ impl Hash for CommandEncoder {
 
 const USED_BUFFER_DEDUP_TAIL: usize = 8;
 
-fn push_used_buffer(used_buffers: &Mutex<Vec<Buffer>>, buffer: &Buffer) {
+fn push_used_buffer(used_buffers: &Mutex<Vec<Arc<MetalMapState>>>, tracker: &Arc<MetalMapState>) {
     let mut used = used_buffers.lock().unwrap_or_else(|e| e.into_inner());
     let start = used.len().saturating_sub(USED_BUFFER_DEDUP_TAIL);
-    if !used[start..].contains(buffer) {
-        used.push(buffer.clone());
+    if !used[start..].iter().any(|m| Arc::ptr_eq(m, tracker)) {
+        used.push(Arc::clone(tracker));
     }
 }
 
-fn push_used_buffers(used_buffers: &Mutex<Vec<Buffer>>, buffers: &[Buffer]) {
-    if buffers.is_empty() {
+fn push_used_buffers<const N: usize>(used_buffers: &Mutex<Vec<Arc<MetalMapState>>>, trackers: &SmallBuf<Arc<MetalMapState>, N>) {
+    if trackers.is_empty() {
         return;
     }
     let mut used = used_buffers.lock().unwrap_or_else(|e| e.into_inner());
-    for buffer in buffers {
+    for tracker in trackers {
         let start = used.len().saturating_sub(USED_BUFFER_DEDUP_TAIL);
-        if !used[start..].contains(buffer) {
-            used.push(buffer.clone());
+        if !used[start..].iter().any(|m| Arc::ptr_eq(m, tracker)) {
+            used.push(Arc::clone(tracker));
         }
     }
 }
 
+const INLINE_COLOR_ATTACHMENTS: usize = 8;
+
+fn map_color_attachment<'a>(
+    slot: &Option<RenderPassColorAttachment<'a>>,
+) -> Option<DirectColorAttachment<'a>> {
+    let att = slot.as_ref()?;
+    Some(DirectColorAttachment {
+        view: &att.view.raw,
+        depth_slice: att.depth_slice,
+        resolve_target: att.resolve_target.map(|r| &*r.raw),
+        ops: crate::types::Operations { load: att.ops.load, store: att.ops.store },
+    })
+}
+
 impl CommandEncoder {
-    pub(super) fn new(shared: Arc<super::super::device::Shared>, raw: MetalEncoder) -> Self {
+    pub(super) fn new(
+        shared: Arc<super::super::device::Shared>,
+        raw: MetalEncoder,
+        pool: Arc<ExportsScratchPool>,
+    ) -> Self {
         Self {
             shared,
             raw,
-            active_pass: Arc::new(AtomicBool::new(false)),
-            used_buffers: Arc::new(Mutex::new(Vec::new())),
+            scratch: Some(pool.acquire()),
+            pool: Some(pool),
             deferred_maps: Vec::new(),
             work_done: Mutex::new(Vec::new()),
         }
     }
 
+    #[inline]
+    fn scratch(&self) -> &Arc<ExportsEncoderScratch> { self.scratch.as_ref().expect("CommandEncoder not dropped") }
+
     fn ensure_unlocked(&self, op: &str) -> bool {
-        if self.active_pass.load(Ordering::Acquire) {
+        if self.scratch().active_pass.load(Ordering::Acquire) {
             self.shared.report(
                 crate::types::ErrorFilter::Validation,
                 format!("CommandEncoder::{op}: cannot encode while a render or compute pass is still active"),
@@ -251,7 +295,9 @@ impl CommandEncoder {
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        push_used_buffer(&self.used_buffers, buffer);
+        if let Some(t) = &buffer.map_tracker {
+            push_used_buffer(&self.scratch().used_buffers, t);
+        }
     }
 
     /// Encodes an `MTLSharedEvent` acquire wait before subsequent passes on this encoder.
@@ -455,6 +501,7 @@ impl CommandEncoder {
 
     pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> {
         if self
+            .scratch()
             .active_pass
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -463,31 +510,22 @@ impl CommandEncoder {
                 crate::types::ErrorFilter::Validation,
                 "CommandEncoder::begin_render_pass: another pass is already active on this encoder".into(),
             );
-            return RenderPass {
-                raw: None,
-                active_pass: None,
-                used_buffers: Arc::clone(&self.used_buffers),
-                _marker: core::marker::PhantomData,
-            };
+            return RenderPass { raw: None, scratch: None, _marker: core::marker::PhantomData };
         }
-        use super::super::pass::begin::{
-            DirectColorAttachment, DirectDepthStencilAttachment, DirectRenderPassDesc,
-        };
-        let color_atts: Vec<Option<DirectColorAttachment<'_>>> = desc
-            .color_attachments
-            .iter()
-            .map(|slot| {
-                slot.as_ref().map(|att| DirectColorAttachment {
-                    view: &att.view.raw,
-                    depth_slice: att.depth_slice,
-                    resolve_target: att.resolve_target.map(|r| &*r.raw),
-                    ops: crate::types::Operations {
-                        load: att.ops.load,
-                        store: (att.ops.store),
-                    },
-                })
-            })
-            .collect();
+        // Covers all valid Metal color counts (<= 8); spill above 8 for validation parity.
+        let mut color_inline: [Option<DirectColorAttachment<'_>>; INLINE_COLOR_ATTACHMENTS] =
+            [const { None }; INLINE_COLOR_ATTACHMENTS];
+        let color_overflow: Vec<Option<DirectColorAttachment<'_>>>;
+        let color_attachments: &[Option<DirectColorAttachment<'_>>] =
+            if desc.color_attachments.len() <= INLINE_COLOR_ATTACHMENTS {
+                for (dst, slot) in color_inline.iter_mut().zip(desc.color_attachments) {
+                    *dst = map_color_attachment(slot);
+                }
+                &color_inline[..desc.color_attachments.len()]
+            } else {
+                color_overflow = desc.color_attachments.iter().map(map_color_attachment).collect();
+                &color_overflow
+            };
         let ds_att = desc
             .depth_stencil_attachment
             .as_ref()
@@ -507,7 +545,7 @@ impl CommandEncoder {
         });
         let raw_desc = DirectRenderPassDesc {
             label: desc.label,
-            color_attachments: &color_atts,
+            color_attachments,
             depth_stencil_attachment: ds_att,
             timestamp_writes: ts_writes,
             occlusion_query_set: desc.occlusion_query_set.map(|q| &*q.raw),
@@ -515,8 +553,7 @@ impl CommandEncoder {
         };
         RenderPass {
             raw: Some(MetalPass::begin_direct(self.raw.rec().clone(), &raw_desc)),
-            active_pass: Some(Arc::clone(&self.active_pass)),
-            used_buffers: Arc::clone(&self.used_buffers),
+            scratch: Some(Arc::clone(self.scratch())),
             _marker: core::marker::PhantomData,
         }
     }
@@ -524,6 +561,7 @@ impl CommandEncoder {
     #[must_use]
     pub fn begin_compute_pass<'a>(&'a mut self, desc: &ComputePassDescriptor<'_>) -> ComputePass<'a> {
         if self
+            .scratch()
             .active_pass
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -532,24 +570,14 @@ impl CommandEncoder {
                 crate::types::ErrorFilter::Validation,
                 "CommandEncoder::begin_compute_pass: another pass is already active on this encoder".into(),
             );
-            return ComputePass {
-                raw: None,
-                active_pass: None,
-                used_buffers: Arc::clone(&self.used_buffers),
-                _marker: core::marker::PhantomData,
-            };
+            return ComputePass { raw: None, scratch: None, _marker: core::marker::PhantomData };
         }
         let ts_writes = desc.timestamp_writes.as_ref().map(|t| {
             (&*t.query_set.raw, t.beginning_of_pass_write_index, t.end_of_pass_write_index)
         });
         ComputePass {
-            raw: Some(MetalComputePass::begin_direct(
-                self.raw.rec().clone(),
-                desc.label,
-                ts_writes,
-            )),
-            active_pass: Some(Arc::clone(&self.active_pass)),
-            used_buffers: Arc::clone(&self.used_buffers),
+            raw: Some(MetalComputePass::begin_direct(self.raw.rec().clone(), desc.label, ts_writes)),
+            scratch: Some(Arc::clone(self.scratch())),
             _marker: core::marker::PhantomData,
         }
     }
@@ -557,29 +585,38 @@ impl CommandEncoder {
     #[must_use]
     pub fn finish(mut self) -> CommandBuffer {
         if !self.ensure_unlocked("finish") {
-            let empty = MetalEncoder::new(Arc::clone(&self.shared), None).finish_direct();
             return CommandBuffer {
-                raw: empty,
+                raw: Some(MetalEncoder::new(Arc::clone(&self.shared), None).finish_direct()),
                 used_buffers: Vec::new(),
                 deferred_maps: Vec::new(),
                 work_done: Vec::new(),
+                scratch: None,
+                pool: None,
             };
         }
         let raw = self.raw.finish_direct();
-        let used_buffers = core::mem::take(&mut *self.used_buffers.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut scratch = self.scratch.take();
+        let used_buffers = scratch.as_mut().map_or_else(Vec::new, |s| {
+            if let Some(inner) = Arc::get_mut(s) {
+                core::mem::take(inner.used_buffers.get_mut().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                core::mem::take(&mut *s.used_buffers.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        });
         CommandBuffer {
-            raw,
+            raw: Some(raw),
             used_buffers,
-            deferred_maps: self.deferred_maps,
-            work_done: self.work_done.into_inner().unwrap_or_else(|e| e.into_inner()),
+            deferred_maps: core::mem::take(&mut self.deferred_maps),
+            work_done: core::mem::take(self.work_done.get_mut().unwrap_or_else(|e| e.into_inner())),
+            scratch,
+            pool: self.pool.take(),
         }
     }
 }
 
 pub struct RenderPass<'a> {
     raw: Option<MetalPass>,
-    active_pass: Option<Arc<AtomicBool>>,
-    used_buffers: Arc<Mutex<Vec<Buffer>>>,
+    scratch: Option<Arc<ExportsEncoderScratch>>,
     _marker: core::marker::PhantomData<&'a mut CommandEncoder>,
 }
 
@@ -587,8 +624,8 @@ impl Drop for RenderPass<'_> {
     fn drop(&mut self) {
         // End the native Metal render encoder BEFORE releasing `active_pass`.
         drop(self.raw.take());
-        if let Some(flag) = self.active_pass.take() {
-            flag.store(false, Ordering::Release);
+        if let Some(scratch) = self.scratch.take() {
+            scratch.active_pass.store(false, Ordering::Release);
         }
     }
 }
@@ -599,82 +636,59 @@ impl RenderPass<'_> {
     pub fn forget_lifetime(mut self) -> RenderPass<'static> {
         RenderPass {
             raw: self.raw.take(),
-            active_pass: self.active_pass.take(),
-            used_buffers: Arc::clone(&self.used_buffers),
+            scratch: self.scratch.take(),
             _marker: core::marker::PhantomData,
         }
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        if self.raw.is_some() {
-            push_used_buffer(&self.used_buffers, buffer);
+        if let (Some(t), Some(_), Some(scratch)) = (&buffer.map_tracker, &self.raw, &self.scratch) {
+            push_used_buffer(&scratch.used_buffers, t);
         }
     }
 
-    fn track_buffers(&self, buffers: &[Buffer]) {
-        if self.raw.is_some() {
-            push_used_buffers(&self.used_buffers, buffers);
+    fn track_buffers<const N: usize>(&self, buffers: &SmallBuf<Arc<MetalMapState>, N>) {
+        if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
+            push_used_buffers(&scratch.used_buffers, buffers);
         }
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
-        if let (Some(p), Some(pl)) = (&mut self.raw, pipeline.raw()) {
-            p.set_pipeline_raw(&pl.raw);
-        }
+        if let Some(p) = &mut self.raw { match pipeline.raw() { Some(pl) => p.set_pipeline_raw(&pl.raw), None => p.clear_pipeline_raw() } }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
-        let bg = bind_group.into();
-        if let Some(b) = bg {
-            self.track_buffers(&b.buffers);
-        }
+        let group = bind_group.into().and_then(|b| b.raw.as_ref());
+        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
         if let Some(p) = &mut self.raw {
-            let group = bg.and_then(|b| b.raw.as_ref()).map(|g| &g.raw);
             p.set_bind_group_raw(index, group, offsets);
         }
     }
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
         self.track_buffer(buffer_slice.buffer);
         if let Some(p) = &mut self.raw {
-            p.set_vertex_buffer_raw(slot, Some(&buffer_slice.buffer.raw.store), buffer_slice.offset);
+            p.set_vertex_buffer_raw(slot, Some(&buffer_slice.buffer.raw), buffer_slice.offset);
         }
     }
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
         self.track_buffer(buffer_slice.buffer);
         if let Some(p) = &mut self.raw {
-            p.set_index_buffer_raw(&buffer_slice.buffer.raw.store, index_format, buffer_slice.offset);
+            p.set_index_buffer_raw(&buffer_slice.buffer.raw, index_format, buffer_slice.offset, buffer_slice.size);
         }
     }
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         if let Some(p) = &mut self.raw { p.set_immediates_raw(offset, data); }
     }
     pub fn set_blend_constant(&mut self, c: Color) {
-        if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw {
-                enc.set_blend_color(c.r as f32, c.g as f32, c.b as f32, c.a as f32);
-            }
-        }
+        if let Some(p) = &mut self.raw { p.set_blend_constant_raw(c); }
     }
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
-        if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw {
-                enc.set_scissor_rect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
-            }
-        }
+        if let Some(p) = &mut self.raw { p.set_scissor_rect_raw(x, y, width, height); }
     }
     pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
-        if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw {
-                enc.set_viewport(MTLViewport {
-                    originX: x.into(), originY: y.into(), width: width.into(), height: height.into(),
-                    znear: min_depth.into(), zfar: max_depth.into(),
-                });
-            }
-        }
+        if let Some(p) = &mut self.raw { p.set_viewport_raw(x, y, width, height, min_depth, max_depth); }
     }
     pub fn set_stencil_reference(&mut self, reference: u32) {
-        if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw { enc.set_stencil_reference_value(reference); }
-        }
+        if let Some(p) = &mut self.raw { p.set_stencil_reference_raw(reference); }
     }
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         if let Some(p) = &mut self.raw { p.draw_raw(vertices, instances); }
@@ -682,6 +696,11 @@ impl RenderPass<'_> {
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
         if let Some(p) = &mut self.raw { p.draw_indexed_raw(indices, base_vertex, instances); }
     }
+    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { self.track_buffer(indirect_buffer); if let Some(p) = &mut self.raw { let b = &indirect_buffer.raw; p.draw_indirect_raw("RenderPass::draw_indirect", crate::indirect::IndirectDrawKind::Draw, &b.store, b.usage, b.shared.device_id(), indirect_offset, 1); } }
+    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { self.track_buffer(indirect_buffer); if let Some(p) = &mut self.raw { let b = &indirect_buffer.raw; p.draw_indirect_raw("RenderPass::draw_indexed_indirect", crate::indirect::IndirectDrawKind::DrawIndexed, &b.store, b.usage, b.shared.device_id(), indirect_offset, 1); } }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn bundle_target(&self) -> Option<(crate::types::DeviceKey, crate::bundle::PassContext)> { self.raw.as_ref()?.bundle_target() }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn reset_bundle_state(&mut self) { if let Some(p) = &mut self.raw { p.reset_bundle_state(); } }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn report_bundle_error(&self, msg: String) { if let Some(p) = &self.raw { p.shared_arc().error_hub.report_validation(msg); } }
     pub fn begin_occlusion_query(&mut self, query_index: u32) {
         if let Some(p) = &mut self.raw { p.begin_occlusion_query_raw(query_index); }
     }
@@ -695,16 +714,15 @@ impl RenderPass<'_> {
 
 pub struct ComputePass<'a> {
     raw: Option<MetalComputePass>,
-    active_pass: Option<Arc<AtomicBool>>,
-    used_buffers: Arc<Mutex<Vec<Buffer>>>,
+    scratch: Option<Arc<ExportsEncoderScratch>>,
     _marker: core::marker::PhantomData<&'a mut CommandEncoder>,
 }
 
 impl Drop for ComputePass<'_> {
     fn drop(&mut self) {
         drop(self.raw.take());
-        if let Some(flag) = self.active_pass.take() {
-            flag.store(false, Ordering::Release);
+        if let Some(scratch) = self.scratch.take() {
+            scratch.active_pass.store(false, Ordering::Release);
         }
     }
 }
@@ -715,36 +733,30 @@ impl ComputePass<'_> {
     pub fn forget_lifetime(mut self) -> ComputePass<'static> {
         ComputePass {
             raw: self.raw.take(),
-            active_pass: self.active_pass.take(),
-            used_buffers: Arc::clone(&self.used_buffers),
+            scratch: self.scratch.take(),
             _marker: core::marker::PhantomData,
         }
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        if self.raw.is_some() {
-            push_used_buffer(&self.used_buffers, buffer);
+        if let (Some(t), Some(_), Some(scratch)) = (&buffer.map_tracker, &self.raw, &self.scratch) {
+            push_used_buffer(&scratch.used_buffers, t);
         }
     }
 
-    fn track_buffers(&self, buffers: &[Buffer]) {
-        if self.raw.is_some() {
-            push_used_buffers(&self.used_buffers, buffers);
+    fn track_buffers<const N: usize>(&self, buffers: &SmallBuf<Arc<MetalMapState>, N>) {
+        if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
+            push_used_buffers(&scratch.used_buffers, buffers);
         }
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
-        if let (Some(p), Some(pl)) = (&mut self.raw, &pipeline.raw) {
-            p.set_pipeline_direct(pl);
-        }
+        if let Some(p) = &mut self.raw { match &pipeline.raw { Some(pl) => p.set_pipeline_direct(pl), None => p.clear_pipeline_direct() } }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
-        let bg = bind_group.into();
-        if let Some(b) = bg {
-            self.track_buffers(&b.buffers);
-        }
+        let group = bind_group.into().and_then(|b| b.raw.as_ref());
+        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
         if let Some(p) = &mut self.raw {
-            let group = bg.and_then(|b| b.raw.as_ref()).map(|g| &g.raw);
             p.set_bind_group_direct(index, group, offsets);
         }
     }

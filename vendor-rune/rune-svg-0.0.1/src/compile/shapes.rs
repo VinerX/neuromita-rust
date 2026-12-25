@@ -1,6 +1,10 @@
 //! SVG path `d` parser (all 20 commands + W3C elliptical arc-to-cubic), basic shapes
 //! (`rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`), and SVG `transform` parser.
 
+mod num;
+
+pub(crate) use num::NumCursor;
+
 use crate::geom::{Point, Transform};
 
 use crate::path_stroke::{PathBuf, PathBuilder, Rect};
@@ -120,39 +124,33 @@ pub(crate) fn parse_transform(raw: &str) -> Transform {
         let args_str = &raw[args_start..i];
         i += 1;
         let mut cur = NumCursor::new(args_str);
-        let mut nums = Vec::new();
+        let mut nums = [0.0f32; 6];
+        let mut len = 0usize;
         while let Some(v) = cur.next_f32() {
-            nums.push(v);
+            if let Some(slot) = nums.get_mut(len) { *slot = v; }
+            len = len.saturating_add(1);
         }
         cur.skip_sep();
         if cur.peek().is_some() {
             return Transform::IDENTITY;
         }
-        let t = match name {
-            "matrix" if nums.len() == 6 => {
-                Transform::new(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5])
-            }
-            "translate" if nums.len() == 1 => Transform::new(1.0, 0.0, 0.0, 1.0, nums[0], 0.0),
-            "translate" if nums.len() == 2 => Transform::new(1.0, 0.0, 0.0, 1.0, nums[0], nums[1]),
-            "scale" if nums.len() == 1 => Transform::new(nums[0], 0.0, 0.0, nums[0], 0.0, 0.0),
-            "scale" if nums.len() == 2 => Transform::new(nums[0], 0.0, 0.0, nums[1], 0.0, 0.0),
-            "rotate" if nums.len() == 1 => {
-                let rad = nums[0].to_radians();
-                let (s, c) = rad.sin_cos();
+        let Some(args) = nums.get(..len) else { continue };
+        let t = match (name, args) {
+            ("matrix", &[a, b, c, d, e, f]) => Transform::new(a, b, c, d, e, f),
+            ("translate", &[tx]) => Transform::new(1.0, 0.0, 0.0, 1.0, tx, 0.0),
+            ("translate", &[tx, ty]) => Transform::new(1.0, 0.0, 0.0, 1.0, tx, ty),
+            ("scale", &[sx]) => Transform::new(sx, 0.0, 0.0, sx, 0.0, 0.0),
+            ("scale", &[sx, sy]) => Transform::new(sx, 0.0, 0.0, sy, 0.0, 0.0),
+            ("rotate", &[deg]) => {
+                let (s, c) = deg.to_radians().sin_cos();
                 Transform::new(c, s, -s, c, 0.0, 0.0)
             }
-            "rotate" if nums.len() == 3 => {
-                let rad = nums[0].to_radians();
-                let (s, c) = rad.sin_cos();
-                let (cx, cy) = (nums[1], nums[2]);
+            ("rotate", &[deg, cx, cy]) => {
+                let (s, c) = deg.to_radians().sin_cos();
                 Transform::new(c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy)
             }
-            "skewX" if nums.len() == 1 => {
-                Transform::new(1.0, 0.0, nums[0].to_radians().tan(), 1.0, 0.0, 0.0)
-            }
-            "skewY" if nums.len() == 1 => {
-                Transform::new(1.0, nums[0].to_radians().tan(), 0.0, 1.0, 0.0, 0.0)
-            }
+            ("skewX", &[deg]) => Transform::new(1.0, 0.0, deg.to_radians().tan(), 1.0, 0.0, 0.0),
+            ("skewY", &[deg]) => Transform::new(1.0, deg.to_radians().tan(), 0.0, 1.0, 0.0, 0.0),
             _ => continue,
         };
         let next = concat_tf(acc, t);
@@ -172,101 +170,6 @@ pub(crate) fn parse_number_list(raw: &str) -> Vec<f32> {
         out.push(v);
     }
     out
-}
-
-/// Zero-alloc SVG number & arc-flag cursor handling compact SVG syntax (`-1.5.5`, `1e-3`, `01`).
-pub(crate) struct NumCursor<'a> {
-    s: &'a str,
-    b: &'a [u8],
-    i: usize,
-}
-
-impl<'a> NumCursor<'a> {
-    pub(crate) fn new(s: &'a str) -> Self {
-        Self {
-            s,
-            b: s.as_bytes(),
-            i: 0,
-        }
-    }
-
-    pub(crate) fn skip_sep(&mut self) {
-        while self.i < self.b.len() && (self.b[self.i].is_ascii_whitespace() || self.b[self.i] == b',') {
-            self.i += 1;
-        }
-    }
-
-    pub(crate) fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
-    }
-
-    pub(crate) fn bump(&mut self) -> Option<u8> {
-        let c = self.peek()?;
-        self.i += 1;
-        Some(c)
-    }
-
-    pub(crate) fn next_flag(&mut self) -> Option<bool> {
-        self.skip_sep();
-        match self.peek()? {
-            b'0' => {
-                self.i += 1;
-                Some(false)
-            }
-            b'1' => {
-                self.i += 1;
-                Some(true)
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn next_f32(&mut self) -> Option<f32> {
-        self.skip_sep();
-        let start = self.i;
-        if self.i >= self.b.len() {
-            return None;
-        }
-        if matches!(self.b[self.i], b'+' | b'-') {
-            self.i += 1;
-        }
-        let mut has_digits = false;
-        while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
-            has_digits = true;
-            self.i += 1;
-        }
-        if self.i < self.b.len() && self.b[self.i] == b'.' {
-            self.i += 1;
-            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
-                has_digits = true;
-                self.i += 1;
-            }
-        }
-        if !has_digits {
-            self.i = start;
-            return None;
-        }
-        if self.i < self.b.len() && matches!(self.b[self.i], b'e' | b'E') {
-            let exp_pos = self.i;
-            self.i += 1;
-            if self.i < self.b.len() && matches!(self.b[self.i], b'+' | b'-') {
-                self.i += 1;
-            }
-            let dstart = self.i;
-            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
-                self.i += 1;
-            }
-            if self.i == dstart {
-                self.i = exp_pos;
-            }
-        }
-        let v: f32 = self.s[start..self.i].parse().ok()?;
-        if !v.is_finite() {
-            self.i = start;
-            return None;
-        }
-        Some(v)
-    }
 }
 
 /// Parses an SVG `<path d="...">` string supporting all 20 SVG path commands into a [`PathBuf`].
@@ -340,15 +243,9 @@ pub(crate) fn parse_path_d(d: &str) -> Option<PathBuf> {
             }
             b'C' | b'c' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                ) else {
-                    break;
-                };
+                    cur.next_f32(), cur.next_f32(), cur.next_f32(),
+                    cur.next_f32(), cur.next_f32(), cur.next_f32(),
+                ) else { break };
                 let (ax1, ay1, ax2, ay2, ax, ay) = if cmd == b'c' {
                     (cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y)
                 } else {
@@ -361,14 +258,9 @@ pub(crate) fn parse_path_d(d: &str) -> Option<PathBuf> {
                 cy = ay;
             }
             b'S' | b's' => {
-                let (Some(x2), Some(y2), Some(x), Some(y)) = (
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                ) else {
-                    break;
-                };
+                let (Some(x2), Some(y2), Some(x), Some(y)) =
+                    (cur.next_f32(), cur.next_f32(), cur.next_f32(), cur.next_f32())
+                else { break };
                 let (ax1, ay1) = match last_cubic_ctrl {
                     Some((px, py)) => (2.0 * cx - px, 2.0 * cy - py),
                     None => (cx, cy),
@@ -385,14 +277,9 @@ pub(crate) fn parse_path_d(d: &str) -> Option<PathBuf> {
                 cy = ay;
             }
             b'Q' | b'q' => {
-                let (Some(x1), Some(y1), Some(x), Some(y)) = (
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                ) else {
-                    break;
-                };
+                let (Some(x1), Some(y1), Some(x), Some(y)) =
+                    (cur.next_f32(), cur.next_f32(), cur.next_f32(), cur.next_f32())
+                else { break };
                 let (ax1, ay1, ax, ay) = if cmd == b'q' {
                     (cx + x1, cy + y1, cx + x, cy + y)
                 } else {
@@ -424,26 +311,10 @@ pub(crate) fn parse_path_d(d: &str) -> Option<PathBuf> {
                 cy = ay;
             }
             b'A' | b'a' => {
-                let (
-                    Some(rx),
-                    Some(ry),
-                    Some(x_rot),
-                    Some(large_arc),
-                    Some(sweep),
-                    Some(x),
-                    Some(y),
-                ) = (
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_flag(),
-                    cur.next_flag(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                )
-                else {
-                    break;
-                };
+                let (Some(rx), Some(ry), Some(x_rot), Some(large_arc), Some(sweep), Some(x), Some(y)) = (
+                    cur.next_f32(), cur.next_f32(), cur.next_f32(),
+                    cur.next_flag(), cur.next_flag(), cur.next_f32(), cur.next_f32(),
+                ) else { break };
                 let (ax, ay) = if cmd == b'a' {
                     (cx + x, cy + y)
                 } else {
@@ -718,17 +589,26 @@ pub(crate) fn build_line(
     pb.finish()
 }
 
+/// Upper bound on upfront vertex-pair reservation in [`build_poly`] so oversized or padded
+/// `points` attributes cannot trigger huge speculative allocations.
+const MAX_POLY_RESERVE: usize = 4096;
+
 /// Builds a `<polyline>` (`close = false`) or `<polygon>` (`close = true`) path.
 pub(crate) fn build_poly(points: &str, close: bool) -> Option<PathBuf> {
-    let nums = parse_number_list(points);
-    if nums.len() < 4 {
-        return None;
-    }
+    let mut cur = NumCursor::new(points);
+    let x0 = cur.next_f32()?;
+    let y0 = cur.next_f32()?;
+    let x1 = cur.next_f32()?;
+    let y1 = cur.next_f32()?;
+    // Each subsequent `(x, y)` pair needs at least 4 bytes (e.g. `-1-2`, `.1.2`, ` 1 2`).
+    let est_pairs = 2usize.saturating_add(cur.remaining() / 4).min(MAX_POLY_RESERVE);
     let mut pb = PathBuilder::new();
-    let pairs = nums.len() / 2;
-    pb.move_to(nums[0], nums[1]);
-    for i in 1..pairs {
-        pb.line_to(nums[i * 2], nums[i * 2 + 1]);
+    pb.reserve(est_pairs + usize::from(close), est_pairs);
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    while let Some(x) = cur.next_f32() {
+        let Some(y) = cur.next_f32() else { break };
+        pb.line_to(x, y);
     }
     if close {
         pb.close();
@@ -791,3 +671,7 @@ pub(crate) fn build_shape(doc: &XmlDoc, node: NodeId, tag: &str, vp: [f32; 2], f
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "shapes_fast_tests.rs"]
+mod shapes_fast_tests;

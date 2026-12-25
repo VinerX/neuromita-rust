@@ -1,3 +1,9 @@
+#[cfg(test)]
+#[path = "pool_deque_tests.rs"]
+mod pool_deque_tests;
+
+use std::collections::VecDeque;
+
 use super::{SyntaxSession, SyntaxSessionPool};
 use rune_highlights::SessionConfig;
 
@@ -16,7 +22,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// keeping that active session usable; call [`clear`](Self::clear) or
     /// [`evict_oldest`](Self::evict_oldest) to drop it explicitly.
     pub fn new(max_sessions: usize, max_bytes: usize) -> Self {
-        Self { entries: Vec::new(), max_sessions: max_sessions.max(1), max_bytes }
+        Self { entries: VecDeque::new(), max_sessions: max_sessions.max(1), max_bytes }
     }
 
     pub fn len(&self) -> usize {
@@ -52,7 +58,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
 
     /// Least-recently-used key currently in the pool, without changing LRU order.
     pub fn oldest_key(&self) -> Option<&K> {
-        self.entries.first().map(|(k, _)| k)
+        self.entries.front().map(|(k, _)| k)
     }
 
     /// Keys currently held in the pool, ordered from least-recently-used to most-recently-used.
@@ -85,8 +91,9 @@ impl<K: Eq> SyntaxSessionPool<K> {
         self.entries.iter_mut().find_map(|(k, s)| (k == key).then_some(s))
     }
 
-    /// Inserts or replaces the session for `key`, marks it most-recently-used, evicts older
-    /// sessions over budget, and returns a mutable borrow of the active session.
+    /// Inserts or replaces the session for `key`, marks it most-recently-used, freezes settled
+    /// non-MRU sessions into compact storage, evicts older sessions over budget, and returns a
+    /// mutable borrow of the active session.
     pub fn open(&mut self, key: K, lang: Option<&str>, src: &str) -> &mut SyntaxSession {
         self.open_with_config(key, lang, src, SessionConfig::default())
     }
@@ -100,19 +107,21 @@ impl<K: Eq> SyntaxSessionPool<K> {
         config: SessionConfig,
     ) -> &mut SyntaxSession {
         if let Some(back) = self.promote_to_back(&key) {
+            // Freeze settled non-MRU sessions before resetting `key` so demoted live `Wasm`
+            // arenas (and browser `WebAssembly.Instance`s on `wasm32`) compact before allocation.
+            self.freeze_settled_prefix(back);
             let session = &mut self.entries[back].1;
             session.set_config(config);
             session.reset_with_lang(lang, src);
         } else {
-            // On browser `wasm32`, freeze settled older sessions before opening a new one so their
-            // live `WebAssembly.Instance`s drop immediately and stay within the 3 MiB budget.
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            for (_, existing) in &mut self.entries {
-                let _ = existing.freeze_if_ready();
-            }
+            // Freeze settled older sessions before opening a new one so their live `Wasm`
+            // linear-memory arenas (and isolated `WebAssembly.Instance`s on browser `wasm32`)
+            // drop immediately into compact storage instead of waiting for `trim_unused`.
+            let len = self.entries.len();
+            self.freeze_settled_prefix(len);
             let session = SyntaxSession::with_config(lang, src, config);
-            self.evict_lru_with(Some(session.memory_bytes()), false, |_, _| {});
-            self.entries.push((key, session));
+            self.evict_lru_into(Some(session.memory_bytes()), false, None);
+            self.entries.push_back((key, session));
         }
         self.enforce_budget();
         let last = self.entries.len() - 1;
@@ -147,13 +156,15 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// Returns how many entries were appended to `evicted`.
     pub fn put_session(&mut self, key: K, session: SyntaxSession, evicted: &mut Vec<(K, SyntaxSession)>) -> usize {
         let before = evicted.len();
-        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
-            evicted.push(self.entries.remove(pos));
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key)
+            && let Some(prev) = self.entries.remove(pos)
+        {
+            evicted.push(prev);
         }
         let incoming = session.memory_bytes();
-        self.evict_lru_with(Some(incoming), false, |k, s| evicted.push((k, s)));
-        self.entries.push((key, session));
-        self.evict_lru_with(None, false, |k, s| evicted.push((k, s)));
+        self.evict_lru_into(Some(incoming), false, Some(&mut *evicted));
+        self.entries.push_back((key, session));
+        self.evict_lru_into(None, false, Some(&mut *evicted));
         evicted.len() - before
     }
 
@@ -196,19 +207,38 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// lock. Preserves the relative LRU order of remaining entries.
     pub fn remove(&mut self, key: &K) -> Option<SyntaxSession> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        Some(self.entries.remove(pos).1)
+        self.entries.remove(pos).map(|(_, s)| s)
     }
 
     /// Removes every entry whose key satisfies `pred`, appending the removed `(key, session)`
     /// pairs in LRU-to-MRU order into `evicted` without dropping sessions inline. Preserves the
     /// relative LRU order of retained entries and returns how many entries were removed.
+    #[inline]
     pub fn remove_matching_into(
         &mut self,
         mut pred: impl FnMut(&K) -> bool,
         evicted: &mut Vec<(K, SyntaxSession)>,
     ) -> usize {
+        self.remove_matching_into_dyn(&mut pred, evicted)
+    }
+
+    #[inline(never)]
+    fn remove_matching_into_dyn(
+        &mut self,
+        pred: &mut dyn FnMut(&K) -> bool,
+        evicted: &mut Vec<(K, SyntaxSession)>,
+    ) -> usize {
         let before = evicted.len();
-        evicted.extend(self.entries.extract_if(.., |(k, _)| pred(k)));
+        let mut i = 0;
+        while i < self.entries.len() {
+            if pred(&self.entries[i].0) {
+                if let Some(entry) = self.entries.remove(i) {
+                    evicted.push(entry);
+                }
+            } else {
+                i += 1;
+            }
+        }
         evicted.len() - before
     }
 
@@ -217,26 +247,26 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// alive). Use [`evict_over_budget`](Self::evict_over_budget) for a hard cap that also drops
     /// a single oversized session. Returns how many sessions were dropped.
     pub fn enforce_budget(&mut self) -> usize {
-        self.evict_lru_with(None, false, |_, _| {})
+        self.evict_lru_into(None, false, None)
     }
 
     /// Like [`enforce_budget`](Self::enforce_budget), but appends evicted `(key, session)` pairs
     /// in LRU-to-MRU order into `evicted` instead of dropping them inline.
     pub fn drain_evicted(&mut self, evicted: &mut Vec<(K, SyntaxSession)>) -> usize {
-        self.evict_lru_with(None, false, |k, s| evicted.push((k, s)))
+        self.evict_lru_into(None, false, Some(evicted))
     }
 
     /// Like [`enforce_budget`](Self::enforce_budget), but also drops the final remaining session
     /// when it still exceeds `max_bytes` after compaction.
     pub fn evict_over_budget(&mut self) -> usize {
-        self.evict_lru_with(None, true, |_, _| {})
+        self.evict_lru_into(None, true, None)
     }
 
     /// Like [`evict_over_budget`](Self::evict_over_budget), but appends evicted `(key, session)`
     /// pairs (including a lone oversized session after compaction) in LRU-to-MRU order into
     /// `evicted` instead of dropping them inline.
     pub fn evict_over_budget_into(&mut self, evicted: &mut Vec<(K, SyntaxSession)>) -> usize {
-        self.evict_lru_with(None, true, |k, s| evicted.push((k, s)))
+        self.evict_lru_into(None, true, Some(evicted))
     }
 
     /// Drops the single least-recently-used session, returning its key if any.
@@ -247,7 +277,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// Removes and returns the single least-recently-used `(key, session)` pair without dropping
     /// the session inline.
     pub fn pop_oldest(&mut self) -> Option<(K, SyntaxSession)> {
-        if self.entries.is_empty() { None } else { Some(self.entries.remove(0)) }
+        self.entries.pop_front()
     }
 
     /// Drops every pooled session and shrinks the backing vector.
@@ -260,7 +290,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// backing vector to zero capacity, and returns how many sessions were removed.
     pub fn clear_into(&mut self, evicted: &mut Vec<(K, SyntaxSession)>) -> usize {
         let count = self.entries.len();
-        evicted.append(&mut self.entries);
+        evicted.extend(self.entries.drain(..));
         self.entries.shrink_to_fit();
         count
     }
@@ -271,20 +301,8 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// [`SyntaxSession::compact_if_bloated`], and releases excess backing-vector capacity with
     /// hysteresis.
     pub fn trim_unused(&mut self) {
-        let last = self.entries.len().saturating_sub(1);
-        for (idx, (_, session)) in self.entries.iter_mut().enumerate() {
-            if idx < last {
-                if !session.freeze_if_ready() {
-                    session.shrink_scratch();
-                    session.compact_if_bloated();
-                }
-            } else {
-                // Keep the active MRU session warm during soft trim so the next keystroke in an
-                // editable buffer never pays a synchronous full re-lex.
-                session.shrink_scratch();
-                session.compact_if_bloated();
-            }
-        }
+        let len = self.entries.len();
+        trim_unused_sessions(len, &mut self.entries.iter_mut().map(|(_, s)| s));
         self.compact_capacity();
     }
 
@@ -293,24 +311,26 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// When empty, releases the allocation completely (`capacity() == 0`). When non-empty, shrinks
     /// to `min(len * 2, max_sessions)` once capacity exceeds that target by more than 4 slots.
     pub fn compact_capacity(&mut self) {
-        let len = self.entries.len();
-        if len == 0 {
-            if self.entries.capacity() > 0 {
-                self.entries.shrink_to_fit();
-            }
-        } else {
-            let target = len.saturating_mul(2).min(self.max_sessions);
-            if self.entries.capacity() > target.saturating_add(4) {
-                self.entries.shrink_to(target);
-            }
+        match desired_pool_cap(self.entries.len(), self.entries.capacity(), self.max_sessions) {
+            Some(0) => self.entries.shrink_to_fit(),
+            Some(target) => self.entries.shrink_to(target),
+            None => {}
+        }
+    }
+
+    fn freeze_settled_prefix(&mut self, count: usize) {
+        for (_, existing) in self.entries.iter_mut().take(count) {
+            let _ = existing.freeze_if_ready();
         }
     }
 
     fn promote_to_back(&mut self, key: &K) -> Option<usize> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let back = self.entries.len() - 1;
-        if pos != back {
-            self.entries[pos..].rotate_left(1);
+        if pos != back
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
         }
         Some(back)
     }
@@ -320,53 +340,190 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// When `incoming_bytes` is `Some(bytes)`, reserves room for one about-to-be-pushed MRU entry
     /// so `self.entries` does not grow past `max_sessions` and any excess entries (including a
     /// lone oversized resident entry) are evicted before insertion.
-    fn evict_lru_with(
+    #[inline(never)]
+    fn evict_lru_into(
         &mut self,
         incoming_bytes: Option<usize>,
         drop_lone_oversized: bool,
-        mut on_evict: impl FnMut(K, SyntaxSession),
+        mut evicted: Option<&mut Vec<(K, SyntaxSession)>>,
     ) -> usize {
-        let mut bytes = self.total_bytes();
-        let (max_len, min_keep, extra) = match incoming_bytes {
-            Some(inc) => (self.max_sessions.saturating_sub(1), 0usize, inc),
-            None => (self.max_sessions, 1usize, 0usize),
-        };
-        let mut evict_n = 0usize;
-        while let Some((_, session)) = self.entries.get(evict_n) {
-            let remaining = self.entries.len() - evict_n;
-            if remaining <= max_len && (remaining <= min_keep || bytes.saturating_add(extra) <= self.max_bytes) {
-                break;
-            }
-            bytes = bytes.saturating_sub(session.memory_bytes());
-            evict_n += 1;
-        }
-        if evict_n > 0 {
-            for (key, session) in self.entries.drain(..evict_n) {
-                on_evict(key, session);
+        let (mut count, bytes) = plan_lru_evictions(
+            self.entries.len(),
+            self.max_sessions,
+            self.max_bytes,
+            incoming_bytes,
+            &|i| self.entries[i].1.memory_bytes(),
+        );
+        if count > 0 {
+            for entry in self.entries.drain(..count) {
+                if let Some(out) = &mut evicted {
+                    out.push(entry);
+                }
             }
         }
-        let mut evicted = evict_n;
-        if incoming_bytes.is_none() && self.entries.len() == 1 && bytes > self.max_bytes {
-            if self.entries[0].1.compact_if_bloated() {
-                bytes = self.entries[0].1.memory_bytes();
-            }
-            if drop_lone_oversized
-                && bytes > self.max_bytes
-                && let Some((key, session)) = self.entries.pop()
-            {
-                on_evict(key, session);
-                evicted += 1;
+        if incoming_bytes.is_none()
+            && self.entries.len() == 1
+            && should_drop_lone_oversized(&mut self.entries[0].1, bytes, self.max_bytes, drop_lone_oversized)
+        {
+            if let Some(entry) = self.entries.pop_back() {
+                if let Some(out) = evicted {
+                    out.push(entry);
+                }
+                count += 1;
             }
         }
-        if evicted > 0 && incoming_bytes.is_none() {
+        if count > 0 && incoming_bytes.is_none() {
             self.compact_capacity();
         }
-        evicted
+        count
     }
 }
 
 impl<K: Eq> Default for SyntaxSessionPool<K> {
     fn default() -> Self {
         Self::new(Self::DEFAULT_MAX_SESSIONS, Self::DEFAULT_MAX_BYTES)
+    }
+}
+
+#[inline(never)]
+fn trim_unused_sessions(len: usize, sessions: &mut dyn Iterator<Item = &mut SyntaxSession>) {
+    let last = len.saturating_sub(1);
+    for (idx, session) in sessions.enumerate() {
+        if idx < last && session.freeze_if_ready() {
+            continue;
+        }
+        // Keep the active MRU session (and unsettled non-MRU sessions) warm during soft trim so
+        // the next keystroke in an editable buffer never pays a synchronous full re-lex.
+        session.shrink_scratch();
+        session.compact_if_bloated();
+    }
+}
+
+#[inline(never)]
+fn desired_pool_cap(len: usize, capacity: usize, max_sessions: usize) -> Option<usize> {
+    if len == 0 {
+        return (capacity > 0).then_some(0);
+    }
+    let target = len.saturating_mul(2).min(max_sessions);
+    (capacity > target.saturating_add(4)).then_some(target)
+}
+
+#[inline(never)]
+fn plan_lru_evictions(
+    len: usize,
+    max_sessions: usize,
+    max_bytes: usize,
+    incoming_bytes: Option<usize>,
+    size_at: &dyn Fn(usize) -> usize,
+) -> (usize, usize) {
+    let mut bytes = 0usize;
+    for i in 0..len {
+        bytes += size_at(i);
+    }
+    let (max_len, min_keep, extra) = match incoming_bytes {
+        Some(inc) => (max_sessions.saturating_sub(1), 0usize, inc),
+        None => (max_sessions, 1usize, 0usize),
+    };
+    let mut evict_n = 0usize;
+    while evict_n < len {
+        let remaining = len - evict_n;
+        if remaining <= max_len && (remaining <= min_keep || bytes.saturating_add(extra) <= max_bytes) {
+            break;
+        }
+        bytes = bytes.saturating_sub(size_at(evict_n));
+        evict_n += 1;
+    }
+    (evict_n, bytes)
+}
+
+#[inline(never)]
+fn should_drop_lone_oversized(
+    session: &mut SyntaxSession,
+    mut bytes: usize,
+    max_bytes: usize,
+    drop_lone_oversized: bool,
+) -> bool {
+    if bytes <= max_bytes {
+        return false;
+    }
+    if session.compact_if_bloated() {
+        bytes = session.memory_bytes();
+    }
+    drop_lone_oversized && bytes > max_bytes
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn open_freezes_settled_non_mru_while_preserving_highlights_and_edit_rehydration() {
+        use super::super::{SyntaxSession, SyntaxSessionPool};
+
+        let mut src_a = String::new();
+        let mut src_b = String::new();
+        let mut src_c = String::new();
+        for i in 0..32 {
+            src_a.push_str(&format!("fn alpha_{i}(x: usize) -> usize {{ x + {i} }}\n"));
+            src_b.push_str(&format!("fn beta_{i}(x: usize) -> usize {{ x * {i} }}\n"));
+            src_c.push_str(&format!("fn gamma_{i}(x: usize) -> usize {{ x ^ {i} }}\n"));
+        }
+
+        let mut pool = SyntaxSessionPool::new(4, 16 << 20);
+        let a = pool.open("a.rs", Some("rust"), &src_a);
+        a.flush();
+        let want_a0 = a.line_highlights(0).unwrap();
+        let live_a_bytes = a.memory_bytes();
+        assert!(!a.is_compact(), "active MRU session stays live");
+
+        // Opening a new session freezes settled non-MRU `a.rs` and keeps `b.rs` live.
+        let b = pool.open("b.rs", Some("rust"), &src_b);
+        assert!(!b.is_compact() && b.is_pending());
+        let frozen_a = pool.peek(&"a.rs").unwrap();
+        let compact_a_bytes = frozen_a.memory_bytes();
+        assert!(frozen_a.is_compact(), "open must freeze settled non-MRU session");
+        assert!(compact_a_bytes * 5 < live_a_bytes);
+        assert_eq!(frozen_a.leased_bytes(), compact_a_bytes);
+
+        // Opening `c.rs` while `b.rs` is still pending leaves unsettled `b.rs` untouched.
+        pool.open("c.rs", Some("rust"), &src_c).flush();
+        let pending_b = pool.peek(&"b.rs").unwrap();
+        assert!(!pending_b.is_compact() && pending_b.is_pending());
+        assert!(!pool.peek(&"c.rs").unwrap().is_compact(), "flushed MRU session stays live");
+
+        // Re-opening an existing non-MRU key freezes the demoted settled MRU session `c.rs`.
+        pool.open("b.rs", Some("rust"), &src_b).flush();
+        assert!(pool.peek(&"c.rs").unwrap().is_compact(), "re-opening must freeze demoted settled MRU");
+        assert!(!pool.peek(&"b.rs").unwrap().is_compact());
+
+        // Reading a frozen session via `line_highlights_into` returns identical highlights without re-hydrating.
+        let mut buf = Vec::new();
+        let status = pool.peek_mut(&"a.rs").unwrap().line_highlights_into(0, &mut buf).unwrap();
+        assert_eq!(status, want_a0.status);
+        assert_eq!(buf, want_a0.highlights);
+        assert!(pool.peek(&"a.rs").unwrap().is_compact());
+
+        // Editing a frozen session transparently re-hydrates with identical tokens while leaving
+        // active `b.rs` warm across `with_session` until `trim_unused`.
+        let edited_a0 = pool
+            .with_session(&"a.rs", |s| {
+                s.apply_byte_edit(0..2, "pub fn").unwrap();
+                s.flush();
+                s.line_highlights(0).unwrap()
+            })
+            .unwrap();
+        assert!(!pool.peek(&"a.rs").unwrap().is_compact());
+        assert!(!pool.peek(&"b.rs").unwrap().is_compact());
+        let mut fresh = SyntaxSession::new(Some("rust"), &src_a.replacen("fn", "pub fn", 1));
+        fresh.flush();
+        assert_eq!(edited_a0.highlights, fresh.line_highlights(0).unwrap().highlights);
+
+        // Compaction before budget check retains settled `a.rs` under a tight byte budget.
+        let live_b_unflushed = SyntaxSession::new(Some("rust"), &src_b).memory_bytes();
+        let mut tight = SyntaxSessionPool::new(4, (live_a_bytes / 2) + live_b_unflushed);
+        tight.open("a.rs", Some("rust"), &src_a).flush();
+        let _ = tight.open("b.rs", Some("rust"), &src_b);
+        assert_eq!(tight.len(), 2);
+        assert!(tight.peek(&"a.rs").unwrap().is_compact());
+        assert!(!tight.peek(&"b.rs").unwrap().is_compact());
     }
 }

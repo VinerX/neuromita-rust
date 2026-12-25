@@ -11,16 +11,17 @@
 //! - device-loss / staging-loss recovery.
 
 use super::*;
+#[cfg(feature = "icons")]
 use crate::Icon;
+#[cfg(feature = "icons")]
 use crate::pixels::Pixels;
 use crate::text::outline::{OutlineStore, Support, WIDTH};
+#[cfg(feature = "icons")]
 use crate::text::{GlyphQuad, TextSystem};
-use rune_present::{
-    FrameId, LayerContentKey, POSE_MAX_CHROME_QUADS, PoseChromeQuad, PosePlan, RetainedLayerId,
-};
 
 const SIZE: (u32, u32) = (64, 64);
 
+#[cfg(feature = "icons")]
 const ICON: Icon = Icon {
     name: "box",
     view: 16.0,
@@ -56,6 +57,7 @@ fn isolated_group(bounds: [f32; 4], children: &[Instance]) -> Vec<Instance> {
     out
 }
 
+#[cfg(feature = "icons")]
 fn glyph_from_quad(q: &GlyphQuad, fill: [f32; 4]) -> Instance {
     let [ux, uy] = q.atlas_uv();
     Instance {
@@ -70,6 +72,7 @@ fn glyph_from_quad(q: &GlyphQuad, fill: [f32; 4]) -> Instance {
     }
 }
 
+#[cfg(feature = "icons")]
 fn image_inst(rect: [f32; 4], page: usize, uv: [f32; 4]) -> Instance {
     Instance {
         rect,
@@ -81,6 +84,7 @@ fn image_inst(rect: [f32; 4], page: usize, uv: [f32; 4]) -> Instance {
     }
 }
 
+#[cfg(feature = "icons")]
 fn read_page(device: &rune_gpu::Device, queue: &rune_gpu::Queue, texture: &rune_gpu::Texture) -> Vec<u8> {
     let rows = texture.height();
     let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
@@ -117,6 +121,7 @@ fn read_page(device: &rune_gpu::Device, queue: &rune_gpu::Queue, texture: &rune_
     out
 }
 
+#[cfg(feature = "icons")]
 fn assert_page_matches(
     device: &rune_gpu::Device,
     queue: &rune_gpu::Queue,
@@ -155,22 +160,6 @@ fn pixel_at(px: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     px[off..off + 4].try_into().unwrap()
 }
 
-fn test_pose_plan(projection: [f32; 4]) -> PosePlan {
-    PosePlan {
-        encoded_frame_id: FrameId(1),
-        layer_id: RetainedLayerId(1),
-        content_key: LayerContentKey(1),
-        prefix_end: 1,
-        retained_start: 1,
-        retained_end: 2,
-        total_instances: 3,
-        projection,
-        scissor_px: [0, 12, SIZE.0, 40],
-        chrome_count: 0,
-        chrome: [PoseChromeQuad::default(); POSE_MAX_CHROME_QUADS],
-    }
-}
-
 /// Direct `Renderer::select` keeps its immediate-rebind contract, while lazy Windfoil adoption in
 /// `prepare` runs exactly one binding sweep (even when zero glyph rows upload) and a subsequent
 /// independent outline texture growth may rebind again.
@@ -190,7 +179,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
     let mut direct_atlas = Atlas::new();
     direct.prepare(device, queue, &mut direct_atlas, &layer, SIZE);
     assert_eq!(direct.layers.binding_generation(), 0);
-    let binds_before = direct.layers.binds;
+    let binds_before = direct.layers_fx().binds;
     assert!(direct.select(device, variant::Event::OutlinesWanted));
     assert!(direct.uber.outlines().is_some());
     assert_eq!(
@@ -199,7 +188,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         "direct Renderer::select must rebind once",
     );
     assert_eq!(
-        direct.layers.binds,
+        direct.layers_fx().binds,
         binds_before + 1,
         "direct Renderer::select must rebind live target once",
     );
@@ -208,7 +197,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         "second direct select on Windfoil is a no-op",
     );
     assert_eq!(direct.layers.binding_generation(), 1);
-    assert_eq!(direct.layers.binds, binds_before + 1);
+    assert_eq!(direct.layers_fx().binds, binds_before + 1);
 
     // 2. Lazy adoption inside `prepare` replaces pages first and runs one binding sweep,
     //    preserving invalidation (`atlas_content_gen`) even when zero glyph rows upload.
@@ -223,7 +212,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
             .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     let gen_before = renderer.layers.binding_generation();
-    let binds_before = renderer.layers.binds;
+    let binds_before = renderer.layers_fx().binds;
     let atlas_gen_before = renderer.layers.atlas_content_gen;
 
     atlas.outlines = outlines(1);
@@ -243,7 +232,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         "lazy Windfoil adoption must run one binding sweep, not two",
     );
     assert_eq!(
-        renderer.layers.binds,
+        renderer.layers_fx().binds,
         binds_before + 1,
         "live layer target must rebind once during Windfoil adoption",
     );
@@ -263,7 +252,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
 
     // 3. An independent later `upload_outlines` growth legitimately rebinds once more.
     let gen_after_adopt = renderer.layers.binding_generation();
-    let binds_after_adopt = renderer.layers.binds;
+    let binds_after_adopt = renderer.layers_fx().binds;
     atlas.outlines = outlines(outlines::MIN_ROWS as usize * 2);
     renderer.prepare(device, queue, &mut atlas, &layer, SIZE);
     assert_eq!(
@@ -271,7 +260,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         gen_after_adopt + 1,
         "subsequent outline texture growth legitimately rebinds once",
     );
-    assert_eq!(renderer.layers.binds, binds_after_adopt + 1);
+    assert_eq!(renderer.layers_fx().binds, binds_after_adopt + 1);
     let grown_rows = renderer
         .uber
         .outlines()
@@ -279,7 +268,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         .height();
     assert!(grown_rows >= outlines::MIN_ROWS * 2);
     assert_eq!(
-        renderer.layers.targets[0]
+        renderer.layers_fx().targets[0]
             .as_ref()
             .expect("live target")
             .outline_rows,
@@ -289,6 +278,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
 
 /// Refused Windfoil adoption leaves the renderer Classic (`Unavailable`), skips rebinding and page
 /// replacement, keeps Classic glyph output intact, and stays idle on subsequent frames.
+#[cfg(feature = "icons")]
 #[test]
 fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -304,7 +294,7 @@ fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
 
     renderer.prepare(device, queue, &mut text.atlas, &scene, SIZE);
     let gen_before = renderer.layers.binding_generation();
-    let binds_before = renderer.layers.binds;
+    let binds_before = renderer.layers_fx().binds;
 
     text.atlas.outlines = outlines(1);
     shader_check::with_windfoil_shader_refused(true, || {
@@ -325,7 +315,7 @@ fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
         "refused adoption must not bump binding_generation",
     );
     assert_eq!(
-        renderer.layers.binds, binds_before,
+        renderer.layers_fx().binds, binds_before,
         "refused adoption must not rebind targets",
     );
 
@@ -342,12 +332,13 @@ fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
     renderer.prepare(device, queue, &mut text.atlas, &scene, SIZE);
     assert_eq!(renderer.uber_shader(), "unavailable");
     assert_eq!(renderer.layers.binding_generation(), gen_before);
-    assert_eq!(renderer.layers.binds, binds_before);
+    assert_eq!(renderer.layers_fx().binds, binds_before);
 }
 
 /// Multi-page Windfoil adoption replaces existing pages (and prunes any shrunk overflow pages)
 /// before running a single binding sweep, bumps secondary glyph versions, preserves exact GPU
 /// texels across all pages, and drops stale glyph bindings on parked spares.
+#[cfg(feature = "icons")]
 #[test]
 fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -413,7 +404,7 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
             .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     let gen_before = renderer.layers.binding_generation();
-    let binds_before = renderer.layers.binds;
+    let binds_before = renderer.layers_fx().binds;
     let ver1_before = renderer
         .layers
         .page_bindings
@@ -427,7 +418,7 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
         gen_before + 1,
         "multi-page adoption must run one binding sweep",
     );
-    assert_eq!(renderer.layers.binds, binds_before + 1);
+    assert_eq!(renderer.layers_fx().binds, binds_before + 1);
     assert_eq!(
         renderer
             .atlas
@@ -495,7 +486,7 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
     assert_eq!(shrink_r.atlas_pages.len(), 1);
     // Park the layer target in spares while it still holds a page-1 binding.
     shrink_r.prepare(device, queue, &mut shrink_text.atlas, &[], SIZE);
-    assert_eq!(shrink_r.layers.spare.len(), 1);
+    assert_eq!(shrink_r.layers_fx().spare.len(), 1);
     let shrink_gen_before = shrink_r.layers.binding_generation();
 
     shrink_text.release_masks_keeping_backing();
@@ -517,14 +508,15 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
         "shrink + Windfoil adoption must still run one binding sweep",
     );
     assert!(
-        shrink_r.layers.spare[0].glyphs.is_empty()
-            && shrink_r.layers.spare[0].bound_glyphs.is_empty(),
+        shrink_r.layers_fx().spare[0].glyphs.is_empty()
+            && shrink_r.layers_fx().spare[0].bound_glyphs.is_empty(),
         "stale secondary glyph bindings on parked spare target must be pruned",
     );
 }
 
 /// Page-0 growth without Windfoil adoption (both Classic and already-Windfoil) rebinds once and
 /// resends page 0's texels cleanly without touching secondary pages.
+#[cfg(feature = "icons")]
 #[test]
 fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -603,6 +595,7 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
 
 /// First draw on a fresh Classic renderer with outlines, page 0 past `ATLAS_START_ROWS`, and an
 /// overflow page 1 allocates final page sizes and runs a single binding sweep (`0 -> 1`).
+#[cfg(feature = "icons")]
 #[test]
 fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -675,140 +668,9 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
     }
 }
 
-/// An already-armed GPU pose disarms cleanly, discards any stale CPU shadow (`forget_instances`)
-/// before diffing, transitions `binding_generation` once during Windfoil adoption, and produces
-/// valid output for both pose re-arm and full-frame `prepare_ui` fallback.
-#[test]
-fn already_armed_pose_disarms_forgets_shadow_and_rearms_cleanly_on_windfoil_adoption() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else {
-        return;
-    };
-    let (device, queue) = (&gpu.device, &gpu.queue);
-    let prefix = [solid_rect([0.0, 0.0, 64.0, 12.0], [0.1, 0.2, 0.3, 1.0])];
-    let retained = [solid_rect([8.0, 16.0, 24.0, 20.0], [0.9, 0.2, 0.1, 1.0])];
-    let suffix = [solid_rect([40.0, 44.0, 16.0, 12.0], [0.2, 0.8, 0.3, 1.0])];
-    let plan = test_pose_plan([0.0, -4.0, 0.0, 0.0]);
-    let all = [prefix[0], retained[0], suffix[0]];
-
-    // 1. Re-arming via `arm_pose_ui` when outlines arrive upgrades to Windfoil with one binding
-    //    sweep, updates pose epochs, and draws the translated retained quad cleanly.
-    let mut renderer = Renderer::new_classic(device, OFFSCREEN_FORMAT);
-    let mut atlas = Atlas::new();
-    assert!(renderer.arm_pose_ui(
-        device, queue, &mut atlas, &prefix, &retained, &suffix, SIZE, plan
-    ));
-    assert!(renderer.is_pose_armed());
-    let (atlas_ep_before, bind_ep_before) = renderer.pose_epochs();
-
-    atlas.outlines = outlines(1);
-    assert!(renderer.arm_pose_ui(
-        device, queue, &mut atlas, &prefix, &retained, &suffix, SIZE, plan
-    ));
-    assert!(renderer.uber.outlines().is_some());
-    assert!(renderer.is_pose_armed());
-    let (atlas_ep_after, bind_ep_after) = renderer.pose_epochs();
-    assert!(atlas_ep_after > atlas_ep_before);
-    assert_eq!(
-        bind_ep_after,
-        bind_ep_before + 1,
-        "Windfoil adoption during arm_pose_ui must bump binding_generation once",
-    );
-    let target = Offscreen::new(device, SIZE.0, SIZE.1);
-    let mut enc = device.create_command_encoder(&Default::default());
-    assert!(renderer.draw_pose_only(
-        device,
-        queue,
-        &mut enc,
-        &target.view,
-        [0.0, 0.0, 0.0, 1.0],
-        plan
-    ));
-    let readback = gpu.backend() != rune_gpu::Backend::Noop;
-    if readback {
-        target.copy(&mut enc);
-    }
-    renderer.submit(queue, enc);
-    if readback {
-        let px = target.read(device);
-        // Retained rect y=16..36 shifted by -projection.y = +4 -> y=20..40.
-        let hit = pixel_at(&px, SIZE.0, 20, 28);
-        let miss = pixel_at(&px, SIZE.0, 20, 17);
-        assert!(
-            hit[0] > 180 && hit[2] < 60,
-            "translated retained quad drew cleanly: {hit:?}"
-        );
-        assert!(
-            miss[0] < 10 && miss[1] < 10 && miss[2] < 10,
-            "pre-shift strip stayed clear: {miss:?}"
-        );
-    }
-
-    // 2. Direct `prepare_inner_for_pose_arm` while pose is armed must disarm via `rebind_all` and
-    //    bump `buffer_gen` (`forget_instances`) before diffing, with one binding sweep.
-    let mut direct_arm = Renderer::new_classic(device, OFFSCREEN_FORMAT);
-    let mut direct_atlas = Atlas::new();
-    assert!(direct_arm.arm_pose_ui(
-        device,
-        queue,
-        &mut direct_atlas,
-        &prefix,
-        &retained,
-        &suffix,
-        SIZE,
-        plan
-    ));
-    assert!(direct_arm.is_pose_armed());
-    let gen_before = direct_arm.layers.binding_generation();
-    let buf_gen_before = direct_arm.uploads.buffer_gen;
-
-    direct_atlas.outlines = outlines(1);
-    let _ =
-        direct_arm.prepare_inner_for_pose_arm(device, queue, &mut direct_atlas, &all, SIZE, false);
-    assert!(direct_arm.uber.outlines().is_some());
-    assert!(
-        !direct_arm.is_pose_armed(),
-        "rebind_all inside adoption must disarm stale Classic pose"
-    );
-    assert!(!direct_arm.can_execute_pose_plan(&plan));
-    assert!(
-        direct_arm.uploads.buffer_gen > buf_gen_before,
-        "disarm_pose during adoption must forget stale instance baseline before diffing",
-    );
-    assert_eq!(direct_arm.layers.binding_generation(), gen_before + 1);
-
-    // 3. Standard `prepare_ui` while Classic pose is armed disarms pose, upgrades with one binding
-    //    sweep, and renders valid full-frame output.
-    let mut ui_r = Renderer::new_classic(device, OFFSCREEN_FORMAT);
-    let mut ui_atlas = Atlas::new();
-    assert!(ui_r.arm_pose_ui(
-        device,
-        queue,
-        &mut ui_atlas,
-        &prefix,
-        &retained,
-        &suffix,
-        SIZE,
-        plan
-    ));
-    let ui_gen_before = ui_r.layers.binding_generation();
-
-    ui_atlas.outlines = outlines(1);
-    ui_r.prepare_ui(device, queue, &mut ui_atlas, &all, SIZE);
-    assert!(ui_r.uber.outlines().is_some());
-    assert!(!ui_r.is_pose_armed());
-    assert!(!ui_r.can_execute_pose_plan(&plan));
-    assert_eq!(ui_r.layers.binding_generation(), ui_gen_before + 1);
-    if let Some(px_ui) = render_offscreen(&gpu, &ui_r, &target, [0.0, 0.0, 0.0, 1.0]) {
-        let hit = pixel_at(&px_ui, SIZE.0, 20, 20);
-        assert!(
-            hit[0] > 180 && hit[2] < 60,
-            "full-frame prepare_ui rendered cleanly: {hit:?}"
-        );
-    }
-}
-
 /// Dropped-staging `resend_uploads` and host device-loss recovery preserve a single Windfoil
 /// binding sweep and restore exact atlas texels and rendered output.
+#[cfg(feature = "icons")]
 #[test]
 fn device_loss_and_staging_loss_recovery_preserve_single_windfoil_rebind() {
     let Some(gpu1) = Gpu::test_headless_or_noop() else {

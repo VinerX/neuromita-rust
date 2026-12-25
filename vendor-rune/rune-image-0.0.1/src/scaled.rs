@@ -1,8 +1,9 @@
 //! Memory-bounded scaled decoding for large rasters:
 //! - Row-streamed linear-light area resampling for non-interlaced PNGs (avoids allocating a
 //!   full-size source RGBA buffer, so 50–200 MP PNGs decode within the default 256 MiB cap).
-//! - Direct RGB8 JPEG decoding via `rune-jpeg` when downscaling, avoiding a full-size RGBA8
-//!   intermediate buffer while applying APP2 ICC and EXIF orientation on the small output.
+//! - Row-streamed RGB8 JPEG decoding via `rune-jpeg` directly into `RowDownsampler` when
+//!   downscaling, avoiding a full-size source buffer while applying APP2 ICC per row before
+//!   linear-light resampling and EXIF orientation on the small output.
 //! - Web preflight resize-target computation so `createImageBitmap` can decode directly to the
 //!   target box on `wasm32`.
 
@@ -166,40 +167,94 @@ impl RowDownsampler {
         })
     }
 
-    /// Feeds one opaque sRGB RGB8 source row (`src_w * 3` bytes).
+    /// Feeds one opaque sRGB RGB8 source row (`src_w * 3` bytes), skipping horizontal work when
+    /// the row carries zero weight in every output span while still advancing and flushing rows.
     pub(crate) fn push_rgb_row(&mut self, row: &[u8]) -> Result<(), ImageError> {
         if self.rows_fed >= self.src_h || row.len() != self.src_w as usize * 3 {
             return Err(ImageError("RGB row length or count mismatch".into()));
         }
-        let pixels = row.as_chunks::<3>().0;
-        match &mut self.accum {
-            RowAccum::Opaque { horiz, .. } => {
-                horiz_opaque_rgb(pixels, &self.x_weights, horiz);
-            }
-            RowAccum::Rgba { horiz, .. } => {
-                let mut tmp = Vec::with_capacity(pixels.len());
-                for p in pixels {
-                    tmp.push([p[0], p[1], p[2], 255]);
+        if self.next_row_has_weight() {
+            let pixels = row.as_chunks::<3>().0;
+            match &mut self.accum {
+                RowAccum::Opaque { horiz, .. } => {
+                    horiz_opaque_rgb(pixels, &self.x_weights, horiz);
                 }
-                horiz_rgba(&tmp, &self.x_weights, horiz);
+                RowAccum::Rgba { horiz, .. } => {
+                    self.x_weights.horiz_rgb_into_rgba(pixels, horiz);
+                }
             }
         }
         self.accumulate_row();
         Ok(())
     }
 
-    /// Feeds one straight-alpha sRGB RGBA8 source row (`src_w * 4` bytes).
+    /// Feeds one straight-alpha sRGB RGBA8 source row (`src_w * 4` bytes), skipping horizontal work
+    /// when the row carries zero weight in every output span while still advancing and flushing.
     pub(crate) fn push_rgba_row(&mut self, row: &[u8]) -> Result<(), ImageError> {
         if self.rows_fed >= self.src_h || row.len() != self.src_w as usize * 4 {
             return Err(ImageError("RGBA row length or count mismatch".into()));
         }
-        let pixels = row.as_chunks::<4>().0;
-        match &mut self.accum {
-            RowAccum::Opaque { horiz, .. } => {
-                horiz_opaque_rgba(pixels, &self.x_weights, horiz);
+        if self.next_row_has_weight() {
+            let pixels = row.as_chunks::<4>().0;
+            match &mut self.accum {
+                RowAccum::Opaque { horiz, .. } => {
+                    horiz_opaque_rgba(pixels, &self.x_weights, horiz);
+                }
+                RowAccum::Rgba { horiz, .. } => {
+                    horiz_rgba(pixels, &self.x_weights, horiz);
+                }
             }
-            RowAccum::Rgba { horiz, .. } => {
-                horiz_rgba(pixels, &self.x_weights, horiz);
+        }
+        self.accumulate_row();
+        Ok(())
+    }
+
+    /// Returns `true` if the next source row (`self.rows_fed`) has a non-zero weight in at least
+    /// one output row visited by [`Self::accumulate_row`].
+    #[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "exr")))), allow(dead_code))]
+    #[inline]
+    fn next_row_has_weight(&self) -> bool {
+        let (sy, next_fed) = (self.rows_fed, self.rows_fed + 1);
+        let mut y = self.cur_y;
+        while y < self.dst_h {
+            let span = self.y_weights.span(y as usize);
+            if sy < span.start {
+                break;
+            }
+            let end = span.start + span.len;
+            if sy < end && self.y_weights.weights(span)[(sy - span.start) as usize] > 0 {
+                return true;
+            }
+            if next_fed >= end || next_fed == self.src_h {
+                y += 1;
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Feeds one validated opaque packed indexed scanline (`bit_depth` in `{1, 2, 4, 8}`,
+    /// MSB-first) using a pre-linearized sRGB palette, skipping horizontal work on zero-weight rows.
+    #[cfg(feature = "png")]
+    pub(crate) fn push_indexed_row(
+        &mut self,
+        row: &[u8],
+        bit_depth: u8,
+        lin_pal: &[[u16; 3]; 256],
+    ) -> Result<(), ImageError> {
+        let expected = (self.src_w as usize).div_ceil(8 / usize::from(bit_depth));
+        if self.rows_fed >= self.src_h || row.len() != expected {
+            return Err(ImageError("indexed row length or count mismatch".into()));
+        }
+        if self.next_row_has_weight() {
+            match &mut self.accum {
+                RowAccum::Opaque { horiz, .. } => {
+                    self.x_weights.horiz_opaque_indexed(row, bit_depth, lin_pal, horiz);
+                }
+                RowAccum::Rgba { .. } => {
+                    return Err(ImageError("indexed fast path requires opaque downsampler".into()));
+                }
             }
         }
         self.accumulate_row();
@@ -248,6 +303,12 @@ impl RowDownsampler {
             return Err(ImageError("incomplete image rows during scaled decode".into()));
         }
         Ok((self.dst_w, self.dst_h, self.out))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn set_y_weights_for_test(&mut self, y_weights: AxisWeights) {
+        self.y_weights = y_weights;
     }
 }
 
@@ -309,7 +370,7 @@ pub(crate) fn png_exif_orientation(bytes: &[u8]) -> crate::decode::orient::Orien
 
 /// Scans a RIFF WebP container (bounded to 4096 chunks) for an `EXIF` chunk and returns its EXIF
 /// orientation, or `NoTransforms` when absent or malformed.
-#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "webp"))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> crate::decode::orient::Orientation {
     use crate::decode::orient::Orientation;
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
@@ -347,6 +408,36 @@ pub(crate) fn apply_orientation_rgba(
     orientation.apply_rgba(w, h, rgba)
 }
 
+/// Checks that all `width` active MSB-first palette indices in `row` are `< palette_len`,
+/// ignoring trailing padding bits when `width` is not byte-aligned.
+#[cfg(feature = "png")]
+#[inline]
+fn indexed_row_valid(bit_depth: u8, palette_len: usize, width: usize, row: &[u8]) -> bool {
+    if palette_len >= (1usize << bit_depth) {
+        return true;
+    }
+    let lim = palette_len as u8;
+    match bit_depth {
+        1 => {
+            let (full, rem) = (width >> 3, width & 7);
+            row[..full].iter().all(|&b| b == 0) && (rem == 0 || (row[full] >> (8 - rem)) == 0)
+        }
+        2 => {
+            let (full, rem) = (width >> 2, width & 3);
+            row[..full].iter().all(|&b| {
+                (b >> 6) < lim && ((b >> 4) & 3) < lim && ((b >> 2) & 3) < lim && (b & 3) < lim
+            }) && (0..rem).all(|k| ((row[full] >> (6 - 2 * k)) & 3) < lim)
+        }
+        4 => {
+            let (full, rem) = (width >> 1, width & 1);
+            row[..full].iter().all(|&b| (b >> 4) < lim && (b & 15) < lim)
+                && (rem == 0 || (row[full] >> 4) < lim)
+        }
+        8 => row[..width].iter().all(|&idx| idx < lim),
+        _ => false,
+    }
+}
+
 /// Row-streamed non-interlaced PNG decode directly into [`RowDownsampler`], deferring ICC
 /// conversion onto the smaller downscaled target buffer.
 ///
@@ -359,7 +450,7 @@ pub(crate) fn decode_png_scaled(
     resize: ResizeTarget,
     alive: &dyn Fn() -> bool,
 ) -> ResizedDecodeOutcome {
-    use rune_codecs::png::{InterlaceMethod, PngStreamReader, read_header};
+    use rune_codecs::png::{BitDepth, ColorType, InterlaceMethod, PngStreamReader, read_header};
     use rune_codecs::{AlphaMode, CodecError, DecodeLimits};
 
     if !alive() {
@@ -454,43 +545,83 @@ pub(crate) fn decode_png_scaled(
         Ok(d) => d,
         Err(e) => return ResizedDecodeOutcome::Decoded(Err(e)),
     };
-    let mut row_buf = Vec::new();
-    if row_buf.try_reserve_exact(row_bytes).is_err() {
-        return ResizedDecodeOutcome::Decoded(Err(over_budget()));
-    }
-    row_buf.resize(row_bytes, 0);
+    let indexed_fast = if opaque && rgb_icc.is_none() {
+        let info = reader.info();
+        let bits = match info.bit_depth {
+            BitDepth::One | BitDepth::Two | BitDepth::Four | BitDepth::Eight
+                if info.color_type == ColorType::Indexed && !info.interlaced() =>
+            {
+                Some(info.bit_depth.bits())
+            }
+            _ => None,
+        };
+        bits.zip(info.palette.as_deref().filter(|p| !p.is_empty() && p.len() <= 256))
+            .map(|(b, pal)| (b, AxisWeights::linearize_palette(pal), pal.len()))
+    } else {
+        None
+    };
 
-    for row_idx in 0..dh {
-        if row_idx % 64 == 0 && !alive() {
-            return ResizedDecodeOutcome::Cancelled;
+    if let Some((bits, lin_pal, palette_len)) = indexed_fast {
+        let width = dw as usize;
+        for row_idx in 0..dh {
+            if row_idx % 64 == 0 && !alive() {
+                return ResizedDecodeOutcome::Cancelled;
+            }
+            let raw = match reader.next_row_raw() {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return ResizedDecodeOutcome::Decoded(Err(ImageError(
+                        "PNG ended before all rows were decoded".into(),
+                    )));
+                }
+                Err(e) => return ResizedDecodeOutcome::Decoded(Err(map_err(e))),
+            };
+            if !indexed_row_valid(bits, palette_len, width, raw) {
+                return ResizedDecodeOutcome::Decoded(Err(map_err(CodecError::InvalidPalette)));
+            }
+            if let Err(e) = downsampler.push_indexed_row(raw, bits, &lin_pal) {
+                return ResizedDecodeOutcome::Decoded(Err(e));
+            }
         }
-        let read_res = if opaque {
-            reader.next_row_rgb8(&mut row_buf)
-        } else {
-            reader.next_row_rgba8(AlphaMode::Straight, &mut row_buf)
-        };
-        match read_res {
-            Ok(true) => {}
-            Ok(false) => {
-                return ResizedDecodeOutcome::Decoded(Err(ImageError(
-                    "PNG ended before all rows were decoded".into(),
-                )));
-            }
-            Err(e) => return ResizedDecodeOutcome::Decoded(Err(map_err(e))),
+    } else {
+        let mut row_buf = Vec::new();
+        if row_buf.try_reserve_exact(row_bytes).is_err() {
+            return ResizedDecodeOutcome::Decoded(Err(over_budget()));
         }
-        let push_res = if opaque {
-            if let Some(t) = &rgb_icc {
-                t.apply_rgb(&mut row_buf);
+        row_buf.resize(row_bytes, 0);
+
+        for row_idx in 0..dh {
+            if row_idx % 64 == 0 && !alive() {
+                return ResizedDecodeOutcome::Cancelled;
             }
-            downsampler.push_rgb_row(&row_buf)
-        } else {
-            if let Some(t) = &rgba_icc {
-                t.apply_rgba(&mut row_buf);
+            let read_res = if opaque {
+                reader.next_row_rgb8(&mut row_buf)
+            } else {
+                reader.next_row_rgba8(AlphaMode::Straight, &mut row_buf)
+            };
+            match read_res {
+                Ok(true) => {}
+                Ok(false) => {
+                    return ResizedDecodeOutcome::Decoded(Err(ImageError(
+                        "PNG ended before all rows were decoded".into(),
+                    )));
+                }
+                Err(e) => return ResizedDecodeOutcome::Decoded(Err(map_err(e))),
             }
-            downsampler.push_rgba_row(&row_buf)
-        };
-        if let Err(e) = push_res {
-            return ResizedDecodeOutcome::Decoded(Err(e));
+            let push_res = if opaque {
+                if let Some(t) = &rgb_icc {
+                    t.apply_rgb(&mut row_buf);
+                }
+                downsampler.push_rgb_row(&row_buf)
+            } else {
+                if let Some(t) = &rgba_icc {
+                    t.apply_rgba(&mut row_buf);
+                }
+                downsampler.push_rgba_row(&row_buf)
+            };
+            if let Err(e) = push_res {
+                return ResizedDecodeOutcome::Decoded(Err(e));
+            }
         }
     }
 
@@ -519,9 +650,9 @@ pub(crate) fn decode_png_scaled(
     }))
 }
 
-/// Direct RGB8 scaled JPEG decode via `rune-jpeg`, resampling directly to RGBA8 at `(target_w,
-/// target_h)`, applying APP2 ICC and EXIF orientation on the small output buffer, and polling
-/// `alive` mid-decode.
+/// Row-streamed RGB8 scaled JPEG decode via `rune-jpeg`, resampling directly into RGBA8 at
+/// `(target_w, target_h)`, applying APP2 ICC per row before resampling, applying EXIF orientation
+/// on the small output buffer, and polling `alive` every 64 rows.
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
 pub(crate) fn decode_jpeg_scaled(
     bytes: &[u8],
@@ -562,11 +693,16 @@ pub(crate) fn web_resize_target(
 /// Computes the SVG rasterization longest-side target for `resize`, covering both axes on
 /// `SurfaceFit::Fill` / `SurfaceFit::Stretch` and fitting inside the target box on
 /// `SurfaceFit::Fit`.
-fn svg_target_px(bytes: &[u8], target: crate::mips::ResizeTarget, limits: ImageLimits) -> u32 {
+fn svg_target_px(
+    bytes: &[u8],
+    target: crate::mips::ResizeTarget,
+    limits: ImageLimits,
+    fonts: &crate::cache::SvgFontSnapshot,
+) -> u32 {
     if !target.preserve_intrinsic {
         return target.max_px();
     }
-    let Ok((iw, ih)) = crate::svg::svg_preflight_dimensions(bytes, limits) else {
+    let Ok((iw, ih)) = crate::cache::svg_fonts::preflight_dimensions(bytes, limits, fonts) else {
         return target.max_px();
     };
     if iw == 0 || ih == 0 {
@@ -590,11 +726,12 @@ pub(crate) fn decode_svg_resized_alive(
     bytes: &[u8],
     target: crate::mips::ResizeTarget,
     limits: ImageLimits,
+    fonts: &crate::cache::SvgFontSnapshot,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<crate::Decoded, ImageError>> {
-    let svg_px = svg_target_px(bytes, target, limits);
+    let svg_px = svg_target_px(bytes, target, limits, fonts);
     let (mut w, mut h, intrinsic, mut rgba) =
-        match crate::svg::svg_rgba_with_size_and_limits(bytes, svg_px, limits) {
+        match crate::cache::svg_fonts::rgba_with_size_and_limits(bytes, svg_px, limits, fonts) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };

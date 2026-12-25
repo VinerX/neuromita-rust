@@ -218,6 +218,7 @@ fn a_frame_with_nothing_to_upload_never_touches_the_staging() {
     renderer.before_submit(&mut encoder);
     assert_eq!(writes.stats().flushes, flushes);
     queue.submit([encoder.finish()]);
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("drain before drop");
 }
 
 /// A compositor asking for `IMMEDIATES` gets the adapter's immediate size and can colour a
@@ -430,7 +431,7 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
         assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
     }
     let runs_before = renderer.uploads.batch_runs;
-    let edges_upright = renderer.layers.plan_edges(0);
+    let edges_upright = renderer.layers_fx().plan_edges(0);
 
     // Frame 1: rotate glyph to 45 deg inside the open opacity layer via arm_loop.
     instances[2].params[0] = std::f32::consts::FRAC_PI_4;
@@ -442,7 +443,7 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
     assert!(!renderer.cycle_leaves_layers(), "patched glyph inside layer must re-plan layers");
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(renderer.uploads.batch_runs, runs_before, "rotation angle patch must not rebatch");
-    let edges_turned = renderer.layers.plan_edges(0);
+    let edges_turned = renderer.layers_fx().plan_edges(0);
     assert!(
         edges_turned[0] < edges_upright[0] && edges_turned[2] > edges_upright[2],
         "layer bounds must expand for rotated glyph: upright={edges_upright:?} turned={edges_turned:?}",
@@ -533,9 +534,9 @@ fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes
     assert_eq!(renderer.image_texture_count(), 2);
     assert_eq!(renderer.image_texture_bytes(), page0_bytes + page1_bytes);
     #[cfg(feature = "test-gpu-counters")]
-    let (tex_before_rest, mem_before_rest) = {
+    let (tex_before_rest, mem_before_rest, layers_before_rest) = {
         let c = gpu.device.get_internal_counters().hal;
-        (c.textures.read(), c.texture_memory.read())
+        (c.textures.read(), c.texture_memory.read(), renderer.layer_stats().targets as isize)
     };
 
     // Idle rest (Host::give_back(false)): interior page 0 is emptied by rest() and pruned from GPU;
@@ -552,7 +553,7 @@ fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes
     #[cfg(feature = "test-gpu-counters")]
     {
         let c = gpu.device.get_internal_counters().hal;
-        assert_eq!(c.textures.read(), tex_before_rest - 1, "idle rest frees emptied page 0 HAL texture");
+        assert_eq!(c.textures.read(), tex_before_rest - 1 - (layers_before_rest - renderer.layer_stats().targets as isize), "idle rest frees emptied page 0 and uncached layer HAL textures");
         if mem_before_rest > base_mem {
             assert!(c.texture_memory.read() < mem_before_rest, "idle rest reclaims page 0 HAL texture memory");
         }

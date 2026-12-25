@@ -5,10 +5,7 @@
 #![deny(unsafe_code)]
 #![allow(private_interfaces, private_bounds)]
 
-#[cfg(any(feature = "a11y-tree", test))]
-pub mod a11y;
-#[cfg(not(any(feature = "a11y-tree", test)))]
-#[path = "a11y_stub.rs"]
+#[doc(hidden)]
 pub mod a11y;
 pub mod runtime;
 
@@ -44,7 +41,7 @@ pub use rune_spell as spell;
 
 #[cfg(feature = "media")]
 #[doc(hidden)]
-pub use rune_media::{NativeSurface, native_surface};
+pub use rune_media_surface::{NativeSurface, native_surface};
 #[cfg(feature = "hot")]
 #[doc(hidden)]
 pub use runtime::hot;
@@ -146,7 +143,7 @@ pub mod input {
 pub mod native_view {
     pub use rune_el::runtime_pods::native_view::{
         FocusDir, FocusInbox, KeyboardOwner, NativeViewFocus, NativeViewId, NativeViewPlacement,
-        OccluderScale, PlatformFocusEvent, ResponderCommand,
+        NativeViewRoundedClip, OccluderScale, PlatformFocusEvent, ResponderCommand,
     };
 
     pub type NativeViewDraw =
@@ -210,22 +207,15 @@ pub mod platform {
 #[allow(unused_imports)]
 pub mod present {
     pub use rune_el::present::*;
-    pub use rune_present::bridge::{
-        CapturedLayer, FallbackPose, OpenRetainedCapture, PresentBridge,
-    };
-    pub use rune_present::composite::intersect_instance_clip;
-    pub use rune_present::content::{MAX_OVERLAY_OCCLUDERS, instances_bytes_eq};
-    #[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
-    pub use rune_present::content::{glyph_pages_mask, hash_retained_content};
 }
 
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub mod render {
     pub use rune_core::{Blend, BlendMode};
-    pub use rune_render::*;
+    pub use rune_render_core::*;
 
-    pub type SubtreeCapture = rune_render::SubtreeCapture<crate::text::FontSmoothing>;
+    pub type SubtreeCapture = rune_render_core::SubtreeCapture<crate::text::FontSmoothing>;
 
     #[cfg(feature = "media")]
     pub type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;
@@ -233,13 +223,13 @@ pub mod render {
     #[cfg(feature = "media")]
     #[inline]
     pub fn end_layer(
-        instances: &mut Vec<rune_render::Instance>,
+        instances: &mut Vec<rune_render_core::Instance>,
         surfaces: &mut [PaintSurfaceDraw],
         marks: &mut Vec<u32>,
         start: usize,
         surface_start: usize,
     ) {
-        rune_render::instance::end_layer_generic(instances, surfaces, marks, start, surface_start);
+        rune_render_core::instance::end_layer_generic(instances, surfaces, marks, start, surface_start);
     }
 
     pub mod cpu_boot {
@@ -296,7 +286,7 @@ pub mod window {
 
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, AccessibilityLink};
+pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use rune_core::growth::StreamEdge;
@@ -343,6 +333,6 @@ pub use runtime::Runtime;
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use runtime::{
-    LayoutSeed, PanicPhase, PanicReport, SceneSetup, SnapshotFrame, TitlebarAction, runtime_slot,
-    with_scene_setup,
+    LayoutSeed, PanicPhase, PanicReport, SceneSetup, SnapshotFrame, TitlebarAction, panic_boundary,
+    runtime_slot, with_scene_setup,
 };

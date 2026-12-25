@@ -51,6 +51,8 @@ struct SingleCaretEntry {
 #[doc(hidden)] pub struct TextInputState {
     /// The selection in `El::selectable` text.
     #[doc(hidden)] pub selectable: selectable::phase::TextSel,
+    /// Cached sorted visible boxes and horizontal bands for the last static `group_point` query.
+    pub(crate) group_bands: selectable::bands::GroupBandCache,
     /// `Tx::text_selection`'s snapshot, kept while neither a commit nor the selection changed.
     #[doc(hidden)] pub sel_snapshot: std::cell::RefCell<Option<selectable::Snapshot>>,
     /// What each `El::on_selection_change` element (by path) last heard.
@@ -145,6 +147,7 @@ struct SingleCaretEntry {
     #[doc(hidden)] pub kill_buffer: rune_core::zeroize::Zeroizing<String>,
     /// Temporary `InputCause` override for secure-field IME commits routed as `Key::Text`.
     #[doc(hidden)] pub key_cause_override: Option<crate::InputCause>,
+    #[doc(hidden)] pub pending_period_space: Option<crate::runtime::input::keys::smart_period::PendingPeriodSpace>,
     /// `Runtime::use_clipboard`: a test clipboard that replaces the OS one.
     clipboard: Option<crate::clipboard::MemoryClipboard>,
     /// Scratch runtimes leave the thread-local `InputSpec` pool untouched on drop.
@@ -165,7 +168,9 @@ impl TextInputState {
         crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
         self.single_caret_cache.set(None);
         self.reflow_caret = None;
+        self.pending_period_space = None;
         self.sel_heard.rest();
+        self.group_bands.rest();
     }
 
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
@@ -174,6 +179,7 @@ impl TextInputState {
     #[doc(hidden)] pub fn new() -> Self {
         Self {
             selectable: Default::default(),
+            group_bands: Default::default(),
             sel_snapshot: Default::default(),
             sel_heard: Default::default(),
             links: Default::default(),
@@ -217,6 +223,7 @@ impl TextInputState {
             clear_secret_request: false,
             kill_buffer: rune_core::zeroize::Zeroizing::new(String::new()),
             key_cause_override: None,
+            pending_period_space: None,
             clipboard: None,
             preserve_shared_input_pool: false,
         }
@@ -450,113 +457,159 @@ impl TextInputState {
 }
 
 impl RuntimeCore {
-    /// Any vertical shift from ancestor growth rows whose presented height has not settled to layout.
-    #[doc(hidden)] pub fn stack_row_dy(&self, nodes: &[Node], i: usize) -> f32 {
-        let mut dy = 0.0;
-        let applied = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        for r in std::iter::successors(Some(i), |&p| nodes[p].parent().filter(|_| nodes[p].above.is_none())) {
-            let Some(c) = nodes[r].parent().filter(|&c| nodes[c].growth.is_some()) else { continue };
-            let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
-            if !nodes[r].in_flow() {
-                continue;
+    #[inline]
+    pub(crate) fn normalize_slice_nodes<'a>(&self, nodes: &'a [Node]) -> Option<&'a [Node]> {
+        (nodes.as_ptr().addr() != self.tree.storage_ptr() || nodes.len() != self.tree.live_len()).then_some(nodes)
+    }
+
+    #[inline]
+    pub(crate) fn anchored_target_tree(&self, i: usize, win: [f32; 4]) -> [f32; 4] {
+        sticky::anchored_target_tree(&self.tree, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, win)
+    }
+
+    #[inline]
+    pub(crate) fn key_index_tree(&self) -> Option<&crate::runtime::key_index::KeyIndex> {
+        self.key_index()
+    }
+
+    #[inline]
+    pub(crate) fn find_path_in_tree(&self, path: &str) -> Option<usize> {
+        let len = self.tree.live_len();
+        if len == 0 { return None; }
+        let scan = || self.tree.find_slot(|n| n.path == path);
+        if self.tree.node_index.is_synced_len(len) {
+            match self.tree.path_ids.get(path).and_then(|&id| self.tree.slot_of_id(id).map(|j| (id, j))) {
+                Some((id, j)) if self.tree.get_node(j).is_some_and(|n| n.path == path && n.id == id) => Some(j),
+                Some(_) => scan(),
+                None => None,
             }
-            let rid = nodes[r].id;
-            if applied {
-                if let Some(&top) = stack.tops.get(&rid)
-                    && let Some(presented) = stack.presented_row_top(&stack.order, &self.motion.grows, rid)
-                {
-                    dy += (presented - f64::from(top)) as f32;
-                }
-            } else if stack.moving {
-                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c) && nodes[j].in_flow()) {
-                    if let Some(g) = self.motion.grows.get(&nodes[j].id) {
-                        dy += (g.h - nodes[j].local.h) + stack.row_margin_delta(&nodes[j].id, g.h);
-                    }
-                }
-                if let Some(g) = self.motion.grows.get(&rid)
-                    && !stack.margins.is_empty()
-                    && let Some(m) = stack.margins.get(&rid)
-                {
-                    dy += m.effective(g.h).0 - m.top;
-                }
+        } else {
+            scan()
+        }
+    }
+
+    /// [`Self::stack_row_dy`] on the committed `TreeState`.
+    #[doc(hidden)] pub fn stack_row_dy_in_tree(&self, i: usize) -> f32 {
+        let mut dy = 0.0;
+        for r in std::iter::successors(Some(i), |&p| self.tree.parent_of(p).filter(|_| self.tree.node(p).above.is_none())) {
+            let nr = self.tree.node(r);
+            let Some(c) = nr.parent().filter(|&c| self.tree.node(c).growth.is_some()) else { continue };
+            let Some(stack) = self.motion.stacks.get(&self.tree.node(c).id) else { continue };
+            if !nr.in_flow() { continue; }
+            if let Some(&top) = stack.tops.get(&nr.id)
+                && let Some(presented) = stack.presented_row_top(&stack.order, &self.motion.grows, nr.id)
+            {
+                dy += (presented - f64::from(top)) as f32;
             }
         }
         dy
     }
 
-    #[inline]
-    fn node_redacted(&self, nodes: &[Node], i: usize, spec: &crate::el::TextSpec) -> bool {
-        spec.redacted
-            || if std::ptr::eq(nodes, self.tree.nodes.as_slice()) {
-                self.tree.node_is_secure(i)
-            } else {
-                types::TreeState::node_is_secure_in(nodes, i)
+    /// Any vertical shift from ancestor growth rows whose presented height has not settled to layout.
+    #[doc(hidden)] pub fn stack_row_dy(&self, nodes: &[Node], i: usize) -> f32 {
+        if self.normalize_slice_nodes(nodes).is_none() {
+            return self.stack_row_dy_in_tree(i);
+        }
+        let mut dy = 0.0;
+        for r in std::iter::successors(Some(i), |&p| nodes[p].parent().filter(|_| nodes[p].above.is_none())) {
+            let Some(c) = nodes[r].parent().filter(|&c| nodes[c].growth.is_some()) else { continue };
+            let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
+            if !nodes[r].in_flow() || !stack.moving { continue; }
+            let rid = nodes[r].id;
+            for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c) && nodes[j].in_flow()) {
+                if let Some(g) = self.motion.grows.get(&nodes[j].id) {
+                    dy += (g.h - self.node_h(&nodes[j])) + stack.row_margin_delta(&nodes[j].id, g.h);
+                }
             }
+            if let Some(g) = self.motion.grows.get(&rid)
+                && !stack.margins.is_empty()
+                && let Some(m) = stack.margins.get(&rid)
+            {
+                dy += m.effective(g.h).0 - m.top;
+            }
+        }
+        dy
+    }
+
+    pub(crate) fn field_text_origin_in_tree(
+        &self, i: usize, inp: &crate::el::InputSpec, spec: &crate::el::TextSpec, laid: &crate::text::TextLayout,
+    ) -> [f32; 2] {
+        self.field_text_origin_opt(None, i, inp, spec, laid)
     }
 
     /// Text origin `[x, y]` in window points for text field `i` (focused or not) at its laid-out place,
     /// after scrolling, sticky shifts, growth stack deltas and single-line horizontal scroll.
-    #[doc(hidden)] pub fn field_text_origin(
-        &self,
-        nodes: &[Node],
-        i: usize,
-        inp: &crate::el::InputSpec,
-        spec: &crate::el::TextSpec,
-        laid: &crate::text::TextLayout,
+    pub(crate) fn field_text_origin_opt(
+        &self, nodes: Option<&[Node]>, i: usize, inp: &crate::el::InputSpec,
+        spec: &crate::el::TextSpec, laid: &crate::text::TextLayout,
     ) -> [f32; 2] {
-        let n = &nodes[i];
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
         let layout = laid.view();
         let s = self.env.scale;
-        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
-        let y = t[1] + self.stack_row_dy(nodes, i);
+        let win = self.anchor_window_bounds(false);
+        let (t, dy) = match nodes {
+            None => (self.anchored_target_tree(i, win), self.stack_row_dy_in_tree(i)),
+            Some(ns) => (sticky::anchored_target(ns, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, win), self.stack_row_dy(ns, i)),
+        };
+        let y = t[1] + dy;
         let tw = text_width(layout.full_width()) / s;
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
         let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
         let mut x = text_x_flow(spec, x0, x1, tw, layout, 1.0 / s);
         if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
             let prev = self.edit.single_line_scroll(&n.path);
-            let redacted = self.node_redacted(nodes, i, spec);
+            let redacted = spec.redacted || nodes.map_or_else(|| self.tree.node_is_secure(i), |ns| types::TreeState::node_is_secure_in(ns, i));
             x -= single_line_offset(prev, inp, spec.display_str(Some(inp)), laid, redacted, &self.text, &self.edit, s, (x1 - x0) * s) / s;
         }
         [x, text_y(spec, y0, y1, text_height(spec, layout, s) / s)]
+    }
+
+    /// [`Self::caret_rect`] on the committed `TreeState`.
+    #[doc(hidden)] pub fn caret_rect_in_tree(&self, i: usize) -> Option<[f32; 4]> {
+        self.caret_rect_opt(None, i)
     }
 
     /// Node `i`'s caret line `[x, y, w, h]` in window points at its laid-out place, after
     /// scrolling and sticky shifts, if it is a focused text field or holds the caret of a focused
     /// `El::caret_browsing(true)` selectable text or selection group.
     #[doc(hidden)] pub fn caret_rect(&self, nodes: &[Node], i: usize) -> Option<[f32; 4]> {
-        let n = &nodes[i];
+        self.caret_rect_opt(self.normalize_slice_nodes(nodes), i)
+    }
+
+    fn caret_rect_opt(&self, nodes: Option<&[Node]>, i: usize) -> Option<[f32; 4]> {
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
         if let Some(inp) = n.input.as_ref() {
             if !inp.edit.focused { return None; }
             let spec = n.text()?;
             let display_caret = caret_index(&inp.edit, spec.display_str(Some(inp)));
             return self.input_caret_rect_for(nodes, i, inp, spec, display_caret, inp.edit.affinity);
         }
-        let (fi, byte, affinity) = self.caret_browse_focus_in(nodes)?;
+        let (fi, byte, affinity) = match nodes {
+            None => self.caret_browse_focus_in_tree()?,
+            Some(ns) => self.caret_browse_focus_in(ns)?,
+        };
         if fi != i { return None; }
-        self.caret_browse_node_rect(nodes, i, byte, affinity)
+        self.caret_browse_node_rect_opt(nodes, i, byte, affinity)
     }
 
     /// Drops `keep_on_screen` and pending reveal requests only on scroll viewports enclosing the
     /// focused editor or caret-browse target, preserving holds on sibling viewports.
     #[doc(hidden)] pub fn drop_caret_scroll_holds(&mut self) {
-        if self.scroll.requests.is_empty() {
+        if self.scroll.requests.is_empty() && !self.scroll.scoped_anchors_skipped {
             return;
         }
         let target_idx = self
-            .caret_browse_focus_in(&self.tree.nodes)
+            .caret_browse_focus_in_tree()
             .map(|(fi, _, _)| fi)
             .or_else(|| self.focused_index())
             .or_else(|| self.selectable_focus_mounted().map(|(fi, _, _)| fi));
         if let Some(i) = target_idx {
             let mut cur = Some(i);
-            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
+            while let Some(v) = cur.and_then(|p| self.tree.node(p).parent().filter(|_| self.tree.node(p).above.is_none())) {
                 cur = Some(v);
-                if self.tree.nodes[v].scroll.is_some() {
-                    self.scroll.requests.step(requests::Event::CancelViewport {
-                        viewport: &self.tree.nodes[v].path,
-                    });
+                if self.tree.node(v).scroll.is_some() {
+                    self.scroll.cancel_viewport(&self.tree.node(v).path, Some(self.tree.node(v).id));
                 }
             }
             return;
@@ -564,111 +617,10 @@ impl RuntimeCore {
         if let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p)) {
             for (vl_path, v) in &self.commit.virtuals {
                 if element_path::in_scope(&path, Some(vl_path)) {
-                    self.scroll.requests.step(requests::Event::CancelViewport {
-                        viewport: &v.scroll_path,
-                    });
+                    let id = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
+                    self.scroll.cancel_viewport(&v.scroll_path, id);
                 }
             }
-        }
-    }
-
-    /// After an edit (or focus gain with `El::reveal_caret_on_focus(true)`), scrolls the focused
-    /// field's enclosing scroll viewports on each axis just far enough to show the caret line, as
-    /// a browser does for a textarea, leaving each viewport's `El::scroll_margin` like CSS
-    /// `scroll-padding`.
-    #[doc(hidden)] pub fn follow_caret(&mut self, app: &mut dyn AppDriver) {
-        if self.focused_index().is_none()
-            && let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p))
-        {
-            self.reveal_row(app, &ScrollReveal::into_view(None, path), true, &[]);
-            self.step_scroll(0.0);
-        }
-        let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {
-            if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in(&rt.tree.nodes) {
-                return rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r));
-            }
-            if let Some(i) = rt.focused_index()
-                && let Some(r) = rt.caret_rect(&rt.tree.nodes, i)
-            {
-                return Some((i, r));
-            }
-            let (fi, byte, affinity) = rt.selectable_focus_mounted()?;
-            rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r))
-        };
-        let Some((i, mut r)) = follow_target(self) else { return };
-        let mut scrolled = false;
-        let mut scroll_mutated = false;
-        for horizontal in [false, true] {
-            let mut cur = Some(i);
-            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
-                cur = Some(v);
-                if !(self.tree.nodes[v].scroll.is_some() && self.tree.nodes[v].scroll_axes.has(horizontal)) {
-                    continue;
-                }
-                if scroll_mutated {
-                    let Some((_, next_r)) = follow_target(self) else { return };
-                    r = next_r;
-                    scroll_mutated = false;
-                }
-                let a = usize::from(!horizontal);
-                let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, v);
-                let mut start = (f64::from(self.tree.nodes[v].target[a]) + sd[a]) as f32;
-                let mut end = start + (self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
-                if !horizontal {
-                    let (clipped_start, clipped_end) = self.clip_visible_y(f64::from(start), f64::from(end));
-                    start = clipped_start as f32;
-                    end = clipped_end as f32;
-                }
-                let view = f64::from(end - start);
-                let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
-                let margin = f64::from(self.tree.nodes[v].scroll_edges.margin);
-                let delta = scroll_edge::reveal(0.0, at, len, view, margin);
-                if delta == 0.0 { continue; }
-                let id = self.tree.nodes[v].id;
-                let stick = self.tree.nodes[v].scroll.is_some_and(|s| s.stick_bottom);
-                let Some((cur, max, raw, rtl)) = self.scroll.scrolls.get(&id).map(|st| {
-                    if horizontal {
-                        let raw = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
-                        (st.x.offset, st.x.max, raw, st.x.flow == crate::el::Flow::Rtl)
-                    } else {
-                        let raw = (st.offset + delta).clamp(0.0, st.max);
-                        (st.offset, st.max, raw, false)
-                    }
-                }) else { continue };
-                let target = if (raw - cur).abs() > 1e-6 {
-                    let eff_margin = margin.min(((view - len) / 2.0).max(0.0));
-                    let (vis_lo, vis_hi) = if horizontal && rtl {
-                        (cur - at + eff_margin, cur + view - at - len - eff_margin)
-                    } else {
-                        (cur + at + len + eff_margin - view, cur + at - eff_margin)
-                    };
-                    self.snap_reveal_target(v, horizontal, raw, (vis_lo, vis_hi), max)
-                } else {
-                    cur
-                };
-                let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
-                let moved = if horizontal {
-                    let before = st.x.offset;
-                    st.x.offset = target;
-                    st.x.motion = XMotion::Rest;
-                    (st.x.offset - before).abs() > 1e-6
-                } else {
-                    let before = st.offset;
-                    st.drop_slack_away_from_end(target);
-                    st.offset = target;
-                    st.land(stick);
-                    let m = (st.offset - before).abs() > 1e-6;
-                    scrolled |= m;
-                    m
-                };
-                st.moved();
-                if moved { st.note_source(crate::ScrollSource::Programmatic); }
-                scroll_mutated = true;
-            }
-        }
-        if scrolled && self.virtual_window_changed() {
-            self.commit_virtual_scroll(app, &Tx::default());
-            self.step_scroll(0.0);
         }
     }
 
@@ -709,7 +661,9 @@ impl RuntimeCore {
     /// Refreshes the caret the next view sees from `nodes` (the current frame's when `None`).
     /// Returns whether it moved.
     #[doc(hidden)] pub fn caret_moved(&mut self, nodes: Option<&[Node]>) -> bool {
-        let nodes = nodes.unwrap_or(&self.tree.nodes);
+        let Some(nodes) = nodes.and_then(|ns| self.normalize_slice_nodes(ns)) else {
+            return self.caret_moved_in_tree();
+        };
         let next = nodes.iter().position(|n| n.input.as_ref().is_some_and(|inp| inp.edit.focused))
             .or_else(|| self.caret_browse_focus_in(nodes).map(|(fi, _, _)| fi))
             .and_then(|i| Some((i, self.caret_rect(nodes, i)?)));
@@ -717,8 +671,18 @@ impl RuntimeCore {
         self.edit.set_caret_if_moved(next)
     }
 
+    /// [`Self::caret_moved`] on the committed `TreeState`.
+    #[doc(hidden)] pub fn caret_moved_in_tree(&mut self) -> bool {
+        let next = self.tree.find_slot(|n| n.input.as_ref().is_some_and(|inp| inp.edit.focused))
+            .or_else(|| self.caret_browse_focus_in_tree().map(|(fi, _, _)| fi))
+            .and_then(|i| Some((i, self.caret_rect_in_tree(i)?)));
+        let next = next.map(|(i, r)| (self.tree.node(i).path.as_str(), r));
+        self.edit.set_caret_if_moved(next)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        crate::runtime::api::clipboard::memory::register();
         self.edit.set_clipboard(clipboard.clone());
     }
 

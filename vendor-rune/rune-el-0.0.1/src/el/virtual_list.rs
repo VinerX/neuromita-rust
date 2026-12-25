@@ -18,6 +18,7 @@ mod extent_index;
 mod mounted;
 mod opt_extent;
 mod places;
+mod prefix;
 #[doc(hidden)] pub mod reconcile;
 mod rekey;
 #[doc(hidden)] pub mod row_key;
@@ -27,13 +28,14 @@ mod sticky;
 mod undo;
 mod window;
 pub use anchor::ScrollAnchor;
-#[doc(hidden)] pub use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_styles, child_bounds_x, child_bounds_x_styles, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
+#[doc(hidden)] pub use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_styles, child_bounds_x, child_bounds_x_styles, gap_x, gap_y, grid_col_window_style_ok, grid_gaps, height_bound, resolve_horizontal, width_bound};
 pub use sections::{GridFullRow, GridRowMap};
 #[doc(hidden)] pub use extent_index::RowExtentIndex;
 pub use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits, norm_f64_bits};
 #[doc(hidden)] pub use mounted::{OverscanFill, SelectBudget};
 #[doc(hidden)] pub use opt_extent::OptExtent;
 #[doc(hidden)] pub use places::Places;
+#[doc(hidden)] pub use prefix::PrefixBootstrap;
 #[doc(hidden)] pub use reconcile::{ExactNeed, SyncContext};
 pub use row_key::{RowKey, RowKeySet};
 pub use sticky::PinnedHeaders;
@@ -70,18 +72,6 @@ pub enum VirtualFill {
 /// `paint::shift::plan`'s `8,192` pt non-power-of-two magnitude limit even with default
 /// overscan above the viewport.
 #[doc(hidden)] pub const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
-
-/// Unhydrated tail metadata kept while a Frame-0 prefix-bootstrapped uniform virtual list or
-/// grid holds `0..keys.len()` out of `total_items` pending full hydration.
-#[derive(Clone, Debug, Default, PartialEq)]
-#[doc(hidden)] pub struct PrefixBootstrap {
-    pub total_items: usize,
-    #[doc(hidden)] pub tail_extent: f64,
-    /// Snapshot of `(total_items / 2, total_items - 1)` keys taken when Frame-0 prefix bootstrap
-    /// activates on an `append_only` list, so broken-promise mutations past `keys.len()` are
-    /// detected with their original key even before full hydration runs.
-    #[doc(hidden)] pub append_probes: Option<Box<[(usize, RowKey); 2]>>,
-}
 
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct VirtualList {
@@ -149,11 +139,37 @@ pub enum VirtualFill {
     #[doc(hidden)] pub grid_row_map: GridRowMap,
     /// Available outer container width (points) used for full-width grid headers on the last pass.
     pub grid_avail_w: f32,
-    /// Cached `Display::Grid` `CompactStyle` keyed by `(base_style, cols, cell_w_bits, pad_start_bits, pad_end_bits)`.
+    /// Mounted column range (`0..grid_cols` when un-windowed, `0..0` before first selection or
+    /// when `grid_cols == 0`). Non-empty strict subset of `0..grid_cols` while 2D column
+    /// windowing is active.
+    pub col_range: Range<usize>,
+    /// Extra leading horizontal padding (points) representing unmounted columns `0..col_range.start`.
+    pub pad_left_grid: f32,
+    /// Extra trailing horizontal padding (points) representing unmounted columns `col_range.end..grid_cols`.
+    pub pad_right_grid: f32,
+    /// Last horizontal viewport/clip width (points) used for 2D column windowing (`0.0` when inactive).
+    #[doc(hidden)] pub grid_viewport_w: f32,
+    /// Horizontal offset (points) of the grid container inside its horizontal scroll/clip viewport.
+    #[doc(hidden)] pub grid_left: f64,
+    /// Enclosing horizontal scroll viewport path when it differs from `scroll_path` (e.g. an inner
+    /// `.scroll_x()` inside an outer `.scroll(..)`); `None` when `scroll_path` itself is used.
+    #[doc(hidden)] pub grid_scroll_x_path: Option<Box<str>>,
+    /// Whether the grid's authored layout style and enclosing viewport permit 2D column windowing.
+    #[doc(hidden)] pub grid_col_window_ok: bool,
+    /// Cached `Display::Grid` `CompactStyle` keyed by `(base_style, cols, cell_w_bits, pad_start_bits, pad_end_bits, pad_x_bits)`.
     #[doc(hidden)] pub grid_style_cache: GridStyleCacheSlot,
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     #[doc(hidden)] pub overscan_override: Option<(f32, f32)>,
+    /// Last sampled main-axis scroll velocity (points/second; positive increases offset), reset to
+    /// `0.0` once stationary. Only shifts default overscan when `overscan_override` is `None`.
+    #[doc(hidden)] pub last_scroll_vel: f32,
+    /// Opt-in item count cap (`El::virtual_keep_mounted_up_to`); `0` disables keep-mounted.
+    #[doc(hidden)] pub keep_mounted_up_to: u32,
+    /// Leading row count that mounts quietly on the list's initial non-empty commit (`0` disables).
+    #[doc(hidden)] pub initial_quiet_prefix: u32,
+    /// Commit when `keys` transitioned from empty to non-empty with `initial_quiet_prefix > 0`.
+    #[doc(hidden)] pub initial_quiet_commit: Option<u64>,
     /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
     #[doc(hidden)] pub fill_mode: VirtualFill,
     /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
@@ -178,6 +194,8 @@ pub enum VirtualFill {
     /// The selected row on the last commit of an `El::reveal_selected(true)` stack.
     pub selected_row: Option<RowKey>,
     pub reveal_selected: Option<RowKey>,
+    /// Whether the list's `El` enabled `El::reveal_selected(true)` (preserved across park).
+    #[doc(hidden)] pub reveal_selected_enabled: bool,
     pub scroll_path: String,
     pub viewport: f32,
     /// Last committed non-zero scroll viewport main-axis extent (points), preserved across
@@ -224,6 +242,8 @@ pub enum VirtualFill {
     pub keys_version: Option<u64>,
     /// The `El::virtual_rows_prefix_version` that `keys` came with.
     pub keys_prefix_version: Option<u64>,
+    /// The `(stream_id, evicted_count)` cursor that `keys` came with.
+    #[doc(hidden)] pub keys_evicted: Option<(u64, u64)>,
     /// Explicit `(start, end)` occlusion inset in points (`El::visible_rows_inset`).
     #[doc(hidden)] pub visible_inset: (f32, f32),
     /// The visible row range last sent to `El::on_visible_rows`.
@@ -259,6 +279,9 @@ pub enum VirtualFill {
 #[derive(Debug, Clone, PartialEq)]
 #[doc(hidden)] pub struct Mounted {
     range: Range<usize>,
+    col_range: Range<usize>,
+    pad_left_grid_bits: u32,
+    pad_right_grid_bits: u32,
     pinned_headers: PinnedHeaders,
     pinned_tops: PinnedSlot<f64>,
     before: f64,
@@ -276,6 +299,9 @@ impl Mounted {
     #[doc(hidden)] pub fn of(v: &VirtualList) -> Self {
         Mounted {
             range: v.range.clone(),
+            col_range: v.col_range.clone(),
+            pad_left_grid_bits: norm_f32_bits(v.pad_left_grid),
+            pad_right_grid_bits: norm_f32_bits(v.pad_right_grid),
             pinned_headers: v.pinned_headers.clone(),
             pinned_tops: v.pinned_headers.map(|&h| f64::from(v.pad_top) + v.item_offset(h)),
             before: v.before_f64,
@@ -289,23 +315,64 @@ impl Mounted {
             grid_full_row_w_bits: norm_f32_bits(v.grid_full_row_width()),
         }
     }
+
+    #[inline]
+    #[doc(hidden)] pub fn matches_col_window(&self, v: &VirtualList) -> bool {
+        self.grid_cols == v.grid_cols
+            && self.col_range == v.col_range
+            && self.pad_left_grid_bits == norm_f32_bits(v.pad_left_grid)
+            && self.pad_right_grid_bits == norm_f32_bits(v.pad_right_grid)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn mounted_grid_cols(&self) -> usize {
+        if self.grid_cols > 1
+            && self.pinned_headers.is_empty()
+            && !self.col_range.is_empty()
+            && self.col_range.end <= self.grid_cols
+            && (self.col_range.start > 0 || self.col_range.end < self.grid_cols)
+        {
+            self.col_range.len()
+        } else {
+            self.grid_cols.max(1)
+        }
+    }
 }
 
 
 /// How far ahead a virtual list keeps rows mounted by default, in viewports either side.
-const OVERSCAN: f32 = 2.0;
+const OVERSCAN: f32 = 0.75;
+/// Immediate overscan band (in viewports either side) hydrated before deferring the remaining
+/// outer tail (`IDLE_OVERSCAN..OVERSCAN`, `IDLE_OVERSCAN..FAST_SCROLL_OVERSCAN` leading, or
+/// explicit `overscan_override > IDLE_OVERSCAN`) on unpinned lists.
+const IDLE_OVERSCAN: f32 = 0.5;
+/// Leading-side overscan (in viewports) for un-overridden lists scrolling faster than
+/// [`FAST_SCROLL_VEL_VP`] viewports per second.
+const FAST_SCROLL_OVERSCAN: f32 = 1.0;
+/// Trailing-side overscan (in viewports) kept behind an un-overridden fast-scrolling list.
+const FAST_SCROLL_TRAILING: f32 = 0.25;
+/// Trailing-side window-move edge (in viewports) while fast-scrolling, strictly below
+/// [`FAST_SCROLL_TRAILING`] so `needs_mounted_window` cannot oscillate against the trailing edge.
+const FAST_SCROLL_TRAILING_EDGE: f32 = 0.125;
+/// Speed threshold (in viewports per second) above which un-overridden overscan shifts forward.
+const FAST_SCROLL_VEL_VP: f32 = 2.5;
 /// Maximum opt-in overscan (`El::virtual_overscan`), in viewports either side.
 #[doc(hidden)] pub const MAX_OVERSCAN: f32 = 8.0;
 /// An index-built list moves its window once the viewport comes this close to its edge.
-const INDEXED_EDGE: f32 = 1.75;
+const INDEXED_EDGE: f32 = 0.35;
 /// An eager `El::virtualize` list moves its window once the viewport comes this close to its edge.
-const EAGER_EDGE: f32 = 0.5;
-/// How much of an index-built list's overscan, in viewports per side, may be new in one commit
-/// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or while a deferred
-/// overscan fill (pinned or unpinned) is still completing. Rows past it mount over the next
-/// frames, so a jump or a prepended page doesn't shape it all in one frame.
+const EAGER_EDGE: f32 = 0.25;
+/// Default horizontal overscan (in viewports either side) for 2D column-windowed grids.
+const COL_OVERSCAN: f32 = 0.5;
+/// Default horizontal window-move edge (in viewports either side) for 2D column-windowed grids.
+const COL_EDGE: f32 = 0.25;
+/// How much of an index-built list's overscan, in viewports (shared across above and below), may
+/// be new in one commit when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or
+/// while a deferred overscan fill (pinned or unpinned) is still completing. Rows past it mount
+/// over the next frames, so a jump or a prepended page doesn't shape it all in one frame.
 const INDEXED_BUDGET: f32 = 0.5;
-/// Paced overscan budget, in viewports per side, for [`SelectBudget::Scroll`] when an already
+/// Paced overscan budget, in viewports (shared across above and below), for
+/// [`SelectBudget::Scroll`] when an already
 /// settled list has every visible row covered (`!viewport_uncovered`) and ample buffer ahead:
 /// spreads steady-state proactive lookahead refill across frames (~1–2 rows/frame).
 const INDEXED_PACED_BUDGET: f32 = 0.15;
@@ -366,7 +433,10 @@ impl VirtualList {
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i]));
+        let initial_quiet =
+            i < self.initial_quiet_prefix as usize && self.initial_quiet_commit == Some(commit);
+        let quiet = initial_quiet
+            || (self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i])));
         if !quiet { self.entering.insert(self.keys[i].clone()); }
         quiet
     }
@@ -389,24 +459,6 @@ impl VirtualList {
         keys.len() == self.keys.len() && keys.zip(&self.keys).all(|(a, b)| a == Some(b.as_str()))
     }
 
-    /// Whether this list still holds a Frame-0 prefix subset of keys awaiting full hydration.
-    #[inline]
-    #[doc(hidden)] pub fn has_unhydrated_prefix(&self) -> bool {
-        self.prefix_bootstrap.is_some()
-    }
-
-    /// Full logical item count, preserving the true `rows.count` during Frame-0 prefix bootstrap.
-    #[inline]
-    #[doc(hidden)] pub fn logical_item_count(&self) -> usize {
-        self.prefix_bootstrap.as_ref().map_or(self.keys.len(), |p| p.total_items)
-    }
-
-    /// The rows' extent, their padding (and any unhydrated Frame-0 uniform tail) included.
-    #[doc(hidden)] pub fn extent(&self) -> f64 {
-        let tail = self.prefix_bootstrap.as_ref().map_or(0.0, |p| p.tail_extent);
-        f64::from(self.pad_start()) + self.prefix(self.row_count()) + tail + f64::from(self.pad_end())
-    }
-
     pub fn set_estimate(&mut self, estimate: f32) {
         if estimate != self.estimate {
             self.estimate = estimate;
@@ -426,6 +478,45 @@ impl VirtualList {
         self.overscan_override = override_vp;
         if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
         changed
+    }
+
+    /// Updates [`Self::last_scroll_vel`] (mapping non-finite values to `0.0`) and bumps
+    /// `layout_gen` only when an un-overridden list changes its active directional overscan band.
+    #[inline]
+    #[doc(hidden)] pub fn set_scroll_vel(&mut self, vel: f32) {
+        let next = if vel.is_finite() { vel } else { 0.0 };
+        let prev = self.overscan_sides_vp();
+        self.last_scroll_vel = next;
+        if self.overscan_override.is_none() && self.overscan_sides_vp() != prev {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn set_keep_mounted_up_to(&mut self, cap: u32) -> bool {
+        if self.keep_mounted_up_to == cap {
+            return false;
+        }
+        self.keep_mounted_up_to = cap;
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+        true
+    }
+
+    /// Whether `keep_mounted_up_to` is active for this list (`cap > 0 && logical_items <= cap`).
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn keeps_all_mounted(&self) -> bool {
+        let cap = self.keep_mounted_up_to;
+        cap != 0 && self.logical_item_count() <= cap as usize
+    }
+
+    /// Whether `keep_mounted_up_to` applies to `total_items` (`cap > 0 && total_items <= cap`).
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn keeps_all_mounted_for(&self, total_items: usize) -> bool {
+        let cap = self.keep_mounted_up_to;
+        cap != 0 && total_items <= cap as usize
     }
 
     #[doc(hidden)] pub fn set_fill_mode(&mut self, mode: VirtualFill) -> bool {
@@ -459,13 +550,17 @@ impl VirtualList {
 
     #[inline]
     #[doc(hidden)] pub fn is_mounted(&self, index: usize) -> bool {
-        self.range.contains(&index) || self.pinned_headers.contains(index)
+        if self.range.contains(&index) {
+            return !self.is_col_windowed() || self.col_range.contains(&(index % self.grid_cols));
+        }
+        self.pinned_headers.contains(index)
     }
 
     /// Every mounted row in document order.
     #[inline]
     #[doc(hidden)] pub fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_headers.with_window(self.range.clone())
+        let cols = if self.is_col_windowed() { self.grid_cols } else { 0 };
+        Self::mounted_indices_of(&self.pinned_headers, self.range.clone(), cols, self.col_range.clone())
     }
 
     #[inline]
@@ -541,9 +636,16 @@ impl VirtualList {
         let cell_w_bits = cell_w.to_bits();
         let pad_start_bits = pad_start.to_bits();
         let pad_end_bits = pad_end.to_bits();
+        let pad_x = (self.pad_left_grid != 0.0 || self.pad_right_grid != 0.0).then(|| {
+            let pl = self.pad_left + self.pad_left_grid;
+            let pr = self.pad_right + self.pad_right_grid;
+            (pl, pr, pl.to_bits(), pr.to_bits())
+        });
+        let pad_x_bits = pad_x.map(|(_, _, l, r)| (l, r));
         if let Some(cache) = self.grid_style_cache.0.as_mut()
             && cache.cols == cols
             && cache.cell_w_bits == cell_w_bits
+            && cache.pad_x_bits.is_some() == pad_x_bits.is_some()
             && cache.base == *style
         {
             if cache.pad_start_bits != pad_start_bits || cache.pad_end_bits != pad_end_bits {
@@ -551,6 +653,13 @@ impl VirtualList {
                 cache.resolved.set_pad_bottom(pad_end);
                 cache.pad_start_bits = pad_start_bits;
                 cache.pad_end_bits = pad_end_bits;
+            }
+            if let Some((pl, pr, pl_bits, pr_bits)) = pad_x
+                && cache.pad_x_bits != Some((pl_bits, pr_bits))
+            {
+                cache.resolved.set_pad_left(pl);
+                cache.resolved.set_pad_right(pr);
+                cache.pad_x_bits = Some((pl_bits, pr_bits));
             }
             *style = cache.resolved.clone();
             return;
@@ -560,12 +669,17 @@ impl VirtualList {
         style.set_grid_columns(&tracks);
         style.set_pad_top(pad_start);
         style.set_pad_bottom(pad_end);
+        if let Some((pl, pr, _, _)) = pad_x {
+            style.set_pad_left(pl);
+            style.set_pad_right(pr);
+        }
         self.grid_style_cache.0 = Some(Box::new(GridStyleCache {
             base,
             cols,
             cell_w_bits,
             pad_start_bits,
             pad_end_bits,
+            pad_x_bits,
             resolved: style.clone(),
         }));
     }
@@ -622,6 +736,7 @@ struct GridStyleCache {
     cell_w_bits: u32,
     pad_start_bits: u32,
     pad_end_bits: u32,
+    pad_x_bits: Option<(u32, u32)>,
     resolved: rune_layout::CompactStyle,
 }
 
@@ -652,6 +767,8 @@ mod extent_index_tests;
 
 #[cfg(test)]
 mod heights_tests;
+#[cfg(test)]
+mod keep_mounted_tests;
 
 
 

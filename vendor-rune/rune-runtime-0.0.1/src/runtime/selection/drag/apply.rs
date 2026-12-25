@@ -12,11 +12,12 @@ impl RuntimeCore {
     /// Runs an edit closure on `text_input` at `path` with full view-override guards, firing
     /// `on_input_change` and `on_input_selection` and updating caret-follow / blink / primary
     /// selection identically to focused keyboard edits.
+    #[inline(never)]
     fn edit_input_at_path(
         &mut self,
         app: &mut dyn AppDriver,
         path: &str,
-        f: impl FnOnce(&mut crate::edit::TextEdit) -> bool,
+        f: &dyn Fn(&mut crate::edit::TextEdit) -> bool,
         tx: &mut Tx,
     ) -> bool {
         let Some(i) = self.node_index(path) else {
@@ -35,7 +36,7 @@ impl RuntimeCore {
             revealed_override,
             line_home_end_override,
             overrides,
-        )) = self.tree.nodes[i].input.as_deref().map(|inp| {
+        )) = self.tree.node(i).input.as_deref().map(|inp| {
             (
                 inp.access.clone(),
                 inp.change.clone(),
@@ -125,6 +126,26 @@ impl RuntimeCore {
         drop: TextDragDrop,
         tx: &mut Tx,
     ) -> bool {
+        if let Some(plain) = drop.plain_text {
+            if plain.is_empty() {
+                return false;
+            }
+            let Some(ti) = self.node_index(&drop.target_path) else {
+                return false;
+            };
+            if !self.can_drop_text_into_input(ti) {
+                return false;
+            }
+            self.set_focus(app, Some(drop.target_path.clone()), false);
+            self.finish_ime_before_edit(app, tx);
+            let dst = drop.drop_offset;
+            return self.edit_input_at_path(
+                app,
+                &drop.target_path,
+                &|target_edit: &mut crate::edit::TextEdit| target_edit.insert_text_at(dst, &plain),
+                tx,
+            );
+        }
         if drop.source_path == drop.target_path {
             if drop.source_read_only {
                 return false;
@@ -133,7 +154,7 @@ impl RuntimeCore {
                 return false;
             };
             if self.tree.node_is_secure(i)
-                || self.tree.nodes[i]
+                || self.tree.node(i)
                     .input
                     .as_deref()
                     .is_some_and(|inp| inp.edit.is_secure() || !inp.accepts_text_drop)
@@ -147,7 +168,7 @@ impl RuntimeCore {
             return self.edit_input_at_path(
                 app,
                 &drop.target_path,
-                |edit| {
+                &|edit: &mut crate::edit::TextEdit| {
                     if edit.is_secure() || edit.range() != expected {
                         return false;
                     }
@@ -166,7 +187,7 @@ impl RuntimeCore {
         if self.tree.node_is_secure(si) || !self.can_drop_text_into_input(ti) {
             return false;
         }
-        let src_access = self.tree.nodes[si]
+        let src_access = self.tree.node(si)
             .input
             .as_deref()
             .and_then(|inp| inp.access.clone());
@@ -177,7 +198,7 @@ impl RuntimeCore {
                 }
                 _ => None,
             },
-            None => self.tree.nodes[si]
+            None => self.tree.node(si)
                 .input
                 .as_deref()
                 .filter(|inp| !inp.edit.is_secure() && inp.edit.range() == drop.source_range)
@@ -197,7 +218,7 @@ impl RuntimeCore {
         let inserted = self.edit_input_at_path(
             app,
             &drop.target_path,
-            |target_edit| {
+            &|target_edit: &mut crate::edit::TextEdit| {
                 if require_full && !target_edit.can_insert_full_drag_slice_at(dst, &slice) {
                     return false;
                 }
@@ -213,7 +234,7 @@ impl RuntimeCore {
             self.edit_input_at_path(
                 app,
                 &drop.source_path,
-                |src_edit| src_edit.delete_drag_source(expected),
+                &|src_edit: &mut crate::edit::TextEdit| src_edit.delete_drag_source(expected),
                 tx,
             );
         }
@@ -230,7 +251,7 @@ impl RuntimeCore {
         dst: usize,
         slice: &crate::edit::DraggedSlice,
     ) -> bool {
-        let Some(inp) = self.tree.nodes[ti].input.as_deref() else {
+        let Some(inp) = self.tree.node(ti).input.as_deref() else {
             return false;
         };
         let Some(access) = inp.access.clone() else {
@@ -276,7 +297,7 @@ impl RuntimeCore {
         self.edit_input_at_path(
             app,
             path,
-            |edit| {
+            &|edit: &mut crate::edit::TextEdit| {
                 if edit.is_secure()
                     || edit.range() != pending.range
                     || edit.selected() != pending.plain
@@ -302,11 +323,11 @@ impl RuntimeCore {
         if !self.can_drop_text_into_input(ji) || text.is_empty() {
             return false;
         }
-        let path = self.tree.nodes[ji].path.to_string();
+        let path = self.tree.node(ji).path.to_string();
         let drop_byte = at
             .and_then(|(x, y)| self.input_drop_caret_at(ji, x, y).map(|(b, _)| b))
             .or_else(|| {
-                self.tree.nodes[ji]
+                self.tree.node(ji)
                     .input
                     .as_deref()
                     .map(|inp| inp.edit.focus)
@@ -314,6 +335,11 @@ impl RuntimeCore {
             .unwrap_or(0);
         self.set_focus(app, Some(path.clone()), false);
         self.finish_ime_before_edit(app, tx);
-        self.edit_input_at_path(app, &path, |edit| edit.insert_text_at(drop_byte, text), tx)
+        self.edit_input_at_path(
+            app,
+            &path,
+            &|edit: &mut crate::edit::TextEdit| edit.insert_text_at(drop_byte, text),
+            tx,
+        )
     }
 }

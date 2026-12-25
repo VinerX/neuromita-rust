@@ -14,7 +14,7 @@ use crate::compose::XkbCommonCompose;
 use crate::types::{
     xkb_context, xkb_context_flags, xkb_keycode_t, xkb_keymap, xkb_keymap_compile_flags,
     xkb_keymap_format, xkb_keysym_t, xkb_layout_index_t, xkb_led_index_t, xkb_level_index_t,
-    xkb_mod_index_t, xkb_mod_mask_t, xkb_state, xkb_state_component,
+    xkb_mod_index_t, xkb_mod_mask_t, xkb_rule_names, xkb_state, xkb_state_component,
 };
 
 const XKBCOMMON_SONAMES: &[&CStr] = &[c"libxkbcommon.so.0", c"libxkbcommon.so"];
@@ -37,6 +37,11 @@ pub struct XkbCommon {
         xkb_keymap_format,
         xkb_keymap_compile_flags,
     ) -> *mut xkb_keymap,
+    pub xkb_keymap_new_from_names: unsafe extern "C" fn(
+        *mut xkb_context,
+        *const xkb_rule_names,
+        xkb_keymap_compile_flags,
+    ) -> *mut xkb_keymap,
     pub xkb_keymap_ref: unsafe extern "C" fn(*mut xkb_keymap) -> *mut xkb_keymap,
     pub xkb_keymap_unref: unsafe extern "C" fn(*mut xkb_keymap),
     pub xkb_keymap_key_get_syms_by_level: unsafe extern "C" fn(
@@ -51,6 +56,7 @@ pub struct XkbCommon {
         unsafe extern "C" fn(*mut xkb_keymap, *const c_char) -> xkb_mod_index_t,
     pub xkb_keymap_led_get_index:
         unsafe extern "C" fn(*mut xkb_keymap, *const c_char) -> xkb_led_index_t,
+    pub xkb_keymap_num_layouts: unsafe extern "C" fn(*mut xkb_keymap) -> xkb_layout_index_t,
     pub xkb_state_new: unsafe extern "C" fn(*mut xkb_keymap) -> *mut xkb_state,
     pub xkb_state_unref: unsafe extern "C" fn(*mut xkb_state),
     pub xkb_state_update_mask: unsafe extern "C" fn(
@@ -74,6 +80,8 @@ pub struct XkbCommon {
         unsafe extern "C" fn(*mut xkb_state, xkb_led_index_t) -> c_int,
     pub xkb_state_serialize_mods:
         unsafe extern "C" fn(*mut xkb_state, xkb_state_component) -> xkb_mod_mask_t,
+    pub xkb_state_serialize_layout:
+        unsafe extern "C" fn(*mut xkb_state, xkb_state_component) -> xkb_layout_index_t,
 }
 
 impl fmt::Debug for XkbCommon {
@@ -152,12 +160,14 @@ unsafe fn resolve_xkbcommon(handle: *mut c_void) -> Option<XkbCommon> {
             xkb_context_new: dlsym(handle, c"xkb_context_new")?,
             xkb_context_unref: dlsym(handle, c"xkb_context_unref")?,
             xkb_keymap_new_from_buffer: dlsym(handle, c"xkb_keymap_new_from_buffer")?,
+            xkb_keymap_new_from_names: dlsym(handle, c"xkb_keymap_new_from_names")?,
             xkb_keymap_ref: dlsym(handle, c"xkb_keymap_ref")?,
             xkb_keymap_unref: dlsym(handle, c"xkb_keymap_unref")?,
             xkb_keymap_key_get_syms_by_level: dlsym(handle, c"xkb_keymap_key_get_syms_by_level")?,
             xkb_keymap_key_repeats: dlsym(handle, c"xkb_keymap_key_repeats")?,
             xkb_keymap_mod_get_index: dlsym(handle, c"xkb_keymap_mod_get_index")?,
             xkb_keymap_led_get_index: dlsym(handle, c"xkb_keymap_led_get_index")?,
+            xkb_keymap_num_layouts: dlsym(handle, c"xkb_keymap_num_layouts")?,
             xkb_state_new: dlsym(handle, c"xkb_state_new")?,
             xkb_state_unref: dlsym(handle, c"xkb_state_unref")?,
             xkb_state_update_mask: dlsym(handle, c"xkb_state_update_mask")?,
@@ -167,6 +177,7 @@ unsafe fn resolve_xkbcommon(handle: *mut c_void) -> Option<XkbCommon> {
             xkb_state_mod_name_is_active: dlsym(handle, c"xkb_state_mod_name_is_active")?,
             xkb_state_led_index_is_active: dlsym(handle, c"xkb_state_led_index_is_active")?,
             xkb_state_serialize_mods: dlsym(handle, c"xkb_state_serialize_mods")?,
+            xkb_state_serialize_layout: dlsym(handle, c"xkb_state_serialize_layout")?,
         })
     }
 }

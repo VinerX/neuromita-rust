@@ -1,8 +1,9 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::time::Duration;
 
 use super::*;
 use crate::el::{El, col, el, icon, row, text};
-use crate::render::KIND_LAYER;
 use crate::{Align, Color, Cx, Env, Live, LiveText, Runtime, ScrollFade, ScrollSpec, Side, Spring, TextStyle, Tween};
 
 static FAST_ARC: crate::Icon = crate::Icon {
@@ -50,7 +51,7 @@ fn loop_step_patches_opacity_track_isolated_layer_bit_exact() {
     let tween = rune_motion::Curve::tween(0.4, rune_motion::Easing::LINEAR);
     checked.update(|op, tx| { *op = 1.0; tx.motion_curve(tween); });
     checked.frame(DT);
-    assert!(checked.instances.iter().any(|q| q.params[1] == KIND_LAYER), "mid-fade multi-child panel must isolate");
+    assert!(checked.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)), "mid-fade multi-child panel must isolate");
 
     let mut checked_hits = 0usize;
     let mut refused_at_settle = false;
@@ -92,7 +93,7 @@ fn loop_step_patches_opacity_track_isolated_layer_bit_exact() {
         assert_instances_byte_eq(&fast, &ref_rt, &format!("layer track step={step}"));
     }
     assert!(fast_steps >= 15, "expected real loop_step hits, got {fast_steps}");
-    assert!(!fast.instances.iter().any(|q| q.params[1] == KIND_LAYER), "settled frame must drop KIND_LAYER");
+    assert!(!fast.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)), "settled frame must drop KIND_LAYER");
 }
 
 #[test]
@@ -460,7 +461,7 @@ fn loop_step_refuses_unsupported_tracks_raised_children_live_and_scroll_guards()
 }
 
 #[test]
-fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_overlays() {
+fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_overlays() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 120.0;
     fn build_view(lifted: bool) -> El {
         let sidebar = col().key("sidebar").size(220.0, 340.0).scroll(ScrollSpec { stick_bottom: false }).child(
@@ -579,7 +580,7 @@ fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_ove
             ref_sticky.frame(DT);
             assert_instances_byte_eq(&sticky_rt, &ref_sticky, &format!("sticky sidebar lifted={lifted} step={step}"));
         }
-        let hdr_idx = sticky_rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+        let hdr_idx = sticky_rt.core().tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
         assert!(sticky_rt.paint.drawn[hdr_idx][1].abs() < 0.5, "lifted={lifted}: sticky header must stay pinned at top, got y={}", sticky_rt.paint.drawn[hdr_idx][1]);
     }
 }
@@ -611,7 +612,7 @@ fn loop_step_scroll_disqualifies_viewport_owning_external_above_anchor_or_bounda
         ref_rt.set_system_reduced_motion(false);
         rt.frame(0.0);
         ref_rt.frame(0.0);
-        let pop_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("pop")).unwrap();
+        let pop_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("pop")).unwrap();
         let pop_y_before = rt.paint.drawn[pop_idx][1];
         rt.update(|_, tx| tx.scroll_to("vp", 0.0, 40.0));
         ref_rt.update(|_, tx| tx.scroll_to("vp", 0.0, 40.0));
@@ -707,6 +708,7 @@ fn loop_step_scroll_disqualifies_viewport_owning_external_above_anchor_or_bounda
 
 #[test]
 fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 60.0;
 
     fn view(tick: &u32, _: &mut Cx<u32>) -> El {
@@ -764,7 +766,7 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
     rt.frame(DT);
 
     let (paints1, scrolls_ptr1, scrolls_cap1, caps1) = {
-        let cyc = &rt.core().paint.keep.cycles;
+        let cyc = &rt.core().paint.keep.or_init().cycles;
         assert_eq!(cyc.scrolls.len(), 1, "active non-pow2 scroll must record a ScrollSlot");
         assert!(cyc.scroll_pool.is_empty());
         assert!(cyc.retained_bytes() > 0);
@@ -787,7 +789,7 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
             tx.instant();
         });
         rt.frame(DT);
-        let cyc = &rt.core().paint.keep.cycles;
+        let cyc = &rt.core().paint.keep.or_init().cycles;
         assert_eq!(rt.core().paint_count(), paints1 + u64::from(pass));
         assert_eq!(cyc.scrolls.len(), 1, "pass {pass}: active scroll must keep 1 ScrollSlot");
         assert!(cyc.scroll_pool.is_empty(), "pass {pass}: recycled slot must be popped back into scrolls");
@@ -816,13 +818,13 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
         tx.instant();
     });
     rt.frame(DT);
-    assert!(rt.core().paint.keep.cycles.scrolls.is_empty());
-    assert_eq!(rt.core().paint.keep.cycles.scroll_pool.len(), 1);
+    assert!(rt.core().paint.keep.or_init().cycles.scrolls.is_empty());
+    assert_eq!(rt.core().paint.keep.or_init().cycles.scroll_pool.len(), 1);
 
     rt.update(|_, tx| tx.scroll_to("vp-b", 0.0, 40.0));
     rt.frame(DT);
     {
-        let cyc = &rt.core().paint.keep.cycles;
+        let cyc = &rt.core().paint.keep.or_init().cycles;
         assert_eq!(cyc.scrolls.len(), 1, "scrolling vp-b must record a ScrollSlot");
         assert!(cyc.scroll_pool.is_empty(), "vp-b must recycle vp-a's parked ScrollSlot");
         let cb = cyc.scrolls[0].pool_caps();
@@ -844,7 +846,7 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
     rt.update(|t, _| *t += 1);
     rt.frame(DT);
     let pooled_bytes = {
-        let cyc = &rt.core().paint.keep.cycles;
+        let cyc = &rt.core().paint.keep.or_init().cycles;
         assert!(cyc.scrolls.is_empty(), "settled scroll must record 0 active ScrollSlots");
         assert_eq!(cyc.scroll_pool.len(), 1, "cleared ScrollSlot must stay parked in scroll_pool until rest");
         let b = cyc.retained_bytes();
@@ -853,7 +855,7 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
     };
 
     rt.core_mut().rest();
-    let cyc = &rt.core().paint.keep.cycles;
+    let cyc = &rt.core().paint.keep.or_init().cycles;
     assert!(cyc.scroll_pool.is_empty(), "rest() must clear scroll_pool");
     assert_eq!(cyc.scroll_pool.capacity(), 0, "rest() must release scroll_pool backing allocation");
     assert!(
@@ -864,4 +866,131 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
         cyc.retained_bytes(),
         cyc.scrolls.capacity() * std::mem::size_of::<scroll::ScrollSlot>()
     );
+}
+
+fn mark_caches_resident<S: 'static>(rt: &mut Runtime<S>) {
+    let ids: Vec<_> = rt.paint.node_caches.or_init().iter().map(|(&id, e)| (id.0, e.signature)).collect();
+    for (id, sig) in ids { rt.text.atlas.resident_caches.insert(id, sig); }
+}
+
+fn arm_manual<S: 'static>(rt: &mut Runtime<S>) {
+    enable_virtual_loop_step(rt);
+    rt.core_mut().frame.set_test_clock(crate::ManualClock::new(60.0));
+}
+
+fn run_checked_steps<S: 'static>(rt: &mut Runtime<S>, n: usize, dt: f64, label: &str) -> (usize, Option<&'static str>) {
+    let mut hits = 0usize;
+    for step in 0..n {
+        let res = rt.core_mut().loop_step_checked(dt);
+        rt.frame(dt);
+        match res {
+            Err("checked against an ordinary frame") => { assert_eq!(rt.core_mut().loop_checked(), Some((0, 0.0)), "{label} step={step}"); hits += 1; }
+            Err(why) => return (hits, Some(why)),
+            Ok(_) => unreachable!("loop_step_checked never commits"),
+        }
+    }
+    (hits, None)
+}
+
+#[test]
+fn loop_step_patches_cached_live_offset_strips_and_preserves_wakes() {
+    const DT: f64 = 1.0 / 60.0;
+    struct StripState { tween: Tween<[f32; 2]>, label: LiveText }
+    fn strip(s: &StripState) -> El {
+        let cached = el().w(264.4).h(44.0).cache_key(1)
+            .child(el().absolute(4.0, 4.0).size(80.0, 32.0).fill(rgb(0.2, 0.6, 0.9)))
+            .child(el().absolute(100.0, 8.0).size(90.0, 24.0).fill(rgb(0.9, 0.5, 0.2)))
+            .child(el().absolute(263.0, 4.0).size(1.0, 10.0).fill(rgb(0.5, 0.5, 0.5)));
+        let mover = el().absolute(0.0, 0.0).w(264.4).h(44.0).live_offset(&s.tween).child(cached);
+        col().child(text("seq 1").h(16.0).live_text(&s.label)).child(el().w(260.0).h(44.0).clip_x().child(mover))
+    }
+    fn view(s: &StripState, _: &mut Cx<StripState>) -> El {
+        col().size(320.0, 260.0).padding(12.0).gap(8.0).child(strip(s)).child(strip(s)).child(strip(s))
+    }
+    let mk = || StripState { tween: Tween::linear([0.0f32, 0.0], [-27.0, 0.0], Duration::from_millis(400)), label: LiveText::new("seq 1") };
+    for scale in [1.0f32, 1.5f32, 2.0f32] {
+        let mut rt = Runtime::new(mk(), view, (320.0, 260.0), Env::new(true, scale));
+        rt.set_system_reduced_motion(false); rt.frame(0.0); mark_caches_resident(&mut rt); rt.frame(DT);
+        assert_eq!(rt.paint.keep.or_init().cycles.offsets.len(), 3, "scale={scale}");
+        let (hits, why) = run_checked_steps(&mut rt, 35, DT, &format!("scale={scale}"));
+        assert!(hits >= 15 && why == Some("a live value") && rt.clock >= 0.4 - 1e-6, "scale={scale}: hits={hits} why={why:?} t={}", rt.clock);
+    }
+    let (mut fast, mut ref_rt) = (Runtime::new(mk(), view, (320.0, 260.0), Env::new(true, 2.0)), Runtime::new(mk(), view, (320.0, 260.0), Env::new(true, 2.0)));
+    arm_manual(&mut fast); ref_rt.set_system_reduced_motion(false);
+    fast.frame(0.0); mark_caches_resident(&mut fast); fast.core_mut().frame.test_clock_mut().unwrap().step(); fast.frame(DT);
+    ref_rt.frame(0.0); mark_caches_resident(&mut ref_rt); ref_rt.core_mut().set_loop_check_clock(fast.clock); ref_rt.frame(DT);
+    let n = fast.tree.live_len();
+    let seen0: Vec<bool> = (0..n).map(|i| fast.paint.seen[i]).collect();
+    let (mut fast_hits, mut max_patched, mut saw_seen_flip, mut fell_back) = (0, 0, false, false);
+    for step in 0..30 {
+        fast.core_mut().frame.test_clock_mut().unwrap().step();
+        let kb0 = fast.paint.keep.or_init().keep_begin_count;
+        match fast.core_mut().loop_step(DT) {
+            Ok(p) => { assert_eq!(fast.paint.keep.or_init().keep_begin_count, kb0); saw_seen_flip |= (0..n).any(|i| fast.paint.seen[i] != seen0[i]); fast_hits += 1; max_patched = max_patched.max(p.len()); }
+            Err(_) => { if fast_hits > 0 { fell_back = true; } fast.frame(DT); }
+        }
+        ref_rt.core_mut().set_loop_check_clock(fast.clock); ref_rt.frame(DT);
+        assert_instances_byte_eq(&fast, &ref_rt, &format!("cached offset step={step}"));
+        assert_eq!(fast.paint.drawn, ref_rt.paint.drawn, "drawn mismatch step={step}");
+        assert!((0..n).all(|i| fast.paint.seen[i] == ref_rt.paint.seen[i]), "seen mismatch step={step}");
+    }
+    assert!(fast_hits >= 15 && max_patched == 3 && saw_seen_flip && fell_back);
+    let mut wake_rt = Runtime::new(mk(), view, (320.0, 260.0), Env::new(true, 1.0));
+    arm_manual(&mut wake_rt); wake_rt.frame(0.0); mark_caches_resident(&mut wake_rt);
+    wake_rt.core_mut().frame.test_clock_mut().unwrap().step(); wake_rt.frame(DT);
+    wake_rt.state.label.set("seq 2"); wake_rt.core_mut().frame.test_clock_mut().unwrap().step();
+    assert_eq!(wake_rt.core_mut().loop_step(DT), Err("a live value"));
+    assert!(wake_rt.core().frame.live.waker().visible_pending() && wake_rt.core().live_pending());
+}
+
+#[test]
+fn loop_step_offset_visibility_crossing_rigid_hits_and_fail_closed_guards() {
+    const DT: f64 = 1.0 / 60.0;
+    fn exit_view(tw: &Tween<[f32; 2]>, _: &mut Cx<Tween<[f32; 2]>>) -> El {
+        el().w(200.0).h(60.0).clip_x().child(el().absolute(10.0, 4.0).w(40.0).h(40.0).live_offset(tw).child(el().w(40.0).h(40.0).cache_key(1).child(el().size(40.0, 40.0).fill(rgb(0.3, 0.7, 0.5)))))
+    }
+    let mut exit_rt = Runtime::new(Tween::linear([0.0, 0.0], [-120.0, 0.0], Duration::from_millis(400)), exit_view, (200.0, 60.0), Env::new(true, 1.0));
+    exit_rt.set_system_reduced_motion(false); exit_rt.frame(0.0); mark_caches_resident(&mut exit_rt); exit_rt.frame(DT);
+    assert_eq!(exit_rt.paint.keep.or_init().cycles.offsets.len(), 1);
+    let (hits, why) = run_checked_steps(&mut exit_rt, 16, DT, "exit");
+    assert!((5..=10).contains(&hits) && why == Some("a live value") && exit_rt.clock < 0.3, "hits={hits} why={why:?} t={}", exit_rt.clock);
+
+    fn rigid_view(tw: &Tween<[f32; 2]>, _: &mut Cx<Tween<[f32; 2]>>) -> El {
+        el().size(200.0, 100.0).clip_soft(0.0).child(el().absolute(20.0, 20.0).size(40.0, 24.0).fill(rgb(0.4, 0.5, 0.8)).hit().live_offset(tw))
+    }
+    let mut rigid = Runtime::new(Tween::linear([0.0, 0.0], [160.0, 0.0], Duration::from_millis(400)), rigid_view, (200.0, 100.0), Env::new(true, 1.0));
+    rigid.set_system_reduced_motion(false); rigid.frame(0.0);
+    assert_eq!(rigid.paint.keep.or_init().cycles.offsets.len(), 1, "rigid live_offset root must qualify");
+    let (rhits, rwhy) = run_checked_steps(&mut rigid, 24, DT, "rigid");
+    assert!((10..=21).contains(&rhits) && rwhy == Some("a live value") && rigid.clock < 0.39, "rhits={rhits} rwhy={rwhy:?} t={}", rigid.clock);
+
+    let mk_hit = || Runtime::new(Tween::linear([0.0, 0.0], [6.0, 0.0], Duration::from_secs(1)), rigid_view, (200.0, 100.0), Env::new(true, 1.0));
+    let (mut hit_rt, mut hit_ref) = (mk_hit(), mk_hit());
+    arm_manual(&mut hit_rt); hit_ref.set_system_reduced_motion(false);
+    hit_rt.frame(0.0); hit_ref.frame(0.0);
+    assert_eq!(hit_rt.core_mut().loop_step(0.0), Ok(Vec::new()));
+    hit_rt.core_mut().frame.test_clock_mut().unwrap().step();
+    assert_eq!(hit_rt.core_mut().loop_step(DT), Ok(Vec::new()));
+    hit_ref.core_mut().set_loop_check_clock(hit_rt.clock); hit_ref.frame(DT);
+    assert_eq!(hit_rt.hit.hits, hit_ref.hit.hits);
+    assert_eq!(hit_rt.hit.wheel_hits, hit_ref.hit.wheel_hits);
+    assert_eq!(hit_rt.hit.overlay_hits, vec![[20.09375, 20.0, 60.09375, 44.0]]);
+    assert_eq!((&hit_rt.hit.overlay_hits, &hit_rt.paint.drawn), (&hit_ref.hit.overlay_hits, &hit_ref.paint.drawn));
+
+    fn bad_text(tw: &Tween<[f32; 2]>, _: &mut Cx<Tween<[f32; 2]>>) -> El {
+        el().size(200.0, 80.0).clip_soft(0.0).child(text("hi").absolute(20.0, 20.0).live_offset(tw))
+    }
+    let mut bt = Runtime::new(Tween::linear([0.0, 0.0], [20.0, 0.0], Duration::from_millis(400)), bad_text, (200.0, 80.0), Env::new(true, 1.5));
+    arm_manual(&mut bt); bt.frame(0.0);
+    assert!(bt.paint.keep.or_init().cycles.offsets.is_empty() && bt.core_mut().loop_step(DT) == Err("a live value"));
+
+    fn bad_cached(s: &(Tween<[f32; 2]>, bool), _: &mut Cx<(Tween<[f32; 2]>, bool)>) -> El {
+        let leaf = if s.1 { el().size(20.0, 20.0).rotate(0.4).fill(Color::WHITE) } else { el().size(20.0, 20.0).scale(1.5).fill(Color::WHITE) };
+        el().w(200.0).h(60.0).clip_x().child(el().absolute(10.0, 4.0).w(60.0).h(40.0).live_offset(&s.0).child(el().w(60.0).h(40.0).cache_key(1).child(leaf)))
+    }
+    for rotated in [true, false] {
+        let mut bc = Runtime::new((Tween::linear([0.0, 0.0], [-20.0, 0.0], Duration::from_millis(400)), rotated), bad_cached, (200.0, 60.0), Env::new(true, 1.0));
+        arm_manual(&mut bc); bc.frame(0.0); mark_caches_resident(&mut bc); bc.core_mut().frame.test_clock_mut().unwrap().step(); bc.frame(DT);
+        assert!(bc.paint.keep.or_init().cycles.offsets.is_empty() && bc.core_mut().loop_step(DT) == Err("a live value"), "rotated={rotated}");
+    }
 }

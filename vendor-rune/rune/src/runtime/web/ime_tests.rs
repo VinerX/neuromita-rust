@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use crate::input::host_events::WebActivate;
 use rune_json::json;
@@ -164,8 +166,8 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     });
     rt.frame(0.0);
 
-    let field_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap().path.clone();
-    let doc_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
+    let field_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap().path.clone();
+    let doc_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
     let mut mirror = Mirror::default();
 
     // Plain caret_browsing(true) text WITHOUT El::ime_cursor keeps the hidden proxy parked.
@@ -396,7 +398,7 @@ fn two_fields_view(s: &TwoFieldsState, cx: &mut Cx<TwoFieldsState>) -> El {
 }
 
 fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
+    rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
 }
 
 fn preedit_ev(key: &str, expected: &str, start: usize, end: usize, text: &str) -> rune_json::Value {
@@ -956,4 +958,42 @@ fn app_ime_empty_preedit_and_queued_commit_dedup_without_breaking_commit_guard()
     rt.touch(3, crate::TouchPhase::Cancelled, 250.0, 150.0, 0.25);
     let c4 = bridge.cancels;
     bridge.sync_input(&mut rt, false, false);
-    assert_eq!(bridge.cancels, c4 + 1);}
+    assert_eq!(bridge.cancels, c4 + 1);
+}
+
+#[test]
+fn empty_noop_preedit_preserves_mid_field_selection() {
+    let (mut rt, mut bridge, a, _) = two_fields_rt("abcdefghij");
+    rt.update(|s, _| s.a.set_selection(3, 3));
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!((bridge.mirror.anchor, bridge.mirror.focus), (3, 3));
+
+    // Empty no-op preedit whose start..end points at EOF must keep anchor/focus (3, 3).
+    bridge.composing = true;
+    rt.web_edit(&json!({
+        "kind": "preedit", "key": a.as_str(), "base": 0, "expected": "abcdefghij",
+        "start": 10, "end": 10, "text": "", "anchor": 3, "focus": 3,
+    }), &mut bridge.mirror);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(!bridge.composing);
+    assert_eq!((rt.state.a.anchor, rt.state.a.focus), (3, 3));
+    assert_eq!((bridge.mirror.anchor, bridge.mirror.focus), (3, 3));
+
+    // Non-collapsed backward selection (6, 3) is preserved, and omitted anchor/focus leaves it intact.
+    rt.web_edit(&json!({
+        "kind": "preedit", "key": a.as_str(), "base": 0, "expected": "abcdefghij",
+        "start": 6, "end": 6, "text": "", "anchor": 6, "focus": 3,
+    }), &mut bridge.mirror);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!((rt.state.a.anchor, rt.state.a.focus), (6, 3));
+    assert_eq!((bridge.mirror.anchor, bridge.mirror.focus), (6, 3));
+
+    rt.web_edit(&json!({
+        "kind": "preedit", "key": a.as_str(), "base": 0, "expected": "abcdefghij",
+        "start": 10, "end": 10, "text": "",
+    }), &mut bridge.mirror);
+    assert_eq!((rt.state.a.anchor, rt.state.a.focus), (6, 3));
+}

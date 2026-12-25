@@ -31,6 +31,10 @@ const MIN_COAST_VELOCITY: f32 = 40.0;
 /// Minimum opposite-sign travel (points) from the running extremum required to trim prior
 /// history as a genuine reversal rather than finger-lift micro-jitter.
 #[doc(hidden)] pub const REVERSAL_HYSTERESIS: f32 = 6.0;
+/// Minimum elapsed time (seconds) from the turning point before opposite-sign travel trims prior
+/// history as a genuine reversal, so a brief finger-lift pullback (e.g. a few-millisecond centroid
+/// shift on release) stays inside the rolling OLS window instead of flipping release velocity.
+#[doc(hidden)] pub const REVERSAL_MIN_SPAN: f64 = 0.012;
 /// Timestamps within this tolerance (seconds) coalesce into the latest sample slot.
 #[doc(hidden)] pub const TIME_EPS: f64 = 1e-9;
 /// Minimum sample time span (seconds) required to compute a finite release velocity.
@@ -56,8 +60,8 @@ use super::scroll_touch::{RUBBER_COEFF, RUBBER_DIM};
 /// Fixed-capacity `Copy` ring buffer of `(time, cumulative_travel)` samples for touch,
 /// trackpad, and drag velocity tracking. Estimates release velocity with shifted-time ordinary
 /// least squares (OLS) linear regression and trims history to the turning point only once
-/// opposite-direction travel reaches `REVERSAL_HYSTERESIS`, so 1 px finger-lift jitter cannot
-/// cancel momentum.
+/// opposite-direction travel reaches `REVERSAL_HYSTERESIS` over at least `REVERSAL_MIN_SPAN`, so
+/// brief finger-lift pullbacks cannot cancel, reverse, or amplify momentum.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)] pub struct VelocityTrack {
     #[doc(hidden)] pub t: [f64; SAMPLES],
@@ -166,14 +170,21 @@ impl VelocityTrack {
             if shift >= 0.0 {
                 self.peak = pos;
                 self.peak_age = 1;
-            } else if -shift >= f64::from(REVERSAL_HYSTERESIS) {
-                // O(1) ring trim: retain only samples from the turning point onwards.
-                self.len = self.peak_age.clamp(1, self.len);
-                self.dir = -self.dir;
-                self.peak = pos;
-                self.peak_age = 1;
             } else {
-                pullback = true;
+                let keep = self.peak_age.clamp(1, self.len);
+                let peak_t = self.t[self.back_idx(keep as usize - 1)];
+                if -shift >= f64::from(REVERSAL_HYSTERESIS)
+                    && at - peak_t + TIME_EPS >= REVERSAL_MIN_SPAN
+                    && delta_sign(delta) == -self.dir
+                {
+                    // O(1) ring trim: retain only samples from the turning point onwards.
+                    self.len = keep;
+                    self.dir = -self.dir;
+                    self.peak = pos;
+                    self.peak_age = 1;
+                } else {
+                    pullback = true;
+                }
             }
         }
         if same_ts {
@@ -485,7 +496,7 @@ impl RuntimeCore {
                     };
                     if in_bounds {
                         *self.pointer.touch_scroll_mut() = None;
-                        self.paint.pixel_snap.settle_rigid(id);
+                        crate::runtime::hooks::paint::settle_rigid(&mut self.paint, id);
                     }
                 }
                 let mut settled_ids = Vec::new();
@@ -525,11 +536,14 @@ impl RuntimeCore {
                         settled_ids.push(id);
                     }
                 }
-                for id in settled_ids {
-                    self.paint.pixel_snap.settle_rigid(id);
+                if self.paint.pixel_snap.as_slot().is_some() {
+                    for id in settled_ids {
+                        crate::runtime::hooks::paint::settle_rigid(&mut self.paint, id);
+                    }
                 }
             }
             Some((id, horizontal)) => {
+                self.pointer.scroll_drag.cancel_for(id, horizontal);
                 let mut interrupted = false;
                 if let Some(current) = self.pointer.touch_scroll()
                     && current.id() == id
@@ -555,12 +569,12 @@ impl RuntimeCore {
                 if interrupted {
                     if self.reduced_motion || self.settled || !self.scroll.trackpad_momentum() {
                         if horizontal {
-                            self.paint.pixel_snap.snap_rigid_x(id);
+                            crate::runtime::hooks::paint::snap_rigid_x(&mut self.paint, id);
                         } else {
-                            self.paint.pixel_snap.snap_rigid_y(id);
+                            crate::runtime::hooks::paint::snap_rigid_y(&mut self.paint, id);
                         }
                     } else {
-                        self.paint.pixel_snap.settle_rigid(id);
+                        crate::runtime::hooks::paint::settle_rigid(&mut self.paint, id);
                     }
                 }
                 if self.scroll.trackpad_state().panning() == Some((id, horizontal)) {
@@ -593,7 +607,7 @@ impl RuntimeCore {
         self.wheel_input_begins();
         let now = self.now_clock();
         let live_id = |rt: &Self, id: NodeId, h: bool| {
-            rt.tree.node_index.get(&id).is_some_and(|&i| rt.is_scroll_viewport(i, h))
+            rt.tree.slot_of_id(id).is_some_and(|i| rt.is_scroll_viewport(i, h))
         };
         let latched_pan = self.scroll.trackpad_state().panning()
             .filter(|&(id, h)| h == horizontal && live_id(self, id, h))
@@ -626,11 +640,6 @@ impl RuntimeCore {
         };
         if !horizontal { self.cancel_glide_reveal_for(id); }
 
-        let before_offset = self
-            .scroll
-            .scrolls
-            .get(&id)
-            .map(|s| (s.x.offset, s.offset));
         let effects = step(
             self.scroll.trackpad_mut(),
             Event::Delta { id, horizontal, delta, now },
@@ -641,21 +650,6 @@ impl RuntimeCore {
         } else {
             log_event!(self, "trackpad {dy:.1}");
             self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, true, true, held);
-        }
-        if let Some(st) = self.scroll.scrolls.get(&id) {
-            let (nx, ny, max_x, max_y) = (st.x.offset, st.offset, st.x.max, st.max);
-            let moved = before_offset.is_some_and(|(bx, by)| (nx - bx).abs() > 1e-6 || (ny - by).abs() > 1e-6);
-            let in_bounds = nx >= 0.0 && nx <= max_x && ny >= 0.0 && ny <= max_y;
-            if self.paint.has_active_retained_layers() {
-                if in_bounds {
-                    let residual = if horizontal { rune_motion::Vec2::new(-dx, 0.0) } else { rune_motion::Vec2::new(0.0, -dy) };
-                    let _ = self.route_wheel_to_retained_pose(id, rune_motion::Vec2::new(nx as f32, ny as f32), residual, moved);
-                } else {
-                    self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::OutsidePaintedCoverage);
-                }
-            } else if moved && in_bounds && self.paint.has_presenter() {
-                self.request_lazy_pose_arm_for_passthrough_wheel(id);
-            }
         }
     }
 
@@ -764,8 +758,8 @@ impl RuntimeCore {
         });
         if velocity == 0.0 && !overscrolled {
             if !horizontal {
-                let stick = self.tree.node_index.get(&id)
-                    .and_then(|&i| self.tree.nodes[i].scroll)
+                let stick = self.tree.slot_of_id(id)
+                    .and_then(|i| self.tree.node(i).scroll)
                     .is_some_and(|s| s.stick_bottom);
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.land(stick);

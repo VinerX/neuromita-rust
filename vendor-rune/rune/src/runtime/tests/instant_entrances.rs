@@ -35,12 +35,12 @@ fn opacity_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<f32> {
 }
 
 fn phase_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<PresencePhase> {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))?.id;
-    rt.scene.phase(id)
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key))?.id;
+    rt.core().scene_phase(id)
 }
 
 fn reveal_fading_of<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
-    let Some(id) = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).map(|n| n.id) else {
+    let Some(id) = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).map(|n| n.id) else {
         return false;
     };
     rt.motion.reveal_fading(id)
@@ -266,7 +266,7 @@ fn mount_whole_memo_reuse_remount_and_nested_mount_whole() {
     // never reallocate either buffer or whole_mounted.
     let (p_cap0, p_ptr0, n_cap0, n_ptr0, w_cap0, w_ptr0) = rt.commit.mount_whole_buffer_caps();
     assert!(p_cap0 >= 1 && n_cap0 >= 1, "both alternating mount_whole summary buffers must be pre-warmed");
-    let (lazy_empty, mark_allocs) = rt.commit.probe_steady_mount_whole(&rt.tree.nodes, &rt.scene, crate::tooling::test_alloc::allocs);
+    let (lazy_empty, mark_allocs) = rt.commit.probe_steady_mount_whole(&rt.tree, &rt.scene, crate::tooling::test_alloc::allocs);
     assert!(lazy_empty && mark_allocs == 0, "steady-state mark_mounting_whole_subtrees must not allocate");
 
     // Steady-state memo reuse hits: alternating buffers swap the same allocations with zero growth.
@@ -364,6 +364,6 @@ fn mount_whole_preserves_el_and_node_size_locks() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay packed at 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must stay packed at 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must stay <= 104 bytes");
     }
 }

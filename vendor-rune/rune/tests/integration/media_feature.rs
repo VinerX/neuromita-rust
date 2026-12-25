@@ -1,8 +1,9 @@
 //! Compile and manifest guards for Rune's default-on `media` feature:
-//! - Default builds keep `rune-media`, `NativeSurface`, `Player`, `El::native_surface`, and
-//!   `El::video` enabled with zero breaking changes.
-//! - `rune-render` never depends on `rune-media` (it exposes a `media = []` hook seam so both
-//!   crates compile in parallel), and opting out via `default-features = false` omits `rune-media`
+//! - Default builds keep `rune-media-surface`, `rune-media-av`, `NativeSurface`, `Player`,
+//!   `El::native_surface`, and `El::video` enabled with zero breaking changes.
+//! - `rune-render` never depends on `rune-media-*` (it exposes a `media = []` hook seam so all
+//!   crates compile in parallel), `rune-runtime` depends only on `rune-media-surface` (never
+//!   `rune-media-av`), and opting out via `default-features = false` omits both media crates
 //!   from `rune` (including when `metal-backend` is enabled), while preserving `SurfaceFit`,
 //!   `SurfacePlace`, `ColorInfo`, `capture_color_info`, `El::pixels_fit`, `El::surface_anchor`,
 //!   `El::surface_unscaled`, and the `El`/`Tx` size contracts.
@@ -16,13 +17,83 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         .expect("read crates/rune/Cargo.toml");
     let render_manifest = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../rune-render/Cargo.toml"
+        "/../rune-render-core/Cargo.toml"
     ))
-    .expect("read crates/rune-render/Cargo.toml");
+    .expect("read crates/rune-render-core/Cargo.toml");
+    let render_fx_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-render-fx/Cargo.toml"
+    ))
+    .expect("read crates/rune-render-fx/Cargo.toml");
 
+    let native_surface_line = rune_manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("native-surface = ["))
+        .expect("crates/rune/Cargo.toml must define native-surface feature");
+    assert_eq!(
+        native_surface_line.trim(),
+        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]"#,
+    );
     assert!(
-        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media", "rune-render/media", "rune-el/media", "rune-runtime/media"]"#),
-        "rune must define media feature enabling full-runtime, dep:rune-media, rune-render/media, and rune-el/media"
+        !native_surface_line.contains("rune-media-av"),
+        "rune native-surface must not pull in rune-media-av: {native_surface_line}"
+    );
+    assert!(
+        rune_manifest.contains(r#"media = ["native-surface", "dep:rune-media-av", "rune-host/media", "rune-devtools/media"]"#),
+        "rune media feature must imply native-surface and enable dep:rune-media-av, rune-host/media, and rune-devtools/media"
+    );
+    for (name, rel) in [
+        ("crates/rune-host/Cargo.toml", "/../rune-host/Cargo.toml"),
+        ("crates/rune-devtools/Cargo.toml", "/../rune-devtools/Cargo.toml"),
+    ] {
+        let manifest = std::fs::read_to_string(format!("{}{rel}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|e| panic!("read {name}: {e}"));
+        let start = manifest
+            .find("native-surface = [")
+            .unwrap_or_else(|| panic!("{name} must define native-surface feature"));
+        let end = manifest[start..].find(']').expect("closing bracket") + start + 1;
+        let block = &manifest[start..end];
+        assert!(
+            !block.contains("rune-media-av"),
+            "{name} native-surface must not pull in rune-media-av: {block}"
+        );
+        assert!(
+            !block.contains("web-surface"),
+            "{name} native-surface must not pull in rune-media-surface/web-surface: {block}"
+        );
+    }
+    let host_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-host/Cargo.toml"
+    ))
+    .expect("read crates/rune-host/Cargo.toml");
+    assert!(
+        host_manifest
+            .contains(r#"web-surface = ["native-surface", "rune-media-surface?/web-surface"]"#),
+        "rune-host web-surface must imply native-surface and forward rune-media-surface?/web-surface"
+    );
+    assert!(
+        host_manifest.contains(
+            r#"web-video = ["media", "web-surface", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video"]"#
+        ),
+        "rune-host web-video must imply media and web-surface"
+    );
+    let ms_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-media-surface/Cargo.toml"
+    ))
+    .expect("read crates/rune-media-surface/Cargo.toml");
+    assert!(
+        ms_manifest
+            .lines()
+            .any(|line| line.trim() == "web-surface = []"),
+        "rune-media-surface web-surface must enable SurfaceRenderer without web-sys or rune-media-av"
+    );
+    assert!(
+        ms_manifest.contains(
+            r#"web-video = ["web-surface", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]"#
+        ),
+        "rune-media-surface web-video must imply web-surface"
     );
 
     let rune_default = rune_manifest
@@ -33,41 +104,85 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         rune_default.contains(r#""media""#),
         "media must stay enabled by default in crates/rune/Cargo.toml: {rune_default}"
     );
-    assert!(
-        !rune_default.contains(r#""rune-media/default""#),
-        "crates/rune/Cargo.toml default must use weak rune-media?/default once rune-media is optional"
-    );
-
-    let rune_media_dep = rune_manifest
-        .lines()
-        .find(|line| line.trim_start().starts_with("rune-media = {"))
-        .expect("crates/rune/Cargo.toml must declare rune-media dependency");
-    assert!(
-        rune_media_dep.contains("optional = true"),
-        "rune-media must be optional in crates/rune/Cargo.toml: {rune_media_dep}"
-    );
+    for pkg in ["rune-media-surface", "rune-media-av"] {
+        assert!(
+            !rune_default.contains(&format!(r#""{pkg}/default""#)),
+            "crates/rune/Cargo.toml default must use weak {pkg}?/default once {pkg} is optional"
+        );
+        let dep = rune_manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("{pkg} = {{")))
+            .unwrap_or_else(|| panic!("crates/rune/Cargo.toml must declare {pkg} dependency"));
+        assert!(
+            dep.contains("optional = true"),
+            "{pkg} must be optional in crates/rune/Cargo.toml: {dep}"
+        );
+    }
 
     let rune_metal = rune_manifest
         .lines()
         .find(|line| line.trim_start().starts_with("metal-backend = ["))
         .expect("crates/rune/Cargo.toml must define metal-backend feature");
-    assert!(
-        rune_metal.contains(r#""rune-media?/metal-backend""#)
-            && !rune_metal.contains(r#""rune-media/metal-backend""#),
-        "rune metal-backend must use weak rune-media?/metal-backend so --no-default-features --features metal-backend does not link rune-media: {rune_metal}"
-    );
+    for pkg in ["rune-media-surface", "rune-media-av"] {
+        assert!(
+            rune_metal.contains(&format!(r#""{pkg}?/metal-backend""#))
+                && !rune_metal.contains(&format!(r#""{pkg}/metal-backend""#)),
+            "rune metal-backend must use weak {pkg}?/metal-backend so --no-default-features --features metal-backend does not link {pkg}: {rune_metal}"
+        );
+    }
 
     assert!(
-        rune_manifest.contains(r#"macos-media = ["media", "rune-media?/macos-media"]"#),
-        "macos-media must imply media and use weak rune-media?/macos-media"
+        rune_manifest.contains(r#"macos-media = ["media", "rune-media-av?/macos-media"]"#),
+        "macos-media must imply media and use weak rune-media-av?/macos-media"
     );
     assert!(
-        rune_manifest.contains(r#"web-video = ["media", "rune-media?/web-video", "rune-runtime/web-video"]"#),
-        "web-video must imply media and use weak rune-media?/web-video"
+        rune_manifest.contains(r#"web-audio = ["media", "rune-media-av?/web-audio"]"#),
+        "web-audio must imply media and use weak rune-media-av?/web-audio without rune-media-surface/web-video"
     );
     assert!(
-        rune_manifest.contains(r#"windows-media = ["media", "rune-media?/windows-media"]"#),
-        "windows-media must imply media and use weak rune-media?/windows-media"
+        rune_manifest.contains(r#"web-surface = ["native-surface", "rune-media-surface?/web-surface", "rune-host/web-surface"]"#),
+        "web-surface must imply native-surface and forward rune-media-surface?/web-surface and rune-host/web-surface"
+    );
+    assert!(
+        rune_manifest.contains(r#"web-video = ["web-audio", "web-surface", "media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]"#),
+        "web-video must imply web-audio, web-surface, and media and use weak rune-media-surface?/web-video and rune-media-av?/web-video"
+    );
+    let media_av_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-media-av/Cargo.toml"
+    ))
+    .expect("read crates/rune-media-av/Cargo.toml");
+    assert!(
+        media_av_manifest
+            .contains(r#"web-audio = ["dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]"#),
+        "rune-media-av web-audio must not enable rune-media-surface/web-video"
+    );
+    assert!(
+        media_av_manifest.contains(
+            r#"web-video = ["web-audio", "rune-media-surface/web-video", "web-sys?/HtmlVideoElement"]"#
+        ),
+        "rune-media-av web-video must imply web-audio, rune-media-surface/web-video, and web-sys?/HtmlVideoElement"
+    );
+    assert!(
+        rune_manifest.contains(r#"windows-media = ["media", "rune-media-av?/windows-media"]"#),
+        "windows-media must imply media and use weak rune-media-av?/windows-media"
+    );
+
+    let runtime_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-runtime/Cargo.toml"
+    ))
+    .expect("read crates/rune-runtime/Cargo.toml");
+    assert!(
+        runtime_manifest.contains(r#"media = ["dep:rune-media-surface", "rune-render-core/media", "rune-el/media"]"#),
+        "rune-runtime media feature must depend only on rune-media-surface"
+    );
+    assert!(
+        !runtime_manifest
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("rune-media-av")),
+        "crates/rune-runtime/Cargo.toml must never depend on rune-media-av"
     );
     assert!(
         rune_default.contains(r#""windows-media""#),
@@ -76,34 +191,41 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
 
     assert!(
         render_manifest.lines().any(|line| line.trim() == "media = []"),
-        "rune-render must define media = [] with zero rune-media dependency"
+        "rune-render-core must define media = [] with zero rune-media dependency"
     );
     let render_default = render_manifest
         .lines()
         .find(|line| line.trim_start().starts_with("default = ["))
-        .expect("crates/rune-render/Cargo.toml must define default features");
+        .expect("crates/rune-render-core/Cargo.toml must define default features");
     assert!(
         render_default.contains(r#""media""#),
-        "media must stay enabled by default in crates/rune-render/Cargo.toml: {render_default}"
+        "media must stay enabled by default in crates/rune-render-core/Cargo.toml: {render_default}"
     );
     assert!(
         !render_default.contains("rune-media"),
-        "crates/rune-render/Cargo.toml default must not reference rune-media: {render_default}"
+        "crates/rune-render-core/Cargo.toml default must not reference rune-media: {render_default}"
     );
     assert!(
         !render_manifest
             .lines()
             .filter(|line| !line.trim_start().starts_with('#'))
             .any(|line| line.contains("rune-media")),
-        "crates/rune-render/Cargo.toml must have zero non-comment rune-media references"
+        "crates/rune-render-core/Cargo.toml must have zero non-comment rune-media references"
     );
     let render_metal = render_manifest
         .lines()
         .find(|line| line.trim_start().starts_with("metal-backend = ["))
-        .expect("crates/rune-render/Cargo.toml must define metal-backend feature");
+        .expect("crates/rune-render-core/Cargo.toml must define metal-backend feature");
     assert!(
         !render_metal.contains("rune-media"),
-        "rune-render metal-backend must not reference rune-media: {render_metal}"
+        "rune-render-core metal-backend must not reference rune-media: {render_metal}"
+    );
+    assert!(
+        !render_fx_manifest
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("rune-media")),
+        "crates/rune-render-fx/Cargo.toml must have zero non-comment rune-media references"
     );
 }
 
@@ -137,10 +259,27 @@ fn non_media_surface_fit_color_info_and_size_invariants_hold() {
         }
     );
 
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     {
+        use rune::native_surface::{ByteFrame, Format, PlaneRecycler};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRecycler(AtomicUsize);
+        impl PlaneRecycler for CountingRecycler {
+            fn recycle(&self, _planes: [Vec<u8>; 2]) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         let surf = rune::NativeSurface::new();
+        let recycler = Arc::new(CountingRecycler(AtomicUsize::new(0)));
+        let frame = ByteFrame::new(2, 2, Format::Bgra, info, [vec![0_u8; 16], Vec::new()]);
+        surf.push_bytes_with_recycler(frame, 1, Arc::clone(&recycler) as Arc<dyn PlaneRecycler>)
+            .expect("push recyclable frame");
         let _video_el = el().size(64.0, 48.0).native_surface(&surf, SurfaceFit::Fit);
+        surf.clear();
+        assert_eq!(recycler.0.load(Ordering::Relaxed), 1);
     }
 }
 

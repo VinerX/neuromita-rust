@@ -1,8 +1,8 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::color::{Color, hex};
 use crate::motion_gate::check::paint::S_RADIUS;
-use crate::render::{
-    Instance, KIND_INSET, KIND_LAYER, KIND_RECT, KIND_SHADOW, unpack_clip_radii,
-};
+use crate::render::{Instance, unpack_clip_radii};
 use crate::runtime::Node;
 use crate::runtime::commit::memo_reuse;
 use crate::{
@@ -20,7 +20,7 @@ fn find_rect<S: 'static>(rt: &Runtime<S>, x: f32, y: f32, w: f32) -> Option<Inst
     rt.instances
         .iter()
         .find(|inst| {
-            inst.params[1] == KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && (inst.rect[0] - x).abs() < 0.5
                 && (inst.rect[1] - y).abs() < 0.5
                 && (inst.rect[2] - w).abs() < 0.5
@@ -32,7 +32,7 @@ fn find_rect_at_all<S: 'static>(rt: &Runtime<S>, x: f32, y: f32, w: f32) -> Vec<
     rt.instances
         .iter()
         .filter(|inst| {
-            inst.params[1] == KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && (inst.rect[0] - x).abs() < 0.5
                 && (inst.rect[1] - y).abs() < 0.5
                 && (inst.rect[2] - w).abs() < 0.5
@@ -74,9 +74,7 @@ fn find_snapshot_border_radii(snap: &FrameSnapshot, x: f32, y: f32, w: f32) -> [
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }
 
@@ -87,7 +85,7 @@ fn tab<S: 'static>(rt: &mut Runtime<S>) {
 fn cache_sig<S: 'static>(rt: &Runtime<S>) -> [u32; 4] {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
         .expect("cached layer marker")
         .uv
         .map(f32::to_bits)
@@ -198,8 +196,8 @@ fn hover_radius_switches_fill_border_shadows_and_snapshot_without_commit_layout_
     assert_eq!(find_rect(&rt, 10.0, 10.0, 100.0).unwrap().radii, [0.0; 4]);
     assert_eq!(find_rect(&rt, 10.0, 70.0, 100.0).unwrap().radii, [10.0; 4]);
     assert_eq!(find_rect(&rt, 130.0, 10.0, 80.0).unwrap().radii, [-8.0, 0.0, 0.0, -8.0]);
-    let rest_sh = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).copied().unwrap();
-    let rest_in = rt.instances.iter().find(|i| i.params[1] == KIND_INSET).copied().unwrap();
+    let rest_sh = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).copied().unwrap();
+    let rest_in = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Inset)).copied().unwrap();
     assert!(approx4(rest_sh.radii, [2.0; 4], 1e-4));
     assert!(approx4(rest_in.radii, [0.0; 4], 1e-4));
 
@@ -223,7 +221,7 @@ fn hover_radius_switches_fill_border_shadows_and_snapshot_without_commit_layout_
 
     // Paint probe and FrameSnapshot both match the resolved 12.0 corner radius.
     let paints = rt.core().paints();
-    let a_path = rt.core().tree.nodes[idx_of(&rt, "row_a")].path.clone();
+    let a_path = rt.core().tree.node(idx_of(&rt, "row_a")).path.clone();
     assert!((paints[&(a_path.to_string(), false)].sizes[S_RADIUS] - 12.0).abs() < 1e-4);
     let snap = rt.frame_snapshot(0.0).snapshot;
     assert_eq!(find_snapshot_fill_radii(&snap, "row_a"), [12.0; 4]);
@@ -264,14 +262,14 @@ fn hover_radius_switches_fill_border_shadows_and_snapshot_without_commit_layout_
     // Hover shadow_box: outer and inset shadow caster radii follow hover_radius (inset shrinks by border width).
     rt.pointer_move(170.0, 95.0);
     rt.frame(DT);
-    let hov_sh = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).copied().unwrap();
-    let hov_in = rt.instances.iter().find(|i| i.params[1] == KIND_INSET).copied().unwrap();
+    let hov_sh = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).copied().unwrap();
+    let hov_in = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Inset)).copied().unwrap();
     assert!(approx4(hov_sh.radii, [14.0; 4], 1e-4), "outer shadow follows hover_radius: {:?}", hov_sh.radii);
     assert!(approx4(hov_in.radii, [12.0; 4], 1e-4), "inset shadow follows hover_radius minus border: {:?}", hov_in.radii);
     rt.pointer_move(340.0, 180.0);
     rt.frame(DT);
-    let back_sh = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).copied().unwrap();
-    let back_in = rt.instances.iter().find(|i| i.params[1] == KIND_INSET).copied().unwrap();
+    let back_sh = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).copied().unwrap();
+    let back_in = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Inset)).copied().unwrap();
     assert!(approx4(back_sh.radii, [2.0; 4], 1e-4));
     assert!(approx4(back_in.radii, [0.0; 4], 1e-4));
     assert_eq!(rt.stats.commits, commits);
@@ -472,7 +470,7 @@ fn paint_keep_cache_and_group_focus_within_parity() {
     let mut fresh = Runtime::new((), view, (300.0, 120.0), Env::new(true, 1.0));
     copy.set_full_keyboard_access(true);
     fresh.set_full_keyboard_access(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for rt in [&mut copy, &mut fresh] {
         rt.frame(0.0);
         rt.frame(DT);
@@ -482,18 +480,18 @@ fn paint_keep_cache_and_group_focus_within_parity() {
     // Pointer hover into cached hover_group invalidates .cache() and matches fresh paint bit-exactly.
     copy.pointer_move(50.0, 24.0);
     fresh.pointer_move(50.0, 24.0);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     copy.frame(DT);
     fresh.frame(DT);
     let sig_hov = cache_sig(&copy);
     assert_ne!(sig_hov, sig_rest, ".cache() invalidates when hover_radius/group_radius activate");
-    assert!(copy.core().paint.keep.last_kept >= 1, "PaintKeep kept unchanged sibling nodes");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 1, "PaintKeep kept unchanged sibling nodes");
     assert_instances_eq(&copy, &fresh, "hover_radius + group_radius enter");
 
     // Pointer leave restores rest state and matches fresh paint bit-exactly.
     copy.pointer_move(280.0, 100.0);
     fresh.pointer_move(280.0, 100.0);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     copy.frame(DT);
     fresh.frame(DT);
     assert_eq!(cache_sig(&copy), sig_rest, ".cache() restores rest signature on leave");
@@ -502,7 +500,7 @@ fn paint_keep_cache_and_group_focus_within_parity() {
     // Keyboard Tab focuses "btn" inside "cached_grp": group_focus_within lights "badge"'s group_radius.
     tab(&mut copy);
     tab(&mut fresh);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     copy.frame(DT);
     fresh.frame(DT);
     assert_eq!(copy.focused_key().as_deref(), Some("btn"));
@@ -513,7 +511,7 @@ fn paint_keep_cache_and_group_focus_within_parity() {
     // Tab to "outside" clears group_focus_within and restores resting radius.
     tab(&mut copy);
     tab(&mut fresh);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     copy.frame(DT);
     fresh.frame(DT);
     assert_eq!(copy.focused_key().as_deref(), Some("outside"));
@@ -539,6 +537,6 @@ fn sanitization_memo_equality_and_size_invariants() {
     assert!(!memo_reuse::same_visual(&el().group_radius(6.0).vis, &el().group_radius(12.0).vis));
 
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 }

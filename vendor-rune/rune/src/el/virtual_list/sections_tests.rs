@@ -10,7 +10,7 @@ use super::*;
 use crate::{Cx, El, ElementInfo, Env, GridSection, GridSectionItem, Runtime, ScrollSpec, col, el, row, text};
 
 fn scroll_y_of<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
     let st = rt.core().semantic_view().scroll_state(n.id).expect("scroll state");
     (st.offset, st.max)
 }
@@ -69,7 +69,7 @@ fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
 #[test]
 fn grid_row_map_and_virtual_list_section_bookkeeping() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
 
     // 3 sections: header 0 + 5 tiles (1..6), header 6 + 0 tiles (empty), header 7 + 3 tiles (8..11).
     let full_rows: Rc<[GridFullRow]> = Rc::from([

@@ -604,3 +604,379 @@ fn canvas_dimension_updates_skips_unchanged_axes_to_prevent_dom_canvas_reset() {
     assert_eq!(canvas_dimension_updates((800, 600), (1024, 768)), (true, true));
     assert_eq!(canvas_dimension_updates((0, 0), (0, 0)), (false, false));
 }
+
+#[derive(Default)]
+struct FakeBufferInner {
+    in_use: core::cell::Cell<u32>,
+    last_retained_encoder: core::cell::Cell<u64>,
+    pending_destroy: core::cell::Cell<bool>,
+    destroyed: core::cell::Cell<bool>,
+}
+
+#[derive(Clone, Default)]
+struct FakeBuffer(std::rc::Rc<FakeBufferInner>);
+
+impl FakeBuffer {
+    fn destroy(&self) {
+        if self.0.in_use.get() == 0 {
+            self.0.destroyed.set(true);
+        } else {
+            self.0.pending_destroy.set(true);
+        }
+    }
+
+    fn state(&self) -> (u32, u64, bool, bool) {
+        (
+            self.0.in_use.get(),
+            self.0.last_retained_encoder.get(),
+            self.0.pending_destroy.get(),
+            self.0.destroyed.get(),
+        )
+    }
+}
+
+impl RetainableBuffer for FakeBuffer {
+    fn last_retained_encoder(&self) -> u64 {
+        self.0.last_retained_encoder.get()
+    }
+
+    fn set_last_retained_encoder(&self, encoder_id: u64) {
+        self.0.last_retained_encoder.set(encoder_id);
+    }
+
+    fn acquire_use(&self) {
+        self.0.in_use.set(self.0.in_use.get().saturating_add(1));
+    }
+
+    fn release_use(&self) {
+        let next = self.0.in_use.get().saturating_sub(1);
+        self.0.in_use.set(next);
+        if next == 0 && self.0.pending_destroy.get() {
+            self.0.destroyed.set(true);
+        }
+    }
+}
+
+#[test]
+fn retained_buffer_stamp_dedups_and_skips_refcell_borrow_on_hit() {
+    let enc = core::num::NonZeroU64::new(7).unwrap();
+    let list = core::cell::RefCell::new(Some(Vec::new()));
+    let buf_a = FakeBuffer::default();
+    let buf_b = FakeBuffer::default();
+
+    retain_stamped(enc, &list, &buf_a);
+    assert_eq!(list.borrow().as_ref().unwrap().len(), 1);
+    assert_eq!(buf_a.state(), (1, 7, false, false));
+
+    // Holding a shared borrow proves already-stamped and empty calls never invoke `borrow_mut`.
+    {
+        let _held = list.borrow();
+        retain_stamped(enc, &list, &buf_a);
+        retain_slice_stamped(enc, &list, &[]);
+        retain_slice_stamped(enc, &list, &[buf_a.clone(), buf_a.clone()]);
+    }
+    assert_eq!(list.borrow().as_ref().unwrap().len(), 1);
+    assert_eq!(buf_a.state(), (1, 7, false, false));
+
+    retain_slice_stamped(enc, &list, &[buf_a.clone(), buf_b.clone(), buf_b.clone()]);
+    assert_eq!(list.borrow().as_ref().unwrap().len(), 2);
+    assert_eq!(buf_a.state(), (1, 7, false, false));
+    assert_eq!(buf_b.state(), (1, 7, false, false));
+}
+
+#[test]
+fn retained_buffer_interleaved_encoders_keep_refcounts_and_destroy_balanced() {
+    let enc_a = core::num::NonZeroU64::new(1).unwrap();
+    let enc_b = core::num::NonZeroU64::new(2).unwrap();
+    let list_a = core::cell::RefCell::new(Some(Vec::new()));
+    let list_b = core::cell::RefCell::new(Some(Vec::new()));
+    let buf = FakeBuffer::default();
+
+    retain_stamped(enc_a, &list_a, &buf);
+    retain_stamped(enc_b, &list_b, &buf);
+    retain_stamped(enc_a, &list_a, &buf);
+    assert_eq!(list_a.borrow().as_ref().unwrap().len(), 2);
+    assert_eq!(list_b.borrow().as_ref().unwrap().len(), 1);
+    assert_eq!(buf.state(), (3, 1, false, false));
+
+    buf.destroy();
+    assert_eq!(buf.state(), (3, 1, true, false));
+
+    for b in list_a.borrow_mut().take().unwrap() {
+        b.release_use();
+    }
+    assert_eq!(buf.state(), (1, 1, true, false));
+
+    for b in list_b.borrow_mut().take().unwrap() {
+        b.release_use();
+    }
+    assert_eq!(buf.state(), (0, 1, true, true));
+}
+
+#[test]
+fn retained_buffer_unsubmitted_drop_clears_only_matching_stamp_and_recycles() {
+    let enc_a = core::num::NonZeroU64::new(10).unwrap();
+    let enc_b = core::num::NonZeroU64::new(11).unwrap();
+    let pool = core::cell::RefCell::new(Vec::<Vec<FakeBuffer>>::new());
+    let closed = core::cell::Cell::new(false);
+    let list_a = core::cell::RefCell::new(Some(Vec::with_capacity(8)));
+    let list_b = core::cell::RefCell::new(Some(Vec::with_capacity(4)));
+    let ptr_a = list_a.borrow().as_ref().unwrap().as_ptr();
+    let buf_a = FakeBuffer::default();
+    let buf_b = FakeBuffer::default();
+
+    retain_stamped(enc_a, &list_a, &buf_a);
+    retain_stamped(enc_a, &list_a, &buf_b);
+    retain_stamped(enc_b, &list_b, &buf_b);
+    buf_a.destroy();
+
+    let mut dropped_a = list_a.borrow_mut().take().unwrap();
+    assert!(list_a.borrow().is_none());
+    release_unsubmitted_retained(enc_a, &mut dropped_a);
+    assert!(dropped_a.is_empty());
+    recycle_retained_scratch(&pool, &closed, dropped_a);
+
+    assert_eq!(buf_a.state(), (0, 0, true, true));
+    assert_eq!(buf_b.state(), (1, 11, false, false));
+    assert_eq!(pool.borrow().len(), 1);
+    let reused = pop_retained_scratch(&pool);
+    assert_eq!(reused.as_ptr(), ptr_a);
+    assert!(reused.is_empty());
+
+    let mut dropped_b = list_b.borrow_mut().take().unwrap();
+    release_unsubmitted_retained(enc_b, &mut dropped_b);
+    assert_eq!(buf_b.state(), (0, 0, false, false));
+}
+
+#[test]
+fn retained_buffer_closed_list_ignores_detached_pass_binds() {
+    let enc_a = core::num::NonZeroU64::new(20).unwrap();
+    let enc_b = core::num::NonZeroU64::new(21).unwrap();
+    let list_a = std::rc::Rc::new(core::cell::RefCell::new(Some(Vec::with_capacity(4))));
+    let list_b = core::cell::RefCell::new(Some(Vec::new()));
+    let detached = std::rc::Rc::clone(&list_a);
+    let buf_a = FakeBuffer::default();
+    let buf_new = FakeBuffer::default();
+    let buf_other = FakeBuffer::default();
+
+    retain_stamped(enc_a, &list_a, &buf_a);
+    retain_stamped(enc_b, &list_b, &buf_other);
+
+    // Simulate unsubmitted encoder drop closing the shared list before a detached pass binds.
+    let mut taken = list_a.borrow_mut().take().unwrap();
+    drop(list_a);
+    release_unsubmitted_retained(enc_a, &mut taken);
+    assert_eq!(buf_a.state(), (0, 0, false, false));
+
+    retain_stamped(enc_a, &detached, &buf_a);
+    retain_stamped(enc_a, &detached, &buf_new);
+    retain_stamped(enc_a, &detached, &buf_other);
+    retain_slice_stamped(enc_a, &detached, &[buf_a.clone(), buf_new.clone(), buf_other.clone()]);
+    assert!(detached.borrow().is_none());
+    assert_eq!(buf_a.state(), (0, 0, false, false));
+    assert_eq!(buf_new.state(), (0, 0, false, false));
+    assert_eq!(buf_other.state(), (1, 21, false, false));
+    assert_eq!(std::rc::Rc::strong_count(&buf_new.0), 1);
+
+    // Simulate `finish()` closing the list while a buffer still holds `enc_a`'s stamp: fast path
+    // stays a no-op without calling `borrow_mut`, and an unstamped buffer is ignored.
+    let finished_list = std::rc::Rc::new(core::cell::RefCell::new(Some(Vec::new())));
+    let detached_finished = std::rc::Rc::clone(&finished_list);
+    let buf_finished = FakeBuffer::default();
+    retain_stamped(enc_a, &finished_list, &buf_finished);
+    let moved = finished_list.borrow_mut().take().unwrap();
+    drop(finished_list);
+    {
+        let _held = detached_finished.borrow();
+        retain_stamped(enc_a, &detached_finished, &buf_finished);
+        retain_slice_stamped(enc_a, &detached_finished, &[buf_finished.clone()]);
+    }
+    retain_stamped(enc_a, &detached_finished, &buf_new);
+    assert_eq!(buf_finished.state(), (1, 20, false, false));
+    assert_eq!(buf_new.state(), (0, 0, false, false));
+    for b in moved {
+        b.release_use();
+    }
+    assert_eq!(buf_finished.state(), (0, 20, false, false));
+}
+
+#[test]
+fn retained_scratch_pool_merges_bounds_capacity_handles_reentrancy_and_clears() {
+    let pool = core::cell::RefCell::new(Vec::<Vec<u32>>::new());
+    let closed = core::cell::Cell::new(false);
+
+    recycle_retained_scratch(&pool, &closed, Vec::new());
+    recycle_retained_scratch(&pool, &closed, Vec::with_capacity(MAX_RETAINED_SCRATCH_CAP + 1));
+    assert!(pool.borrow().is_empty());
+
+    let exact = Vec::with_capacity(MAX_RETAINED_SCRATCH_CAP);
+    recycle_retained_scratch(&pool, &closed, exact);
+    assert_eq!(pool.borrow().len(), 1);
+    assert_eq!(pop_retained_scratch(&pool).capacity(), MAX_RETAINED_SCRATCH_CAP);
+
+    for _ in 0..(MAX_RETAINED_SCRATCH_POOLED + 4) {
+        recycle_retained_scratch(&pool, &closed, Vec::with_capacity(16));
+    }
+    assert_eq!(pool.borrow().len(), MAX_RETAINED_SCRATCH_POOLED);
+
+    {
+        let _held = pool.borrow();
+        assert_eq!(pop_retained_scratch(&pool).capacity(), 0);
+        recycle_retained_scratch(&pool, &closed, Vec::with_capacity(16));
+    }
+    assert_eq!(pool.borrow().len(), MAX_RETAINED_SCRATCH_POOLED);
+
+    pool.borrow_mut().clear();
+    {
+        let _held = pool.borrow();
+        recycle_retained_scratch(&pool, &closed, Vec::with_capacity(16));
+    }
+    assert!(pool.borrow().is_empty());
+    let mut dst = Vec::new();
+    let mut first = Vec::with_capacity(8);
+    first.extend_from_slice(&[1, 2]);
+    let first_ptr = first.as_ptr();
+    merge_retained_scratch(&pool, &closed, &mut dst, Vec::with_capacity(12));
+    assert!(dst.is_empty());
+    assert_eq!(pool.borrow().len(), 1);
+
+    merge_retained_scratch(&pool, &closed, &mut dst, first);
+    assert_eq!(dst.as_ptr(), first_ptr);
+    assert_eq!(dst, [1, 2]);
+
+    let mut second = Vec::with_capacity(6);
+    second.extend_from_slice(&[3, 4]);
+    let second_ptr = second.as_ptr();
+    merge_retained_scratch(&pool, &closed, &mut dst, second);
+    assert_eq!(dst, [1, 2, 3, 4]);
+    assert_eq!(pool.borrow().len(), 2);
+    assert_eq!(pop_retained_scratch(&pool).as_ptr(), second_ptr);
+
+    let mut oversized = Vec::with_capacity(MAX_RETAINED_SCRATCH_CAP + 1);
+    oversized.push(5);
+    merge_retained_scratch(&pool, &closed, &mut dst, oversized);
+    assert_eq!(dst, [1, 2, 3, 4, 5]);
+    assert_eq!(pool.borrow().len(), 1);
+
+    clear_retained_scratch(&pool, &closed);
+    assert!(closed.get());
+    assert!(pool.borrow().is_empty());
+    recycle_retained_scratch(&pool, &closed, Vec::with_capacity(16));
+    assert!(pool.borrow().is_empty());
+}
+
+#[test]
+fn bind_group_buffers_use_smallbuf_inline_and_shared_empty_rc() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Handle(std::rc::Rc<u32>);
+
+    fn empty_handles() -> std::rc::Rc<[Handle]> {
+        thread_local! { static EMPTY: std::rc::Rc<[Handle]> = std::rc::Rc::from([]); }
+        EMPTY.with(std::rc::Rc::clone)
+    }
+
+    let shared = empty_handles();
+    assert!(shared.is_empty());
+    assert!(std::rc::Rc::ptr_eq(&shared, &empty_handles()));
+
+    for n in 0..=8u32 {
+        let handles: Vec<Handle> = (0..n).map(|i| Handle(std::rc::Rc::new(i))).collect();
+        let mut buf: rune_alloc::SmallBuf<Handle, 4> = rune_alloc::SmallBuf::new();
+        for h in handles.iter().chain(handles.iter()) {
+            if !buf.iter().any(|existing| existing == h) {
+                buf.push(h.clone());
+            }
+        }
+        assert_eq!(buf.spilled(), n > 4);
+        let collected = if buf.is_empty() { empty_handles() } else { buf.with_slice(|slice| std::rc::Rc::from(slice)) };
+        assert_eq!(collected.as_ref(), handles.as_slice());
+        if n == 0 {
+            assert!(std::rc::Rc::ptr_eq(&collected, &shared));
+        }
+        for h in &handles {
+            assert_eq!(std::rc::Rc::strong_count(&h.0), 2);
+        }
+    }
+}
+
+#[test]
+fn webgpu_bind_group_and_write_scratch_source_guards() {
+    let command_code = strip_rust_comments(include_str!("command.rs"));
+    assert!(!command_code.contains("Uint32Array::from"));
+    assert!(command_code.contains("Uint32Array::view(offsets)"));
+    assert!(command_code.contains("!buffers.is_empty()"));
+
+    let pipeline_code = strip_rust_comments(include_str!("pipeline.rs"));
+    assert!(pipeline_code.contains("SmallBuf<WebGpuBuffer, 4>"));
+    assert!(pipeline_code.contains("empty_buffers()"));
+    assert!(pipeline_code.contains("buffers.with_slice(|slice| Rc::from(slice))"));
+
+    let resources_code = strip_rust_comments(include_str!("resources.rs"));
+    assert!(resources_code.contains("MAX_WRITE_SCRATCH_CAP: usize = 1 << 20"));
+    assert!(resources_code.contains("take_write_scratch("));
+    assert!(resources_code.contains("recycle_write_scratch("));
+    assert!(resources_code.contains("clear_write_scratch("));
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[test]
+fn wasm_write_scratch_reuses_caps_handles_reentrancy_and_clears() {
+    let slot = core::cell::RefCell::new(Vec::<u8>::new());
+    let closed = core::cell::Cell::new(false);
+
+    let mut first = resources::take_write_scratch(&slot, 64);
+    assert_eq!(first.len(), 64);
+    assert!(first.iter().all(|&b| b == 0));
+    first.fill(0xAB);
+    let (first_ptr, first_cap) = (first.as_ptr(), first.capacity());
+    resources::recycle_write_scratch(&slot, &closed, first);
+    assert!(slot.borrow().is_empty());
+    assert_eq!(slot.borrow().capacity(), first_cap);
+
+    let second = resources::take_write_scratch(&slot, 32);
+    assert_eq!((second.as_ptr(), second.len()), (first_ptr, 32));
+    assert!(second.iter().all(|&b| b == 0));
+    let second_cap = second.capacity();
+
+    let nested = resources::take_write_scratch(&slot, second_cap + 64);
+    assert_ne!(nested.as_ptr(), first_ptr);
+    let nested_cap = nested.capacity();
+    assert!(nested_cap > second_cap);
+    resources::recycle_write_scratch(&slot, &closed, second);
+    resources::recycle_write_scratch(&slot, &closed, nested);
+    assert_eq!(slot.borrow().capacity(), nested_cap);
+    resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(8));
+    assert_eq!(slot.borrow().capacity(), nested_cap);
+
+    let exact = Vec::with_capacity(resources::MAX_WRITE_SCRATCH_CAP);
+    resources::recycle_write_scratch(&slot, &closed, exact);
+    assert_eq!(slot.borrow().capacity(), resources::MAX_WRITE_SCRATCH_CAP);
+    resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(resources::MAX_WRITE_SCRATCH_CAP + 1));
+    assert_eq!(slot.borrow().capacity(), resources::MAX_WRITE_SCRATCH_CAP);
+
+    {
+        let _held = slot.borrow();
+        assert_eq!(resources::take_write_scratch(&slot, 16).len(), 16);
+        resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(64));
+        resources::clear_write_scratch(&slot);
+    }
+    resources::clear_write_scratch(&slot);
+    assert_eq!(slot.borrow().capacity(), 0);
+    resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(resources::MAX_WRITE_SCRATCH_CAP + 1));
+    resources::recycle_write_scratch(&slot, &closed, Vec::new());
+    assert_eq!(slot.borrow().capacity(), 0);
+    closed.set(true);
+    resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(64));
+    assert_eq!(slot.borrow().capacity(), 0);
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[test]
+fn wasm_empty_buffers_shares_single_rc() {
+    let a = pipeline::empty_buffers();
+    let b = pipeline::empty_buffers();
+    assert!(a.is_empty());
+    assert!(std::rc::Rc::ptr_eq(&a, &b));
+}
+#[path = "cache_tests.rs"]
+mod cache_tests;

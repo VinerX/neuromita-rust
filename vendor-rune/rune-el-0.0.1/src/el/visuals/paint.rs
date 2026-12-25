@@ -17,10 +17,7 @@ impl El {
         /// with that spread.
         [fn(e)] border / set_border(width: f32, c: Color) => {
             e.vis.set_border(width, c);
-            if let Some(rare) = e.vis.cold.rare_get_mut_if_some() {
-                rare.border_bottom = None;
-                rare.border_sides = None;
-            }
+            clear_border_overrides(&mut e.vis.cold);
         };
         [fn(e)] opacity / set_opacity(o: f32) => { if o < 1.0 { rune_core::render_used::mark_layer_isolation(); rune_core::render_used::mark_effect_warm(); } e.vis.opacity = o; };
         /// Clip children to this box with soft gradient edges (never a hard crop).
@@ -144,7 +141,7 @@ impl El {
         /// ([`Self::slant`]) do not cut an interior hole.
         [vis_cold(shadow_outside)] shadow_outside() => true;
         /// A vertical gradient from `top` to `bottom` painted over the fill (CSS `linear-gradient(180deg, ..)`).
-        [vis_cold(gradient)] gradient(top: Color, bottom: Color) => Some(Box::new([top, bottom]));
+        [vis_cold(gradient)] gradient(top: Color, bottom: Color) => Some(slot::intern_gradient([top, bottom]));
         /// A radial gradient painted over the fill and clipped to the element's rounded corners.
         ///
         /// `center` is in normalized element coordinates (`[0.5, 0.5]` is the centre, `[0.0, 0.0]` top-left).
@@ -334,7 +331,7 @@ impl El {
             { rune_core::render_used::mark_layer_isolation(); e.set_clip_with_axes([left, top, right, bottom].map(Self::neg_clip_fade), crate::el::ClipAxes::Both); };
         /// Removes any linear alpha mask set by [`Self::mask_linear`], [`Self::mask_fade_x`], or
         /// [`Self::mask_fade_y`]. No-op without cold allocation when no mask is set.
-        [el(e)] clear_mask() => if let Some(rare) = e.vis.cold.rare_get_mut_if_some() { rare.mask = None; };
+        [el(e)] clear_mask() => if let Some(extra) = e.vis.cold.rare_extra_get_mut_if(|ex| ex.mask.is_some()) { extra.mask = None; };
     }
 
     /// A border with its own width on each side, `[top, right, bottom, left]` points, in one
@@ -350,10 +347,17 @@ impl El {
         self.vis
             .set_border(widths.into_iter().fold(0.0, f32::max), c);
         let uniform = widths.iter().all(|&w| w == widths[0]);
-        if !uniform || self.vis.cold.rare_get().is_some() {
-            let cold = self.vis.cold_mut();
-            cold.border_bottom = None;
-            cold.border_sides = (!uniform).then_some(widths);
+        let next_sides = (!uniform).then_some(widths);
+        let clear_extra = has_extra_border_override(&self.vis.cold);
+        if clear_extra
+            || self.vis.cold.rare_get().map_or(next_sides.is_some(), |r| r.border_sides != next_sides)
+        {
+            let rare = &mut *self.vis.cold_mut().rare;
+            if clear_extra && let Some(extra) = rare.extra.get_mut_if_some() {
+                extra.border_bottom = None;
+                extra.border_linear = None;
+            }
+            rare.border_sides = next_sides;
         }
         self
     }
@@ -367,13 +371,53 @@ impl El {
 
     /// A border whose colour runs from `top` at the top edge to `bottom` at the bottom edge,
     /// e.g. a top-lit hairline rim. Drawn like [`El::border`], inside the box over the fill.
-    /// Replaces any `border`, and `border` replaces it.
+    /// Replaces any `border` or `border_linear_gradient`, and `border` replaces it.
     pub fn border_gradient(mut self, width: f32, top: Color, bottom: Color) -> Self {
         self.vis.set_border(width, top);
         let cold = self.vis.cold_mut();
         cold.border_bottom = Some(bottom);
         cold.border_sides = None;
+        cold.border_linear = None;
         self
+    }
+
+    /// A uniform-width border painted with a linear gradient at `angle` radians (CSS convention:
+    /// `0.0` is bottom-to-top, `FRAC_PI_2` is left-to-right, `PI` is top-to-bottom) and up to 16
+    /// `(position, color)` stops, matching [`El::linear_gradient`].
+    ///
+    /// Drawn inside the border box over the fill and inset shadows, following the corner radii.
+    /// A non-positive or non-finite `width`, non-finite `angle`, or empty/all-`NaN` stop list
+    /// clears the border without allocating cold visual storage when unset. Replaces any `border`,
+    /// `border_sides`, or `border_gradient`. Dashed borders continue to use [`El::border`] or
+    /// [`El::border_gradient`].
+    pub fn border_linear_gradient(
+        mut self,
+        width: f32,
+        angle: f32,
+        stops: impl AsRef<[(f32, Color)]>,
+    ) -> Self {
+        let valid = width.is_finite() && width > 0.0 && angle.is_finite();
+        let Some(rg) = valid
+            .then(|| normalize_gradient_stops(GradientGeometry::Linear { angle }, stops.as_ref()))
+            .flatten()
+        else {
+            self.vis.set_border(0.0, Color::TRANSPARENT);
+            clear_border_overrides(&mut self.vis.cold);
+            return self;
+        };
+        let first = rg.stops[0].1;
+        self.vis.set_border(width, first);
+        let cold = self.vis.cold_mut();
+        cold.border_bottom = None;
+        cold.border_sides = None;
+        cold.border_linear = Some(Box::new(rg));
+        self
+    }
+
+    /// The bottom colour stop set by [`El::border_gradient`], or `None` when unset.
+    #[inline]
+    pub fn border_bottom_color(&self) -> Option<Color> {
+        self.vis.cold.rare_get().and_then(|r| r.border_bottom)
     }
 
     /// Build a connector from keyed siblings' presented rectangles relative to this canvas,
@@ -504,10 +548,20 @@ impl El {
     /// Filters run before this mask; nested masks intersect without moving corners (using a layer
     /// for complex intersections). Hit testing uses the rectangular clip bounds.
     pub fn clip_rounded(mut self, radius: f32) -> Self {
-        if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
-            rare.clip_corners = None;
+        if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|ex| ex.clip_corners.is_some()) {
+            extra.clip_corners = None;
         }
-        rune_core::render_used::mark_layer_isolation(); self.vis.cold_mut().clip_radius = Some(radius.max(0.0));
+        rune_core::render_used::mark_layer_isolation();
+        let next = radius.max(0.0);
+        if self
+            .vis
+            .cold
+            .get()
+            .and_then(|c| c.clip_radius)
+            .is_none_or(|cur| cur.to_bits() != next.to_bits())
+        {
+            self.vis.cold_mut().clip_radius = Some(next);
+        }
         self
     }
 
@@ -634,5 +688,56 @@ impl El {
             self.vis.cold_mut().clip_fade_while_moving = true;
         }
         self
+    }
+
+    /// Whether this element's own painted surface is reported as an `Occluder` by
+    /// `Runtime::drawn_above`, `NativeViewDraw::occluders`, and in-app drag previews (default
+    /// `true`). Pass `false` on decorative overlays with transparent interiors (such as a
+    /// transparent-center image frame over an `Above` native view) so they neither cut holes into
+    /// hosted views nor cull opaque surfaces behind them; descendants still occlude unless they
+    /// also opt out.
+    pub fn occludes(mut self, on: bool) -> Self {
+        if !on {
+            self.vis.cold_mut().no_occlude = true;
+        } else if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|ex| ex.no_occlude) {
+            extra.no_occlude = false;
+        }
+        self
+    }
+
+    /// Appends `layers` as box shadows, sharing a thread-local interned `Rc<[Shadow]>` slice when
+    /// `self` currently has no shadows and `1 <= layers.len() <= 8`.
+    #[inline]
+    #[doc(hidden)] pub fn box_shadows_slice(mut self, layers: &[Shadow]) -> Self {
+        if layers.is_empty() {
+            return self;
+        }
+        if self.vis.shadows.is_empty() && layers.len() <= slot::MAX_INTERNED_SHADOWS {
+            self.vis.cold_mut().shadows = slot::ShadowList::from_shared(slot::intern_shadows(layers));
+        } else {
+            self.vis.cold_mut().shadows.make_mut().extend_from_slice(layers);
+        }
+        self
+    }
+}
+
+#[inline(always)]
+fn has_extra_border_override(cold: &crate::el::VisualColdSlot) -> bool {
+    cold.rare_extra_get()
+        .is_some_and(|ex| ex.border_bottom.is_some() || ex.border_linear.is_some())
+}
+
+#[inline]
+fn clear_border_overrides(cold: &mut crate::el::VisualColdSlot) {
+    let clear_sides = cold.rare_get().is_some_and(|r| r.border_sides.is_some());
+    let clear_extra = has_extra_border_override(cold);
+    if (clear_sides || clear_extra)
+        && let Some(rare) = cold.rare_get_mut_if_some()
+    {
+        rare.border_sides = None;
+        if clear_extra && let Some(extra) = rare.extra.get_mut_if_some() {
+            extra.border_bottom = None;
+            extra.border_linear = None;
+        }
     }
 }

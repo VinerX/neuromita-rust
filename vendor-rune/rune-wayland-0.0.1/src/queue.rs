@@ -90,15 +90,20 @@ impl<S: 'static> QueueHandle<S> {
         })
     }
 
-    pub(crate) fn enqueue_event<I, U>(&self, msg: RawMessage, odata: Arc<dyn ObjectData>)
-    where
+    #[inline]
+    pub(crate) fn upgrade_queue(&self) -> Option<Arc<Mutex<QueueInner<S>>>> {
+        self.inner.upgrade()
+    }
+
+    pub(crate) fn enqueue_into<I, U>(
+        inner: &Mutex<QueueInner<S>>,
+        msg: RawMessage,
+        odata: Arc<dyn ObjectData>,
+    ) where
         I: Proxy + 'static,
         U: Send + Sync + 'static,
         S: Dispatch<I, U>,
     {
-        let Some(inner) = self.inner.upgrade() else {
-            return;
-        };
         let mut guard = inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -110,6 +115,17 @@ impl<S: 'static> QueueHandle<S> {
             msg,
             odata,
         });
+    }
+
+    pub(crate) fn enqueue_event<I, U>(&self, msg: RawMessage, odata: Arc<dyn ObjectData>)
+    where
+        I: Proxy + 'static,
+        U: Send + Sync + 'static,
+        S: Dispatch<I, U>,
+    {
+        if let Some(inner) = self.upgrade_queue() {
+            Self::enqueue_into::<I, U>(&inner, msg, odata);
+        }
     }
 }
 
@@ -164,8 +180,9 @@ where
             .get(usize::from(msg.opcode))
             .is_some_and(|d| d.child_interface.is_some());
         let child = has_new_id.then(|| S::event_created_child(msg.opcode, &self.handle));
-        let handle = self.handle.clone();
-        handle.enqueue_event::<I, U>(msg, self);
+        if let Some(inner) = self.handle.upgrade_queue() {
+            QueueHandle::<S>::enqueue_into::<I, U>(&inner, msg, self);
+        }
         child
     }
 
@@ -290,6 +307,12 @@ impl Connection {
     #[inline]
     pub fn backend(&self) -> Backend {
         self.backend.clone()
+    }
+
+    /// Borrows the underlying [`Backend`] without cloning its `Arc`.
+    #[inline]
+    pub(crate) fn backend_ref(&self) -> &Backend {
+        &self.backend
     }
 
     /// Returns the `WlDisplay` singleton proxy (`id = 1`).
@@ -419,15 +442,23 @@ impl<S> EventQueue<S> {
         self.conn.prepare_read()
     }
 
-    /// Drains the shared C event queue and dispatches all events queued for this `EventQueue`.
+    /// Drains the shared C event queue and dispatches all events queued for this `EventQueue`,
+    /// returning `(moved, result)` where `moved` is the exact number of events newly moved from the
+    /// shared C queue into Rust `EventQueue`s across all peers on this backend (even if a callback
+    /// later returns `Err(DispatchError::BadMessage { .. })` or a backend error follows) and the
+    /// `Ok` count is the number of events invoked on this queue.
     ///
     /// Already-queued events are still drained before propagating any backend error or caught
     /// dispatcher panic returned by `dispatch_inner_queue`.
-    pub fn dispatch_pending(&mut self, state: &mut S) -> Result<usize, DispatchError> {
-        let (mut dispatched, inner_err) = match self.conn.backend.dispatch_inner_queue() {
+    pub fn dispatch_pending_with_moved(
+        &mut self,
+        state: &mut S,
+    ) -> (usize, Result<usize, DispatchError>) {
+        let (moved, inner_err) = match self.conn.backend.dispatch_inner_queue() {
             Ok(n) => (n, None),
             Err(err) => (0, Some(err)),
         };
+        let mut dispatched = 0usize;
         loop {
             let next = self
                 .inner
@@ -438,13 +469,25 @@ impl<S> EventQueue<S> {
             let Some(ev) = next else {
                 break;
             };
-            (ev.cb)(&self.conn, ev.msg, state, ev.odata, &self.handle)?;
+            if let Err(err) = (ev.cb)(&self.conn, ev.msg, state, ev.odata, &self.handle) {
+                return (moved, Err(err));
+            }
             dispatched += 1;
         }
-        if let Some(err) = inner_err {
-            return Err(DispatchError::Backend(err));
-        }
-        Ok(dispatched)
+        let res = match inner_err {
+            Some(err) => Err(DispatchError::Backend(err)),
+            None => Ok(dispatched),
+        };
+        (moved, res)
+    }
+
+    /// Drains the shared C event queue and dispatches all events queued for this `EventQueue`.
+    ///
+    /// Already-queued events are still drained before propagating any backend error or caught
+    /// dispatcher panic returned by `dispatch_inner_queue`.
+    pub fn dispatch_pending(&mut self, state: &mut S) -> Result<usize, DispatchError> {
+        let (moved, res) = self.dispatch_pending_with_moved(state);
+        Ok(moved + res?)
     }
 
     /// Dispatches pending events, or flushes and blocks until the socket becomes readable.

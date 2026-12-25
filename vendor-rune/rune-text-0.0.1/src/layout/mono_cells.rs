@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use rune_unicode::{EastAsianWidth, GeneralCategory, Script, lookup};
 use rune_core::tok::{Family, TextStyle};
-use rune_font::{FontRef, GlyphId, Tag};
+use rune_font::{F2Dot14, FontRef, GlyphId, Tag};
 
 use crate::raster::synthetic_bold;
 use crate::{BrokenParagraph, Span, SpanFamily, SpanStyle, TextSystem};
@@ -39,6 +39,48 @@ impl MonoQuant {
     pub(crate) fn is_empty(&self) -> bool {
         self.spacings.is_empty() && self.shifts.is_empty()
     }
+}
+
+/// Whether `mono_cell_quantization` can possibly emit an override for `text`.
+///
+/// `ext_zw_fmt_mask` must cover only the standalone zero-width format-control bits of
+/// `PUNCT_CHARS` (`U+200B`, `U+2066`, `U+2069`). Non-char-boundary mono span endpoints fail closed
+/// to `true`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn needs_quantization(
+    text: &str,
+    spans: &[Span],
+    flat_styles: &[SpanStyle],
+    mono_style: bool,
+    has_mono_span: bool,
+    is_ascii: bool,
+    is_ascii_or_ext_punct: bool,
+    ext_punct_mask: u16,
+    ext_zw_fmt_mask: u16,
+) -> bool {
+    if is_ascii {
+        return false;
+    }
+    let has_mono_family_style =
+        flat_styles.iter().any(|s| s.span_family().is_some_and(SpanFamily::is_mono));
+    if !(mono_style || has_mono_span || has_mono_family_style) {
+        return false;
+    }
+    if is_ascii_or_ext_punct && (ext_punct_mask & !ext_zw_fmt_mask) == 0 {
+        return false;
+    }
+    if mono_style || has_mono_family_style || !is_ascii_or_ext_punct {
+        return true;
+    }
+    let len = text.len();
+    spans.iter().any(|s| {
+        s.mono
+            && s.start < s.end
+            && !text
+                .get((s.start as usize).min(len)..(s.end as usize).min(len))
+                .is_some_and(str::is_ascii)
+    })
 }
 
 /// Decodes the horizontal centering shift in device pixels for a glyph run with `brush` and
@@ -179,6 +221,107 @@ fn push_shift(out: &mut Vec<(Range<usize>, f32)>, range: Range<usize>, shift_px:
     }
 }
 
+const INLINE_VAR_SETTINGS: usize = 4;
+const INLINE_VAR_COORDS: usize = 8;
+const INLINE_MONO_CELLS: usize = 4;
+
+type MonoCellKey = (Family, u32, u32, bool);
+type MonoCellEntry = (MonoCellKey, Option<f32>);
+
+enum MonoCellCache {
+    Inline {
+        entries: [MonoCellEntry; INLINE_MONO_CELLS],
+        len: usize,
+    },
+    Heap(Vec<MonoCellEntry>),
+}
+
+impl MonoCellCache {
+    #[inline]
+    const fn new() -> Self {
+        Self::Inline {
+            entries: [((Family::Sans, 0, 0, false), None); INLINE_MONO_CELLS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[MonoCellEntry] {
+        match self {
+            Self::Inline { entries, len } => &entries[..*len],
+            Self::Heap(entries) => entries.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: MonoCellKey) -> Option<Option<f32>> {
+        self.as_slice()
+            .iter()
+            .find(|&&(k, _)| k == key)
+            .map(|&(_, v)| v)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: MonoCellKey, value: Option<f32>) {
+        match self {
+            Self::Inline { entries, len } if *len < INLINE_MONO_CELLS => {
+                entries[*len] = (key, value);
+                *len += 1;
+            }
+            Self::Inline { entries, len } => {
+                let mut heap = Vec::with_capacity(INLINE_MONO_CELLS * 2);
+                heap.extend_from_slice(&entries[..*len]);
+                heap.push((key, value));
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(entries) => entries.push((key, value)),
+        }
+    }
+}
+
+fn advance_width_with_vars(
+    face: &FontRef<'_>,
+    gid: GlyphId,
+    font_px: f32,
+    vars: &[([u8; 4], f32)],
+) -> Option<f32> {
+    if vars.is_empty() {
+        return face.advance_width(gid, Some(font_px), &[]);
+    }
+    let mut inline_settings = [(Tag::new([0; 4]), 0.0f32); INLINE_VAR_SETTINGS];
+    let mut heap_settings = Vec::new();
+    let settings: &[(Tag, f32)] = if vars.len() <= INLINE_VAR_SETTINGS {
+        for (dst, &(tag, val)) in inline_settings.iter_mut().zip(vars) {
+            *dst = (Tag::new(tag), val);
+        }
+        &inline_settings[..vars.len()]
+    } else {
+        heap_settings.extend(vars.iter().map(|&(tag, val)| (Tag::new(tag), val)));
+        &heap_settings
+    };
+
+    let mut inline_coords = [F2Dot14::ZERO; INLINE_VAR_COORDS];
+    let mut heap_coords = Vec::new();
+    let coords: &[F2Dot14] = if let Some(fvar) = face.fvar().ok()? {
+        let axis_count = fvar.axis_count() as usize;
+        if axis_count <= INLINE_VAR_COORDS {
+            let written = face
+                .normalize_coords_into_slice(settings, &mut inline_coords[..axis_count])
+                .ok()?;
+            if written != axis_count {
+                return None;
+            }
+            &inline_coords[..written]
+        } else {
+            face.normalize_coords(settings, &mut heap_coords).ok()?;
+            &heap_coords
+        }
+    } else {
+        &[]
+    };
+    face.advance_width(gid, Some(font_px), coords)
+}
+
 impl TextSystem {
     /// Device-pixel advance of one ASCII cell in `family` (`Family::Mono` or `Family::SystemMono`)
     /// at `font_px = size_pt * scale`, `weight`, and `italic`, measured directly from the primary
@@ -194,15 +337,8 @@ impl TextSystem {
         let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
         let cmap = face.cmap().ok()?;
         let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| cmap.map(c).filter(|&g| g != GlyphId::NOTDEF))?;
-        let vars = font.synthesis.variation_settings();
-        let adv = if vars.is_empty() {
-            face.advance_width(gid, Some(font_px), &[])?
-        } else {
-            let settings: Vec<(Tag, f32)> = vars.iter().map(|&(tag, val)| (Tag::new(tag), val)).collect();
-            let mut coords = Vec::new();
-            face.normalize_coords(&settings, &mut coords).ok()?;
-            face.advance_width(gid, Some(font_px), &coords)?
-        };
+        let adv =
+            advance_width_with_vars(&face, gid, font_px, font.synthesis.variation_settings())?;
         (adv.is_finite() && adv > 0.0).then_some(adv)
     }
 
@@ -280,7 +416,7 @@ impl TextSystem {
         let has_span_italic = !style.italic && spans.iter().any(|s| s.start < s.end && s.italic);
         let mut weight_map: Option<SpanMap<f32>> = None;
         let mut italic_map: Option<SpanMap<()>> = None;
-        let mut cell_cache: Vec<((Family, u32, u32, bool), Option<f32>)> = Vec::new();
+        let mut cell_cache = MonoCellCache::new();
         let mut out = MonoQuant::default();
 
         for line in layout.lines() {
@@ -290,6 +426,9 @@ impl TextSystem {
                     continue;
                 }
                 let run_range = run.text_range();
+                if !mono_style && family_map.is_none() && !mono_spans.overlaps(run_range.clone()) {
+                    continue;
+                }
                 let Some(run_text) = text.get(run_range) else { continue };
                 if run_text.is_ascii() {
                     continue;
@@ -303,14 +442,17 @@ impl TextSystem {
                         continue;
                     }
                     let range = cl.text_range();
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let at = range.start;
+                    let Some(mono_family) = mono_family_at(at) else { continue };
                     let Some(cluster_str) = text.get(range.clone()) else { continue };
                     let Some(cells) = cluster_cell_count(cluster_str) else { continue };
                     let actual_px = cl.advance();
                     if !(actual_px.is_finite() && actual_px > 0.0) {
                         continue;
                     }
-                    let at = range.start;
-                    let Some(mono_family) = mono_family_at(at) else { continue };
                     let weight = if has_span_weight {
                         let map = weight_map.get_or_insert_with(|| {
                             SpanMap::new(spans.iter().filter_map(|s| {
@@ -342,11 +484,11 @@ impl TextSystem {
                     };
 
                     let cell_key = (mono_family, font_px.to_bits(), weight.to_bits(), italic);
-                    let font_cell_px = match cell_cache.iter().find(|&&(k, _)| k == cell_key) {
-                        Some(&(_, v)) => v,
+                    let font_cell_px = match cell_cache.get(cell_key) {
+                        Some(v) => v,
                         None => {
                             let v = self.primary_mono_cell_px(mono_family, font_px, weight, italic);
-                            cell_cache.push((cell_key, v));
+                            cell_cache.insert(cell_key, v);
                             v
                         }
                     };

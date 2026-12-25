@@ -10,6 +10,7 @@ mod input;
 mod reports;
 
 pub use reports::{FrameReports, SavedAttempt};
+pub use rune_core::hosted_surface::{NativeSurfaceId, SampledSurfaceFrame};
 
 /// `App::on_frame_encoded`'s hook.
 pub type OnFrameEncoded = Box<dyn FnMut(&FrameEncoded)>;
@@ -23,7 +24,8 @@ pub struct CompletedPresentTime {
     /// frame or after a cadence gap).
     pub present_dt_us: Option<u32>,
     /// Signed microseconds by which actual scanout lagged (positive) or beat (negative) the
-    /// paced target timestamp (`presents_at`), when both are known.
+    /// paced presentation target (`presents_at`), when both are known (`None` on Android API
+    /// 26–32, where Choreographer exposes only the frame start timestamp).
     pub target_lag_us: Option<i32>,
 }
 
@@ -231,6 +233,7 @@ pub struct FrameEncoded {
     update_ms: Option<f64>,
     encode_ms: Option<f64>,
     input_to_frame: Option<Duration>,
+    retired_input: bool,
     cache_counts: Option<FrameCacheCounts>,
     gpu_stats: Option<super::gpu::FrameGpuStats>,
     urgent_admitted: bool,
@@ -240,6 +243,7 @@ pub struct FrameEncoded {
     present_frame_id: Option<crate::types::FrameId>,
     drawable_seq: Option<u64>,
     presented_translation: Option<rune_motion::Vec2>,
+    sampled_surfaces: Vec<SampledSurfaceFrame>,
 }
 
 /// What a frame came to.
@@ -288,9 +292,30 @@ impl FrameEncoded {
         self.window.as_deref()
     }
 
+    /// Deduplicated `(surface_id, frame_id)` pairs actually sampled by `El::native_surface` draws
+    /// on this `Drawn` frame, in first-drawn order.
+    ///
+    /// Empty when no native surface was sampled, for `Unchanged` and `Skipped` frames, or when no
+    /// encoded-frame hook or active gated observation consumer was subscribed.
+    #[inline]
+    pub fn sampled_surfaces(&self) -> &[SampledSurfaceFrame] {
+        &self.sampled_surfaces
+    }
+
     getters! {
-        /// For `Drawn`, when encoding finished: right after the frame's commands were submitted,
-        /// before it was presented. Otherwise, when the window decided to draw nothing.
+        /// For `Drawn`, when UI-thread encoding finished; otherwise, when the window decided to
+        /// draw nothing.
+        ///
+        /// On synchronous-submit paths (including Windows DX12, where only `queue.present` is
+        /// offloaded, and the first frame, capture frames, or non-plain submissions on Android),
+        /// this is stamped right after inline `queue.submit` returns, before presentation. On
+        /// steady-state Android Vulkan frames where submission is offloaded to `PresentWorker`,
+        /// this is stamped right after UI-thread encoding and worker handoff; because the job is
+        /// enqueued before `at()` is recorded, the worker executes asynchronously and its
+        /// submission may begin or even finish before `at()` (so
+        /// [`PresentWorkerTiming::submit`](crate::timing::build::PresentWorkerTiming::submit)'s
+        /// `completed_at` can overlap with or precede `at()`, though it typically completes
+        /// afterward).
         at: Instant;
         outcome: FrameOutcome;
         /// Per-attempt reason this frame was skipped: `Some(reason)` whenever
@@ -300,9 +325,14 @@ impl FrameEncoded {
         /// This window's reports so far, from 0: one per call, whatever the outcome.
         seq: u64;
         /// The display refresh the window's display link aimed this frame at, when one paced it:
-        /// macOS windows that are visible and not being resized. `None` elsewhere, for `Skipped`
-        /// frames, and for a frame drawn at once after the window rested (the first after a key
-        /// press, say), which aims at the next refresh without waiting for a tick.
+        /// the platform display link's target presentation timestamp on macOS
+        /// (`CADisplayLink.targetTimestamp` on macOS 14+, `CVDisplayLink` output timestamp on
+        /// macOS 12–13; visible, not resizing) and iOS (`CADisplayLink.targetTimestamp`), or the
+        /// preferred `Choreographer.FrameTimeline` expected presentation time on Android API 33+.
+        /// `None` elsewhere (including Android API 26–32, where Choreographer exposes only the
+        /// frame start timestamp), for `Skipped` frames, and for a frame drawn at once after the
+        /// window rested (the first after a key press, say), which aims at the next refresh
+        /// without waiting for a tick.
         presents_at: Option<Instant>;
         /// For `Drawn`, when the frame started, after its drawable came: `at` minus the update and
         /// the encode. A display-paced window starts each frame on a refresh, so the gaps between
@@ -315,15 +345,28 @@ impl FrameEncoded {
         /// runtime had built it: events, `poll`, the view, layout and paint. The same value a
         /// compositor gets as `Frame::update_ms`. `None` otherwise.
         update_ms: Option<f64>;
-        /// For `Drawn`, the milliseconds from the end of the update until the frame's commands were
-        /// submitted (`at`): uploads, the renderer's prepare and draw, or a compositor's `render`.
-        /// CPU wall time; not GPU time, and not the wait to present. `None` otherwise.
+        /// For `Drawn`, UI-thread CPU wall time in milliseconds from the end of `Runtime` update
+        /// to [`at()`](Self::at) (excluding
+        /// [`FrameStage::Acquire`](crate::timing::stage::FrameStage::Acquire) wait, including any
+        /// wait on a prior `PresentWorker` job). Covers uploads, the renderer's prepare and draw
+        /// (or a compositor's `render`), and either inline `queue.submit` or `PresentWorker`
+        /// handoff when Android Vulkan submission is offloaded. Excludes off-thread
+        /// [`PresentWorkerTiming`](crate::timing::build::PresentWorkerTiming) CPU durations, the
+        /// wait to present, and GPU execution time. `None` otherwise.
         encode_ms: Option<f64>;
         /// For `Drawn` on hosts that track per-window input dispatch, elapsed time from the latest
-        /// eligible input dispatched to this window before the frame's runtime step until encoding
-        /// finished (`at()`). Measures dispatch-to-encoding, not scanout or causality. Each input
-        /// pairs once; `None` when no input preceded this frame or the host does not track it.
+        /// eligible input dispatched to this window before the frame's runtime step until
+        /// [`at()`](Self::at) (the UI-thread `PresentWorker` handoff when Android Vulkan
+        /// submission is offloaded). Measures dispatch-to-encoding, not worker submission,
+        /// scanout, or causality. Each input pairs once; `None` when no input preceded this frame
+        /// or the host does not track it.
         input_to_frame: Option<Duration>;
+        /// Whether this UI-thread `Skipped` attempt cleared pending, latched, or post-latch input
+        /// tracked for [`input_to_frame`](Self::input_to_frame). Always `false` for `Drawn`,
+        /// `Unchanged`, skips with no tracked input, and buffered off-thread skips (such as
+        /// drained pose-lease timeouts, which leave the UI input timer untouched). Pair with
+        /// [`skipped`](Self::skipped) to distinguish `Timeout`, `Surface`, and `Covered`.
+        retired_input: bool;
         /// Per-frame memo and paint-keep cache hit/miss counts for `Drawn` frames when supplied by
         /// the host; `None` for `Unchanged`, `Skipped`, or synthetic reports without runtime stats.
         cache_counts: Option<FrameCacheCounts>;
@@ -335,7 +378,10 @@ impl FrameEncoded {
         /// `wgpu::Queue::present` or CPU surface present completed, before post-present bookkeeping).
         /// `>= at()`, and distinct from actual display scanout time (see
         /// [`FramePresented::presented_at`](crate::timing::presented::FramePresented::presented_at)). `None` for
-        /// `Unchanged`, `Skipped`, and offscreen/headless frames without a window present.
+        /// `Unchanged`, `Skipped`, offscreen/headless frames without a window present, and Android
+        /// Vulkan frames whose presentation is offloaded to `PresentWorker` (correlate
+        /// [`PresentWorkerTiming::present`](crate::timing::build::PresentWorkerTiming::present) by
+        /// [`seq()`](Self::seq) instead).
         present_returned: Option<Instant>;
         /// Whether this `Drawn` frame passed macOS display-link pacing via a one-shot urgent
         /// admission (`AppHandle::wake_urgent`,

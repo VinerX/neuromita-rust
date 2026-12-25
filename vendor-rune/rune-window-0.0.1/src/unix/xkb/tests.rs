@@ -284,3 +284,243 @@ fn dead_key_escape_backspace_chained_dead_key_and_repeats_keep_compose_clean() {
     assert_eq!(release(&mut ctx, KC_SLASH).text.as_deref(), Some("/"));
     assert_eq!(press(&mut ctx, KC_A).text.as_deref(), Some("a"));
 }
+
+#[test]
+fn should_fallback_to_mmap_matches_only_non_readable_or_non_seekable_errnos() {
+    for errno in [
+        libc::ESPIPE,
+        libc::EINVAL,
+        libc::EOPNOTSUPP,
+        libc::ENOSYS,
+        libc::EACCES,
+        libc::EPERM,
+    ] {
+        let err = std::io::Error::from_raw_os_error(errno);
+        assert!(super::keymap::should_fallback_to_mmap(&err), "errno {errno} must fall back");
+    }
+    for errno in [libc::ENOENT, libc::EBADF, libc::ENOMEM, libc::EAGAIN] {
+        let err = std::io::Error::from_raw_os_error(errno);
+        assert!(!super::keymap::should_fallback_to_mmap(&err), "errno {errno} must not fall back");
+    }
+    let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read");
+    assert!(!super::keymap::should_fallback_to_mmap(&eof));
+}
+
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
+#[test]
+fn keymap_fd_failure_preserves_existing_keymap_and_default_keymap_is_safe() {
+    let dev_null = std::fs::File::open("/dev/null").expect("/dev/null");
+    let mut small = [0u8; 4];
+    let err = super::read_keymap_fd_at(&dev_null, &mut small, 0).expect_err("short /dev/null");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(super::read_keymap_fd_at(&dev_null, &mut [], 0).is_ok());
+
+    if let Ok(dev_zero) = std::fs::File::open("/dev/zero") {
+        let mut zeros = [0xFFu8; 8];
+        super::read_keymap_fd_at(&dev_zero, &mut zeros, 0).expect("/dev/zero read");
+        assert_eq!(zeros, [0u8; 8]);
+    }
+
+    if let Some((mut ctx, _)) = abnt2_context() {
+        let zero_fd = dev_null.try_clone().expect("clone /dev/null").into();
+        ctx.set_keymap_from_fd(zero_fd, 0);
+        assert!(ctx.key_context().is_some(), "invalid size must preserve previous keymap");
+        let eof_fd = dev_null.try_clone().expect("clone /dev/null").into();
+        ctx.set_keymap_from_fd(eof_fd, 16);
+        assert!(ctx.key_context().is_some(), "short fd must preserve previous keymap");
+    }
+
+    if let Ok(mut fresh) = KeyboardContext::new() {
+        if fresh.set_default_keymap() {
+            assert!(fresh.key_context().is_some());
+        }
+    }
+}
+
+#[cfg(feature = "x11")]
+#[test]
+fn apply_x11_keymap_pair_replaces_atomically_and_preserves_previous_on_failure() {
+    use super::{XkbKeymap, XkbState};
+    use crate::keyboard::ModifiersState;
+
+    const INITIAL_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "remap_test" {
+            minimum = 8;
+            maximum = 255;
+            <LFSH> = 50;
+            <CAPS> = 66;
+            <K255> = 255;
+        };
+        xkb_types "remap_test" {
+            type "ONE_LEVEL" {
+                modifiers = none;
+                level_name[Level1] = "Any";
+            };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "remap_test" {};
+        xkb_symbols "remap_test" {
+            key <LFSH> { [ Shift_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            key <K255> { type = "TWO_LEVEL", [ a, A ] };
+            modifier_map Shift { <LFSH> };
+            modifier_map Lock { <CAPS> };
+        };
+    };"#;
+    const REMAPPED_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "remap_test" {
+            minimum = 8;
+            maximum = 255;
+            <LFSH> = 50;
+            <CAPS> = 66;
+            <K254> = 254;
+            <K255> = 255;
+        };
+        xkb_types "remap_test" {
+            type "ONE_LEVEL" {
+                modifiers = none;
+                level_name[Level1] = "Any";
+            };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "remap_test" {};
+        xkb_symbols "remap_test" {
+            key <LFSH> { [ Shift_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            key <K254> { type = "TWO_LEVEL", [ c, C ] };
+            key <K255> { type = "TWO_LEVEL", [ b, B ] };
+            modifier_map Shift { <LFSH> };
+            modifier_map Lock { <CAPS> };
+        };
+    };"#;
+
+    if XkbContext::new().is_none() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "libxkbcommon.so must be loadable on Linux CI",
+        );
+        return;
+    }
+    let mut ctx = KeyboardContext::from_in_memory(INITIAL_KEYMAP, ABNT2_COMPOSE, "en_US.UTF-8")
+        .expect("compile initial keymap");
+    let lock_idx = ctx.state_mut().expect("xkb state").keymap().mod_get_index("Lock");
+    assert_ne!(lock_idx, MOD_INVALID, "Lock modifier must exist in test keymap");
+    let lock_bit = 1u32 << lock_idx;
+    ctx.state_mut().expect("xkb state").update_mask(0, 0, lock_bit, 0, 0, 0);
+
+    let (km2, st2) = {
+        let xkb_ctx = ctx.xkb_context_for_test();
+        let km = XkbKeymap::new_from_str(xkb_ctx, REMAPPED_KEYMAP).expect("compile remapped");
+        let st = XkbState::new(&km).expect("create remapped state");
+        (km, st)
+    };
+
+    // Transient failures (both missing or either half missing) must keep the previous pair intact.
+    assert!(!ctx.apply_x11_keymap_pair(None, None));
+    assert!(!ctx.apply_x11_keymap_pair(Some(km2.clone()), None));
+    let st_only = XkbState::new(&km2).expect("create temp state");
+    assert!(!ctx.apply_x11_keymap_pair(None, Some(st_only)));
+    assert_eq!(press(&mut ctx, 255).text.as_deref(), Some("A"));
+    assert_eq!(press(&mut ctx, 254).text, None);
+    assert_eq!(ctx.state_mut().expect("xkb state").modifiers(), ModifiersState::CAPS_LOCK);
+
+    // Replacing both succeeds and reflects the remapped and newly mapped spare keycodes.
+    assert!(ctx.apply_x11_keymap_pair(Some(km2), Some(st2)));
+    assert_eq!(press(&mut ctx, 255).text.as_deref(), Some("b"));
+    assert_eq!(press(&mut ctx, 254).text.as_deref(), Some("c"));
+    assert_eq!(ctx.state_mut().expect("xkb state").modifiers(), ModifiersState::empty());
+}
+
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
+#[test]
+fn set_keymap_from_fd_preserves_modifiers_and_clamps_layout_group() {
+    use std::io::Write;
+    use super::xkb_state_component;
+    use crate::keyboard::ModifiersState;
+
+    const TWO_GROUP: &str = r#"xkb_keymap {
+        xkb_keycodes "g2" {
+            minimum = 8; maximum = 255;
+            <LCTL> = 37; <CAPS> = 66; <K255> = 255;
+        };
+        xkb_types "g2" {
+            type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+        };
+        xkb_compat "g2" {};
+        xkb_symbols "g2" {
+            name[group1] = "G1";
+            name[group2] = "G2";
+            key <LCTL> { [ Control_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            key <K255> { type = "ONE_LEVEL", [ a ], [ b ] };
+            modifier_map Control { <LCTL> };
+            modifier_map Lock { <CAPS> };
+        };
+    };"#;
+    const ONE_GROUP: &str = r#"xkb_keymap {
+        xkb_keycodes "g1" {
+            minimum = 8; maximum = 255;
+            <LCTL> = 37; <CAPS> = 66; <K255> = 255;
+        };
+        xkb_types "g1" {
+            type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+        };
+        xkb_compat "g1" {};
+        xkb_symbols "g1" {
+            name[group1] = "G1";
+            key <LCTL> { [ Control_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            key <K255> { type = "ONE_LEVEL", [ c ] };
+            modifier_map Control { <LCTL> };
+            modifier_map Lock { <CAPS> };
+        };
+    };"#;
+
+    if XkbContext::new().is_none() {
+        assert!(std::env::var_os("CI").is_none(), "libxkbcommon.so must be loadable on Linux CI");
+        return;
+    }
+    let load_str = |ctx: &mut KeyboardContext, src: &str, tag: &str| {
+        let path = std::env::temp_dir().join(format!("rune-xkb-{}-{tag}.xkb", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&path).expect("create temp keymap");
+            f.write_all(src.as_bytes()).expect("write temp keymap");
+        }
+        let f = std::fs::File::open(&path).expect("open temp keymap");
+        std::fs::remove_file(&path).ok();
+        assert!(ctx.set_keymap_from_fd(f.into(), src.len()), "load {tag} keymap");
+    };
+
+    let mut ctx = KeyboardContext::new().expect("xkb context");
+    load_str(&mut ctx, TWO_GROUP, "g2-a");
+    let st = ctx.state_mut().expect("xkb state");
+    assert_eq!(st.keymap().num_layouts(), 2);
+    let ctrl_bit = 1u32 << st.keymap().mod_get_index("Control");
+    let lock_bit = 1u32 << st.keymap().mod_get_index("Lock");
+    st.update_mask(ctrl_bit, 0, lock_bit, 0, 0, 1);
+    assert_eq!(st.modifiers(), ModifiersState::CONTROL | ModifiersState::CAPS_LOCK);
+    assert_eq!(st.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_LOCKED), 1);
+
+    // Reloading a 2-group keymap preserves both modifiers and locked layout group 1.
+    load_str(&mut ctx, TWO_GROUP, "g2-b");
+    let st = ctx.state_mut().expect("xkb state after g2 reload");
+    assert_eq!(st.modifiers(), ModifiersState::CONTROL | ModifiersState::CAPS_LOCK);
+    assert_eq!(st.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_LOCKED), 1);
+
+    // Shrinking to a 1-group keymap preserves modifiers and clamps layout group to 0.
+    load_str(&mut ctx, ONE_GROUP, "g1");
+    let st = ctx.state_mut().expect("xkb state after g1 reload");
+    assert_eq!(st.keymap().num_layouts(), 1);
+    assert_eq!(st.modifiers(), ModifiersState::CONTROL | ModifiersState::CAPS_LOCK);
+    assert_eq!(st.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_LOCKED), 0);
+}

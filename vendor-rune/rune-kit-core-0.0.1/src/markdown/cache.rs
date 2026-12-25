@@ -1,12 +1,11 @@
 //! Parsed documents kept across commits, and growing a stream's parse from its last block.
 
 use std::collections::VecDeque;
-use std::collections::hash_map::{DefaultHasher, RandomState};
-use std::hash::BuildHasher;
 
 use super::*;
 
 mod bytes;
+mod code_tail;
 mod deep_tail;
 mod extend;
 mod key;
@@ -21,14 +20,15 @@ pub(super) use extend::{block_extend_clones, reset_block_extend_clones};
 pub(super) use table_tail::{reset_table_tail_clones, table_tail_clones};
 mod verified;
 
+pub(super) use code_tail::is_unclosed_top_level_fence;
 use deep_tail::detect_eof_deep_tail;
 use extend::{ExtendPlan, extend_eof_deep_tail_owned, extend_owned, plan_extend};
 #[cfg(test)]
 use key::HASHED_SRC_BYTES;
 pub(super) use key::copy_src_string;
 use key::{
-    CacheKey, CacheLookup, CandidateSlot, Candidates, LookupKey, RECENT, RecentEntry, copy_src_rc,
-    finish_key_hash, prefix_spot_match, starts_with_counted, write_src_bytes,
+    CacheKey, CacheLookup, CandidateSlot, Candidates, FxStreamHasher, LookupKey, RECENT, RecentEntry,
+    copy_src_rc, finish_key_hash, hash_bytes_fx, prefix_spot_match, starts_with_counted, write_src_bytes,
 };
 pub(super) use ref_def::contains_ref_def;
 pub use source::{AppendableSource, MarkdownSource, StreamSourceKey};
@@ -41,6 +41,115 @@ pub(super) static MARKDOWN_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("run
 const CACHE_BYTES: usize = 4 << 20;
 /// Accurate heap bytes of streaming parsed documents kept beyond those on screen.
 const STREAM_BYTES: usize = 1 << 20;
+
+/// Set-associative source-hints and 128-bit digest cache (`64 × 4 = 256` entries), keyed by
+/// `FxStreamHasher` and verified byte-for-byte against the owned `Box<str>` snapshot.
+pub(super) const SRC_HINTS_SETS: usize = 64;
+pub(super) const SRC_HINTS_WAYS: usize = 4;
+pub(super) const SRC_HINTS_MAX_LEN: usize = 64 * 1024;
+const SRC_HINTS_MAX_BYTES: usize = 2 << 20;
+
+struct SrcHintsEntry {
+    hash: u64,
+    src: Box<str>,
+    hints: renderers::SourceHints,
+    digest: (u64, u64),
+    stamp: u64,
+}
+
+#[derive(Default)]
+pub(super) struct SrcHintsCache {
+    sets: Vec<[Option<SrcHintsEntry>; SRC_HINTS_WAYS]>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl SrcHintsCache {
+    #[inline]
+    pub(super) fn get(&mut self, src: &str, hash: u64) -> Option<(renderers::SourceHints, (u64, u64))> {
+        if self.sets.is_empty() {
+            return None;
+        }
+        let set = &mut self.sets[(hash as usize) & (SRC_HINTS_SETS - 1)];
+        for slot in set.iter_mut() {
+            if let Some(entry) = slot
+                && entry.hash == hash
+                && entry.src.len() == src.len()
+                && entry.src.as_ref() == src
+            {
+                self.clock = self.clock.wrapping_add(1);
+                entry.stamp = self.clock;
+                return Some((entry.hints, entry.digest));
+            }
+        }
+        None
+    }
+
+    pub(super) fn insert(&mut self, src: &str, hash: u64, hints: renderers::SourceHints, digest: (u64, u64)) {
+        let len = src.len();
+        if len > SRC_HINTS_MAX_LEN {
+            return;
+        }
+        if self.sets.is_empty() {
+            self.sets.resize_with(SRC_HINTS_SETS, || [const { None }; SRC_HINTS_WAYS]);
+        }
+        let set_idx = (hash as usize) & (SRC_HINTS_SETS - 1);
+        let mut empty = None;
+        let mut victim = 0usize;
+        let mut oldest = u64::MAX;
+        for (way, slot) in self.sets[set_idx].iter_mut().enumerate() {
+            match slot {
+                Some(entry) if entry.hash == hash && entry.src.len() == len && entry.src.as_ref() == src => {
+                    self.clock = self.clock.wrapping_add(1);
+                    entry.hints = hints;
+                    entry.digest = digest;
+                    entry.stamp = self.clock;
+                    return;
+                }
+                Some(entry) if entry.stamp <= oldest => {
+                    oldest = entry.stamp;
+                    victim = way;
+                }
+                Some(_) => {}
+                None if empty.is_none() => empty = Some(way),
+                None => {}
+            }
+        }
+        let victim = empty.unwrap_or(victim);
+        if let Some(old) = self.sets[set_idx][victim].take() {
+            self.bytes -= old.src.len();
+        }
+        while self.bytes + len > SRC_HINTS_MAX_BYTES {
+            let Some((si, wi)) = self
+                .sets
+                .iter()
+                .enumerate()
+                .flat_map(|(si, s)| {
+                    s.iter().enumerate().filter_map(move |(wi, e)| e.as_ref().map(|e| (si, wi, e.stamp)))
+                })
+                .min_by_key(|&(_, _, stamp)| stamp)
+                .map(|(si, wi, _)| (si, wi))
+            else {
+                break;
+            };
+            if let Some(old) = self.sets[si][wi].take() {
+                self.bytes -= old.src.len();
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes += len;
+        self.sets[set_idx][victim] = Some(SrcHintsEntry { hash, src: src.into(), hints, digest, stamp: self.clock });
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.sets = Vec::new();
+        self.bytes = 0;
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize { self.bytes }
+}
 
 pub(super) type Doc = (
     Rc<Vec<Block>>,
@@ -60,7 +169,7 @@ pub(super) struct Parsed {
     pub(super) cuts: Rc<Vec<Cut>>,
     pub(super) meta: Meta,
     /// Incrementally maintained 2-level summaries of full settled top-level block chunks (populated
-    /// for streaming parses; empty for static documents cached whole at the root).
+    /// for streaming and verified-key parses; empty for unkeyed static documents cached whole).
     pub(super) chunks: Chunks,
     /// Cached sum of owned AST + `BlockMap` + `Source` heap bytes beneath `doc`, updated incrementally.
     pub(super) ast_bytes: usize,
@@ -112,7 +221,27 @@ fn trim_rc_vec_slack<T>(rc: &mut Rc<Vec<T>>) {
     }
 }
 
+fn build_meta(blocks: &[Block], maps: &[BlockMap]) -> (Vec<Rc<super::memo::PreBlock>>, usize) {
+    let meta: Vec<Rc<super::memo::PreBlock>> =
+        blocks.iter().enumerate().map(|(i, b)| super::memo::precompute_block(b, maps.get(i))).collect();
+    let meta_bytes: usize = meta.iter().map(|p| p.heap_bytes()).sum();
+    (meta, meta_bytes)
+}
+
 impl Parsed {
+    /// Materializes precomputed [`PreBlock`](super::memo::PreBlock) metadata when it was omitted
+    /// by a `need_meta = false` parse. Returns `true` if metadata was populated.
+    pub(super) fn ensure_meta(&mut self) -> bool {
+        let (blocks, _, _, _, maps) = &self.doc;
+        if self.meta.len() == blocks.len() {
+            return false;
+        }
+        let (meta, meta_bytes) = build_meta(blocks, maps);
+        self.meta = Rc::new(meta);
+        self.meta_bytes = meta_bytes;
+        true
+    }
+
     /// Releases excess capacity (> 25% slack) on uniquely owned top-level vectors while idle
     /// without cloning shared `Rc`s or invalidating cached content.
     pub(super) fn trim_slack(&mut self) {
@@ -135,11 +264,12 @@ pub(super) struct Cache {
     verified: verified::VerifiedCache,
     /// The sources parsed recently, newest first, which a stream's next string may extend.
     recent: VecDeque<RecentEntry>,
+    code_tails: code_tail::CodeTailCache,
     /// Upper bound on byte length of any key currently in `docs` so strictly longer stream appends
     /// skip hashing `src` for a guaranteed exact-lookup miss.
     pub(super) max_len: usize,
-    /// Per-cache randomized seed for precomputed `CacheKey::hash` and incremental stream hashes.
-    hash_builder: RandomState,
+    /// Content-verified `SourceHints` + 128-bit `PairHasher` digest cache for `Markdown::render`.
+    pub(super) src_hints: SrcHintsCache,
 }
 
 impl Cache {
@@ -152,13 +282,14 @@ impl Cache {
             docs: Budget::with_gauge(docs_bytes, &MARKDOWN_GAUGE),
             verified: verified::VerifiedCache::new(verified::MAX_VERIFIED_ENTRIES, verified_bytes),
             recent: VecDeque::new(),
+            code_tails: code_tail::CodeTailCache::default(),
             max_len: 0,
-            hash_builder: RandomState::new(),
+            src_hints: SrcHintsCache::default(),
         }
     }
 
     fn lookup_key<'a>(&self, src: &'a str, dialect: Dialect, transform_id: Option<(u64, u64)>) -> LookupKey<'a> {
-        LookupKey::build(&self.hash_builder, src, dialect, transform_id)
+        LookupKey::build(src, dialect, transform_id)
     }
 
     #[cfg(test)]
@@ -193,12 +324,14 @@ impl Cache {
         if self.docs.used_now(key) { return false; }
         self.docs.remove(key);
         self.recent.retain(|e| e.key != *key);
+        self.code_tails.remove(key);
         true
     }
 
     fn trim_recent(&mut self) {
         let docs = &self.docs;
         self.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
+        self.code_tails.retain(|k| docs.peek(k as &dyn CacheLookup).is_some(), true);
         if self.recent.is_empty() {
             if self.recent.capacity() > 0 {
                 self.recent = VecDeque::new();
@@ -209,9 +342,11 @@ impl Cache {
         self.max_len = self.docs.keys().map(|k| k.src.len()).max().unwrap_or(0);
     }
 
-    fn rest(&mut self) {
-        self.docs.rest();
+    pub(super) fn rest(&mut self) {
+        self.docs.rest_evict_oversized();
         self.verified.rest();
+        self.src_hints.clear();
+        self.code_tails.clear();
         self.trim_recent();
     }
 
@@ -238,7 +373,7 @@ pub fn trim_unused() {
     super::text_links::trim_unused();
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure font-independent parsed-document caches shared across windows; rested once all runtimes rest.
     pub(super) static CACHE: RefCell<Cache> = RefCell::new(Cache::new(CACHE_BYTES));
     /// Sources drawn while still arriving ([`Markdown::streaming`]), parsed with their tail
@@ -254,26 +389,75 @@ thread_local! {
     pub(super) static REPARSED_BLOCKS: Cell<usize> = const { Cell::new(0) };
 }
 
+#[inline]
+pub(super) fn compute_src_digest(src: &str) -> (u64, u64) {
+    let mut h = memo::PairHasher::new();
+    src.hash(&mut h);
+    h.finish128()
+}
+
+/// Looks up cached `(SourceHints, digest)` for `src`, returning `(None, None)` when `src` exceeds
+/// [`SRC_HINTS_MAX_LEN`] so huge sources skip `FxStreamHasher` and the TLS borrow.
+#[inline]
+pub(super) fn lookup_src_hints(src: &str) -> (Option<u64>, Option<(renderers::SourceHints, (u64, u64))>) {
+    if src.len() > SRC_HINTS_MAX_LEN {
+        return (None, None);
+    }
+    let fx = hash_bytes_fx(src.as_bytes());
+    let hit = CACHE
+        .try_with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.src_hints.get(src, fx)))
+        .ok()
+        .flatten();
+    (Some(fx), hit)
+}
+
+#[inline]
+pub(super) fn insert_src_hints(src: &str, fx: u64, hints: renderers::SourceHints, digest: (u64, u64)) {
+    CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.src_hints.insert(src, fx, hints, digest);
+            }
+        })
+        .ok();
+}
+
 /// [`parse`] memoised by source on this thread. Every document the last two commits drew stays
 /// cached however many there are; past a memory budget the least recently drawn of the rest go.
 pub fn parse_cached(src: &str) -> Rc<Vec<Block>> { doc_cached(src).0 }
 
 /// [`parse_with`] memoised by `(src, dialect)` on this thread, sharing the parse cache with
 /// [`Markdown`], [`find_with`], and [`Rendered::new_with`].
-pub fn parse_cached_with(src: &str, dialect: Dialect) -> Rc<Vec<Block>> { doc_cached_with_meta(src, dialect).0.0 }
+pub fn parse_cached_with(src: &str, dialect: Dialect) -> Rc<Vec<Block>> {
+    doc_cached_for_render(src, dialect, None, false).0.0
+}
 
 /// [`parse_with_transform`] memoised by `(src, dialect, transform)` on this thread, sharing the
 /// parse cache with [`Markdown`], [`find_with_transform`], and [`Rendered::new_with_transform`].
 pub fn parse_cached_with_transform(src: &str, dialect: Dialect, transform: &InputTransform) -> Rc<Vec<Block>> {
-    doc_cached_with_transform(src, dialect, Some(transform)).0.0
+    doc_cached_for_render(src, dialect, Some(transform), false).0.0
 }
 
-pub(super) fn doc_cached(src: &str) -> Doc { doc_cached_with_meta(src, Dialect::default()).0 }
+pub(super) fn doc_cached(src: &str) -> Doc { doc_cached_for_render(src, Dialect::default(), None, false).0 }
 
-pub(super) fn doc_cached_with_meta(src: &str, dialect: Dialect) -> (Doc, Meta) { doc_cached_with_transform(src, dialect, None) }
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn doc_cached_with_meta(src: &str, dialect: Dialect) -> (Doc, Meta) {
+    doc_cached_for_render(src, dialect, None, true)
+}
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn doc_cached_with_transform(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> (Doc, Meta) {
-    let (doc, meta, _) = cached_in(&CACHE, src, super::parser::parse_doc_with_refs, false, dialect, transform);
+    doc_cached_for_render(src, dialect, transform, true)
+}
+
+pub(super) fn doc_cached_for_render(
+    src: &str,
+    dialect: Dialect,
+    transform: Option<&InputTransform>,
+    need_meta: bool,
+) -> (Doc, Meta) {
+    let (doc, meta, _) =
+        cached_in(&CACHE, src, super::parser::parse_doc_with_refs, false, dialect, transform, need_meta);
     (doc, meta)
 }
 
@@ -293,26 +477,46 @@ pub(super) fn stream_cached_with_chunks(src: &str, dialect: Dialect) -> (Doc, Me
 }
 
 pub(super) fn stream_cached_with_transform(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> (Doc, Meta, Chunks) {
-    cached_in(&STREAMS, src, super::stream::parse_streaming_with_refs, true, dialect, transform)
+    cached_in(&STREAMS, src, super::stream::parse_streaming_with_refs, true, dialect, transform, true)
 }
 
 fn cached_in(
-    tls: &'static std::thread::LocalKey<RefCell<Cache>>,
+    tls: &'static rune_core::tls::LocalKey<RefCell<Cache>>,
     src: &str,
     parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
+    need_meta: bool,
 ) -> (Doc, Meta, Chunks) {
     let transform_id = transform.map(InputTransform::id);
     let mut candidates = Candidates::new();
-    let mut prefix_hasher: Option<(usize, DefaultHasher)> = None;
-    let mut extend: Option<(Parsed, ExtendPlan)> = None;
+    let mut prefix_hasher: Option<(usize, FxStreamHasher)> = None;
+    let mut extend: Option<(Parsed, ExtendPlan, Option<code_tail::OpenCodeTail>)> = None;
     let hit = tls.with_borrow_mut(|c| {
         if src.len() <= c.max_len {
             let lookup = c.lookup_key(src, dialect, transform_id);
-            if let Some(hit) = c.docs.get(&lookup as &dyn CacheLookup) {
-                return Some((hit.doc.clone(), hit.meta.clone(), hit.chunks.clone()));
+            let lookup_ref: &dyn CacheLookup = &lookup;
+            let hit = c.docs.get(lookup_ref).map(|p| {
+                if need_meta && p.meta.len() != p.doc.0.len() {
+                    Err(p.clone())
+                } else {
+                    Ok((p.doc.clone(), p.meta.clone(), p.chunks.clone()))
+                }
+            });
+            match hit {
+                Some(Ok(out)) => return Some(out),
+                Some(Err(mut parsed)) => {
+                    parsed.ensure_meta();
+                    if let Some(existing_key) = c.docs.get_key(lookup_ref).cloned() {
+                        let new_bytes = bytes::parsed_heap_bytes(&existing_key, &parsed);
+                        if c.docs.insert(existing_key, parsed.clone(), new_bytes) {
+                            c.trim_recent();
+                        }
+                    }
+                    return Some((parsed.doc, parsed.meta, parsed.chunks));
+                }
+                None => {}
             }
         }
         // Sort matching recent indices by descending length before verifying `starts_with`.
@@ -330,12 +534,14 @@ fn cached_in(
                 order_len += 1;
             }
         }
-        order[..order_len].sort_unstable_by_key(|&idx| std::cmp::Reverse(c.recent[idx].key.src.len()));
+        rune_core::sort::small_sort_unstable_by(&mut order[..order_len], |&a, &b| {
+            c.recent[a].key.src.len() > c.recent[b].key.src.len()
+        });
         for &idx in &order[..order_len] {
             let entry = &c.recent[idx];
             if starts_with_counted(src, &entry.key.src) {
                 if prefix_hasher.is_none() {
-                    prefix_hasher = Some((entry.key.src.len(), entry.src_hasher.clone()));
+                    prefix_hasher = Some((entry.key.src.len(), entry.src_hasher));
                 }
                 candidates.push(entry.key.clone());
             }
@@ -346,13 +552,15 @@ fn cached_in(
         for slot in &mut candidates.slots[..candidates.len] {
             let CandidateSlot::Pending(last) = slot else { continue };
             let Some(base) = c.docs.peek(last) else { continue };
-            let Some(plan) = plan_extend(base, last.src.len(), src, allow_deep_tail, allow_table_tail, has_transform) else { continue };
-            let owned = base.clone();
+            let tail_ref = if allow_table_tail { c.code_tails.peek(last) } else { None };
+            let Some(plan) = plan_extend(base, last.src.len(), src, allow_deep_tail, allow_table_tail, has_transform, tail_ref) else { continue };
+            let (owned, used) = (base.clone(), c.docs.used_now(last));
+            let taken_tail = matches!(plan, ExtendPlan::CodeTail { .. }).then(|| c.code_tails.clone_or_take(last, used)).flatten();
             // Drop the superseded prefix *before* extending when nothing drew it this commit, so every
             // `Rc<Vec<_>>` inside `owned` drops to strong count 1 and truncates/extends in place with
             // zero cloning of settled prefix blocks.
             if c.drop_unused(last) { *slot = CandidateSlot::Removed; }
-            extend = Some((owned, plan));
+            extend = Some((owned, plan, taken_tail));
             break;
         }
         None
@@ -360,26 +568,44 @@ fn cached_in(
     if let Some(hit) = hit { return hit; }
     // Run any user-supplied transform and parsing outside the TLS `RefCell` borrow so re-entrant
     // cache reads inside a transform closure cannot panic on double-borrow.
-    let parsed = extend
-        .and_then(|(owned, plan)| match plan {
-            ExtendPlan::DeepTail { base_len, cut_start, min_cols, cut_fallback } => {
-                if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
-                    let (cut_idx, cut, eof_scan) = cut_fallback?;
-                    extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false)
-                } else {
-                    #[cfg(test)]
-                    REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
-                    Some(extend_eof_deep_tail_owned(owned, base_len, (cut_start, min_cols), src, streaming))
+    let allow_code_tail = transform.is_none();
+    let (parsed, next_code_tail) = extend
+        .and_then(|(mut owned, plan, taken_tail)| {
+            owned.ensure_meta();
+            if let ExtendPlan::CodeTail { base_len, line_state, eof_scan } = plan {
+                return code_tail::extend_code_tail_owned(owned, base_len, taken_tail?, line_state, eof_scan, src).map(|(p, t)| (p, Some(t)));
+            }
+            let p = match plan {
+                ExtendPlan::CodeTail { .. } => unreachable!(),
+                ExtendPlan::DeepTail { base_len, cut_start, min_cols, cut_fallback } => {
+                    if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
+                        let (cut_idx, cut, eof_scan) = cut_fallback?;
+                        extend_owned(
+                            owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false,
+                        )
+                    } else {
+                        #[cfg(test)]
+                        REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
+                        Some(extend_eof_deep_tail_owned(owned, base_len, (cut_start, min_cols), src, streaming))
+                    }
                 }
-            }
-            ExtendPlan::TableTail { base_len, open, eof_scan } => {
-                table_tail::extend_table_tail_owned(owned, base_len, open, eof_scan, src, parse, streaming, dialect)
-            }
-            ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => {
-                extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false)
-            }
+                ExtendPlan::TableTail { base_len, open, eof_scan } => {
+                    table_tail::extend_table_tail_owned(owned, base_len, open, eof_scan, src, parse, streaming, dialect)
+                }
+                ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => {
+                    extend_owned(
+                        owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false,
+                    )
+                }
+            }?;
+            let t = code_tail::detect_code_tail(src, &p, allow_code_tail);
+            Some((p, t))
         })
-        .unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform));
+        .unwrap_or_else(|| {
+            let p = parse_full(src, parse, streaming, dialect, transform, need_meta);
+            let t = code_tail::detect_code_tail(src, &p, allow_code_tail);
+            (p, t)
+        });
     tls.with_borrow_mut(|c| {
         // A stream's earlier strings are dead once it grows, unless something drew one this
         // commit; skip entries already dropped above to avoid redundant lookups.
@@ -388,9 +614,9 @@ fn cached_in(
         }
         let src_hasher = match prefix_hasher {
             Some((prefix_len, mut h)) => { write_src_bytes(&mut h, &src.as_bytes()[prefix_len..]); h }
-            None => { let mut h = c.hash_builder.build_hasher(); write_src_bytes(&mut h, src.as_bytes()); h }
+            None => { let mut h = FxStreamHasher::new(); write_src_bytes(&mut h, src.as_bytes()); h }
         };
-        let hash = finish_key_hash(src_hasher.clone(), dialect, transform_id);
+        let hash = finish_key_hash(&src_hasher, dialect, transform_id);
         let key = CacheKey::new(copy_src_rc(src), dialect, transform_id, hash);
         let bytes = bytes::parsed_heap_bytes(&key, &parsed);
         let key_len = key.src.len();
@@ -398,9 +624,11 @@ fn cached_in(
         if evicted {
             let docs = &c.docs;
             c.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
+            c.code_tails.retain(|k| docs.peek(k as &dyn CacheLookup).is_some(), false);
         }
         if !evicted || c.docs.peek(&key as &dyn CacheLookup).is_some() {
             c.max_len = c.max_len.max(key_len);
+            if let Some(tail) = next_code_tail { c.code_tails.remember(key.clone(), tail); }
             c.remember(RecentEntry { key, src_hasher });
         }
     });
@@ -413,6 +641,7 @@ fn parse_full(
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
+    need_meta: bool,
 ) -> Parsed {
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0 + 1, p.get().1)));
@@ -434,10 +663,8 @@ fn parse_full(
     trim_vec(&mut maps, streaming);
     #[cfg(test)]
     REPARSED_BLOCKS.with(|n| n.set(n.get() + blocks.len()));
-    let meta: Vec<Rc<super::memo::PreBlock>> =
-        blocks.iter().enumerate().map(|(i, b)| super::memo::precompute_block(b, maps.get(i))).collect();
+    let (meta, meta_bytes) = if need_meta || streaming { build_meta(&blocks, &maps) } else { (Vec::new(), 0) };
     let ast_bytes = bytes::doc_ast_bytes(&blocks, &maps, &sources);
-    let meta_bytes: usize = meta.iter().map(|p| p.heap_bytes()).sum();
     let mut chunks = super::render::ChunkIndex::default();
     if streaming { chunks.sync(0, &blocks, &meta, &sources, &tasks, &maps); }
     let eof_deep_tail = if !edited { detect_eof_deep_tail(src, &blocks, &maps) } else { None };

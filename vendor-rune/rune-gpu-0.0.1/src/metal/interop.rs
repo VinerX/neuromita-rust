@@ -20,6 +20,7 @@ pub use super::builtin::{
     register_effects_metallib,
 };
 pub use super::surface::{
+    is_surface_present_suppressed, release_surface_drawables, restore_surface_drawables,
     set_surface_frame_latency, set_surface_host_occluded, set_surface_off_main_lease,
 };
 pub use super::shader::render_msl;
@@ -116,6 +117,18 @@ pub(crate) fn check_same_native_device(
 
 pub(crate) fn texture_is_valid(texture: &crate::Texture) -> bool {
     clear::texture_is_valid(texture)
+}
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[inline]
+pub(crate) fn view_is_valid(view: &crate::TextureView) -> bool {
+    view.raw.raw.raw.is_some()
+}
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[inline]
+pub(crate) fn bind_group_is_valid(group: &crate::BindGroup) -> bool {
+    group.raw.as_ref().is_some_and(|g| !g.invalid)
 }
 
 /// Applies `-[MTLResource setPurgeableState:]` to `texture` when it belongs to Rune's native

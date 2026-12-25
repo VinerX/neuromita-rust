@@ -7,8 +7,8 @@ const DT_240: f64 = 1.0 / 240.0;
 const DT_60: f64 = 1.0 / 60.0;
 
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
-    let i = rt.tree.nodes.iter().position(|n| n.named(key)).expect("missing scroll node");
-    let st = rt.scroll.scrolls.get(&rt.tree.nodes[i].id).expect("missing scroll state");
+    let i = rt.tree.find_slot(|n| n.named(key)).expect("missing scroll node");
+    let st = rt.scroll.scrolls.get(&rt.tree.node(i).id).expect("missing scroll state");
     (st.offset, st.x.offset)
 }
 
@@ -464,7 +464,6 @@ fn clamp_bounds_lands_or_rebases_overtaken_wheel_eases_without_stretching_durati
     // 4. Repeated collapse frames never stretch a Bézier ease's remaining duration and preserve
     //    upward velocity while zeroing opposing velocity.
     let mut bez = WheelEase::new(500.0, 300.0, 1.0, WheelCurve::Chromium);
-    bez.advance(DT_60, false); // consume fresh
     bez.advance(DT_60 * 3.0, false); // ~50 ms into 200 ms ease
     let v_up = bez.velocity();
     assert!(v_up < 0.0, "upward ease must have negative velocity, got {v_up}");
@@ -529,8 +528,8 @@ fn release_pin_clears_aimed_at_end_on_in_flight_wheel_ease() {
     assert_eq!(rt.scroll_pinned("vp"), Some(false));
     rt.wheel_event(WheelEvent::new(0.0, -300.0).at(100.0, 100.0).notch(true));
 
-    let vp_i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("missing vp");
-    let vp_id = rt.tree.nodes[vp_i].id;
+    let vp_i = rt.tree.find_slot(|n| n.named("vp")).expect("missing vp");
+    let vp_id = rt.tree.node(vp_i).id;
     let aimed_before = rt
         .scroll
         .scrolls
@@ -572,7 +571,6 @@ fn clamp_bounds_rebased_bezier_is_strictly_monotonic_without_overshoot() {
     // +96 to 516 at 120 Hz: clamping the rebased control point y1 into [0, y2] guarantees zero
     // late-curve overshoot/reversal near u = 1.
     let mut ease = WheelEase::new(500.0, 380.0, 1.0, WheelCurve::Chromium);
-    ease.advance(DT_120, false); // consume fresh frame
     for _ in 0..12 {
         ease.advance(DT_120, false); // 100 ms elapsed
     }
@@ -705,7 +703,7 @@ fn fling_xy_and_wheel_xy_sanitize_non_finite_inputs_and_delegate_valid_axis() {
     rt.set_wheel_glide(false);
     rt.frame(0.0);
     rt.pointer_move(100.0, 100.0);
-    let vp_id = rt.tree.nodes.iter().find(|n| n.named("vp")).expect("missing vp").id;
+    let vp_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("vp")).expect("missing vp").id;
 
     // Non-finite coordinates and wholly non-finite deltas are ignored.
     rt.wheel_xy(f32::NAN, 100.0, -40.0, -40.0);
@@ -960,7 +958,7 @@ fn queued_multi_delta_wheel_defers_end_once_and_clamps_travel_overflow() {
     // Extreme finite deltas saturating f32::MAX + f32::MAX must never overflow travel to inf/NaN.
     for delta in [f32::MAX, f32::MIN] {
         let mut synth = make(true, false);
-        let id = synth.tree.nodes.iter().find(|n| n.named("list")).expect("list").id;
+        let id = synth.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("list")).expect("list").id;
         let mut state = tp::State::Idle;
         let _ = tp::step(&mut state, tp::Event::Began { now: 0.0 });
         let _ = tp::step(&mut state, tp::Event::Delta { id, horizontal: false, delta, now: DT_60 });

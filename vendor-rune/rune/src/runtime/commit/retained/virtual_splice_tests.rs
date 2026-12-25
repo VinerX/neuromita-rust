@@ -20,17 +20,18 @@ const HEADER_BG: Color = Color { r: 0.20, g: 0.24, b: 0.30, a: 1.0 };
 
 fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
     let (iso_core, full_core) = (rt_iso.core(), rt_full.core());
-    let (iso_nodes, full_nodes) = (&iso_core.tree.nodes, &full_core.tree.nodes);
-    assert_eq!(iso_nodes.len(), full_nodes.len(), "{label}: node count mismatch");
-    for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
+    let (iso_tree, full_tree) = (&iso_core.tree, &full_core.tree);
+    assert_eq!(iso_tree.live_len(), full_tree.live_len(), "{label}: node count mismatch");
+    for (i, ((ia, a), (ib, b))) in iso_tree.walk_nodes().zip(full_tree.walk_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at {i}");
+        let (la, lb) = (iso_core.node_local(ia), full_core.node_local(ib));
         assert_eq!(
-            [a.local.x.to_bits(), a.local.y.to_bits(), a.local.w.to_bits(), a.local.h.to_bits()],
-            [b.local.x.to_bits(), b.local.y.to_bits(), b.local.w.to_bits(), b.local.h.to_bits()],
+            [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
+            [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
             "{label}: local mismatch at {i} ({:?})", a.path.as_str(),
         );
-        assert_eq!(a.target.map(f32::to_bits), b.target.map(f32::to_bits), "{label}: target mismatch at {i}");
-        let (a_ins, b_ins) = (iso_core.tree.tables.node_inset(a), full_core.tree.tables.node_inset(b));
+        assert_eq!(iso_core.node_target(ia).map(f32::to_bits), full_core.node_target(ib).map(f32::to_bits), "{label}: target mismatch at {i}");
+        let (a_ins, b_ins) = (iso_core.node_inset(a), full_core.node_inset(b));
         assert_eq!(a_ins.map(f32::to_bits), b_ins.map(f32::to_bits), "{label}: inset mismatch at {i}");
         assert_eq!(a.text_layout().is_some(), b.text_layout().is_some(), "{label}: text_layout mismatch at {i}");
         if a.scroll.is_some() || b.scroll.is_some() {
@@ -95,17 +96,19 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
 fn settle_pair<S: 'static>(rt_iso: &mut Runtime<S>, rt_full: &mut Runtime<S>, max_frames: usize) {
     for _ in 0..max_frames {
         let (a, b) = (rt_iso.frame(DT), rt_full.frame(DT));
-        if !a && !b { break; }
+        if !a && !b && rt_iso.wake_deadline().is_none() && rt_full.wake_deadline().is_none() {
+            break;
+        }
     }
 }
 
 fn node_epoch_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> u32 {
-    rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}")).epoch
 }
 
 fn scroll_state_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::types::ScrollState {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport keyed {key:?}"));
     &rt.core().scroll.scrolls[&n.id]
 }
@@ -116,9 +119,10 @@ fn el_rect_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 }
 
 fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    let i = rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let left = n.target[0] + rt.core().tree.tables.node_inset(n)[0];
+    let n = rt.core().tree.node(i);
+    let left = rt.core().node_target(i)[0] + rt.core().node_inset(n)[0];
     if byte == 0 { return left + 0.5; }
     let scale = rt.core().env.scale;
     let flow = n.text_layout().expect("laid-out text").view();
@@ -291,6 +295,7 @@ fn virtual_rows_cols_grid_and_virtualize_splice_equivalence() {
 // 2. Splice -> Scroll `Remount` (`LayoutBoundary`) -> Splice round-trip on 1,000 `virtual_rows`.
 #[test]
 fn splice_remount_layout_boundary_splice_round_trip() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct State { tag: u32, count: usize, region: RetainedRegion, root_views: Arc<AtomicUsize> }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         s.root_views.fetch_add(1, Ordering::Relaxed);
@@ -509,7 +514,7 @@ fn row_memo_cached_scope_attribution_and_paint_keep_across_modes() {
     };
     let (mut rt_iso, mb_iso, cb_iso, rv_iso) = make();
     let (mut rt_full, _, _, _) = make();
-    settle_pair(&mut rt_iso, &mut rt_full, 12);
+    settle_pair(&mut rt_iso, &mut rt_full, 30);
     assert_full_parity(&rt_iso, &rt_full, "memo initial");
 
     let (rv0, mb0, cb0) = (rv_iso.load(Ordering::Relaxed), mb_iso.load(Ordering::Relaxed), cb_iso.load(Ordering::Relaxed));
@@ -791,12 +796,14 @@ fn selection_focus_a11y_and_atomic_rollback_stress() {
         let init_keys: Vec<String> = (0..1_000usize).map(|i| format!("r-{i}")).collect();
         let _ = list.set_keys(init_keys, 1, None);
         list.set_height("r-10", 42.0);
+        list.reveal_selected_enabled = true;
         let extent_before = list.extent();
         let mut undo = VirtualListUndo::capture(&list);
         assert!(undo.is_delta(), "capture must stay in O(visible) Delta mode");
         let _ = list.append_keys((1_000..1_005usize).map(|i| format!("r-{i}")).collect(), 2, None);
         undo.record_measured_row(&list, 10);
         list.set_height("r-10", 68.0);
+        list.reveal_selected_enabled = false;
         assert!(undo.is_delta(), "append + mounted-row measurement must stay in Delta mode");
         assert_eq!(list.keys.len(), 1_005);
         undo.restore(&mut list);
@@ -804,5 +811,6 @@ fn selection_focus_a11y_and_atomic_rollback_stress() {
         assert_eq!(list.index_of("r-1000"), None);
         assert_eq!(list.index_of("r-999"), Some(999));
         assert_eq!(list.extent().to_bits(), extent_before.to_bits());
+        assert!(list.reveal_selected_enabled, "delta restore must restore reveal_selected_enabled");
     }
 }

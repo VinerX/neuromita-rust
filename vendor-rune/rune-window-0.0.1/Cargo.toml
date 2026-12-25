@@ -24,6 +24,7 @@ readme = false
 license = "MIT"
 
 [features]
+apple-private-apis = []
 default = []
 macos = []
 wayland = [

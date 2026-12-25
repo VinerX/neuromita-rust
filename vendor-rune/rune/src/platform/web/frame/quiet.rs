@@ -1,6 +1,8 @@
 //! Web GPU quiet-frame gating, unchanged-frame skipping (resting and offscreen text-fill ticks),
 //! and `Running::last_presented` reconciliation extracted from `platform/web/frame.rs`.
 
+use rune_window::platform::web::WindowExtWebSys;
+
 use crate::frame::host_step::{FrameHost, Gate, StepInfo};
 use crate::window::{Presented, rest};
 
@@ -9,13 +11,80 @@ use super::super::gpu::Draw;
 use super::super::web_math::{
     self,
     present::{
-        WebFrameDecision, WebFrameTouch, WebPresentedRecord, WebPresentedRecordInput,
-        WebQuietGate, WebUnchangedInput, classify_web_presented_record, web_frame_unchanged,
-        web_quiet_candidate,
+        WebFrameDecision, WebFrameTouch, WebLoopGate, WebPresentedRecord, WebPresentedRecordInput,
+        WebQuietGate, WebUnchangedInput, classify_web_presented_record, decide_web_frame_path,
+        web_frame_unchanged, web_quiet_candidate,
     },
 };
 
+pub(super) fn side_has_scheduled_gpu_recovery(side: &super::super::gpu::GpuSide) -> bool {
+    side.gpu.is_lost()
+        || matches!(
+            super::super::gpu::surface_health(side),
+            web_math::SurfaceHealth::WaitingRetry { .. } | web_math::SurfaceHealth::Unconfigured
+        )
+}
+
 impl WebFrameHost<'_> {
+    pub(super) fn has_scheduled_gpu_recovery(&self) -> bool {
+        match &self.r.draw {
+            Draw::Gpu(side) => side_has_scheduled_gpu_recovery(side),
+            Draw::ContextLost => true,
+            Draw::Cpu { .. } | Draw::HandingOver(_) | Draw::TerminalFailed | Draw::Moving => false,
+        }
+    }
+
+    pub(super) fn note_cpu_paint_error(
+        &mut self,
+        why: crate::render::cpu_boot::NeedsGpu,
+        size: (u32, u32),
+        reason: web_math::draw_mode::CpuReason,
+    ) {
+        self.drawn = false;
+        if !self.r.presented {
+            let dpr = f64::from(self.r.current_device_scale(self.window));
+            // Matches surface.rs::resize_surface_changed: suspend only when the layout/backing
+            // box actually collapses to 0 physical pixels (not on fractional sub-pixel boxes with
+            // >= 1 physical px or pure transform: scale(0) with a live client box).
+            let live_collapsed = self.window.html_canvas().as_ref().is_none_or(|c| {
+                let rect = c.get_bounding_client_rect();
+                web_math::cpu_canvas::canvas_live_box_collapsed(
+                    super::super::health::canvas_hidden_or_detached(c),
+                    (c.client_width(), c.client_height()),
+                    (rect.width(), rect.height()),
+                    dpr,
+                )
+            });
+            if live_collapsed {
+                let was_suspended = self.r.suspended;
+                self.r.suspended = true;
+                self.r.last_presented = None;
+                self.r.reset_idle_surface();
+                if let Some(cpu) = self.r.draw.cpu_mut() {
+                    cpu.on_host_resized();
+                }
+                if !was_suspended {
+                    self.window.reset_cached_size();
+                }
+                return;
+            }
+        }
+        self.r.cpu_blocked_on_gpu = true;
+        self.r.note_covered_dirty();
+        self.cpu_needs_gpu_at = Some(self.now.unwrap_or_else(crate::time::Instant::now));
+        if web_math::cpu_canvas::should_fail_cpu_pre_present(
+            self.r.presented,
+            self.r.suspended,
+            self.r.is_covered_now(),
+            size,
+            reason,
+        ) {
+            self.fatal_error =
+                Some(format!("CPU canvas could not paint initial frame ({})", why.name()));
+            self.fatal_kind = super::FrameFatalKind::CpuPaint(reason);
+        }
+    }
+
     pub(super) fn quiet_gate(&mut self) -> Gate {
         let kind = self.r.draw.kind();
         if matches!(web_math::web_frame_gate(false, kind, false), Gate::Skip) {
@@ -32,15 +101,27 @@ impl WebFrameHost<'_> {
         }
         let touch = self.r.frame_touch.take();
         self.touch = touch;
-        self.frame_decision = self.r.evaluate_pose_gate(touch);
-        let pose_only = self.frame_decision == WebFrameDecision::PoseOnly;
+        self.frame_decision = match &self.r.draw {
+            Draw::Gpu(side) => decide_web_frame_path(WebLoopGate {
+                draw: kind,
+                touch,
+                checking_gpu: side.renderer.checking_gpu(),
+                compositor_draws_own: self.r.app.compositor_draws_own(),
+                compositor_animating: self.r.app.compositor_animating(),
+                srgb_matches: side.renderer.srgb_blend() == self.r.app.rt().srgb_blend(),
+                in_canvas_dirty: self.r.in_canvas.wants_redraw()
+                    || self.r.in_canvas.manager.needs_composite_redraw()
+                    || self.r.in_canvas.has_live_pending(),
+                has_pending_native_view_focus: self.r.native_views.has_pending_focus_events(),
+            }),
+            _ => WebFrameDecision::Full,
+        };
         let quiet_candidate = match &self.r.draw {
             Draw::Gpu(side) => {
                 let rt = self.r.app.rt();
                 web_quiet_candidate(WebQuietGate {
                     draw: kind,
                     touch,
-                    pose_only,
                     has_valid_presented: Presented::is_valid(&self.r.last_presented),
                     has_shown_presented: Presented::has_shown(&self.r.last_presented),
                     text_fill_only_animating: rt.text_fill_only_animating(),
@@ -51,9 +132,8 @@ impl WebFrameHost<'_> {
                     in_canvas_dirty: self.r.in_canvas.manager.needs_composite_redraw(),
                     in_canvas_visible: self.r.in_canvas.manager.has_visible(),
                     has_pending_native_view_focus: self.r.native_views.has_pending_focus_events(),
-                    srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend(),
-                    has_busy_retained: rt.has_busy_retained_layers(),
-                    wants_pending_pose_arm: rt.wants_pending_pose_arm(),
+                    srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend()
+                        && super::super::draw::under_alpha_matches(&self.r.draw, rt),
                     has_pending_input: rt.has_pending_input(),
                     keys_queued: rt.keys_queued(),
                     drag_ends_pending: rt.drag_ends_pending(),
@@ -88,7 +168,6 @@ impl WebFrameHost<'_> {
             &side.config,
             WebUnchangedInput {
                 looped: self.looped.is_some(),
-                pose_only: self.frame_decision == WebFrameDecision::PoseOnly,
                 touch,
                 animating: info.animating,
                 in_canvas_animating: self.in_canvas_animating,
@@ -97,7 +176,8 @@ impl WebFrameHost<'_> {
                 checking_gpu: side.renderer.checking_gpu(),
                 compositor_draws_own: self.r.app.compositor_draws_own(),
                 compositor_animating: self.r.app.compositor_animating(),
-                srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend(),
+                srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend()
+                    && super::super::draw::under_alpha_matches(&self.r.draw, rt),
                 urgent_frame: self.urgent_frame,
                 has_pending_native_view_focus: self.r.native_views.has_pending_focus_events(),
             },
@@ -150,7 +230,6 @@ impl WebFrameHost<'_> {
         let active = info.animating
             || wants_frame
             || urgent_redraw
-            || self.r.app.rt().retained_present_animating()
             || self.r.in_canvas.wants_redraw()
             || self.r.app.rt().has_pending_input()
             || !self.r.frame_touch.is_untouched();
@@ -170,7 +249,6 @@ impl WebFrameHost<'_> {
                 self.r.request_redraw_uncapped(self.window);
             } else if wants_frame
                 || rest_redraw
-                || self.r.app.rt().retained_present_animating()
                 || self.r.in_canvas.wants_redraw()
                 || self.r.app.rt().has_pending_input()
                 || !self.r.frame_touch.is_untouched()
@@ -186,7 +264,6 @@ impl WebFrameHost<'_> {
                 && !checking
                 && !rt.stale()
                 && rt.host.window_frame.is_none()
-                && !rt.has_busy_retained_layers()
                 && !self.r.app.compositor_draws_own()
             {
                 Presented::mark_valid(&mut self.r.last_presented);
@@ -220,8 +297,6 @@ impl WebFrameHost<'_> {
                 stale: rt.stale(),
                 has_window_frame: rt.host.window_frame.is_some(),
                 has_window_opacity: rt.host.window_opacity.is_some(),
-                pose_only: self.pose_only_drawn,
-                has_busy_retained: rt.has_busy_retained_layers(),
                 has_pending_input: rt.has_pending_input(),
                 keys_queued: rt.keys_queued(),
                 drag_ends_pending: rt.drag_ends_pending(),
@@ -232,7 +307,6 @@ impl WebFrameHost<'_> {
                     || rt.has_pending_subtree_captures(),
                 has_pending_after_presented: rt.has_pending_after_presented(),
                 has_pending_native_view_focus: self.r.native_views.has_pending_focus_events(),
-                wants_pending_pose_arm: rt.wants_pending_pose_arm(),
             }) {
                 WebPresentedRecord::RecordResting => {
                     Presented::record_core(

@@ -1,6 +1,7 @@
 //! Web loop-only step helper (`loop_step`), visible `Rest` trims (`10 s` idle / `30 s` sustained),
 //! `FrameCap` redraw gating, pre-rAF `resting_wake` timer polling, and host frame request commits.
 
+use crate::platform::web::app::WebAppExt as _;
 use rune_window::{platform::web::WindowExtWebSys, window::Window};
 
 use crate::frame::clock::FrameClock;
@@ -22,15 +23,14 @@ pub(super) fn restore_cpu_if_flip_deferred(
     }
     let rt = app.rt_mut();
     crate::window::cpu_takes_atlases_back(rt);
-    rt.set_renderer_kind(crate::RendererKind::Cpu);
-    rt.set_gpu_adapter_info(None);
+    super::super::draw::sync_rt_cpu(rt, None);
     app.frame(0.0);
+    in_canvas.set_cpu_render_tier(None);
     if !in_canvas.manager.is_empty() {
         in_canvas.manager.for_each_rt_mut(|c| {
             if c.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(c);
-                c.set_renderer_kind(crate::RendererKind::Cpu);
-                c.set_gpu_adapter_info(None);
+                super::super::draw::sync_rt_cpu(c, None);
             }
         });
         in_canvas.manager.sync_window_gpu_adapter_info(None, |_| false);
@@ -72,6 +72,7 @@ pub(super) fn paint_handover_cpu(
     let cap = cpu.cap().effective(!in_canvas.manager.has_visible());
     *drawn = cpu.paint(app, size, cap, false, 0.0, 0.0).is_ok();
     if *drawn {
+        in_canvas.set_cpu_render_tier(app.rt().render_tier());
         cpu.paint_in_canvas(in_canvas, size);
         *cpu_blocked_on_gpu = false;
     }
@@ -97,11 +98,7 @@ impl Running {
     /// `App::unfocused_fps`). When deferred, leaves `raf_wake` `Idle` so `about_to_wait` arms
     /// `ControlFlow::WaitUntil` until the cap deadline.
     pub(in crate::platform::web) fn request_redraw_capped(&mut self, window: &Window, now: Instant) {
-        use web_math::raf_wake::{WebRafEffect, request_web_redraw_capped};
-        if request_web_redraw_capped(&mut self.raf_wake, &mut self.frame_cap, now)
-            .into_iter()
-            .any(|e| e == WebRafEffect::RequestRedraw)
-        {
+        if self.note_redraw_requested_capped(now) {
             window.request_redraw();
         }
     }
@@ -212,25 +209,25 @@ impl Running {
         trimmed
     }
 
-    /// Earliest pending runtime/in-canvas wake deadline while covered (hidden, occluded, or
-    /// suspended), excluding retained `InlinePresenter` presentation ticks which do not advance
+    /// Earliest pending runtime/in-canvas poll timer deadline while covered (hidden, occluded, or
+    /// suspended), excluding retained `InlinePresenter` and motion/loop ticks that do not advance
     /// without drawing.
     pub(in crate::platform::web) fn covered_wake_deadline(&self) -> Option<f64> {
         let rt = self.app.rt();
         let wall_start = rt.wall_start?;
         let child = self.in_canvas.manager.earliest_covered_deadline_s(wall_start);
-        [rt.wake_deadline(), child]
+        [rt.poll_wake_deadline(), child]
             .into_iter()
             .flatten()
             .min_by(f64::total_cmp)
     }
 
-    /// Whether the primary runtime's own timer deadline is currently due on a covered canvas.
+    /// Whether the primary runtime's own poll timer deadline is currently due on a covered canvas.
     pub(in crate::platform::web) fn covered_primary_timer_due(&self, now: Instant) -> bool {
         let rt = self.app.rt();
         let Some(wall_start) = rt.wall_start else { return false };
         let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
-        rt.wake_deadline().is_some_and(|deadline| {
+        rt.poll_wake_deadline().is_some_and(|deadline| {
             web_math::web_hidden_timer_target(deadline, rt.polled_at()) <= elapsed + 1e-4
         })
     }
@@ -277,6 +274,8 @@ impl Running {
             self.suspended,
         );
         if occluded {
+            // Clear motion/caret wakes directly; keep live_visible() for apply_visibility's latch.
+            let paused_motion = web_math::in_canvas::machine::pause_motion_wake(self.app.rt_mut());
             let mut dirty_from_rest = false;
             for effect in outcome.rest_effects {
                 if effect == RestEffect::GiveBackAll {
@@ -291,7 +290,8 @@ impl Running {
                 self.last_presented = None;
                 dirty_from_rest = true;
             }
-            if self.draw.cpu_mut().is_some_and(|cpu| cpu.size() == (0, 0))
+            if paused_motion
+                || self.draw.cpu_mut().is_some_and(|cpu| cpu.size() == (0, 0))
                 || self.draw.gpu().is_some_and(super::super::gpu::is_unconfigured)
             {
                 self.frame_touch.mark_full();
@@ -305,15 +305,13 @@ impl Running {
             should_end |= self.take_quit_or_consent();
             (false, should_end)
         } else {
-            let was_gpu_unconfigured = self
-                .draw
-                .gpu()
-                .is_some_and(super::super::gpu::is_unconfigured);
-            let gpu_reveal = web_math::gpu_reveal_needs_redraw(
-                outcome.reveal_redraw,
-                was_gpu_unconfigured,
-                hidden,
-                self.suspended,
+            let unsuspended = !hidden && self.resume_if_laid_out(window);
+            let resume_motion = !hidden && !self.suspended
+                && (web_math::in_canvas::machine::needs_motion_reveal_redraw(self.app.rt())
+                    || self.in_canvas.manager.any_needs_motion_reveal());
+            let was_gpu_unconfigured = self.draw.gpu().is_some_and(super::super::gpu::is_unconfigured);
+            let gpu_reveal = web_math::gpu_reveal_needs_redraw_for(
+                outcome.reveal_redraw || unsuspended || resume_motion, was_gpu_unconfigured, self.presented, hidden, self.suspended,
             );
             let reveal_redraw = self.draw.cpu_mut().map_or(gpu_reveal, |cpu| {
                 web_math::cpu_canvas::cpu_reveal_needs_redraw(
@@ -407,6 +405,7 @@ impl Running {
     fn trim_unused_covered(&mut self) {
         self.app.rt_mut().trim_unused();
         let stale = self.app.run_on_active_trim();
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Active);
         self.app.rt_mut().schedule_pending_wakes();
         let in_canvas_dirty = self.in_canvas.trim_unused_covered();
         if stale || in_canvas_dirty || self.app.rt().stale() || self.app.rt().needs_commit() {
@@ -419,6 +418,7 @@ impl Running {
     fn trim_unused(&mut self) -> bool {
         self.app.rt_mut().trim_unused();
         let mut needs_redraw = self.app.run_on_active_trim();
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Active);
         if !needs_redraw {
             self.app.rt_mut().schedule_pending_wakes();
         } else {
@@ -457,8 +457,6 @@ impl Running {
         if all {
             self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Rested;
             self.last_presented = None;
-            self.clear_retained_present_pending();
-            self.shutdown_retained_present();
             let had_images = !self.app.rt().images.pages.is_empty();
             self.app.rt_mut().drop_images();
             if had_images {
@@ -468,6 +466,7 @@ impl Running {
         }
         self.app.rt_mut().rest();
         let stale = self.app.run_on_rest();
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Rest { all });
         let mut needs_redraw = !all && stale;
         if needs_redraw {
             self.frame_touch.mark_full();
@@ -502,9 +501,7 @@ impl Running {
             side.renderer
                 .core
                 .sync_outline_used_rows(rt.text.atlas.outlines.rows());
-            let _ = side
-                .renderer
-                .give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+            if side.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images) { side.damage.reset(); }
             let _ = side.renderer.core.shrink_empty_glyph_atlas(&rt.text.atlas);
             side.renderer.trim_uploads();
             let atlas = &mut rt.text.atlas;
@@ -672,17 +669,15 @@ impl Running {
     }
 
     pub(in crate::platform::web) fn sync_native_views(&mut self) {
-        let (draws, scale, doc_y) = {
-            let rt = self.app.rt();
-            let (draws, scale) = crate::native_view::present_draws(rt);
-            let doc_y = if self.document {
-                f64::from(rt.page_offset()) * f64::from(rt.zoom())
-            } else {
-                0.0
-            };
-            (draws, scale, doc_y)
-        };
-        self.native_views.sync(draws, scale, doc_y);
+        let (draws, scale, doc_y, allow_under, layer_size) =
+            super::super::draw::web_native_view_sync_args(
+                self.app.rt(),
+                &self.draw,
+                self.size,
+                self.document,
+            );
+        self.native_views
+            .sync(draws, scale, doc_y, allow_under, layer_size);
         if let Some(cmd) = self.app.rt_mut().take_native_view_focus_command() {
             self.native_views.schedule_focus(cmd);
         }
@@ -722,7 +717,7 @@ impl Running {
         let rt = self.app.rt_mut();
         let incoming = rt.take_prewarm_shaders();
         if !incoming.is_empty() {
-            rune_render::element_shader::merge_prewarm_specs(
+            rune_render_core::element_shader::merge_prewarm_specs(
                 &mut self.prewarm_shaders,
                 incoming.iter().cloned(),
             );

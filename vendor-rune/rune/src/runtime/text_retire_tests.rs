@@ -2,6 +2,9 @@
 //! route switches, exit transitions, quiet `IdleBuildSkip::Skipped` pacing, mid-exit/mid-drain
 //! return, shared-view pinning, and `time_scale == 0.0`.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+use crate::runtime::paint::PaintSlotExt as _;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -40,8 +43,7 @@ fn editor_layout<S: 'static>(rt: &Runtime<S>, key: &str) -> Rc<crate::text::Para
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing editor node `{key}`"));
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
@@ -168,7 +170,7 @@ fn settled_editor_switch_to_home_enqueues_on_exit_and_drains_via_idle_build_skip
     let mut prev_records = rt.core().text.retired_paragraph_records();
     while rt.core().text.has_retired_paragraphs() {
         let paint_before = rt.core().paint_count();
-        let skips_before = rt.core().paint.fast.idle_build_skips;
+        let skips_before = rt.core().paint.fast.or_init().idle_build_skips;
         rt.frame(1.0 / 60.0);
         drain_frames += 1;
         assert_eq!(
@@ -177,7 +179,7 @@ fn settled_editor_switch_to_home_enqueues_on_exit_and_drains_via_idle_build_skip
             "drain frame {drain_frames} must not rebuild the Home view"
         );
         assert_eq!(
-            rt.core().paint.fast.idle_build_skips,
+            rt.core().paint.fast.or_init().idle_build_skips,
             skips_before + 1,
             "drain frame {drain_frames} must take IdleBuildSkip::Skipped"
         );
@@ -439,13 +441,13 @@ fn post_frame_cold_trim_enqueuing_retirement_arms_quiet_wakeup_without_dirtying_
     let mut drain_frames = 0usize;
     while rt.core().text.has_retired_paragraphs() {
         let paint_before = rt.core().paint_count();
-        let skips_before = rt.core().paint.fast.idle_build_skips;
+        let skips_before = rt.core().paint.fast.or_init().idle_build_skips;
         rt.frame(1.0 / 60.0);
         drain_frames += 1;
         assert_eq!(rt.stats.commits, commits_before);
         assert_eq!(rt.core().paint_count(), paint_before);
         assert!(
-            rt.core().paint.fast.idle_build_skips > skips_before,
+            rt.core().paint.fast.or_init().idle_build_skips > skips_before,
             "woken drain frame {drain_frames} must take IdleBuildSkip::Skipped"
         );
         assert!(drain_frames < 2_000);

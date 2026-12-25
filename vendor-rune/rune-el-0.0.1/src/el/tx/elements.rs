@@ -63,6 +63,7 @@ impl Tx {
     /// assert_eq!(rt.state.bordered, 1);
     /// ```
     pub fn read_elements<S: 'static>(&mut self, f: impl FnOnce(&mut S, &[ElementInfo], &mut Tx) + 'static) {
+        crate::el::used::mark_elements_read();
         let f: ElementsReadFn = Box::new(move |s, elements, tx| {
             if let Some(s) = s.cast::<S>() { f(s, elements, tx); }
         });
@@ -77,6 +78,7 @@ impl Tx {
         &mut self,
         f: impl FnOnce(StateAccess<'_>, &[ElementInfo], &mut Tx) + 'static,
     ) {
+        crate::el::used::mark_elements_read();
         let f: ElementsReadFn = Box::new(move |s, elements, tx| f(StateAccess::new(s), elements, tx));
         self.cold_mut().pick_reads.push(PickRead::Elements { f: Rc::new(Cell::new(Some(f))) });
     }
@@ -206,6 +208,10 @@ impl Tx {
     /// [`App::on_quit`](crate::App::on_quit) / web `pagehide`), before its view commit. Call
     /// [`Tx::live_only`] inside `f` when persisting the snapshot without changing view state so
     /// no extra view rebuild is triggered.
+    ///
+    /// Requires the `static-html-snapshot` Cargo feature on `rune` (implied by `default`,
+    /// `headless`, `devtools`, and `tooling`, and independent of `a11y-tree`). Otherwise, `f`
+    /// receives `Err(StaticHtmlError::FeatureDisabled)`.
     pub fn snapshot_static_html<S: 'static>(
         &mut self,
         opts: crate::StaticHtmlOptions,

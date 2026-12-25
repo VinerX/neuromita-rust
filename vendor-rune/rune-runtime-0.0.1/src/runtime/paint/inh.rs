@@ -123,7 +123,7 @@ impl Inh {
         if on { self.flags |= bit; } else { self.flags &= !bit; }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn pack_flags(
         held_moving: bool,
@@ -162,6 +162,19 @@ impl Inh {
 /// `PaintKeep::inh_cold`) behind `Inh::cold`.
 #[derive(Clone, Copy, PartialEq)]
 #[doc(hidden)] pub struct InhCold {
+    /// The nearest hover group's rect in points (x0, y0, x1, y1): where a pointer hovers it.
+    /// Placed first alongside `snap_parent` / `group_hidden` / `in_scroll` so derived `PartialEq`
+    /// short-circuits before scanning rarer default fields (e.g. `color_matrix`).
+    #[doc(hidden)] pub group_rect: [f32; 4],
+    /// The parent's edges, for centring.
+    #[doc(hidden)] pub snap_parent: Option<state::pixel_snap::Parent>,
+    /// True when an ancestor's `El::group_opacity` is below its hovered level, so hits while
+    /// `effective_opacity <= 0.001` stay clipped to `group_rect`.
+    #[doc(hidden)] pub group_hidden: bool,
+    /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
+    /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
+    /// grid as reflowed subtrees.
+    #[doc(hidden)] pub in_scroll: bool,
     /// `El::stuck_fade`: how much of a stuck header's first child (its title) shows.
     #[doc(hidden)] pub first_fade: f32,
     #[doc(hidden)] pub fade: [f32; 4],
@@ -185,11 +198,6 @@ impl Inh {
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
     #[doc(hidden)] pub pressed: f32,
     #[doc(hidden)] pub press_to: Option<Color>,
-    /// The nearest hover group's rect in points (x0, y0, x1, y1): where a pointer hovers it.
-    #[doc(hidden)] pub group_rect: [f32; 4],
-    /// True when an ancestor's `El::group_opacity` is below its hovered level, so hits while
-    /// `effective_opacity <= 0.001` stay clipped to `group_rect`.
-    #[doc(hidden)] pub group_hidden: bool,
     /// `(scale, anchor, anchor_to)` of ancestors whose scales hold still from the root down.
     #[doc(hidden)] pub still: (f32, [f32; 2], [f32; 2]),
     /// `(scale, anchor, anchor_to)` of ancestors whose scales the app holds or drives.
@@ -229,10 +237,6 @@ impl Inh {
     #[doc(hidden)] pub exact_anchor_to_y: f64,
     /// True when `exact_anchor_y` / `exact_anchor_to_y` hold a scaled ancestor's pivot in scroll.
     #[doc(hidden)] pub has_exact_anchor: bool,
-    /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
-    /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
-    /// grid as reflowed subtrees.
-    #[doc(hidden)] pub in_scroll: bool,
     /// Active continuous rigid-translation correction (device px) inherited from an enclosing
     /// moving/settling scroll viewport or growth stack (`shift = rigid + rigid_corr`).
     #[doc(hidden)] pub rigid_corr: [f32; 2],
@@ -240,8 +244,6 @@ impl Inh {
     #[doc(hidden)] pub rigid_gliding: [bool; 2],
     /// Nearest scaled snap layer above or here, as an index plus one (0: none).
     #[doc(hidden)] pub snap_layer: u32,
-    /// The parent's edges, for centring.
-    #[doc(hidden)] pub snap_parent: Option<pixel_snap::Parent>,
     /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
     /// marked with `El::growth_card` keep their rounded bottom border intact while growing.
     #[doc(hidden)] pub growth_bottom: Option<f32>,
@@ -298,6 +300,24 @@ impl InhCold {
         screen_units: crate::el::ScreenScale::NONE,
         clip_spill: None,
     };
+
+    /// Fast inline pre-filter for `PartialEq`: `false` guarantees `*self != *other` (using `==`
+    /// so `-0.0` and `NaN` match IEEE semantics). Checks `y0`/`x0` of `group_rect`, scroll/hover
+    /// flags, and `snap_parent` presence and resting origin before calling full `PartialEq`.
+    #[inline(always)]
+    #[doc(hidden)] pub fn may_eq(&self, other: &Self) -> bool {
+        self.group_rect[1] == other.group_rect[1]
+            && self.group_rect[0] == other.group_rect[0]
+            && self.in_scroll == other.in_scroll
+            && self.group_hidden == other.group_hidden
+            && match (&self.snap_parent, &other.snap_parent) {
+                (Some(a), Some(b)) => {
+                    a.rest.exact[1] == b.rest.exact[1] && a.rest.exact[0] == b.rest.exact[0]
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
 
     /// `El::paint_contained` at `o` (points): children snap against it, rounded on its own.
     #[inline]
@@ -403,49 +423,55 @@ impl InhCold {
         }
     }
 
+    #[inline(always)]
+    fn eq_shared(&self, other: &Self) -> bool {
+        let f32_eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
+        let f64_eq = |a: f64, b: f64| a.to_bits() == b.to_bits() && !a.is_nan();
+        let f2 = |a: [f32; 2], b: [f32; 2]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]);
+        let f4 = |a: [f32; 4], b: [f32; 4]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2]) && f32_eq(a[3], b[3]);
+        self.snap_layer == other.snap_layer && self.snap_shift_int == other.snap_shift_int
+            && self.group_hidden == other.group_hidden && self.scale_lands_at_one == other.scale_lands_at_one
+            && self.has_exact_anchor == other.has_exact_anchor && self.in_scroll == other.in_scroll
+            && self.smart_invert_exempt == other.smart_invert_exempt && self.rigid_gliding == other.rigid_gliding
+            && self.screen_units == other.screen_units && self.color_matrix == other.color_matrix
+            && f32_eq(self.first_fade, other.first_fade) && f32_eq(self.blur, other.blur)
+            && f32_eq(self.brightness, other.brightness) && f32_eq(self.pressed, other.pressed)
+            && f32_eq(self.scale_target, other.scale_target) && f32_eq(self.snap_phase, other.snap_phase)
+            && f2(self.anchor, other.anchor) && f2(self.anchor_to, other.anchor_to)
+            && f2(self.cover, other.cover) && f2(self.press_off_by, other.press_off_by)
+            && f32_eq(self.snap_steady[1], other.snap_steady[1]) && f32_eq(self.snap_contain[1], other.snap_contain[1])
+            && f2(self.snap_offset, other.snap_offset) && f2(self.rigid_corr, other.rigid_corr)
+            && f4(self.fade, other.fade) && f4(self.paint_fade, other.paint_fade)
+            && f64_eq(self.snap_phase_err, other.snap_phase_err) && f64_eq(self.snap_phase_exact, other.snap_phase_exact)
+            && f64_eq(self.scroll_dy_err, other.scroll_dy_err) && f64_eq(self.scroll_rigid_err, other.scroll_rigid_err)
+            && f64_eq(self.exact_anchor_y, other.exact_anchor_y) && f64_eq(self.exact_anchor_to_y, other.exact_anchor_to_y)
+            && f32_eq(self.still.0, other.still.0) && f2(self.still.1, other.still.1) && f2(self.still.2, other.still.2)
+            && f32_eq(self.held.0, other.held.0) && f2(self.held.1, other.held.1) && f2(self.held.2, other.held.2)
+            && match (self.rounded, other.rounded) { (Some((a0, a1)), Some((b0, b1))) => f4(a0, b0) && f4(a1, b1), (None, None) => true, _ => false }
+            && match (self.outer, other.outer) { (Some(a), Some(b)) => f4(a[0], b[0]) && f4(a[1], b[1]) && f4(a[2], b[2]), (None, None) => true, _ => false }
+            && match (self.press_to, other.press_to) { (Some(a), Some(b)) => f4([a.r, a.g, a.b, a.a], [b.r, b.g, b.b, b.a]), (None, None) => true, _ => false }
+            && match (self.growth_bottom, other.growth_bottom) { (Some(a), Some(b)) => f32_eq(a, b), (None, None) => true, _ => false }
+    }
+
     /// Bit-for-bit equality ignoring `clip_spill` (rejects `NaN` and distinguishes `-0.0`/`+0.0`)
     /// so equality implies identical `inh_keys` without rehashing.
     #[inline]
     #[doc(hidden)] pub fn eq_sans_clip_spill(&self, other: &Self) -> bool {
         let f32_eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
-        let f64_eq = |a: f64, b: f64| a.to_bits() == b.to_bits() && !a.is_nan();
-        let f2 = |a: [f32; 2], b: [f32; 2]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]);
         let f4 = |a: [f32; 4], b: [f32; 4]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2]) && f32_eq(a[3], b[3]);
-        let Self {
-            first_fade, fade, fade_origin, paint_fade, paint_fade_origin, rounded, outer,
-            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
-            pressed, press_to, group_rect, group_hidden, still, held, scale_target,
-            scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
-            snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int, scroll_dy_err,
-            scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
-            in_scroll, rigid_corr, rigid_gliding, snap_layer, snap_parent, growth_bottom,
-            screen_units, clip_spill: _,
-        } = *self;
-        snap_layer == other.snap_layer && snap_shift_int == other.snap_shift_int
-            && group_hidden == other.group_hidden && scale_lands_at_one == other.scale_lands_at_one
-            && has_exact_anchor == other.has_exact_anchor && in_scroll == other.in_scroll
-            && smart_invert_exempt == other.smart_invert_exempt && rigid_gliding == other.rigid_gliding
-            && screen_units == other.screen_units && color_matrix == other.color_matrix
-            && f32_eq(first_fade, other.first_fade) && f32_eq(blur, other.blur)
-            && f32_eq(brightness, other.brightness) && f32_eq(pressed, other.pressed)
-            && f32_eq(scale_target, other.scale_target) && f32_eq(snap_phase, other.snap_phase)
-            && f2(anchor, other.anchor) && f2(anchor_to, other.anchor_to)
-            && f2(cover, other.cover) && f2(press_off_by, other.press_off_by)
-            && f2(snap_steady, other.snap_steady) && f2(snap_contain, other.snap_contain)
-            && f2(snap_offset, other.snap_offset) && f2(rigid_corr, other.rigid_corr)
-            && f4(fade, other.fade) && f4(fade_origin, other.fade_origin)
-            && f4(paint_fade, other.paint_fade) && f4(paint_fade_origin, other.paint_fade_origin)
-            && f4(group_rect, other.group_rect)
-            && f64_eq(snap_phase_err, other.snap_phase_err) && f64_eq(snap_phase_exact, other.snap_phase_exact)
-            && f64_eq(scroll_dy_err, other.scroll_dy_err) && f64_eq(scroll_rigid_err, other.scroll_rigid_err)
-            && f64_eq(exact_anchor_y, other.exact_anchor_y) && f64_eq(exact_anchor_to_y, other.exact_anchor_to_y)
-            && f32_eq(still.0, other.still.0) && f2(still.1, other.still.1) && f2(still.2, other.still.2)
-            && f32_eq(held.0, other.held.0) && f2(held.1, other.held.1) && f2(held.2, other.held.2)
-            && match (rounded, other.rounded) { (Some((a0, a1)), Some((b0, b1))) => f4(a0, b0) && f4(a1, b1), (None, None) => true, _ => false }
-            && match (outer, other.outer) { (Some(a), Some(b)) => f4(a[0], b[0]) && f4(a[1], b[1]) && f4(a[2], b[2]), (None, None) => true, _ => false }
-            && match (press_to, other.press_to) { (Some(a), Some(b)) => f4([a.r, a.g, a.b, a.a], [b.r, b.g, b.b, b.a]), (None, None) => true, _ => false }
-            && match (&snap_parent, &other.snap_parent) { (Some(a), Some(b)) => a.eq_bits(b), (None, None) => true, _ => false }
-            && match (growth_bottom, other.growth_bottom) { (Some(a), Some(b)) => f32_eq(a, b), (None, None) => true, _ => false }
+        self.eq_shared(other)
+            && f32_eq(self.snap_steady[0], other.snap_steady[0]) && f32_eq(self.snap_contain[0], other.snap_contain[0])
+            && f4(self.fade_origin, other.fade_origin) && f4(self.paint_fade_origin, other.paint_fade_origin)
+            && f4(self.group_rect, other.group_rect)
+            && match (&self.snap_parent, &other.snap_parent) { (Some(a), Some(b)) => a.eq_bits(b), (None, None) => true, _ => false }
+    }
+
+    /// Bit-for-bit equality matching `eq_sans_clip_spill` while ignoring fields re-checked
+    /// separately by rigid layout-shift planning (`snap_parent`, `group_rect`, `fade_origin`,
+    /// `paint_fade_origin`, `snap_steady[0]`, `snap_contain[0]`), avoiding copying `Self`.
+    #[inline]
+    #[doc(hidden)] pub fn eq_modulo_layout(&self, other: &Self) -> bool {
+        self.eq_shared(other)
     }
 }
 
@@ -471,17 +497,21 @@ impl Default for InhCold {
 impl ScaleMotion {
     /// The scale text under `sc` rasterizes at. It draws at `sc`, filtered, when they differ.
     #[doc(hidden)] pub fn raster(self, sc: f32, rest: f32) -> f32 {
-        let k = match self {
-            ScaleMotion::Still => sc,
-            ScaleMotion::Live => 2.0f32.powf((sc.max(1e-4).log2() * 4.0).round() * 0.25),
-            ScaleMotion::Moving => rest,
-        };
-        if self == ScaleMotion::Still {
-            if k.is_finite() && k > 0.0 { k.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
-        } else if (1.0 / 16.0..=4.0).contains(&k) {
-            k
-        } else {
-            1.0
+        match self {
+            ScaleMotion::Still => {
+                if sc.is_finite() && sc > 0.0 { sc.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
+            }
+            ScaleMotion::Live => {
+                if sc.is_finite() && sc > 0.0 {
+                    2.0f32.powf((sc.clamp(1.0 / 16.0, 4.0).log2() * 4.0).round() * 0.25)
+                        .clamp(1.0 / 16.0, 4.0)
+                } else {
+                    1.0
+                }
+            }
+            ScaleMotion::Moving => {
+                if rest.is_finite() && rest > 0.0 { rest.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
+            }
         }
     }
 }
@@ -523,7 +553,7 @@ impl ScaleMotion {
     scale: f32,
 ) -> f32 {
     if err == 0.0 && snap_phase == 0.0 && snap_phase_err == 0.0 {
-        pixel_snap::quantize_px(rigid_y * scale)
+        state::pixel_snap::quantize_px(rigid_y * scale)
     } else {
         quantize_px_f64(
             (f64::from(rigid_y) + err) * f64::from(scale)
@@ -642,10 +672,43 @@ fn clip_pair_bits_eq(a: ([f32; 4], [f32; 4]), b: ([f32; 4], [f32; 4])) -> bool {
         return (start + off) as u32 + 1;
     }
     if mods.is_empty() {
-        keep::reserve_twin_headroom(mods, 1, 32);
+        state::reserve_twin_headroom(mods, 1, 32);
     }
     mods.push(m);
     mods.len() as u32
+}
+
+/// Interns `cold` into `inh_cold` (1-based), returning `0` for `InhCold::DEFAULT` when
+/// `check_default` is true and reusing `parent_cold` or a matching slot in the 8-entry tail
+/// window. Takes `&InhCold` so the struct is copied only when pushing a new slot.
+#[inline(always)]
+#[doc(hidden)] pub fn store_inh_cold_in(
+    inh_cold: &mut Vec<InhCold>,
+    parent_cold: u32,
+    cold: &InhCold,
+    check_default: bool,
+) -> u32 {
+    if check_default {
+        if cold.may_eq(&InhCold::DEFAULT) && *cold == InhCold::DEFAULT {
+            return 0;
+        }
+    } else {
+        debug_assert!(*cold != InhCold::DEFAULT, "caller guaranteed non-default InhCold");
+    }
+    if parent_cold != 0
+        && inh_cold.get(parent_cold as usize - 1).is_some_and(|p| cold.may_eq(p) && p == cold)
+    {
+        return parent_cold;
+    }
+    let start = inh_cold.len().saturating_sub(8);
+    for (off, entry) in inh_cold[start..].iter().enumerate().rev() {
+        let id = (start + off) as u32 + 1;
+        if id != parent_cold && cold.may_eq(entry) && entry == cold {
+            return id;
+        }
+    }
+    inh_cold.push(*cold);
+    inh_cold.len() as u32
 }
 
 #[path = "inh/keys.rs"]
@@ -653,5 +716,125 @@ mod keys;
 
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use keys::inh_key;
-#[doc(hidden)] pub use keys::{inh_keys, mix_rigid_glide, rigid_glide_mask};
-#[doc(hidden)] pub use super::build::StickyFrameTable;
+#[doc(hidden)] pub use keys::{
+    inh_base_key, inh_key_from_base, inh_keys, mix_eff_opacity, mix_growth_bottom,
+    mix_rigid_glide, rigid_glide_mask,
+};
+#[doc(hidden)] pub use super::state::StickyFrameTable;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap_parent(x: f32, y: f32) -> state::pixel_snap::Parent {
+        let rest = state::pixel_snap::Rest { exact: [x, y, x + 10.0, y + 10.0], at: [0.0; 4] };
+        state::pixel_snap::Parent { rest, now: rest, left: [0.0; 4] }
+    }
+
+    #[test]
+    fn may_eq_matches_partial_eq_semantics_including_signed_zero_and_nan() {
+        let base = InhCold {
+            group_rect: [0.0, 0.0, 100.0, 20.0],
+            snap_parent: Some(snap_parent(0.0, 0.0)),
+            ..InhCold::DEFAULT
+        };
+        let neg_zero = InhCold {
+            group_rect: [-0.0, -0.0, 100.0, 20.0],
+            snap_parent: Some(snap_parent(-0.0, -0.0)),
+            ..InhCold::DEFAULT
+        };
+        assert!(base == neg_zero && base.may_eq(&neg_zero));
+
+        for other in [
+            InhCold { group_rect: [0.0, 1.0, 100.0, 20.0], ..base },
+            InhCold { group_rect: [1.0, 0.0, 100.0, 20.0], ..base },
+            InhCold { in_scroll: true, ..base },
+            InhCold { group_hidden: true, ..base },
+            InhCold { snap_parent: None, ..base },
+            InhCold { snap_parent: Some(snap_parent(0.0, 1.0)), ..base },
+            InhCold { snap_parent: Some(snap_parent(1.0, 0.0)), ..base },
+        ] {
+            assert!(!base.may_eq(&other) && base != other);
+        }
+
+        for other in [
+            InhCold { group_rect: [0.0, 0.0, 101.0, 20.0], ..base },
+            InhCold { blur: 2.0, ..base },
+            InhCold { blur: f32::NAN, ..base },
+        ] {
+            assert!(base.may_eq(&other) && base != other);
+        }
+
+        let nan_gr = InhCold { group_rect: [0.0, f32::NAN, 100.0, 20.0], ..base };
+        let nan_gr_copy = nan_gr;
+        let nan_sp = InhCold { snap_parent: Some(snap_parent(f32::NAN, 0.0)), ..base };
+        let nan_sp_copy = nan_sp;
+        assert!(!nan_gr.may_eq(&nan_gr_copy) && nan_gr != nan_gr_copy);
+        assert!(!nan_sp.may_eq(&nan_sp_copy) && nan_sp != nan_sp_copy);
+    }
+
+    #[test]
+    fn store_inh_cold_in_dedups_default_parent_and_tail_window() {
+        let mut table = Vec::new();
+        assert_eq!(store_inh_cold_in(&mut table, 0, &InhCold::DEFAULT, true), 0);
+        let neg_default = InhCold { blur: -0.0, ..InhCold::DEFAULT };
+        assert_eq!(store_inh_cold_in(&mut table, 0, &neg_default, true), 0);
+        assert!(table.is_empty());
+
+        let first = InhCold { group_rect: [0.0, 10.0, 100.0, 20.0], ..InhCold::DEFAULT };
+        assert_eq!(store_inh_cold_in(&mut table, 0, &first, true), 1);
+        assert_eq!(store_inh_cold_in(&mut table, 1, &first, false), 1);
+        assert_eq!(store_inh_cold_in(&mut table, 0, &first, false), 1);
+
+        for row in 1u32..=8 {
+            let entry = InhCold {
+                group_rect: [0.0, row as f32 * 20.0, 100.0, 20.0],
+                ..InhCold::DEFAULT
+            };
+            assert_eq!(store_inh_cold_in(&mut table, 0, &entry, false), row + 1);
+        }
+        assert_eq!(store_inh_cold_in(&mut table, 1, &first, false), 1);
+        let last = InhCold { group_rect: [0.0, 160.0, 100.0, 20.0], ..InhCold::DEFAULT };
+        assert_eq!(store_inh_cold_in(&mut table, 8, &last, false), 9);
+        assert_eq!(store_inh_cold_in(&mut table, 99, &last, false), 9);
+        assert_eq!(store_inh_cold_in(&mut table, 0, &first, false), 10);
+        assert_eq!(table.len(), 10);
+    }
+
+    #[test]
+    fn scale_motion_raster_clamps_live_and_moving_and_guards_invalid_inputs() {
+        for sc in [0.06, 0.058, 0.057, 0.01, 1e-6, f32::MIN_POSITIVE] {
+            assert_eq!(ScaleMotion::Live.raster(sc, 1.0), 1.0 / 16.0, "live low sc={sc}");
+        }
+        for sc in [4.0, 4.3, 4.4, 8.0, 100.0, f32::MAX] {
+            assert_eq!(ScaleMotion::Live.raster(sc, 1.0), 4.0, "live high sc={sc}");
+        }
+        assert_eq!(ScaleMotion::Live.raster(0.057, 6.0), 1.0 / 16.0);
+        assert_eq!(ScaleMotion::Live.raster(0.5, 1.0), 0.5);
+        assert_eq!(ScaleMotion::Live.raster(1.0, 1.0), 1.0);
+        assert_eq!(ScaleMotion::Live.raster(2.0, 1.0), 2.0);
+
+        for (rest, expected) in [
+            (f32::MIN_POSITIVE, 1.0 / 16.0),
+            (0.01, 1.0 / 16.0),
+            (0.05, 1.0 / 16.0),
+            (1.0 / 16.0, 1.0 / 16.0),
+            (0.75, 0.75),
+            (1.0, 1.0),
+            (4.0, 4.0),
+            (6.0, 6.0),
+            (8.0, 8.0),
+            (12.0, 8.0),
+            (f32::MAX, 8.0),
+        ] {
+            assert_eq!(ScaleMotion::Moving.raster(f32::NAN, rest), expected, "moving rest={rest}");
+            assert_eq!(ScaleMotion::Still.raster(rest, f32::NAN), expected, "still sc={rest}");
+        }
+
+        for bad in [0.0, -0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(ScaleMotion::Still.raster(bad, 2.0), 1.0, "still bad={bad}");
+            assert_eq!(ScaleMotion::Live.raster(bad, 2.0), 1.0, "live bad={bad}");
+            assert_eq!(ScaleMotion::Moving.raster(2.0, bad), 1.0, "moving bad={bad}");
+        }
+    }
+}

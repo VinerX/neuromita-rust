@@ -27,7 +27,7 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 }
 
 /// Per-tree deduplicated tables for [`Node::motion_idx`], [`Node::hover_within_idx`], and
-/// [`Node::inset_idx`].
+/// [`Node::lang_idx`].
 ///
 /// Entries are append-only during commits so cached `u8` indices stay valid across memo reuse
 /// and `same_node` equality reduces to single-byte comparisons. When a table reaches
@@ -41,13 +41,8 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
     /// Distinct `hover_motion_within` pairs beyond `NO_HOVER_WITHIN` (`0`), indexed at
     /// `1..=254` (`hover_withins[idx - 1]`).
     hover_withins: Vec<(Anim, Anim)>,
-    /// Distinct non-zero `[f32; 4]` insets beyond `ZERO_INSET` (`0`), indexed at `1..=254`
-    /// (`insets[idx - 1]`).
-    insets: Vec<[f32; 4]>,
     /// Distinct inherited `El::lang` tags beyond `NO_LANG` (`0`), indexed at `1..=254`.
     languages: Vec<Language>,
-    /// O(1) last-hit cache for consecutive siblings sharing the same non-zero inset.
-    last_inset: ([u32; 4], u8),
     /// O(1) last-hit cache for consecutive nodes sharing the same non-default spring.
     last_motion: ((u32, u32), u8),
     /// O(1) last-hit cache for consecutive nodes sharing the same explicit `El::lang`.
@@ -60,9 +55,7 @@ impl Default for NodeTables {
         Self {
             springs: Vec::new(),
             hover_withins: Vec::new(),
-            insets: Vec::new(),
             languages: Vec::new(),
-            last_inset: ([0u32; 4], Self::ZERO_INSET),
             last_motion: (spring_bits(crate::tok::motion::DEFAULT), Self::DEFAULT_MOTION),
             last_lang: (Language::UND, Self::NO_LANG),
         }
@@ -82,8 +75,6 @@ impl NodeTables {
     #[doc(hidden)] pub const NONE_MOTION: u8 = 1;
     /// Built-in sentinel for no inherited `hover_motion_within`.
     #[doc(hidden)] pub const NO_HOVER_WITHIN: u8 = 0;
-    /// Built-in sentinel for `[0.0; 4]` (all-zero bits) inset.
-    #[doc(hidden)] pub const ZERO_INSET: u8 = 0;
     /// Built-in sentinel for no inherited `El::lang`.
     #[doc(hidden)] pub const NO_LANG: u8 = 0;
     /// Overflow sentinel reading the corresponding field from [`super::NodeRare`].
@@ -91,7 +82,6 @@ impl NodeTables {
 
     const MAX_SPRINGS: usize = (Self::OVERFLOW as usize) - 2;
     const MAX_HOVER_WITHINS: usize = (Self::OVERFLOW as usize) - 1;
-    const MAX_INSETS: usize = (Self::OVERFLOW as usize) - 1;
     const MAX_LANGUAGES: usize = (Self::OVERFLOW as usize) - 1;
     const COMPACT_THRESHOLD: usize = 128;
 
@@ -140,30 +130,6 @@ impl NodeTables {
             return (self.hover_withins.len() as u8, None);
         }
         (Self::OVERFLOW, Some(Box::new(pair)))
-    }
-
-    /// Interns `inset` into `self.insets` by exact `f32::to_bits()` equality.
-    #[inline]
-    #[doc(hidden)] pub fn intern_inset(&mut self, inset: [f32; 4]) -> (u8, Option<[f32; 4]>) {
-        let bits = inset.map(f32::to_bits);
-        if bits == [0u32; 4] {
-            return (Self::ZERO_INSET, None);
-        }
-        if bits == self.last_inset.0 {
-            return (self.last_inset.1, None);
-        }
-        if let Some(pos) = self.insets.iter().position(|v| v.map(f32::to_bits) == bits) {
-            let idx = (pos + 1) as u8;
-            self.last_inset = (bits, idx);
-            return (idx, None);
-        }
-        if self.insets.len() < Self::MAX_INSETS {
-            self.insets.push(inset);
-            let idx = self.insets.len() as u8;
-            self.last_inset = (bits, idx);
-            return (idx, None);
-        }
-        (Self::OVERFLOW, Some(inset))
     }
 
     /// Interns `lang` into `self.languages`, returning `(idx, overflow)`.
@@ -243,7 +209,7 @@ impl NodeTables {
     }
 
     /// Resolves `n`'s inherited `El::hover_motion_within` curves, if any.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)] pub fn node_hover_within(&self, n: &Node) -> Option<(Anim, Anim)> {
         match n.hover_within_idx {
             Self::NO_HOVER_WITHIN => None,
@@ -272,25 +238,6 @@ impl NodeTables {
             self.node_hover_within(n).or_else(|| n.vis.hover_motion.as_deref().copied())
         } else {
             n.vis.hover_motion.as_deref().copied().or_else(|| self.node_hover_within(n))
-        }
-    }
-
-    /// Resolves `n`'s padding + border inset `[left, top, right, bottom]` in logical points.
-    #[inline(always)]
-    #[doc(hidden)] pub fn node_inset(&self, n: &Node) -> [f32; 4] {
-        match n.inset_idx {
-            Self::ZERO_INSET => [0.0; 4],
-            Self::OVERFLOW => n
-                .cold
-                .get()
-                .and_then(|c| c.rare.get())
-                .and_then(|r| r.inset_overflow)
-                .unwrap_or([0.0; 4]),
-            idx => {
-                let slot = (idx - 1) as usize;
-                debug_assert!(slot < self.insets.len(), "inset_idx {idx} out of range (len {})", self.insets.len());
-                self.insets.get(slot).copied().unwrap_or([0.0; 4])
-            }
         }
     }
 
@@ -324,46 +271,57 @@ impl NodeTables {
         n.hover_within_idx = idx;
     }
 
-    /// Updates `n`'s inset in place, clearing any prior overflow slot without allocating when
-    /// returning to a tabled or zero inset.
-    #[inline]
-    #[doc(hidden)] pub fn set_node_inset(&mut self, n: &mut Node, inset: [f32; 4]) {
-        let (idx, overflow) = self.intern_inset(inset);
-        if let Some(ov) = overflow {
-            n.cold_mut().rare_mut().inset_overflow = Some(ov);
-        } else if n.inset_idx == Self::OVERFLOW
-            && let Some(r) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-        {
-            r.inset_overflow = None;
-        }
-        n.inset_idx = idx;
-    }
-
     /// Whether any table has grown past half capacity and should compact stale entries on rest.
     #[inline]
     #[doc(hidden)] pub fn needs_compact(&self) -> bool {
-        self.insets.len() >= Self::COMPACT_THRESHOLD
-            || self.springs.len() >= Self::COMPACT_THRESHOLD
+        self.springs.len() >= Self::COMPACT_THRESHOLD
             || self.hover_withins.len() >= Self::COMPACT_THRESHOLD
             || self.languages.len() >= Self::COMPACT_THRESHOLD
     }
 
-    /// Re-interns every live node's `motion`, `hover_within`, and `inset` into fresh compact
-    /// tables, reclaiming stale entries and pulling recovered overflow nodes back into `u8` slots.
+    /// Re-interns only slots whose bit is set in `alive | parked` (iterated via trailing-zero
+    /// scan) plus any extra retained nodes (such as `parked_exiting_backup` payloads), skipping
+    /// dead tombstones.
     ///
-    /// Caller must ensure `nodes` holds every live `Node` referencing `self` (i.e. `spare_nodes`
-    /// is empty).
-    #[doc(hidden)] pub fn compact(&mut self, nodes: &mut [Node]) {
+    /// Caller must ensure no live or parked [`Node`] outside `slots` and `extra` (for example in
+    /// `CommitUndo` or `spare_tree`) references `self`.
+    #[doc(hidden)] pub fn compact_alive<'a>(
+        &mut self,
+        slots: &mut [Node],
+        alive: &[u64],
+        parked: &[u64],
+        extra: impl IntoIterator<Item = &'a mut Node>,
+    ) {
         let mut next = Self::default();
-        for n in nodes.iter_mut() {
-            let spring = self.node_motion(n);
-            let hw = self.node_hover_within(n);
-            let ins = self.node_inset(n);
-            let lang = self.node_lang(n);
-            next.set_node_motion(n, spring);
-            next.set_node_hover_within(n, hw);
-            next.set_node_inset(n, ins);
-            next.set_node_lang(n, lang);
+        let re_intern = |old: &Self, dst: &mut Self, n: &mut Node| {
+            let spring = old.node_motion(n);
+            let hw = old.node_hover_within(n);
+            let lang = old.node_lang(n);
+            dst.set_node_motion(n, spring);
+            dst.set_node_hover_within(n, hw);
+            dst.set_node_lang(n, lang);
+        };
+        let len = slots.len();
+        let words = alive.len().max(parked.len());
+        for word_idx in 0..words {
+            let Some(base) = word_idx.checked_mul(64) else { break };
+            if base >= len {
+                break;
+            }
+            let mut word = alive.get(word_idx).copied().unwrap_or(0)
+                | parked.get(word_idx).copied().unwrap_or(0);
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let s = base + bit;
+                if s >= len {
+                    break;
+                }
+                re_intern(self, &mut next, &mut slots[s]);
+            }
+        }
+        for n in extra {
+            re_intern(self, &mut next, n);
         }
         *self = next;
     }
@@ -373,12 +331,11 @@ impl NodeTables {
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
         vec_cap_bytes(&self.springs)
             .saturating_add(vec_cap_bytes(&self.hover_withins))
-            .saturating_add(vec_cap_bytes(&self.insets))
             .saturating_add(vec_cap_bytes(&self.languages))
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn table_lens(&self) -> (usize, usize, usize) {
-        (self.springs.len(), self.hover_withins.len(), self.insets.len())
+    #[doc(hidden)] pub fn table_lens(&self) -> (usize, usize) {
+        (self.springs.len(), self.hover_withins.len())
     }
 }

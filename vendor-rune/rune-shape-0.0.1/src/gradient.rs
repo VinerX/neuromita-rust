@@ -1,5 +1,7 @@
 //! Linear and radial colour gradients and 2D rotation helpers for [`Shape`](super::Shape).
 
+use std::sync::Arc;
+
 use rune_core::color::Color;
 
 /// Maximum colour stops stored on a [`Gradient`].
@@ -46,11 +48,11 @@ pub enum GradientKind {
 
 /// Compact stop storage: `0` or `2` normalized `(position, color)` stops live inline with zero
 /// heap allocation (single-stop inputs always expand to `[(0.0, c), (1.0, c)]`); ramps of `3..`
-/// stops spill to a boxed slice.
+/// stops spill to a reference-counted slice so clones and geometry transforms share them.
 enum Stops {
     Empty,
     Pair([(f32, Color); 2]),
-    Heap(Box<[(f32, Color)]>),
+    Heap(Arc<[(f32, Color)]>),
 }
 
 impl Stops {
@@ -69,6 +71,9 @@ impl Stops {
     }
 
     fn map_alpha(&self, a: f32) -> Self {
+        if a == 1.0 {
+            return self.clone();
+        }
         let scale = |(t, c): (f32, Color)| (t, Color { a: c.a * a, ..c });
         match self {
             Self::Empty => Self::Empty,
@@ -89,7 +94,7 @@ impl Clone for Stops {
         match self {
             Self::Empty => Self::Empty,
             Self::Pair(pair) => Self::Pair(*pair),
-            Self::Heap(v) => Self::Heap(v.clone()),
+            Self::Heap(v) => Self::Heap(Arc::clone(v)),
         }
     }
 }
@@ -97,6 +102,12 @@ impl Clone for Stops {
 impl PartialEq for Stops {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
+        // Stop positions `t` are filtered to finite `0.0..=1.0`; `Color` channels are kept as
+        // passed, so a shared `Heap` ramp containing a `NaN` channel equals its own clones
+        // (matching `Area` and `DiagramPathSpec` and keeping `LiveShape::set` diffing `O(1)`).
+        if let (Self::Heap(a), Self::Heap(b)) = (self, other) && Arc::ptr_eq(a, b) {
+            return true;
+        }
         self.as_slice() == other.as_slice()
     }
 }
@@ -169,7 +180,7 @@ fn normalize_stops(raw: &[(f32, Color)]) -> Stops {
             u64::from(rune_core::sort::f32_sort_key(s.0))
         });
         vec.truncate(MAX_STOPS);
-        Stops::Heap(vec.into_boxed_slice())
+        Stops::Heap(Arc::from(vec))
     } else {
         match count {
             0 => Stops::Empty,
@@ -503,7 +514,8 @@ impl super::Shape {
     pub fn fill_gradient(mut self, points: impl Into<Vec<[f32; 2]>>, gradient: Gradient) -> super::Shape {
         let points = points.into();
         if points.len() >= 3 && !gradient.is_empty() {
-            self.ops.push(super::Op::FillGradient { points, gradient: Box::new(gradient) });
+            let gradient = self.push_gradient(gradient);
+            self.ops.push(super::Op::FillGradient { points, gradient });
         }
         self
     }
@@ -530,7 +542,8 @@ impl super::Shape {
             .map(|sub| sub.points.clone())
             .collect();
         if !contours.is_empty() {
-            self.ops.push(super::Op::FillCompoundGradient { contours, rule, gradient: Box::new(gradient) });
+            let gradient = self.push_gradient(gradient);
+            self.ops.push(super::Op::FillCompoundGradient { contours, rule, gradient });
         }
         self
     }
@@ -538,7 +551,8 @@ impl super::Shape {
     /// Fills pre-triangulated `area` with `gradient`.
     pub fn fill_area_gradient(mut self, area: &super::Area, gradient: Gradient) -> super::Shape {
         if !area.is_empty() && !gradient.is_empty() {
-            self.ops.push(super::Op::FillAreaGradient { area: area.clone(), gradient: Box::new(gradient) });
+            let gradient = self.push_gradient(gradient);
+            self.ops.push(super::Op::FillAreaGradient { area: area.clone(), gradient });
         }
         self
     }
@@ -575,7 +589,8 @@ impl super::Shape {
     ) -> super::Shape {
         if !gradient.is_empty() && rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
             let radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
-            self.ops.push(super::Op::RectGradient { rect, radii, gradient: Box::new(gradient) });
+            let gradient = self.push_gradient(gradient);
+            self.ops.push(super::Op::RectGradient { rect, radii, gradient });
         }
         self
     }
@@ -588,6 +603,7 @@ impl super::Shape {
         }
         let (sin, cos) = radians.sin_cos();
         let rot = |p: [f32; 2]| rotate_point(p, pivot, sin, cos);
+        let gradients = self.gradients.iter().map(|g| g.rotated(radians, pivot)).collect();
         let ops = self.ops.iter().map(|op| match op {
             super::Op::Stroke { points, closed, width, cap, color } => super::Op::Stroke {
                 points: points.iter().copied().map(rot).collect(),
@@ -649,23 +665,23 @@ impl super::Shape {
             })),
             super::Op::FillGradient { points, gradient } => super::Op::FillGradient {
                 points: points.iter().copied().map(rot).collect(),
-                gradient: Box::new(gradient.rotated(radians, pivot)),
+                gradient: *gradient,
             },
             super::Op::FillCompoundGradient { contours, rule, gradient } => super::Op::FillCompoundGradient {
                 contours: contours.iter().map(|c| c.iter().copied().map(rot).collect()).collect(),
                 rule: *rule,
-                gradient: Box::new(gradient.rotated(radians, pivot)),
+                gradient: *gradient,
             },
             super::Op::FillAreaGradient { area, gradient } => super::Op::FillAreaGradient {
                 area: area.rotated(radians, pivot),
-                gradient: Box::new(gradient.rotated(radians, pivot)),
+                gradient: *gradient,
             },
             super::Op::RectGradient { rect, radii, gradient } => super::Op::FillGradient {
                 points: rounded_rect_points(*rect, *radii).into_iter().map(rot).collect(),
-                gradient: Box::new(gradient.rotated(radians, pivot)),
+                gradient: *gradient,
             },
         }).collect();
-        super::Shape { ops, view_box: self.view_box, fixed_arity: self.fixed_arity }
+        super::Shape { ops, gradients, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }
 }
 

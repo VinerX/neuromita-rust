@@ -241,7 +241,7 @@ fn env_char_at_rejects_wrapping_pointer_and_length_pairs() {
     }
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 fn assert_traps(f: impl FnOnce()) {
     let err = catch_unwind(AssertUnwindSafe(f)).expect_err("expected wasm trap");
     let msg = err
@@ -252,10 +252,10 @@ fn assert_traps(f: impl FnOnce()) {
     assert_eq!(msg, "highlights: wasm trap");
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 #[test]
 fn native_rt_traps_on_overflowing_offsets_and_invalid_lang_ids() {
-    let mut wasm = Wasm::new();
+    let mut wasm = Wasm::new_patched();
     let mem_len = wasm.mem.len() as i32;
 
     assert_traps(|| {
@@ -319,7 +319,7 @@ fn native_rt_traps_on_overflowing_offsets_and_invalid_lang_ids() {
         let _ = wasm.highlight_records(Lang::AUTO, "let x = 1;");
     });
     assert_traps(|| {
-        let _ = wasm.highlight_records(Lang(langs::NAMES.len() as u8), "let x = 1;");
+        let _ = wasm.highlight_records(Lang(langs::NAME_COUNT as u8), "let x = 1;");
     });
 
     let rust = Lang::from_name("rust").unwrap();

@@ -66,7 +66,7 @@ fn el_key_and_node_key_inline_boundaries_utf8_and_rc_sharing() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 136);
+        assert!(std::mem::size_of::<Node>() <= 104);
         assert_eq!(std::mem::size_of::<TextSpec>(), 112);
         assert_eq!(std::mem::size_of::<TextStr>(), 24);
         assert_eq!(std::mem::size_of::<ElKey>(), 24);
@@ -198,11 +198,83 @@ fn el_key_and_node_key_inline_boundaries_utf8_and_rc_sharing() {
     for key in ["row-49999", UTF8_14, S15, S23] {
         let node = rt
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .expect("flattened keyed node");
         assert_eq!(node.key.is_inline(), key.len() <= NodeKey::INLINE_CAP);
         assert_eq!(node.key.is_shared(), key.len() > NodeKey::INLINE_CAP);
     }
+}
+
+#[test]
+fn el_key_as_bytes_matches_as_deref_across_variants() {
+    assert_eq!(ElKey::NONE.as_bytes(), None);
+    let cases = [
+        "",
+        "a",
+        "row-42",
+        "é🦀",
+        "0123456789abcde",
+        "0123456789012345678901",
+        "01234567890123456789012",
+        "ééééééé",
+    ];
+    for raw in cases {
+        let e = el().key(raw);
+        assert_eq!(e.key.as_bytes(), Some(raw.as_bytes()));
+        assert_eq!(e.key.as_bytes(), e.key.as_deref().map(str::as_bytes));
+    }
+    for raw in ["short-rc", "é🦀", "long-shared-rc-key-exceeding-twenty-two-bytes"] {
+        let e = el().key(Rc::<str>::from(raw));
+        assert_eq!(e.key.as_bytes(), Some(raw.as_bytes()));
+    }
+}
+
+#[test]
+fn el_key_set_from_row_key_matches_el_key() {
+    use super::virtual_list::RowKey;
+
+    let s15 = "a".repeat(15);
+    let s16 = "b".repeat(16);
+    let s22 = "c".repeat(22);
+    let s23 = "d".repeat(23);
+    let s40 = "e".repeat(40);
+    let cases = [
+        "",
+        "a",
+        "row-42",
+        "0123456789",
+        "0123456789a",
+        s15.as_str(),
+        s16.as_str(),
+        s22.as_str(),
+        s23.as_str(),
+        s40.as_str(),
+        "é🦀",
+        "ééééééé",
+        "🦀🦀🦀🦀",
+        "ééééééééééé",
+        "éééééééééééé",
+        "café-spilled-row-key-with-π-and-🦀",
+    ];
+    for raw in cases {
+        let rk = RowKey::new(raw);
+        let expected = el().key(rk.as_str());
+        let mut actual = ElKey::NONE;
+        actual.set_from_row_key(&rk);
+        assert_eq!(actual.as_deref(), expected.key.as_deref(), "as_deref mismatch for {raw:?}");
+        assert_eq!(actual.as_bytes(), expected.key.as_bytes(), "as_bytes mismatch for {raw:?}");
+        assert_eq!(actual.is_inline(), expected.key.is_inline(), "is_inline mismatch for {raw:?}");
+        assert_eq!(actual.shared_str(), expected.key.shared_str(), "shared_str mismatch for {raw:?}");
+    }
+
+    let mut slot = ElKey::NONE;
+    let spilled = RowKey::new(&s40);
+    let short = RowKey::new("cell-7");
+    slot.set_from_row_key(&spilled);
+    assert_eq!(slot.as_deref(), Some(s40.as_str()));
+    assert!(!slot.is_inline());
+    slot.set_from_row_key(&short);
+    assert_eq!(slot.as_deref(), Some("cell-7"));
+    assert_eq!(slot.is_inline(), "cell-7".len() <= ElKey::INLINE_CAP);
 }

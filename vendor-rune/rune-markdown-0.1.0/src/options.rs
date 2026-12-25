@@ -29,6 +29,15 @@ impl Options {
     pub const ENABLE_GFM: Self = Self(1 << 11);
     /// Enables GFM bare-URL autolinks (`http://`, `https://`, `www.`) independently.
     pub const ENABLE_AUTOLINKS: Self = Self(1 << 12);
+    /// Omits synthetic empty [`crate::Tag::TableCell`] events for absent trailing columns in short
+    /// GFM table rows. Intentionally excluded from [`Self::all`] so extension-only callers preserve
+    /// GFM/HTML-parity cell padding.
+    pub const NO_TABLE_CELL_PADDING: Self = Self(1 << 13);
+    /// Allows a GFM pipe table (when [`Self::ENABLE_TABLES`] is also set) to interrupt a
+    /// multi-line paragraph without a preceding blank line when the immediately preceding line
+    /// contains an unescaped `|` and matches the delimiter row's column count. Intentionally
+    /// excluded from [`Self::all`] so extension-only callers preserve `pulldown-cmark` 0.13 parity.
+    pub const TABLES_INTERRUPT_PARAGRAPH: Self = Self(1 << 14);
 
     const ALL_BITS: u32 = Self::ENABLE_TABLES.0
         | Self::ENABLE_FOOTNOTES.0
@@ -40,13 +49,18 @@ impl Options {
         | Self::ENABLE_GFM.0
         | Self::ENABLE_AUTOLINKS.0;
 
+    /// All recognized option bits, including opt-in behavior flags excluded from [`Self::all`].
+    const KNOWN_BITS: u32 =
+        Self::ALL_BITS | Self::NO_TABLE_CELL_PADDING.0 | Self::TABLES_INTERRUPT_PARAGRAPH.0;
+
     /// Returns an empty set of options (strict CommonMark).
     #[must_use]
     pub const fn empty() -> Self {
         Self(0)
     }
 
-    /// Returns a set containing every supported option.
+    /// Returns a set containing every supported syntax extension (excluding opt-in modifiers such
+    /// as [`Self::NO_TABLE_CELL_PADDING`] and [`Self::TABLES_INTERRUPT_PARAGRAPH`]).
     #[must_use]
     pub const fn all() -> Self {
         Self(Self::ALL_BITS)
@@ -61,7 +75,7 @@ impl Options {
     /// Constructs an [`Options`] value from raw bits, clearing unknown flags.
     #[must_use]
     pub const fn from_bits_truncate(bits: u32) -> Self {
-        Self(bits & Self::ALL_BITS)
+        Self(bits & Self::KNOWN_BITS)
     }
 
     /// Returns `true` if no options are set.
@@ -186,6 +200,34 @@ impl Not for Options {
     type Output = Self;
 
     fn not(self) -> Self {
-        Self(!self.0 & Self::ALL_BITS)
+        Self(!self.0 & Self::KNOWN_BITS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Options;
+
+    #[test]
+    fn no_table_cell_padding_round_trips_without_changing_all() {
+        assert!(!Options::all().contains(Options::NO_TABLE_CELL_PADDING));
+        assert_eq!(
+            Options::from_bits_truncate(Options::NO_TABLE_CELL_PADDING.bits()),
+            Options::NO_TABLE_CELL_PADDING,
+        );
+        let combined = Options::ENABLE_TABLES | Options::NO_TABLE_CELL_PADDING;
+        assert_eq!(Options::from_bits_truncate(combined.bits() | (1 << 31)), combined);
+        assert_eq!(combined & !Options::ENABLE_MATH, combined);
+        assert!(!Options::all().contains(Options::TABLES_INTERRUPT_PARAGRAPH));
+        assert_ne!(
+            Options::NO_TABLE_CELL_PADDING,
+            Options::TABLES_INTERRUPT_PARAGRAPH
+        );
+        assert_eq!(
+            Options::from_bits_truncate(Options::TABLES_INTERRUPT_PARAGRAPH.bits()),
+            Options::TABLES_INTERRUPT_PARAGRAPH,
+        );
+        let both = combined | Options::TABLES_INTERRUPT_PARAGRAPH;
+        assert_eq!(Options::from_bits_truncate(both.bits() | (1 << 31)), both);
     }
 }

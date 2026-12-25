@@ -277,7 +277,7 @@ impl ColorPicker {
         }
 
         let thumb = |key: &str, x: f32, y: f32| {
-            el().key(key.to_owned())
+            el().key(key)
                 .size(THUMB, THUMB)
                 .absolute(x - THUMB * 0.5, y - THUMB * 0.5)
                 .radius(THUMB * 0.5)
@@ -287,7 +287,7 @@ impl ColorPicker {
                 .a11y_hidden()
         };
         let layer =
-            |key: &str| el().key(key.to_owned()).size(w, h).absolute(0.0, 0.0).radius(k.radius.sm).a11y_hidden();
+            |key: &str| el().key(key).size(w, h).absolute(0.0, 0.0).radius(k.radius.sm).a11y_hidden();
         let pure = Hsv { h: hsv.h, s: 1.0, v: 1.0 }.to_color();
         let square = el()
             .key("square")
@@ -297,7 +297,8 @@ impl ColorPicker {
             .child(layer("whites").linear_gradient(FRAC_PI_2, [(0.0, Color::WHITE), (1.0, Color::WHITE.alpha(0.0))]))
             .child(layer("blacks").gradient(Color::BLACK.alpha(0.0), Color::BLACK))
             .child(thumb("square-thumb", hsv.s * w, (1.0 - hsv.v) * h));
-        let square = picker.wire_plane(k.focus_ring(square, 2.0, 2.0));
+        let fr = k.focus_ring_metrics();
+        let square = picker.wire_plane(k.focus_ring(square, fr.width, fr.offset));
 
         let hue_stops: [(f32, Color); 7] =
             std::array::from_fn(|i| (i as f32 / 6.0, Hsv { h: i as f32 * 60.0, s: 1.0, v: 1.0 }.to_color()));
@@ -307,7 +308,7 @@ impl ColorPicker {
             .radius(STRIP_H * 0.5)
             .linear_gradient(FRAC_PI_2, hue_stops)
             .child(thumb("hue-thumb", hsv.h / 360.0 * w, STRIP_H * 0.5).fill(pure));
-        let hue = picker.wire_hue(k.focus_ring(hue, 2.0, 2.0));
+        let hue = picker.wire_hue(k.focus_ring(hue, fr.width, fr.offset));
 
         let mut root = picker.wire_group(col().gap(10.0).w(w).items_start(), self.label.as_deref());
         if let Some(l) = &self.label {
@@ -350,7 +351,7 @@ impl ColorPicker {
                 if chosen {
                     e = e.outline(2.0, 2.0, c.border_strong);
                 }
-                group = group.child(picker.wire_swatch(k.focus_ring(e, 2.0, 2.0), sw, i, n));
+                group = group.child(picker.wire_swatch(k.focus_ring(e, fr.width, fr.offset), sw, i, n));
             }
             root = root.child(group);
         }

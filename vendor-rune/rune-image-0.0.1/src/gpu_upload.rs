@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 mod dispatch;
 mod payload;
+mod pin;
 
 pub use dispatch::{
     GpuImageUploader, flush_pending_pre_device_tails, register_gpu_uploader,
@@ -20,7 +21,7 @@ pub use dispatch::{
 };
 pub(crate) use dispatch::{
     BudgetTailPublish, dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload,
-    dispatch_gpu_upload_for_pixels, has_live_uploader, on_budget_cleared,
+    dispatch_gpu_upload_for_pixels, has_live_uploader, notify_slots_unpinned, on_budget_cleared,
     publish_budget_tails_on_decode, schedule_tail_publish_or_defer,
     start_budget_heads_after_decode,
 };
@@ -33,6 +34,7 @@ pub(crate) use dispatch::has_any_live_uploader_for_epoch;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use dispatch::set_allowed_gpu_uploaders_for_test;
 pub use payload::GpuUploadPayload;
+pub(crate) use pin::GpuPinSet;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
 
@@ -53,7 +55,7 @@ pub mod test_scope {
     static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
     static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNED_EPOCH: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -216,6 +218,7 @@ struct GpuResidentInner {
     in_flight_tails: Vec<(u64, u64, usize)>,
     /// Target device awaiting an async `with_gpu_only(true)` reload before GPU upload.
     pending_reload: PendingReload,
+    pins: Vec<(u64, u32)>,
 }
 
 /// Per-image off-UI-thread GPU residency slot, shared by [`State`] and [`crate::Pixels`].
@@ -226,6 +229,7 @@ pub struct GpuResidentSlot {
     has_resident: AtomicBool,
     has_tail: AtomicBool,
     warm_requested: AtomicBool,
+    has_pins: AtomicBool,
     inner: Mutex<GpuResidentInner>,
 }
 
@@ -235,6 +239,7 @@ impl GpuResidentSlot {
             has_resident: AtomicBool::new(false),
             has_tail: AtomicBool::new(false),
             warm_requested: AtomicBool::new(false),
+            has_pins: AtomicBool::new(false),
             inner: Mutex::new(GpuResidentInner::default()),
         }
     }
@@ -247,6 +252,25 @@ impl GpuResidentSlot {
     #[inline]
     pub(crate) fn warm_requested(&self) -> bool {
         self.warm_requested.load(Ordering::Acquire)
+    }
+
+    /// Drops all cached GPU head/tail handles when stale-while-revalidate swaps pixels in place.
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+    pub(crate) fn clear_all(&self) {
+        let (entries, tails) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight.clear();
+            inner.in_flight_tails.clear();
+            inner.pending_reload = PendingReload::None;
+            self.has_resident.store(false, Ordering::Release);
+            self.has_tail.store(false, Ordering::Release);
+            (
+                std::mem::take(&mut inner.entries),
+                std::mem::take(&mut inner.tails),
+            )
+        };
+        drop(entries);
+        drop(tails);
     }
 
     pub(crate) fn note_pending_reload(&self, target_device: Option<u64>) {

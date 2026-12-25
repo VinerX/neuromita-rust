@@ -120,6 +120,7 @@ impl ImageAtlas {
                 list.retain(|&lv| lv != key.1);
                 if list.is_empty() {
                     self.head_slots_by_source.remove(&key.0);
+                    self.gpu_pins.clear_awaiting_replacement(key.0);
                 }
             }
         } else if page.is_tail_page() {
@@ -202,6 +203,7 @@ impl ImageAtlas {
     /// Rebuilds the O(1) source/free/shown/unmanaged indices after a full-retain maintenance pass
     /// (`rest`, `trim_unused`, non-budgeted `end_frame`, or event-ring overflow resync).
     pub(super) fn rebuild_budget_indices(&mut self) {
+        self.budget_scratch.invalidate();
         self.head_slots_by_source.clear();
         self.tail_slots_by_source.clear();
         self.shared_tail_pages.clear();

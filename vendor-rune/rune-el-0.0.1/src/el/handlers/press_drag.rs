@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::{
     Drag, DragEndHandler, DragHandler, IntoPressHandler, PointerEvent, PointerHandler, PointerPress,
-    SwipeEdge, TxHandler, into_press,
+    SwipeEdge, TxHandler, zst_cache::CachedHandler,
 };
 use crate::el::{DragOutFn, El, PointerFn, PressFn, RoleTag, Tx};
 use crate::states::{StateRef, downcast, downcast_ref};
@@ -62,11 +62,11 @@ impl El {
     /// combined `Rc` that runs the previously installed handler first and `handler` second,
     /// reborrowing state across both layers, meeting [`Tx::live_only`] / [`Tx::local_only`] flags,
     /// and leaving the element's current role intact.
-    pub fn chain_on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
-        let promote = into_press::chain_press_into(&mut self.handlers.on_press, handler);
-        if promote && self.role.is_group() {
-            self.role = RoleTag::BUTTON;
-        }
+    #[inline] pub fn chain_on_press<M>(self, handler: impl IntoPressHandler<M>) -> Self { self.chain_on_press_inner(handler.into_tx_handler().0) }
+
+    #[inline(never)] fn chain_on_press_inner(mut self, handler: PressFn) -> Self {
+        let promote = super::setters::chain_press_fn(&mut self.handlers.on_press, handler);
+        if promote && self.role.is_group() { self.role = RoleTag::BUTTON; }
         self
     }
     /// A press on a surface that isn't a control: a pane that clears a selection or takes
@@ -84,6 +84,21 @@ impl El {
         self.handlers.on_press = Some(handler);
         self.focusable(false)
     }
+
+    /// Like [`El::on_background_press`], but preserves any previously installed press handler on
+    /// this element instead of overwriting it.
+    ///
+    /// When no press handler is installed yet, moves a [`TxHandler`]'s `Rc` straight into the slot
+    /// with zero extra allocation (or allocates a single `Rc` for a typed closure). When a handler
+    /// is already installed, runs the previously installed handler first and `handler` second,
+    /// reborrowing state across both layers and meeting [`Tx::live_only`] / [`Tx::local_only`]
+    /// flags. Unlike [`El::chain_on_press`], this never promotes the element's role to `"button"`;
+    /// unlike [`El::on_background_press`], it leaves the element's existing focusability intact
+    /// (avoiding clearing `.focusable(true)` or allocating cold focus state when unset).
+    #[inline] pub fn chain_on_background_press<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.chain_on_background_press_inner(handler.into_tx_handler().0)
+    }
+
     /// Runs on the second of two presses on this element, as a double-click does: the second
     /// press lands within the system double-click interval of the first and within 4 pt of it,
     /// and releases inside. `on_press` still runs for each press, the first one right away, so a
@@ -116,6 +131,13 @@ impl El {
         self.handlers.on_middle_press = Some(handler);
         self
     }
+
+    /// Chains a middle-click handler after any [`El::on_middle_press`] already installed on this
+    /// element without altering its role.
+    #[inline] pub fn chain_on_middle_press<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.chain_on_middle_press_inner(handler.into_tx_handler().0)
+    }
+
     /// Installs a pointer-only primary press handler for a non-empty modifier chord (`Alt+click`,
     /// `Cmd+click`, `Ctrl+Shift+click`, etc.) without promoting the element's role to `"button"`,
     /// advertising an AccessKit `Click` action, taking keyboard focus, or showing pressed paint.
@@ -156,12 +178,12 @@ impl El {
     /// the element's own points as well. The Menu key and Shift+F10 call it too, while this
     /// element, one inside it, or a container naming it with [`El::active_descendant`] is
     /// focused and no key handler took the key, at that element's bottom-left.
-    pub fn on_secondary_press<S: 'static>(
+    #[inline] pub fn on_secondary_press<S: 'static>(
         self,
         f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static,
     ) -> Self {
-        self.on_secondary_press_inner(Rc::new(move |s, p, tx| {
-            f(downcast::<S>(s), p.window(), tx);
+        self.on_secondary_press_inner(<PointerFn as CachedHandler>::get_or_init::<OnSecondaryPress, S, _>(f, |f| -> PointerFn {
+            Rc::new(move |s, p, tx| f(downcast::<S>(s), p.window(), tx))
         }))
     }
 
@@ -227,11 +249,11 @@ impl El {
     /// [`crate::PayloadDragOutcome::HandedOff`]). When `on_drag_payload` returns `None`, `drag_out`
     /// starts immediately on crossing the threshold. Without `on_drag_payload`, a `drag_out`
     /// element never runs its `on_drag`; a press released before the threshold still runs `on_press`.
-    pub fn drag_out<S: 'static>(
-        self,
-        f: impl Fn(&S) -> Option<crate::DragItem> + 'static,
-    ) -> Self {
-        self.drag_out_inner(Rc::new(move |s| f(downcast_ref::<S>(s))))
+    #[inline] pub fn drag_out<S: 'static>(self, f: impl Fn(&S) -> Option<crate::DragItem> + 'static) -> Self {
+        self.drag_out_inner(<DragOutFn as CachedHandler>::get_or_init::<DragOut, S, _>(
+            f,
+            |f| -> DragOutFn { Rc::new(move |s| f(downcast_ref::<S>(s))) },
+        ))
     }
 
     /// [`El::drag_out`] delivering read-only state via [`StateRef`] so non-generic component
@@ -239,19 +261,19 @@ impl El {
     ///
     /// Call [`StateRef::cast`] inside `f` to return `None` cleanly if a playground stage was
     /// dropped, or [`StateRef::downcast`] when `S` is required.
-    pub fn drag_out_handler(
-        self,
-        f: impl Fn(StateRef<'_>) -> Option<crate::DragItem> + 'static,
-    ) -> Self {
-        self.drag_out_inner(Rc::new(move |s| f(StateRef::new(s))))
+    #[inline] pub fn drag_out_handler(self, f: impl Fn(StateRef<'_>) -> Option<crate::DragItem> + 'static) -> Self {
+        self.drag_out_inner(<DragOutFn as CachedHandler>::get_or_init::<DragOutHandler, (), _>(
+            f,
+            |f| -> DragOutFn { Rc::new(move |s| f(StateRef::new(s))) },
+        ))
     }
 
     /// [`El::drag_out`] for a component that doesn't read the app's state, so it works in any app.
-    pub fn drag_out_any(
-        self,
-        f: impl Fn() -> Option<crate::DragItem> + 'static,
-    ) -> Self {
-        self.drag_out_inner(Rc::new(move |_| f()))
+    #[inline] pub fn drag_out_any(self, f: impl Fn() -> Option<crate::DragItem> + 'static) -> Self {
+        self.drag_out_inner(<DragOutFn as CachedHandler>::get_or_init::<DragOutAny, (), _>(
+            f,
+            |f| -> DragOutFn { Rc::new(move |_| f()) },
+        ))
     }
 
     #[inline(never)]
@@ -433,4 +455,21 @@ impl El {
     ) -> Self {
         self.on_drag_end_handler(DragEndHandler::new(f))
     }
+
+    #[inline(never)]
+    fn chain_on_background_press_inner(mut self, handler: PressFn) -> Self {
+        let _ = super::setters::chain_press_fn(&mut self.handlers.on_press, handler);
+        self
+    }
+
+    #[inline(never)]
+    fn chain_on_middle_press_inner(mut self, handler: PressFn) -> Self {
+        let _ = super::setters::chain_press_fn(&mut self.handlers.on_middle_press, handler);
+        self
+    }
 }
+
+struct OnSecondaryPress;
+struct DragOut;
+struct DragOutHandler;
+struct DragOutAny;

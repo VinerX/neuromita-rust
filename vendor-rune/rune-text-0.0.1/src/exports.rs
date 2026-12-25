@@ -324,11 +324,14 @@ pub use crate::layout::underline::line_end;
 pub use crate::layout::underline::underline_edges;
 #[doc(hidden)]
 pub use crate::layout::underline::underline_edges_with_end;
+#[doc(hidden)]
+pub use crate::measure::ContentWidthsBatch;
 pub use crate::measure::FamiliesGuard;
 pub use crate::measure::FontsGuard;
 pub use crate::measure::MeasuredLineMetrics;
 pub use crate::measure::MiddleFit;
 pub use crate::measure::MiddleTruncate;
+pub use crate::measure::MiddleTruncateOptions;
 pub use crate::measure::TextInk;
 #[doc(hidden)]
 pub use crate::measure::active_measurer;
@@ -339,6 +342,7 @@ pub use crate::measure::content_widths;
 pub use crate::measure::content_widths_styled;
 pub use crate::measure::content_widths_with;
 pub use crate::measure::fit_middle;
+pub use crate::measure::fit_middle_with;
 pub use crate::measure::font_epoch;
 pub use crate::measure::ink;
 #[doc(hidden)]
@@ -363,9 +367,16 @@ pub use crate::measure::measure_lines_styled;
 pub use crate::measure::measure_lines_with;
 pub use crate::measure::measure_styled;
 pub use crate::measure::measure_with;
+#[doc(hidden)]
+pub use crate::measure::metrics_invalidation_epoch;
+#[doc(hidden)]
+pub use crate::measure::metrics_scope_stamp;
+pub use crate::measure::metrics_stamp;
 pub use crate::measure::primary_extents;
 #[doc(hidden)]
 pub use crate::measure::stream_line_metrics_with;
+#[doc(hidden)]
+pub use crate::measure::with_content_widths;
 pub use crate::measure::with_families;
 pub use crate::measure::with_fonts;
 pub use crate::measurer::CaretSide;
@@ -400,6 +411,8 @@ pub use crate::paragraphs::Pieces;
 pub use crate::paragraphs::{ResolvedParagraph, ResolvedParagraphs};
 #[doc(hidden)]
 pub use crate::paragraphs::PlacedLineWidget;
+#[doc(hidden)]
+pub use crate::paragraphs::{RangeBoundsCache, RangeEdgeBounds};
 pub use crate::paragraphs::TextFlow;
 #[doc(hidden)]
 pub use crate::paragraphs::TextLayout;

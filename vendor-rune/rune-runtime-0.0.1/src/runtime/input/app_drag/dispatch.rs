@@ -39,14 +39,14 @@ impl RuntimeCore {
                     let chain = self.drop_hit_chain(Some(at));
                     let target = self.app_drop_target_in_chain(&chain, app.states_ref(), &payload, true);
                     if let Some(ti) = target
-                        && let Some(drop_fn) = self.tree.nodes[ti]
+                        && let Some(drop_fn) = self.tree.node(ti)
                             .handlers
                             .app_drop
                             .as_ref()
                             .and_then(|d| d.drop_handler_for(&payload))
                     {
                         let point = self.pointer_event(ti, at.0, at.1);
-                        log_event!(self, "app-drag-drop {}", self.tree.nodes[ti].path);
+                        log_event!(self, "app-drag-drop {}", self.tree.node(ti).path);
                         drop_fn(app.states(), &payload, point, tx);
                         ran = true;
                         PayloadDragOutcome::Dropped
@@ -78,7 +78,7 @@ impl RuntimeCore {
         for_drop: bool,
     ) -> Option<usize> {
         chain.iter().copied().find(|&i| {
-            let Some(spec) = self.tree.nodes[i].handlers.app_drop.as_deref() else {
+            let Some(spec) = self.tree.node(i).handlers.app_drop.as_deref() else {
                 return false;
             };
             if for_drop {
@@ -99,17 +99,17 @@ impl RuntimeCore {
     ) -> bool {
         let chain = self.drop_hit_chain(Some(at));
         let next_idx = self.app_drop_target_in_chain(&chain, app.states_ref(), &payload, false);
-        let next_path = next_idx.map(|i| self.tree.nodes[i].path.clone());
+        let next_path = next_idx.map(|i| &self.tree.node(i).path);
         let same_target = self
             .pointer
             .app_drag
             .hovered
             .as_ref()
-            .is_some_and(|h| h.id == id && next_path.as_deref() == Some(h.path.as_str()));
+            .is_some_and(|h| h.id == id && next_path == Some(&h.path));
 
         if same_target {
             let Some(ti) = next_idx else { return false };
-            let on_hover = self.tree.nodes[ti]
+            let on_hover = self.tree.node(ti)
                 .handlers
                 .app_drop
                 .as_ref()
@@ -126,14 +126,14 @@ impl RuntimeCore {
 
         let mut ran = self.clear_app_drag_hover(app, tx);
         let Some(ti) = next_idx else { return ran };
-        let path = self.tree.nodes[ti].path.clone();
-        let on_hover = self.tree.nodes[ti]
+        let path = self.tree.node(ti).path.clone();
+        let on_hover = self.tree.node(ti)
             .handlers
             .app_drop
             .as_ref()
             .and_then(|d| d.on_hover.clone());
         self.pointer.app_drag.hovered = Some(HoveredAppDrop {
-            path: path.to_string(),
+            path,
             id,
             payload: payload.clone(),
             on_hover: on_hover.clone(),

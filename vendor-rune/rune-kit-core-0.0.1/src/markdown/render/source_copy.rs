@@ -146,9 +146,12 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
         }
         SrcNode::List(items) => {
             let mut touched: Option<(usize, usize)> = None;
+            let mut chunked_list = false;
             for t in sel.texts().iter().filter(|t| t.is_selected()) {
                 let rest = under_prefix(t.path(), prefix)?;
-                let idx = parse_prefixed_index(first_segment(rest), 'i')?;
+                let stripped = strip_chunk_prefix(rest);
+                chunked_list |= stripped.len() != rest.len();
+                let idx = parse_prefixed_index(first_segment(stripped), 'i')?;
                 touched = Some(touched.map_or((idx, idx), |(a, b)| (a.min(idx), b.max(idx))));
             }
             let (first, last) = touched?;
@@ -158,7 +161,7 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
             // Are all non-empty selectable texts belonging to touched items `first..=last` whole?
             let all_touched_whole = sel.texts().iter().filter(|t| {
                 under_prefix(t.path(), prefix)
-                    .and_then(|r| parse_prefixed_index(first_segment(r), 'i'))
+                    .and_then(|r| parse_prefixed_index(first_segment(strip_chunk_prefix(r)), 'i'))
                     .is_some_and(|idx| (first..=last).contains(&idx))
             }).all(|t| t.is_whole() || t.is_empty());
             if all_touched_whole {
@@ -172,7 +175,15 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
             // Partial selection within a single item: descend into a nested list or quote if
             // all selected texts live inside one child block of that item.
             if first == last {
-                let body_prefix = format!("{prefix}/i{first}/#1");
+                let body_prefix = if chunked_list {
+                    format!(
+                        "{prefix}/g{}/c{}/i{first}/#1",
+                        first / super::GROUP_BLOCKS,
+                        (first % super::GROUP_BLOCKS) / super::LEAF_SIZE,
+                    )
+                } else {
+                    format!("{prefix}/i{first}/#1")
+                };
                 let mut child_idx: Option<usize> = None;
                 for t in sel.texts().iter().filter(|t| t.is_selected()) {
                     let rest = under_prefix(t.path(), &body_prefix)?;
@@ -197,7 +208,7 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
 /// `starts`) that `sel` touches; when `sel` stays inside a single list block and covers one or
 /// more whole list items (top-level or nested), slices those items verbatim from `src`; returns
 /// `None` for partial intra-item selections so copying falls back to drawn text.
-fn strip_chunk_prefix(path: &str) -> &str {
+pub(super) fn strip_chunk_prefix(path: &str) -> &str {
     let Some((g, rest)) = path.split_once('/') else { return path };
     if parse_prefixed_index(g, 'g').is_none() {
         return path;
@@ -247,27 +258,27 @@ pub(in crate::markdown) fn source_copy(
     }
     let (first, last) = touched?;
     if first == last && !sel.texts().iter().filter(|t| block_of(t.path()) == Some(first)).all(|t| t.is_whole() || t.is_empty()) {
-        let owned_prefix;
-        let base_prefix = if chunked {
-            owned_prefix = format!(
+        let mut base_prefix = if chunked {
+            format!(
                 "g{}/c{}/b{first}",
                 first / super::GROUP_BLOCKS,
                 (first % super::GROUP_BLOCKS) / super::LEAF_SIZE,
-            );
-            owned_prefix.as_str()
+            )
         } else if windowed {
             let block_key = names.get(first).map_or_else(|| format!("b{first}"), Clone::clone);
-            let direct = format!("vblocks/{block_key}");
-            let padded = format!("{direct}/#0");
-            owned_prefix = if sel.texts().iter().filter(|t| t.is_selected()).all(|t| under_prefix(t.path(), &padded).is_some()) {
-                padded
-            } else {
-                direct
-            };
-            owned_prefix.as_str()
+            format!("vblocks/{block_key}")
         } else {
-            names.get(first)?.as_str()
+            names.get(first)?.clone()
         };
+        // A window's block spacing and `prose_text_width` each wrap the block, adding a `#0` step.
+        loop {
+            let wrapped = format!("{base_prefix}/#0");
+            if !sel.texts().iter().filter(|t| t.is_selected()).all(|t| under_prefix(t.path(), &wrapped).is_some()) {
+                break;
+            }
+            base_prefix = wrapped;
+        }
+        let base_prefix = base_prefix.as_str();
         // Fast path: only parse block source when selected texts sit under a list item (`i<n>`).
         let in_list = sel.texts().iter().filter(|t| t.is_selected()).any(|t| {
             under_prefix(t.path(), base_prefix)

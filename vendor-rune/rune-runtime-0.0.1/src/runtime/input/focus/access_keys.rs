@@ -10,8 +10,9 @@ use super::*;
 use crate::runtime::motion::live_check::fold_retained;
 use crate::{Key, KeyEvent, Modifier, Mods, PhysicalInput, PhysicalKeyCode as Code};
 
-thread_local! {
+rune_core::tls::thread_local! {
     static KEYBOARD_CUES: Cell<bool> = const { Cell::new(false) };
+    static HAS_NATIVE_MENUBAR: Cell<bool> = const { Cell::new(false) };
     static FOCUS_TARGET_KEYS: std::cell::RefCell<(Option<String>, Option<String>)> =
         const { std::cell::RefCell::new((None, None)) };
 }
@@ -58,6 +59,27 @@ pub fn keyboard_cues_visible() -> bool {
         }
     }
     let _restore = Restore(KEYBOARD_CUES.replace(show));
+    f()
+}
+
+/// Whether the active window currently serves a live native menu bar during the active view build.
+///
+/// Mirrors [`Cx::has_native_menubar`](crate::Cx::has_native_menubar) without threading `Cx`
+/// through helper constructors (matching [`keyboard_cues_visible`]). Returns `false` outside a
+/// view build.
+pub fn has_native_menubar() -> bool {
+    HAS_NATIVE_MENUBAR.get()
+}
+
+/// Runs `f` with [`has_native_menubar`] reporting `has`.
+#[doc(hidden)] pub fn with_native_menubar<T>(has: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HAS_NATIVE_MENUBAR.set(self.0);
+        }
+    }
+    let _restore = Restore(HAS_NATIVE_MENUBAR.replace(has));
     f()
 }
 
@@ -181,7 +203,7 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path().and_then(|path| {
             self.tree
                 .find_path(path, |i| !self.subtree_exiting(i))
-                .and_then(|i| self.tree.nodes[i].key.as_deref().map(str::to_owned))
+                .and_then(|i| self.tree.node(i).key.as_deref().map(str::to_owned))
         });
         let requested = match &self.kbd.focus_request {
             Some(focus_machine::FocusRequest::Focus(_, key, _, _)) => Some(key.clone()),
@@ -223,22 +245,23 @@ impl RuntimeCore {
     /// keyboard focus, else the last in tree order. Blocked behind active modals or `El::inert`.
     #[doc(hidden)] pub fn find_menu_bar_key(&self) -> Option<usize> {
         let mut fallback = None;
-        for i in (0..self.tree.nodes.len()).rev() {
-            let has = self.tree.nodes[i]
+        crate::runtime::input::for_each_rev_present_safe(&self.tree, |i| {
+            let has = self.tree.node(i)
                 .handlers
                 .get()
                 .is_some_and(|h| h.menu_bar_key.is_some());
             if !has || !self.allowed(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
-                continue;
+                return std::ops::ControlFlow::Continue(());
             }
             if self.focus_inside_layer(i) {
-                return Some(i);
+                return std::ops::ControlFlow::Break(i);
             }
             if fallback.is_none() {
                 fallback = Some(i);
             }
-        }
-        fallback
+            std::ops::ControlFlow::Continue(())
+        })
+        .or(fallback)
     }
 
     #[inline]
@@ -254,11 +277,11 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         let Some(idx) = self.find_menu_bar_key() else { return false };
-        let Some(f) = self.tree.nodes[idx].handlers.get().and_then(|h| h.menu_bar_key.clone())
+        let Some(f) = self.tree.node(idx).handlers.get().and_then(|h| h.menu_bar_key.clone())
         else {
             return false;
         };
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[idx].flow() == crate::el::Flow::Rtl);
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.node(idx).flow() == crate::el::Flow::Rtl);
         let took = Tx::took(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took && self.is_node_local_only(idx) {
@@ -270,23 +293,24 @@ impl RuntimeCore {
     /// The active reachable element with [`El::on_menu_shortcut`] (`fallback == false`) or
     /// [`El::on_menu_shortcut_fallback`] (`fallback == true`), preferring one that contains
     /// keyboard focus, else the last in tree order. Blocked behind active modals or `El::inert`.
-    fn find_menu_shortcut(&self, fallback: bool) -> Option<usize> {
+    pub(crate) fn find_menu_shortcut(&self, fallback: bool) -> Option<usize> {
         let mut found = None;
-        for i in (0..self.tree.nodes.len()).rev() {
-            let has = self.tree.nodes[i].handlers.get().is_some_and(|h| {
+        crate::runtime::input::for_each_rev_present_safe(&self.tree, |i| {
+            let has = self.tree.node(i).handlers.get().is_some_and(|h| {
                 if fallback { h.menu_shortcut_fallback.is_some() } else { h.menu_shortcut.is_some() }
             });
             if !has || !self.allowed(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
-                continue;
+                return std::ops::ControlFlow::Continue(());
             }
             if self.focus_inside_layer(i) {
-                return Some(i);
+                return std::ops::ControlFlow::Break(i);
             }
             if found.is_none() {
                 found = Some(i);
             }
-        }
-        found
+            std::ops::ControlFlow::Continue(())
+        })
+        .or(found)
     }
 
     /// Dispatches `ev` to the active reachable in-window menu shortcut handler (`fallback == false`
@@ -300,12 +324,12 @@ impl RuntimeCore {
         fallback: bool,
     ) -> bool {
         let Some(idx) = self.find_menu_shortcut(fallback) else { return false };
-        let Some(f) = self.tree.nodes[idx].handlers.get().and_then(|h| {
+        let Some(f) = self.tree.node(idx).handlers.get().and_then(|h| {
             if fallback { h.menu_shortcut_fallback.clone() } else { h.menu_shortcut.clone() }
         }) else {
             return false;
         };
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[idx].flow() == crate::el::Flow::Rtl);
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.node(idx).flow() == crate::el::Flow::Rtl);
         let took = Tx::took(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took && self.is_node_local_only(idx) {
@@ -401,7 +425,7 @@ impl RuntimeCore {
                             let mut one = self.transaction(app);
                             one.by_keys = true;
                             one.physical_key = Some(key);
-                            one.focused = self.focused_key().map(String::into_boxed_str);
+                            one.focused = self.focused_key().map(std::rc::Rc::<str>::from);
                             one.text_focused = self.text_focused();
                             one.key_repeat = false;
                             let took = self.dispatch_menu_bar_key(app, &ev, &mut one);

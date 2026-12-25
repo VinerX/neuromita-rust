@@ -62,13 +62,9 @@ impl RuntimeCore {
         if !self.images.set_animated_images_paused(paused) {
             return;
         }
-        self.paint.fast.invalidate_idle();
-        self.paint.keep.off_once = true;
+        crate::runtime::hooks::paint::on_animated_images_paused_changed(&mut self.paint, paused);
         if paused {
-            self.paint.fast.image_resume_pending = false;
             self.motion.clear_image_wake();
-        } else {
-            self.paint.fast.image_resume_pending = true;
         }
     }
 
@@ -206,7 +202,7 @@ impl RuntimeCore {
             if !self.host.backdrop_opaque_fallback {
                 return [0.0; 4];
             }
-            let root_fill = self.tree.nodes.get(self.app_root())
+            let root_fill = self.tree.get_node(self.app_root())
                 .map_or(Color::TRANSPARENT, |n| self.color(n.id, P_FILL, n.vis.fill));
             let c = if root_fill.a >= 1.0 {
                 root_fill
@@ -224,7 +220,7 @@ impl RuntimeCore {
                 [c.r, c.g, c.b, 1.0]
             };
         }
-        self.tree.nodes.get(self.app_root()).map_or([0.0, 0.0, 0.0, 1.0], |n| {
+        self.tree.get_node(self.app_root()).map_or([0.0, 0.0, 0.0, 1.0], |n| {
             let c = self.color(n.id, P_FILL, n.vis.fill);
             if c.a <= 0.0
                 && let Some(fill) = self.first_opaque_ground_fill(target)
@@ -245,12 +241,12 @@ impl RuntimeCore {
 
     /// Derives the pass clear colour from `self.instances[0]` when it is a plain, opaque,
     /// unclipped `KIND_RECT` covering all of `target` (device pixels) per
-    /// [`rune_render::draw::ground::ground_of`], so transparent-root shells (such as zoom wrappers
+    /// [`rune_render_core::draw::ground::ground_of`], so transparent-root shells (such as zoom wrappers
     /// whose first child paints the window background) match `cleared_ground_range` and skip
     /// shading `instances[0]`.
     #[inline]
     fn first_opaque_ground_fill(&self, target: [f32; 2]) -> Option<[f32; 4]> {
-        if self.paint.keep.built_srgb_blend != Some(self.paint.srgb_blend) {
+        if crate::runtime::hooks::paint::keep_built_srgb_blend(&self.paint) != Some(self.paint.srgb_blend) {
             return None;
         }
         let w = target[0].round();
@@ -259,17 +255,25 @@ impl RuntimeCore {
             return None;
         }
         let viewport = (w as u32, h as u32);
-        rune_render::draw::ground::ground_of(self.instances.first(), viewport, self.paint.srgb_blend)
+        rune_render_core::draw::ground::ground_of(self.instances.first(), viewport, self.paint.srgb_blend)
             .map(|g| g.fill)
     }
 }
 
+#[inline]
 #[doc(hidden)] pub fn glyph_uv_page(uv: [f32; 2]) -> ([f32; 2], f32) {
     let page = (uv[1] as u32) / crate::text::ATLAS_SIZE;
     ([uv[0], uv[1] - (page * crate::text::ATLAS_SIZE) as f32], page as f32)
 }
 
-#[doc(hidden)] pub fn glyph(q: &GlyphQuad, fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) -> Instance {
+#[inline]
+#[doc(hidden)] pub fn glyph_packed(
+    q: &GlyphQuad,
+    fill: [f32; 4],
+    clip: [f32; 4],
+    packed_fade: [u32; 4],
+    kind_param: f32,
+) -> Instance {
     if let Some(o) = q.outline {
         // `text::Outline`'s layout: radii.w > 0 tells the shader to read the outline store.
         return Instance {
@@ -277,10 +281,10 @@ impl RuntimeCore {
             radii: [o.pen[0], o.pen[1], o.scale, o.zoom],
             fill,
             border: [o.record as f32, o.hint as f32, o.radius, o.coverage as f32],
-            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+            params: [0.0, kind_param, 0.0, 1.0],
             uv: [0.0; 4],
             clip,
-            fade: crate::render::pack_fade(fade, clip, clip),
+            fade: packed_fade,
         };
     }
     let (uv, page) = glyph_uv_page(q.uv);
@@ -290,11 +294,15 @@ impl RuntimeCore {
         radii: [q.lcd as u8 as f32, 0.0, 0.0, 0.0],
         fill,
         border: [0.0; 4],
-        params: [0.0, KIND_GLYPH, page, 1.0],
+        params: [0.0, kind_param, page, 1.0],
         uv: [uv[0], uv[1], 0.0, 0.0],
         clip,
-        fade: crate::render::pack_fade(fade, clip, clip),
+        fade: packed_fade,
     }
+}
+
+#[doc(hidden)] pub fn glyph(q: &GlyphQuad, fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) -> Instance {
+    glyph_packed(q, fill, clip, crate::render::pack_fade(fade, clip, clip), KIND_GLYPH)
 }
 
 /// An icon's `KIND_GLYPH` instance at `pos` with drawn side `drawn`. At an unrotated, whole-pixel
@@ -505,4 +513,57 @@ fn map_instance_colors(instances: &mut [Instance], mut f: impl FnMut(&mut [f32; 
         }
     }
     rgba
+}
+
+/// Base `KIND_IMAGE` flags for a placed atlas image (`IMAGE_FLAG_PREMULTIPLIED`,
+/// `IMAGE_FLAG_DISPLAY_P3`, `IMAGE_FLAG_LINEAR`, `IMAGE_FLAG_BT2020`, and `IMAGE_FLAG_OPAQUE`).
+#[inline]
+#[doc(hidden)] pub fn placed_image_flags(image: &crate::pixels::Placed) -> u32 {
+    let mut flags = if image.premultiplied { crate::render::shader_consts::IMAGE_FLAG_PREMULTIPLIED } else { 0 };
+    match image.gamut {
+        crate::ColorGamut::DisplayP3 => flags |= crate::render::shader_consts::IMAGE_FLAG_DISPLAY_P3,
+        crate::ColorGamut::Bt2020 => flags |= crate::render::shader_consts::IMAGE_FLAG_BT2020,
+        _ => {}
+    }
+    if image.linear {
+        flags |= crate::render::shader_consts::IMAGE_FLAG_LINEAR;
+    }
+    if image.opaque {
+        flags |= crate::render::shader_consts::IMAGE_FLAG_OPAQUE;
+    }
+    flags
+}
+
+/// A text glyph's instance: alpha-atlas coverage tinted by `fill`, or a colour glyph's image
+/// at `fill`'s alpha. None when the image atlas can't place it.
+#[doc(hidden)] pub fn glyph_or_image(q: &GlyphQuad, text: &TextSystem, images: &mut crate::pixels::ImageAtlas, fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) -> Option<Instance> {
+    if q.color == 0 {
+        let mut g = glyph(q, fill, clip, fade);
+        g.params[3] = text.coverage_exponent(fill);
+        return Some(g);
+    }
+    let image = images.place(text.color_glyph_opt(q.color)?, [q.rect[2], q.rect[3]])?;
+    Some(Instance {
+        rect: q.rect,
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, fill[3]],
+        border: [0.0; 4],
+        params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
+        uv: image.rect.map(|v| v as f32),
+        clip,
+        fade: crate::render::pack_fade(fade, clip, clip),
+    })
+}
+
+#[doc(hidden)] pub fn rect_inst(rect: [f32; 4], fill: [f32; 4], radius: f32, clip: [f32; 4], fade: [f32; 4]) -> Instance {
+    Instance {
+        rect,
+        radii: [radius; 4],
+        fill,
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip,
+        fade: crate::render::pack_fade(fade, clip, clip),
+    }
 }

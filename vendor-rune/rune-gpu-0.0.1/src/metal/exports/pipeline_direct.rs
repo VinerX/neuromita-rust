@@ -20,8 +20,8 @@ use super::super::compute::{ComputePipeline as RawComputePipeline, ComputeRaw};
 use super::super::device::Shared;
 use super::super::format::{try_pixel_format, try_vertex_format};
 use super::super::layout::{
-    BindGroup as RawBindGroup, BufferBind, COMPUTE, Counts, GroupRaw, LayoutRaw,
-    PipelineLayout as RawPipelineLayout, STAGES, track_view, try_target,
+    BufferBind, COMPUTE, Counts, GroupRaw, LayoutRaw, PipelineLayout as RawPipelineLayout,
+    STAGES, track_view, try_target,
 };
 use super::super::pipeline::{PipelineRaw, RenderPipeline as RawRenderPipeline, vertex_slot};
 use super::super::resource::Live;
@@ -29,7 +29,14 @@ use super::super::shader::{BindSamplerTarget, Point, ShaderStage, compile_direct
 use super::command::{
     BindGroupDescriptor, BindingResource, ComputePipelineDescriptor, RenderPipelineDescriptor,
 };
-use super::resources::{BindGroup, ComputePipeline, RenderPipeline};
+use super::resources::{BindGroup, BindGroupLayout, ComputePipeline, RenderPipeline};
+
+#[cold]
+fn invalid_bind_group(mut group: GroupRaw) -> BindGroup {
+    group.invalid = true;
+    group.bound_buffers = Default::default();
+    BindGroup { raw: Some(Arc::new(group)) }
+}
 
 pub(super) fn create_bind_group_direct(
     shared: &Arc<Shared>,
@@ -40,10 +47,8 @@ pub(super) fn create_bind_group_direct(
     let live = Live::new(&shared.bind_groups);
     let mut group = GroupRaw::new_for_device(shared.device_id(), live);
     if !layout.valid {
-        group.invalid = true;
-        return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+        return invalid_bind_group(group);
     }
-    let mut bound_buffers = Vec::new();
     let mut counts = [Counts::default(); 3];
     let mut dynamic = 0usize;
     for entry in layout.entries.iter() {
@@ -52,8 +57,7 @@ pub(super) fn create_bind_group_direct(
                 crate::types::ErrorFilter::Validation,
                 format!("{label}: missing binding {}", entry.binding),
             );
-            group.invalid = true;
-            return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+            return invalid_bind_group(group);
         };
         let dyn_idx = match entry.ty {
             crate::types::BindingType::Buffer { has_dynamic_offset: true, .. } => {
@@ -62,8 +66,10 @@ pub(super) fn create_bind_group_direct(
             }
             _ => None,
         };
-        if let BindingResource::Buffer(b) = &given.resource {
-            bound_buffers.push(b.buffer.clone());
+        if let BindingResource::Buffer(b) = &given.resource
+            && let Some(tracker) = &b.buffer.map_tracker
+        {
+            group.bound_buffers.push(Arc::clone(tracker));
         }
         if let (
             crate::types::BindingType::Buffer { ty: crate::types::BufferBindingType::Storage { .. }, .. },
@@ -98,20 +104,17 @@ pub(super) fn create_bind_group_direct(
                 Ok(slot) => slot,
                 Err(msg) => {
                     shared.report(crate::types::ErrorFilter::Validation, format!("{label}: {msg}"));
-                    group.invalid = true;
-                    return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                    return invalid_bind_group(group);
                 }
             };
             let binds = &mut group.stages[s];
             match &given.resource {
                 BindingResource::Buffer(b) => {
                     let Some(at) = slot.buffer else {
-                        group.invalid = true;
-                        return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                        return invalid_bind_group(group);
                     };
                     if !b.buffer.raw.store.is_valid() {
-                        group.invalid = true;
-                        return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                        return invalid_bind_group(group);
                     }
                     binds.buffers.push(BufferBind {
                         slot: at,
@@ -127,8 +130,7 @@ pub(super) fn create_bind_group_direct(
                         let (Some(raw_tex), Some(params_store)) =
                             (v.raw.raw.raw.clone(), shared.default_external_texture_params())
                         else {
-                            group.invalid = true;
-                            return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                            return invalid_bind_group(group);
                         };
                         binds.textures.push((ext_slot.planes[0], raw_tex.clone()));
                         binds.textures.push((ext_slot.planes[1], raw_tex.clone()));
@@ -141,24 +143,20 @@ pub(super) fn create_bind_group_direct(
                         });
                     } else {
                         let Some(at) = slot.texture else {
-                            group.invalid = true;
-                            return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                            return invalid_bind_group(group);
                         };
                         let Some(raw_tex) = v.raw.raw.raw.clone() else {
-                            group.invalid = true;
-                            return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                            return invalid_bind_group(group);
                         };
                         binds.textures.push((at, raw_tex));
                     }
                 }
                 BindingResource::Sampler(smp) => {
                     let Some(BindSamplerTarget::Resource(at)) = slot.sampler else {
-                        group.invalid = true;
-                        return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                        return invalid_bind_group(group);
                     };
                     let Some(raw_smp) = smp.raw.raw.raw.clone() else {
-                        group.invalid = true;
-                        return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                        return invalid_bind_group(group);
                     };
                     binds.samplers.push((at, raw_smp));
                 }
@@ -166,12 +164,10 @@ pub(super) fn create_bind_group_direct(
                     let (Some(ext_slot), Some(p0), Some(params_store)) =
                         (slot.external_texture, ext.planes.first(), ext.params_store.clone())
                     else {
-                        group.invalid = true;
-                        return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                        return invalid_bind_group(group);
                     };
                     let Some(raw0) = p0.raw.raw.raw.clone() else {
-                        group.invalid = true;
-                        return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                        return invalid_bind_group(group);
                     };
                     let raw1 = ext.planes.get(1).and_then(|v| v.raw.raw.raw.clone()).unwrap_or_else(|| raw0.clone());
                     let raw2 = ext.planes.get(2).and_then(|v| v.raw.raw.raw.clone()).unwrap_or_else(|| raw0.clone());
@@ -191,26 +187,26 @@ pub(super) fn create_bind_group_direct(
                         crate::types::ErrorFilter::Validation,
                         format!("{label}: binding {} array resource requires direct binding array", entry.binding),
                     );
-                    group.invalid = true;
-                    return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
+                    return invalid_bind_group(group);
                 }
             }
         }
     }
     group.dynamic_count = dynamic;
-    BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: bound_buffers }
+    BindGroup { raw: Some(Arc::new(group)) }
 }
 
 pub(super) fn create_compute_pipeline_direct(
     shared: &Arc<Shared>,
     desc: &ComputePipelineDescriptor<'_>,
+    layouts: Arc<[Option<BindGroupLayout>]>,
 ) -> ComputePipeline {
     let label = desc.label.unwrap_or("compute pipeline");
     let layout: Arc<LayoutRaw> = match desc.layout.and_then(|l| l.raw.as_ref()) {
         Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
         Some(_) => {
             return ComputePipeline {
-                layouts: Vec::new(),
+                layouts,
                 raw: Some(Arc::new(RawComputePipeline {
                     shared: Arc::clone(shared),
                     raw: Arc::new(ComputeRaw {
@@ -247,7 +243,7 @@ pub(super) fn create_compute_pipeline_direct(
                         .map(|sz| sz.next_multiple_of(16))
                         .collect();
                     ComputePipeline {
-                        layouts: Vec::new(),
+                        layouts,
                         raw: Some(Arc::new(RawComputePipeline {
                             shared: Arc::clone(shared),
                             raw: Arc::new(ComputeRaw {
@@ -262,13 +258,13 @@ pub(super) fn create_compute_pipeline_direct(
                 }
                 Err(err) => {
                     shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {}", super::super::error_string(err)));
-                    ComputePipeline { raw: None, layouts: Vec::new() }
+                    ComputePipeline { raw: None, layouts }
                 }
             }
         }
         Err(err) => {
             super::super::pipeline::report_pipeline_error(shared, label, err);
-            ComputePipeline { raw: None, layouts: Vec::new() }
+            ComputePipeline { raw: None, layouts }
         }
     }
 }
@@ -324,11 +320,12 @@ pub(super) fn is_color_renderable(format: types::TextureFormat, features: types:
 pub(super) fn create_render_pipeline_direct(
     shared: &Arc<Shared>,
     desc: &RenderPipelineDescriptor<'_>,
+    layouts: Arc<[Option<BindGroupLayout>]>,
 ) -> RenderPipeline {
     let label = desc.label.unwrap_or("render pipeline");
     let layout: Arc<LayoutRaw> = match desc.layout.and_then(|l| l.raw.as_ref()) {
         Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
-        Some(_) => return RenderPipeline::new(None, Vec::new()),
+        Some(_) => return RenderPipeline::new(None, layouts),
         None => RawPipelineLayout::empty(),
     };
     let (class, primitive) = match desc.primitive.topology {
@@ -354,7 +351,7 @@ pub(super) fn create_render_pipeline_direct(
         Ok(c) => c,
         Err(err) => {
             super::super::pipeline::report_pipeline_error(shared, label, err);
-            return RenderPipeline::new(None, Vec::new());
+            return RenderPipeline::new(None, layouts);
         }
     };
     let d = MTLRenderPipelineDescriptor::new();
@@ -381,7 +378,7 @@ pub(super) fn create_render_pipeline_direct(
             }
             Err(err) => {
                 super::super::pipeline::report_pipeline_error(shared, label, err);
-                return RenderPipeline::new(None, Vec::new());
+                return RenderPipeline::new(None, layouts);
             }
         }
         color_len = frag.targets.len().min(super::super::pass::MAX_COLOR_ATTACHMENTS);
@@ -396,11 +393,11 @@ pub(super) fn create_render_pipeline_direct(
                     crate::types::ErrorFilter::Validation,
                     format!("{label}: color target {i} format {wf:?} is not color-renderable"),
                 );
-                return RenderPipeline::new(None, Vec::new());
+                return RenderPipeline::new(None, layouts);
             }
             let Some(mtl_fmt) = try_pixel_format(wf) else {
                 shared.report(crate::types::ErrorFilter::Validation, format!("{label}: unsupported target format {:?}", target.format));
-                return RenderPipeline::new(None, Vec::new());
+                return RenderPipeline::new(None, layouts);
             };
             // SAFETY: `i < frag.targets.len() <= 8`.
             let att = unsafe { d.color_attachments().object_at_indexed_subscript(i) };
@@ -422,10 +419,14 @@ pub(super) fn create_render_pipeline_direct(
             }
         }
     }
+    let mut required_vertex_slots = 0u32;
     if !desc.vertex.buffers.is_empty() {
         let vd = MTLVertexDescriptor::new();
         for (i, slot) in desc.vertex.buffers.iter().enumerate() {
             let Some(vb) = slot.as_ref() else { continue; };
+            if i < 32 {
+                required_vertex_slots |= 1u32 << i;
+            }
             let slot = vertex_slot(i as u32);
             // SAFETY: valid Metal vertex slot and attribute indices.
             unsafe {
@@ -441,7 +442,7 @@ pub(super) fn create_render_pipeline_direct(
                             crate::types::ErrorFilter::Validation,
                             format!("{label}: unsupported vertex attribute format {:?}", a.format),
                         );
-                        return RenderPipeline::new(None, Vec::new());
+                        return RenderPipeline::new(None, layouts);
                     };
                     let attr = vd.attributes().object_at_indexed_subscript(a.shader_location as usize);
                     attr.set_format(fmt);
@@ -462,7 +463,7 @@ pub(super) fn create_render_pipeline_direct(
                 crate::types::ErrorFilter::Validation,
                 format!("{label}: unsupported depth/stencil format {:?}", ds.format),
             );
-            return RenderPipeline::new(None, Vec::new());
+            return RenderPipeline::new(None, layouts);
         };
         if ds.format.has_depth_aspect() {
             d.set_depth_attachment_pixel_format(mtl_ds_fmt);
@@ -489,7 +490,7 @@ pub(super) fn create_render_pipeline_direct(
                 crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not create depth stencil state"),
             );
-            return RenderPipeline::new(None, Vec::new());
+            return RenderPipeline::new(None, layouts);
         };
         let bias = crate::types::DepthBiasState {
             constant: ds.bias.constant,
@@ -509,7 +510,7 @@ pub(super) fn create_render_pipeline_direct(
         Ok(s) => s,
         Err(err) => {
             shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {}", super::super::error_string(err)));
-            return RenderPipeline::new(None, Vec::new());
+            return RenderPipeline::new(None, layouts);
         }
     };
     let cull = match desc.primitive.cull_mode {
@@ -553,10 +554,11 @@ pub(super) fn create_render_pipeline_direct(
                 pass_context,
                 writes_depth,
                 writes_stencil,
+                required_vertex_slots,
                 sized,
                 _live: Some(Live::new(&shared.render_pipelines)),
             }),
-        })), Vec::new())
+        })), layouts)
 }
 
 

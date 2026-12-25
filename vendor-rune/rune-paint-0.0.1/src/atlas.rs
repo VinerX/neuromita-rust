@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Width and maximum height of each greyscale glyph atlas page, in texels (`2048 × 2048`).
@@ -131,7 +131,7 @@ impl OutlineSupport {
 /// Whether the GPU blends by a second fragment output: 0 nothing yet, 1 yes, 2 no.
 static DUAL: AtomicU8 = AtomicU8::new(0);
 
-thread_local! {
+rune_core::tls::thread_local! {
     static DUAL_THREAD_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 

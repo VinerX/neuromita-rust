@@ -4,7 +4,7 @@
 
 mod project;
 
-use project::{ProjectionOut, char_cased_len, merge_active_transforms, push_cased_gap};
+use project::{ProjectionOut, char_cased_len, fold_hard_line_breaks, merge_active_transforms, push_cased_gap};
 
 /// How `El::text_case` and `El::text_case_range` draw a text's letters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,7 +70,86 @@ impl Source {
         concealed: &[(u32, u32)],
         replacements: &[(u32, u32, String)],
     ) -> (String, Source) {
-        if case_ranges.is_empty()
+        Self::project_with(text, default_case, case_ranges, concealed, replacements, false)
+    }
+
+    /// Whether `c` is a Unicode mandatory line break scalar.
+    #[inline]
+    pub const fn is_hard_line_break(c: char) -> bool {
+        matches!(c, '\n' | '\x0B' | '\x0C' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+    }
+
+    /// Whether `s` contains any Unicode mandatory line break scalar, using a SWAR printable-ASCII
+    /// fast path backed by an outlined exact UTF-8 byte scan.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn contains_hard_line_break(s: &str) -> bool {
+        Self::contains_hard_line_break_bytes(s.as_bytes())
+    }
+
+    /// Whether UTF-8 `bytes` contain any Unicode mandatory line break scalar, without requiring
+    /// callers holding validated inline byte buffers to re-run `str::from_utf8`.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    #[doc(hidden)]
+    pub fn contains_hard_line_break_bytes(bytes: &[u8]) -> bool {
+        // For every lane `b`: `(b | (b - 0x20)) & 0x80 == 0` iff `0x20 <= b <= 0x7F`.
+        // The lowest offending lane never receives a borrow from lower printable-ASCII lanes,
+        // so `(w | w.wrapping_sub(LO)) & HI != 0` iff at least one byte is `< 0x20` or `>= 0x80`.
+        const LO64: u64 = 0x2020_2020_2020_2020;
+        const HI64: u64 = 0x8080_8080_8080_8080;
+        const LO32: u32 = 0x2020_2020;
+        const HI32: u32 = 0x8080_8080;
+        if bytes.len() >= 8 {
+            let mut chunks = bytes.chunks_exact(8);
+            let mut offset = 0usize;
+            for chunk in &mut chunks {
+                let w = u64::from_ne_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                if (w | w.wrapping_sub(LO64)) & HI64 != 0 {
+                    return contains_hard_line_break_slow(bytes, offset);
+                }
+                offset += 8;
+            }
+            if !chunks.remainder().is_empty()
+                && let Some(tail) = bytes.last_chunk::<8>()
+            {
+                let w = u64::from_ne_bytes(*tail);
+                if (w | w.wrapping_sub(LO64)) & HI64 != 0 {
+                    return contains_hard_line_break_slow(bytes, offset);
+                }
+            }
+            return false;
+        }
+        if let (Some(head), Some(tail)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+            let w0 = u32::from_ne_bytes(*head);
+            let w1 = u32::from_ne_bytes(*tail);
+            if ((w0 | w0.wrapping_sub(LO32)) | (w1 | w1.wrapping_sub(LO32))) & HI32 != 0 {
+                return contains_hard_line_break_slow(bytes, 0);
+            }
+            return false;
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            if b.wrapping_sub(0x20) >= 0x60 {
+                return contains_hard_line_break_slow(bytes, i);
+            }
+        }
+        false
+    }
+
+    /// Like [`Self::project`], also collapsing maximal hard line break runs in untransformed gaps
+    /// when `collapse_hard_breaks` is `true` (`" "` between visible content; `""` at leading or
+    /// trailing edges and in all-break strings).
+    pub fn project_with(
+        text: String,
+        default_case: Option<TextCase>,
+        case_ranges: &[(u32, u32, TextCase)],
+        concealed: &[(u32, u32)],
+        replacements: &[(u32, u32, String)],
+        collapse_hard_breaks: bool,
+    ) -> (String, Source) {
+        let fold_breaks = collapse_hard_breaks && Self::contains_hard_line_break(&text);
+        if !fold_breaks
+            && case_ranges.is_empty()
             && concealed.is_empty()
             && replacements.is_empty()
             && let Some(case) = default_case
@@ -78,7 +157,10 @@ impl Source {
             return Self::new(case, text);
         }
         let len = text.len();
-        let active = merge_active_transforms(&text, concealed, replacements);
+        let mut active = merge_active_transforms(&text, concealed, replacements);
+        if fold_breaks {
+            active = fold_hard_line_breaks(&text, active);
+        }
         let has_concealed = active.iter().any(|(_, _, rep)| rep.is_empty());
         let valid_cases: Vec<(usize, usize, TextCase)> = case_ranges
             .iter()
@@ -262,6 +344,25 @@ impl Source {
         let b = self.bounds.get(b_idx).map_or(self.text.len() as u32, |b| b.0);
         if a > b { Some((b, b)) } else { Some((a, b)) }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn contains_hard_line_break_slow(bytes: &[u8], mut i: usize) -> bool {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n'..=b'\r' => return true,
+            0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0x85 => return true,
+            0xE2 if i + 2 < bytes.len()
+                && bytes[i + 1] == 0x80
+                && matches!(bytes[i + 2], 0xA8 | 0xA9) =>
+            {
+                return true;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 #[cfg(test)]

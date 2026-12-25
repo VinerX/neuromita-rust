@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::heights::HeightsCache;
-use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, PinnedHeaders, RowKey, RowKeySet, StickyIndex, VirtualFill, VirtualList};
+use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, PinnedHeaders, PrefixBootstrap, RowKey, RowKeySet, StickyIndex, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
 use rune_core::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;
@@ -83,6 +83,7 @@ impl VirtualListUndo {
 #[doc(hidden)] pub struct VirtualListDelta {
     prev_len: usize,
     prev_rows: usize,
+    extents_gen: u64,
     had_known: bool,
     had_estimates: bool,
     had_no_anchor: bool,
@@ -110,7 +111,18 @@ impl VirtualListUndo {
     grid_measured_width: Option<f32>,
     grid_full_rows: Option<Rc<[GridFullRow]>>,
     grid_avail_w: f32,
+    col_range: Range<usize>,
+    pad_left_grid: f32,
+    pad_right_grid: f32,
+    grid_viewport_w: f32,
+    grid_left: f64,
+    grid_scroll_x_path: Option<Box<str>>,
+    grid_col_window_ok: bool,
     overscan_override: Option<(f32, f32)>,
+    last_scroll_vel: f32,
+    keep_mounted_up_to: u32,
+    initial_quiet_prefix: u32,
+    initial_quiet_commit: Option<u64>,
     fill_mode: VirtualFill,
     set_pos: Option<RowSetPos>,
     row_labels: Option<RowLabels>,
@@ -120,8 +132,10 @@ impl VirtualListUndo {
     selection: PinnedSelection,
     selected_row: Option<RowKey>,
     reveal_selected: Option<RowKey>,
+    reveal_selected_enabled: bool,
     scroll_path: String,
     viewport: f32,
+    last_measured_viewport: f32,
     viewport_end_inset: f32,
     top: f64,
     nested: bool,
@@ -141,12 +155,15 @@ impl VirtualListUndo {
     anchor_offset: Option<f64>,
     keys_version: Option<u64>,
     keys_prefix_version: Option<u64>,
+    keys_evicted: Option<(u64, u64)>,
     visible_inset: (f32, f32),
     reported_visible: Option<Range<usize>>,
     reported_fully_visible: Option<Range<usize>>,
     reported_visible_detail: Option<crate::el::VisibleRows>,
     mounted: Option<Mounted>,
     overscan_fill: OverscanFill,
+    prefix_bootstrap: Option<PrefixBootstrap>,
+    instant_pose_fill: bool,
     keys_gen: u64,
     layout_gen: u64,
     last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
@@ -162,6 +179,7 @@ impl VirtualListDelta {
         Self {
             prev_len: v.keys.len(),
             prev_rows: v.measured.len(),
+            extents_gen: v.extents.extents_gen(),
             had_known: !v.known.is_empty(),
             had_estimates: !v.estimates.is_empty(),
             had_no_anchor: !v.row_no_anchor.is_empty(),
@@ -189,7 +207,18 @@ impl VirtualListDelta {
             grid_measured_width: v.grid_measured_width,
             grid_full_rows: v.grid_full_rows.clone(),
             grid_avail_w: v.grid_avail_w,
+            col_range: v.col_range.clone(),
+            pad_left_grid: v.pad_left_grid,
+            pad_right_grid: v.pad_right_grid,
+            grid_viewport_w: v.grid_viewport_w,
+            grid_left: v.grid_left,
+            grid_scroll_x_path: v.grid_scroll_x_path.clone(),
+            grid_col_window_ok: v.grid_col_window_ok,
             overscan_override: v.overscan_override,
+            last_scroll_vel: v.last_scroll_vel,
+            keep_mounted_up_to: v.keep_mounted_up_to,
+            initial_quiet_prefix: v.initial_quiet_prefix,
+            initial_quiet_commit: v.initial_quiet_commit,
             fill_mode: v.fill_mode,
             set_pos: v.set_pos.clone(),
             row_labels: v.row_labels.clone(),
@@ -199,8 +228,10 @@ impl VirtualListDelta {
             selection: v.selection.clone(),
             selected_row: v.selected_row.clone(),
             reveal_selected: v.reveal_selected.clone(),
+            reveal_selected_enabled: v.reveal_selected_enabled,
             scroll_path: v.scroll_path.clone(),
             viewport: v.viewport,
+            last_measured_viewport: v.last_measured_viewport,
             viewport_end_inset: v.viewport_end_inset,
             top: v.top,
             nested: v.nested,
@@ -220,12 +251,15 @@ impl VirtualListDelta {
             anchor_offset: v.anchor_offset,
             keys_version: v.keys_version,
             keys_prefix_version: v.keys_prefix_version,
+            keys_evicted: v.keys_evicted,
             visible_inset: v.visible_inset,
             reported_visible: v.reported_visible.clone(),
             reported_fully_visible: v.reported_fully_visible.clone(),
             reported_visible_detail: v.reported_visible_detail.clone(),
             mounted: v.mounted.clone(),
             overscan_fill: v.overscan_fill,
+            prefix_bootstrap: v.prefix_bootstrap.clone(),
+            instant_pose_fill: v.instant_pose_fill,
             keys_gen: v.keys_gen,
             layout_gen: v.layout_gen,
             last_committed_geom: v.last_committed_geom,
@@ -313,6 +347,7 @@ impl VirtualListDelta {
                 }
             }
         }
+        v.extents.set_mutation_gen(self.extents_gen);
 
         v.heights_cache = self.heights_cache;
         v.keys_fresh = self.keys_fresh;
@@ -336,7 +371,18 @@ impl VirtualListDelta {
         v.grid_measured_width = self.grid_measured_width;
         v.grid_full_rows = self.grid_full_rows;
         v.grid_avail_w = self.grid_avail_w;
+        v.col_range = self.col_range;
+        v.pad_left_grid = self.pad_left_grid;
+        v.pad_right_grid = self.pad_right_grid;
+        v.grid_viewport_w = self.grid_viewport_w;
+        v.grid_left = self.grid_left;
+        v.grid_scroll_x_path = self.grid_scroll_x_path;
+        v.grid_col_window_ok = self.grid_col_window_ok;
         v.overscan_override = self.overscan_override;
+        v.last_scroll_vel = self.last_scroll_vel;
+        v.keep_mounted_up_to = self.keep_mounted_up_to;
+        v.initial_quiet_prefix = self.initial_quiet_prefix;
+        v.initial_quiet_commit = self.initial_quiet_commit;
         v.fill_mode = self.fill_mode;
         v.set_pos = self.set_pos;
         v.row_labels = self.row_labels;
@@ -346,8 +392,10 @@ impl VirtualListDelta {
         v.selection = self.selection;
         v.selected_row = self.selected_row;
         v.reveal_selected = self.reveal_selected;
+        v.reveal_selected_enabled = self.reveal_selected_enabled;
         v.scroll_path = self.scroll_path;
         v.viewport = self.viewport;
+        v.last_measured_viewport = self.last_measured_viewport;
         v.viewport_end_inset = self.viewport_end_inset;
         v.top = self.top;
         v.nested = self.nested;
@@ -367,12 +415,15 @@ impl VirtualListDelta {
         v.anchor_offset = self.anchor_offset;
         v.keys_version = self.keys_version;
         v.keys_prefix_version = self.keys_prefix_version;
+        v.keys_evicted = self.keys_evicted;
         v.visible_inset = self.visible_inset;
         v.reported_visible = self.reported_visible;
         v.reported_fully_visible = self.reported_fully_visible;
         v.reported_visible_detail = self.reported_visible_detail;
         v.mounted = self.mounted;
         v.overscan_fill = self.overscan_fill;
+        v.prefix_bootstrap = self.prefix_bootstrap;
+        v.instant_pose_fill = self.instant_pose_fill;
         v.keys_gen = self.keys_gen;
         v.layout_gen = self.layout_gen;
         v.last_committed_geom = self.last_committed_geom;

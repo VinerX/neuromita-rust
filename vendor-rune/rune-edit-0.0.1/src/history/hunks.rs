@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{Change, Hunk, Wiped, diff, empty_wiped, shared};
+use super::{Change, Hunk, Meta, Wiped, diff, empty_wiped, shared};
 use crate::display_map::{TransformShift, join_transform_shifts, push_transform_shift};
 
 /// Borrowed view of one hunk in ascending before-document byte coordinates.
@@ -31,6 +31,130 @@ pub(crate) fn update_delta(delta: isize, ins: usize, rem: usize) -> Option<isize
 }
 
 impl Change {
+    /// Builds a [`Change`] from already sorted, strictly disjoint, UTF-8-trimmed hunks.
+    pub(crate) fn from_hunks(
+        hunks: Vec<Hunk>,
+        lens: [usize; 2],
+        before: Meta,
+        after: Meta,
+        shifts: Vec<TransformShift>,
+    ) -> Self {
+        let mut iter = hunks.into_iter();
+        let (at, removed, inserted, extra) = if let Some(first) = iter.next() {
+            (first.at, first.removed, first.inserted, iter.collect())
+        } else {
+            (0, empty_wiped(), empty_wiped(), Vec::new())
+        };
+        Self { at, removed, inserted, extra, lens, before, after, shifts }
+    }
+
+    #[inline]
+    fn hunk_at(&self, idx: usize) -> HunkSlice<'_> {
+        if idx == 0 {
+            HunkSlice {
+                at: self.at,
+                removed: self.removed.as_str(),
+                inserted: self.inserted.as_str(),
+            }
+        } else {
+            let h = &self.extra[idx - 1];
+            HunkSlice {
+                at: h.at,
+                removed: h.removed.as_str(),
+                inserted: h.inserted.as_str(),
+            }
+        }
+    }
+
+    /// Whether `raw` already matches the sequential forward shifts of this step's non-empty hunks,
+    /// so `Change::shifts` can stay empty and reuse [`Self::hunk_shifts`] on restore.
+    pub(crate) fn shifts_match_hunks(&self, raw: &[TransformShift]) -> bool {
+        let mut delta = 0isize;
+        let mut iter = raw.iter();
+        for h in self.hunks() {
+            if h.removed == h.inserted {
+                continue;
+            }
+            let Some(&op) = iter.next() else {
+                return false;
+            };
+            if shift_offset(h.at, delta) != Some(op.at)
+                || op.del != h.removed.len()
+                || op.ins != h.inserted.len()
+            {
+                return false;
+            }
+            let Some(next_delta) = update_delta(delta, h.inserted.len(), h.removed.len()) else {
+                return false;
+            };
+            delta = next_delta;
+        }
+        iter.next().is_none()
+    }
+
+    /// Reconstructs `before[s..e]` from `after` using this step's sorted, strictly disjoint hunks.
+    /// `cursor` caches `(hunk_index, cumulative_delta)` across ascending cluster queries.
+    pub(crate) fn slice_before(
+        &self,
+        after: &str,
+        s: usize,
+        e: usize,
+        cursor: &mut (usize, isize),
+    ) -> String {
+        if s >= e {
+            return String::new();
+        }
+        let mut out = String::with_capacity(e - s);
+        let total = 1 + self.extra.len();
+        let (mut idx, mut delta) = *cursor;
+        if idx > 0 {
+            let prev = self.hunk_at(idx - 1);
+            if s < prev.at + prev.removed.len() {
+                idx = 0;
+                delta = 0;
+            }
+        }
+        while idx < total {
+            let h = self.hunk_at(idx);
+            if h.at + h.removed.len() <= s {
+                delta = update_delta(delta, h.inserted.len(), h.removed.len())
+                    .expect("validated hunk delta");
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        *cursor = (idx, delta);
+        let mut pos = s;
+        while pos < e && idx < total {
+            let h = self.hunk_at(idx);
+            if h.at >= e {
+                break;
+            }
+            if pos < h.at {
+                let b_lo = shift_offset(pos, delta).expect("validated hunk offset");
+                out.push_str(&after[b_lo..b_lo + (h.at - pos)]);
+                pos = h.at;
+            }
+            let h_end = h.at + h.removed.len();
+            let take_hi = e.min(h_end);
+            if pos < take_hi {
+                out.push_str(&h.removed[pos - h.at..take_hi - h.at]);
+                pos = take_hi;
+            }
+            if h_end <= e {
+                delta = update_delta(delta, h.inserted.len(), h.removed.len())
+                    .expect("validated hunk delta");
+                idx += 1;
+            }
+        }
+        if pos < e {
+            let b_lo = shift_offset(pos, delta).expect("validated hunk offset");
+            out.push_str(&after[b_lo..b_lo + (e - pos)]);
+        }
+        out
+    }
+
     /// Iterates every hunk in ascending before-document order without cloning buffers.
     pub(crate) fn hunks(&self) -> impl Iterator<Item = HunkSlice<'_>> {
         let first = HunkSlice {
@@ -167,9 +291,14 @@ impl Change {
 
     /// Applies all hunks in one ascending pass, returning the resulting document text.
     /// Callers must verify `self.leads_to(text, reverse)` first.
-    pub(crate) fn apply_to(&self, text: &str, reverse: bool) -> String {
+    pub(crate) fn apply_to(&self, text: &str, reverse: bool, reserve_headroom: bool) -> String {
         let target_len = self.lens[usize::from(!reverse)];
-        let mut out = String::with_capacity(target_len);
+        let cap = if reserve_headroom {
+            crate::TextEdit::bounded_editing_capacity(target_len)
+        } else {
+            target_len
+        };
+        let mut out = String::with_capacity(cap);
         let mut cursor = 0usize;
         let mut delta = 0isize;
         for h in self.hunks() {
@@ -192,6 +321,7 @@ impl Change {
 
     /// Folds one subsequent replacement (in this step's after-document coordinates) into `self`,
     /// reading `mid(s, e)` only across contiguous overlapping or touching hunk clusters.
+    #[inline]
     pub(crate) fn join_parts<S: AsRef<str>>(
         &mut self,
         next_at: usize,
@@ -201,24 +331,68 @@ impl Change {
         next_shifts: &[TransformShift],
         mid: impl FnMut(usize, usize) -> S,
     ) {
-        let single = [HunkSlice { at: next_at, removed: next_rem, inserted: next_ins }];
-        let next_hunks = if next_rem == next_ins { &[][..] } else { &single[..] };
-        self.join_hunk_slice(next_hunks, next_len, next_shifts, mid);
+        let mut mid = MidAdapter(mid, std::marker::PhantomData::<fn() -> S>);
+        self.join_single_dyn(
+            HunkSlice { at: next_at, removed: next_rem, inserted: next_ins },
+            next_len,
+            next_shifts,
+            &mut mid,
+        );
     }
 
     /// `next`, from this step's document after, folded into this step: one step from this one's
     /// before to `next`'s after. `mid(s, e)` returns bytes of the intermediate document in `s..e`
     /// only for overlapping or touching clusters, never across untouched gaps.
+    #[inline]
     pub(crate) fn join_with<S: AsRef<str>>(
         &mut self,
         next: Change,
         mid: impl FnMut(usize, usize) -> S,
     ) {
+        let mut mid = MidAdapter(mid, std::marker::PhantomData::<fn() -> S>);
+        self.join_change_hunks(&next, &mut mid);
+        drop(mid);
+        self.after = next.after;
+    }
+
+    /// Like [`Self::join_with`], reconstructing touched slices of the intermediate document on
+    /// demand from `after` (the document produced by `next`) without keeping a full pre-edit copy.
+    #[inline]
+    pub(crate) fn join_with_after(&mut self, next: Change, after: &str) {
+        let mut cursor = (0usize, 0isize);
+        {
+            let mut mid = MidAdapter(
+                |s: usize, e: usize| next.slice_before(after, s, e, &mut cursor),
+                std::marker::PhantomData::<fn() -> String>,
+            );
+            self.join_change_hunks(&next, &mut mid);
+        }
+        self.after = next.after;
+    }
+
+    fn join_single_dyn(
+        &mut self,
+        single: HunkSlice<'_>,
+        next_len: usize,
+        next_shifts: &[TransformShift],
+        mid: &mut dyn MidSpan,
+    ) {
+        let next_hunks = if single.removed == single.inserted {
+            &[][..]
+        } else {
+            std::slice::from_ref(&single)
+        };
+        self.join_hunk_slice(next_hunks, next_len, next_shifts, mid);
+    }
+
+    fn join_change_hunks(&mut self, next: &Change, mid: &mut dyn MidSpan) {
         if next.extra.is_empty() {
-            self.join_parts(
-                next.at,
-                next.removed.as_str(),
-                next.inserted.as_str(),
+            self.join_single_dyn(
+                HunkSlice {
+                    at: next.at,
+                    removed: next.removed.as_str(),
+                    inserted: next.inserted.as_str(),
+                },
                 next.lens[1],
                 &next.shifts,
                 mid,
@@ -228,15 +402,14 @@ impl Change {
                 next.hunks().filter(|h| h.removed != h.inserted).collect();
             self.join_hunk_slice(&next_hunks, next.lens[1], &next.shifts, mid);
         }
-        self.after = next.after;
     }
 
-    fn join_hunk_slice<S: AsRef<str>>(
+    fn join_hunk_slice(
         &mut self,
         next_hunks: &[HunkSlice<'_>],
         next_len: usize,
         next_shifts: &[TransformShift],
-        mid: impl FnMut(usize, usize) -> S,
+        mid: &mut dyn MidSpan,
     ) {
         self.merge_shifts(next_hunks, next_shifts);
         if !next_hunks.is_empty() {
@@ -335,10 +508,27 @@ impl Change {
     }
 }
 
-fn compose_hunks<S: AsRef<str>>(
+trait MidSpan {
+    fn read(&mut self, s: usize, e: usize, f: &mut dyn FnMut(&str));
+}
+
+struct MidAdapter<F, S>(F, std::marker::PhantomData<fn() -> S>);
+
+impl<F, S> MidSpan for MidAdapter<F, S>
+where
+    F: FnMut(usize, usize) -> S,
+    S: AsRef<str>,
+{
+    fn read(&mut self, s: usize, e: usize, f: &mut dyn FnMut(&str)) {
+        let mid_buf = (self.0)(s, e);
+        f(mid_buf.as_ref());
+    }
+}
+
+fn compose_hunks(
     old: Vec<Hunk>,
     next: &[HunkSlice<'_>],
-    mut mid: impl FnMut(usize, usize) -> S,
+    mid: &mut dyn MidSpan,
 ) -> Vec<Hunk> {
     let mut out = Vec::with_capacity(old.len() + next.len());
     let mut old_iter = old.into_iter().peekable();
@@ -407,11 +597,23 @@ fn compose_hunks<S: AsRef<str>>(
                     break;
                 }
 
-                let mid_buf = (win_s < win_e).then(|| mid(win_s, win_e));
-                let mid_str: &str = mid_buf.as_ref().map_or("", S::as_ref);
-                if let Some(merged) =
-                    merge_cluster(win_s, win_e, m_delta_0, mid_str, &cluster, &next[k0..k])
-                {
+                let merged = if win_s < win_e {
+                    let mut out_hunk = None;
+                    mid.read(win_s, win_e, &mut |mid_str: &str| {
+                        out_hunk = merge_cluster(
+                            win_s,
+                            win_e,
+                            m_delta_0,
+                            mid_str,
+                            &cluster,
+                            &next[k0..k],
+                        );
+                    });
+                    out_hunk
+                } else {
+                    merge_cluster(win_s, win_e, m_delta_0, "", &cluster, &next[k0..k])
+                };
+                if let Some(merged) = merged {
                     out.push(merged);
                 }
             }
@@ -505,6 +707,50 @@ fn trim_arc_hunk(at: usize, removed: Arc<Wiped>, inserted: Arc<Wiped>) -> Option
             removed: shared(&removed[p..p + rem_len]),
             inserted: shared(&inserted[p..p + ins_len]),
         })
+    }
+}
+
+/// Appends a sorted, non-overlapping raw replacement `(at, rem, ins)` (in before-document byte
+/// coordinates, on UTF-8 char boundaries, with `prev_end <= at` relative to prior calls) into
+/// `out`, preserving strict disjointness (`prev.at + prev.removed.len() < next.at`), UTF-8
+/// trimming, and `removed != inserted`.
+pub(crate) fn push_trimmed_hunk(out: &mut Vec<Hunk>, at: usize, rem: &str, ins: &str) {
+    let (p, rem_len, ins_len) = diff(rem, ins);
+    if rem_len == 0 && ins_len == 0 {
+        return;
+    }
+    let (h_at, h_rem, h_ins) = (at + p, &rem[p..p + rem_len], &ins[p..p + ins_len]);
+    if let Some(last) = out.last() {
+        let prev_end = last.at + last.removed.len();
+        debug_assert!(
+            prev_end <= h_at,
+            "push_trimmed_hunk requires non-overlapping ascending hunks ({prev_end} > {h_at})"
+        );
+        if prev_end == h_at {
+            let prev = out.pop().expect("checked last hunk");
+            let merged_rem = concat_wiped(prev.removed, h_rem);
+            let merged_ins = concat_wiped(prev.inserted, h_ins);
+            if let Some(merged) = make_wiped_hunk(prev.at, merged_rem, merged_ins) {
+                out.push(merged);
+            }
+            return;
+        }
+    }
+    out.push(Hunk { at: h_at, removed: shared(h_rem), inserted: shared(h_ins) });
+}
+
+fn concat_wiped(base: Arc<Wiped>, suffix: &str) -> Wiped {
+    match Arc::try_unwrap(base) {
+        Ok(mut w) => {
+            w.0.push_str(suffix);
+            w
+        }
+        Err(arc) => {
+            let mut s = String::with_capacity(arc.len() + suffix.len());
+            s.push_str(arc.as_str());
+            s.push_str(suffix);
+            Wiped(s)
+        }
     }
 }
 

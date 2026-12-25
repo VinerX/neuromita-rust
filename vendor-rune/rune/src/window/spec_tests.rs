@@ -87,10 +87,7 @@ fn compact_window_overrides_the_legacy_minimum_without_changing_defaults() {
     assert!(defaults.resizable && defaults.decorations && defaults.visible);
     assert_eq!(defaults.max_inner_size, None);
 
-    let compact = WindowOptions {
-        min_size: Some((280.0, 80.0)), max_size: Some((320.0, 120.0)),
-        resizable: false, borderless: true, ..Default::default()
-    }.attributes("compact", (300.0, 100.0), Some((860.0, 560.0)), false);
+    let compact = { let mut __o: crate::WindowOptions = Default::default(); __o.min_size = Some((280.0, 80.0)); __o.max_size = Some((320.0, 120.0)); __o.resizable = false; __o.borderless = true; __o }.attributes("compact", (300.0, 100.0), Some((860.0, 560.0)), false);
     assert_eq!(compact.inner_size, Some(Size::Logical(LogicalSize::new(300.0, 100.0))));
     assert_eq!(compact.min_inner_size, Some(Size::Logical(LogicalSize::new(280.0, 80.0))));
     assert_eq!(compact.max_inner_size, Some(Size::Logical(LogicalSize::new(320.0, 120.0))));
@@ -99,7 +96,7 @@ fn compact_window_overrides_the_legacy_minimum_without_changing_defaults() {
 
 #[test]
 fn maximum_alone_caps_the_inherited_minimum_per_axis() {
-    let options = WindowOptions { max_size: Some((320.0, 120.0)), ..Default::default() };
+    let options = { let mut __o: crate::WindowOptions = Default::default(); __o.max_size = Some((320.0, 120.0)); __o };
     for (app_min, expected) in [
         (None, (320.0, 120.0)),
         (Some((860.0, 80.0)), (320.0, 80.0)),
@@ -123,7 +120,7 @@ fn windows_transparent_attributes_disable_redirection_bitmap() {
     assert!(!opaque.transparent);
     assert!(format!("{opaque:?}").contains("no_redirection_bitmap: false"), "{opaque:?}");
 
-    let transparent = WindowOptions { transparent: true, ..Default::default() }
+    let transparent = { let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o }
         .attributes("transparent", (400.0, 300.0), None, true);
     assert!(transparent.transparent);
     assert!(format!("{transparent:?}").contains("no_redirection_bitmap: true"), "{transparent:?}");
@@ -145,7 +142,7 @@ fn a_window_that_fits_its_content_has_no_default_minimum_height() {
     let fit = WindowOptions::default().fit_min_size(None);
     assert_eq!(WindowOptions::default().size_limits(fit), ((420.0, 0.0), None));
     assert_eq!(WindowOptions::default().fit_min_size(Some((300.0, 200.0))), Some((300.0, 200.0)));
-    let options = WindowOptions { min_size: Some((300.0, 500.0)), ..Default::default() };
+    let options = { let mut __o: crate::WindowOptions = Default::default(); __o.min_size = Some((300.0, 500.0)); __o };
     assert_eq!(options.size_limits(options.fit_min_size(None)), ((300.0, 500.0), None));
 }
 
@@ -193,7 +190,7 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_quit(|_, _| {})
         .turn_scope(|_| {}, |_| {})
         .on_reopen(|_, _, _| false)
-        .on_power(|_, _, _| {}).on_clipboard_change(|_, _| {})
+        .on_power(|_, _, _| {}).on_clipboard_change(|_, _| {}).on_active_space(|_, _| {})
         .on_open_url(|_, _, _| {})
         .on_open_files(|_, _, _| {})
         .on_open_args(|_, _, _| {})
@@ -228,7 +225,7 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     assert!(window.app.open_as.maximizes() && window.app.open_as.full_screens());
     assert!(window.app.release_gpu && window.app.keep_running);
     assert!(window.app.on_rest.is_some() && window.app.on_close_request.is_some() && window.app.on_quit_request.is_some() && window.app.on_close.is_some() && window.app.on_quit.is_some());
-    assert!(window.app.runtime.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_clipboard_change.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some() && window.app.on_share.is_some());
+    assert!(window.app.runtime.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_clipboard_change.is_some() && window.app.on_active_space.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some() && window.app.on_share.is_some());
     assert!(window.app.on_window.is_some() && window.app.on_window_released.is_some() && window.app.on_ready.is_some() && window.app.on_display_close.is_some());
     assert!(window.app.on_frame_encoded.is_some() && window.app.on_frame_presented.is_some() && window.app.on_frame_drawn.is_some());
     assert!(window.app.observability.on_frame_stage.is_some() && window.app.observability.on_window_key.is_some() && window.app.observability.on_window_focus.is_some());
@@ -567,22 +564,22 @@ fn reveal_focus_skips_activation_for_no_activate_windows() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_undecorated_shadow_applies_to_attributes_and_preserves_default() {
-    let base = WindowOptions { borderless: true, ..Default::default() }
+    let base = { let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o }
         .attributes("panel", (320.0, 200.0), None, false);
     let unset = WindowsWindowOptions::default().apply_attributes(base.clone());
-    assert!(format!("{unset:?}").contains("decoration_shadow: false"), "{unset:?}");
+    assert!(format!("{unset:?}").contains("undecorated_shadow: false"), "{unset:?}");
     assert_eq!(unset.inner_size, Some(Size::Logical(LogicalSize::new(320.0, 200.0))));
 
     let enabled = WindowsWindowOptions::default()
         .undecorated_shadow(true)
         .apply_attributes(base.clone());
-    assert!(format!("{enabled:?}").contains("decoration_shadow: true"), "{enabled:?}");
+    assert!(format!("{enabled:?}").contains("undecorated_shadow: true"), "{enabled:?}");
     assert_eq!(enabled.inner_size, Some(Size::Logical(LogicalSize::new(320.0, 200.0))));
 
     let disabled = WindowsWindowOptions::default()
         .undecorated_shadow(false)
         .apply_attributes(base);
-    assert!(format!("{disabled:?}").contains("decoration_shadow: false"), "{disabled:?}");
+    assert!(format!("{disabled:?}").contains("undecorated_shadow: false"), "{disabled:?}");
 }
 
 #[test]
@@ -851,7 +848,7 @@ fn macos_window_options_apply_attributes_preserves_defaults_and_applies_override
 
     // accepts_first_mouse(false) applies to full-size-content, standard titled, and borderless windows.
     for (borderless, full_size_content) in [(false, true), (false, false), (true, false), (true, true)] {
-        let attrs = WindowOptions { borderless, ..Default::default() }
+        let attrs = { let mut __o: crate::WindowOptions = Default::default(); __o.borderless = borderless; __o }
             .attributes("doc", (400.0, 300.0), None, true);
         let applied = MacWindowOptions::default()
             .accepts_first_mouse(false)
@@ -997,4 +994,19 @@ fn app_and_window_spec_aspect_ratio_sanitizes_and_retains_across_options() {
     assert_eq!(via_spec.app.aspect_ratio, Some((9.0, 19.5)));
     // Replacing WindowOptions keeps portable aspect_ratio intact.
     assert_eq!(via_spec.options(WindowOptions::default()).app.aspect_ratio, Some((9.0, 19.5)));
+}
+
+#[test]
+fn app_and_window_spec_retain_large_damage_defaults_false_and_propagates() {
+    let spec = || AppSpec::new("editor", (1440.0, 900.0), || (), |_, _| crate::el());
+    assert!(!App::new(spec()).retain_large_damage);
+    assert!(App::new(spec()).retain_large_damage(true).retain_large_damage);
+    assert!(!App::new(spec()).retain_large_damage(true).retain_large_damage(false).retain_large_damage);
+
+    let from_app = WindowSpec::from_app("editor", App::new(spec()).retain_large_damage(true));
+    assert!(from_app.app.retain_large_damage);
+
+    let via_spec = WindowSpec::new("editor", spec()).retain_large_damage(true);
+    assert!(via_spec.app.retain_large_damage);
+    assert!(!via_spec.retain_large_damage(false).app.retain_large_damage);
 }

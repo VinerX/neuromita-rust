@@ -155,9 +155,14 @@ impl Interface for ActionInterface {
         args: &mut Decoder<'_>,
     ) -> fdo::Result<EncodedBody> {
         match member {
-            "GetDescription" | "GetKeyBinding" => {
+            "GetDescription" => {
                 let _index = args.read_i32()?;
                 Ok(EncodedBody::encode(&("",))?)
+            }
+            "GetKeyBinding" => {
+                let index = args.read_i32()?;
+                let binding = self.0.action_key_binding(index).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(binding,))?)
             }
             "GetName" | "GetLocalizedName" => {
                 let index = args.read_i32()?;
@@ -190,6 +195,40 @@ impl HyperlinkInterface {
 
     fn map_err(&self) -> impl '_ + FnOnce(Error) -> MethodError {
         |error| map_node_error(&self.node, error)
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        member: &str,
+        args: &mut Decoder<'_>,
+    ) -> fdo::Result<EncodedBody> {
+        match member {
+            "GetObject" => {
+                let index = args.read_i32()?;
+                let object = self
+                    .node
+                    .hyperlink_object(index)
+                    .map_err(self.map_err())?
+                    .map(|node| ObjectId::Node {
+                        adapter: self.node.adapter_id(),
+                        node,
+                    });
+                Ok(EncodedBody::encode(&optional_object_address(
+                    &self.bus_name,
+                    object,
+                ))?)
+            }
+            "GetURI" => {
+                let index = args.read_i32()?;
+                let uri = self.node.uri(index).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(uri,))?)
+            }
+            "IsValid" => {
+                let valid = self.node.hyperlink_is_valid().map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(valid,))?)
+            }
+            other => Err(MethodError::unknown_method(other)),
+        }
     }
 }
 
@@ -228,27 +267,7 @@ impl Interface for HyperlinkInterface {
         member: &str,
         args: &mut Decoder<'_>,
     ) -> fdo::Result<EncodedBody> {
-        match member {
-            "GetObject" => {
-                let index = args.read_i32()?;
-                let object = self
-                    .node
-                    .hyperlink_object(index)
-                    .map_err(self.map_err())?
-                    .map(|node| ObjectId::Node { adapter: self.node.adapter_id(), node });
-                Ok(EncodedBody::encode(&optional_object_address(&self.bus_name, object))?)
-            }
-            "GetURI" => {
-                let index = args.read_i32()?;
-                let uri = self.node.uri(index).map_err(self.map_err())?;
-                Ok(EncodedBody::encode(&(uri,))?)
-            }
-            "IsValid" => {
-                let valid = self.node.hyperlink_is_valid().map_err(self.map_err())?;
-                Ok(EncodedBody::encode(&(valid,))?)
-            }
-            other => Err(MethodError::unknown_method(other)),
-        }
+        self.dispatch(member, args)
     }
 }
 

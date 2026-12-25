@@ -269,3 +269,71 @@ fn spatial_popover_transition_keeps_scrim_full_window_and_dismiss_transition_ove
     );
     assert!(ov_animating, "exiting content should keep runtime animating");
 }
+
+#[test]
+fn escape_dismiss_helpers_chain_caller_on_escape() {
+    use rune::{Key, KeyEvent, Mods, TxHandler};
+
+    use super::{escape_dismiss, escape_dismiss_handler, escape_dismiss_tx};
+
+    struct App {
+        mode: u8,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let surface = col()
+            .key("surf")
+            .size(120.0, 60.0)
+            .on_escape(|a: &mut App, _| a.log.push("caller"));
+        let wrapped = match s.mode {
+            0 => escape_dismiss(surface, |a: &mut App| a.log.push("dismiss")),
+            1 => escape_dismiss_tx(surface, |a: &mut App, _| a.log.push("dismiss")),
+            2 => escape_dismiss_handler(
+                surface,
+                TxHandler::new(|a: &mut App, _| a.log.push("dismiss")),
+            ),
+            3 => Dismiss::non_modal_handler(
+                "scrim",
+                TxHandler::new(|a: &mut App, _| a.log.push("dismiss")),
+            )
+            .mount(surface, &mut layer),
+            _ => Dismiss::escape_only_handler(TxHandler::new(|a: &mut App, _| {
+                a.log.push("dismiss");
+            }))
+            .mount(surface, &mut layer),
+        };
+        layer.push(wrapped);
+        root(col().w_full().h_full(), layer)
+    }
+
+    for mode in 0..5u8 {
+        let mut rt =
+            Runtime::new(App { mode, log: Vec::new() }, view, (200.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.log, ["caller", "dismiss"], "mode={mode}");
+    }
+}
+
+#[test]
+fn dismiss_implements_clone_and_debug_across_all_modes() {
+    let cases = [
+        ("Modal", Dismiss::modal("m-scrim", |_: &mut ()| {})),
+        ("NonModal", Dismiss::non_modal("n-scrim", |_: &mut ()| {})),
+        ("OutsideOnly", Dismiss::outside_only("o-scrim", |_: &mut ()| {})),
+        ("EscapeOnly", Dismiss::escape_only_tx(|_: &mut (), _| {})),
+    ];
+    for (name, dismiss) in cases {
+        let cloned = dismiss.clone();
+        let dbg = format!("{cloned:?}");
+        assert!(dbg.contains("Dismiss") && dbg.contains(name), "debug={dbg}");
+        let mut layer_a = Vec::new();
+        let mut layer_b = Vec::new();
+        let _ = dismiss.mount(col().key("a"), &mut layer_a);
+        let _ = cloned.mount(col().key("b"), &mut layer_b);
+        assert_eq!(layer_a.len(), layer_b.len());
+    }
+}

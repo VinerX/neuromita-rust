@@ -29,22 +29,26 @@ fn take_tx_drop_overrides(tx: &mut Tx) -> TxDropOverrides {
 
 impl RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn drop_spec(&self, i: usize) -> Option<&DropSpec> { self.tree.nodes[i].handlers.drop.as_deref() }
+    #[doc(hidden)] pub fn drop_spec(&self, i: usize) -> Option<&DropSpec> { self.tree.node(i).handlers.drop.as_deref() }
 
     #[inline]
-    #[doc(hidden)] pub fn target_aim(&self, t: &Target) -> Aim { (self.tree.nodes[t.i].path.to_string(), t.accepted()) }
+    #[doc(hidden)] pub fn target_aim(&self, t: &Target) -> Aim { (self.tree.node(t.i).path.to_string(), t.accepted()) }
 
     #[doc(hidden)] pub fn drop_hit_chain(&self, at: Option<(f32, f32)>) -> Vec<usize> {
         let ok = |id: NodeId| {
-            self.tree.node_index.get(&id).copied()
-                .filter(|&i| i < self.tree.nodes.len() && !self.subtree_exiting(i) && self.allowed(i))
+            self.tree.slot_of_id(id)
+                .filter(|&i| self.tree.is_alive(i) && !self.subtree_exiting(i) && self.allowed(i))
         };
         let start = match at {
             None => None,
             Some((x, y)) if !self.in_viewport(x, y) => return Vec::new(),
             Some((x, y)) => {
                 if self.modal_blocking_point(x, y).is_some() { return Vec::new(); }
-                self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), ok)
+                if self.paint.spatial.is_active() {
+                    self.top_drop_or_hit_at(x, y, ok)
+                } else {
+                    self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), ok)
+                }
             }
         };
         let root = at.and_then(|(x, y)| self.modal_at_point(x, y))
@@ -54,9 +58,9 @@ impl RuntimeCore {
         let mut cur = start;
         while let Some(i) = cur {
             if self.allowed(i) && !self.subtree_exiting(i) { chain.push(i); }
-            cur = self.tree.nodes[i].parent();
+            cur = self.tree.node(i).parent();
         }
-        if root < self.tree.nodes.len() && self.allowed(root) && !self.subtree_exiting(root) && !chain.contains(&root) {
+        if self.tree.is_alive(root) && self.allowed(root) && !self.subtree_exiting(root) && !chain.contains(&root) {
             chain.push(root);
         }
         chain
@@ -100,7 +104,7 @@ impl RuntimeCore {
 
     fn chain_drop_cbs<F>(&self, chain: &[usize], pick: impl Fn(&DropSpec) -> Option<F>) -> Vec<(String, F)> {
         chain.iter().copied()
-            .filter_map(|i| Some((self.tree.nodes[i].path.to_string(), pick(self.drop_spec(i)?)?)))
+            .filter_map(|i| Some((self.tree.node(i).path.to_string(), pick(self.drop_spec(i)?)?)))
             .collect()
     }
 
@@ -113,7 +117,7 @@ impl RuntimeCore {
         if !self.payload_observes_within(chain, payload) { return Vec::new(); }
         chain.iter().copied()
             .filter(|&i| self.drop_spec(i).is_some_and(|d| d.on_hover_within.is_some()))
-            .map(|i| self.tree.nodes[i].path.to_string())
+            .map(|i| self.tree.node(i).path.to_string())
             .collect()
     }
 
@@ -142,7 +146,7 @@ impl RuntimeCore {
         let Some(t) = target else { return DropFeedback::none() };
         let Some(drop) = self.drop_spec(t.i) else { return DropFeedback::none() };
         if let Some(f) = &drop.feedback {
-            let point = self.drop_point(&self.tree.nodes[t.i].path, at);
+            let point = self.drop_point(&self.tree.node(t.i).path, at);
             let info = DropInfo { id, paths: if t.opaque { &[] } else { paths }, point, mods: meta.mods, allowed: meta.allowed };
             return f(states, &info).constrain(meta.allowed);
         }
@@ -200,7 +204,7 @@ impl RuntimeCore {
             let caret = at.and_then(|(x, y)| {
                 self.input_drop_caret_at(ji, x, y).map(|(byte, side)| {
                     crate::runtime::selection::drag::DropCaret {
-                        path: self.tree.nodes[ji].path.to_string(),
+                        path: self.tree.node(ji).path.to_string(),
                         byte,
                         side,
                     }

@@ -68,6 +68,10 @@ pub(crate) type NoopThunk = Box<dyn FnOnce() + 'static>;
 pub(crate) type NoopMapCb = Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + 'static>;
 #[cfg(target_arch = "wasm32")]
 pub(crate) type NoopMapCb = Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + 'static>;
+#[cfg(not(target_arch = "wasm32"))]
+type SharedMipmapCache = Arc<crate::mipmap::DeviceMipmapCache>;
+#[cfg(target_arch = "wasm32")]
+type SharedMipmapCache = std::rc::Rc<crate::mipmap::DeviceMipmapCache>;
 
 pub(crate) enum PendingCallback {
     Map(NoopThunk),
@@ -286,6 +290,7 @@ impl NoopAdapter {
         ready(Ok((
             NoopDevice {
                 inner: Arc::clone(&inner),
+                mipmap_cache: SharedMipmapCache::default(),
             },
             NoopQueue { inner },
         )))
@@ -296,6 +301,8 @@ impl NoopAdapter {
 #[derive(Clone)]
 pub struct NoopDevice {
     pub(crate) inner: Arc<NoopDeviceInner>,
+    /// Held outside `NoopDeviceInner` so `NoopRenderPipeline -> Arc<NoopDeviceInner>` never cycles.
+    mipmap_cache: SharedMipmapCache,
 }
 
 impl fmt::Debug for NoopDevice {
@@ -322,6 +329,8 @@ impl core::hash::Hash for NoopDevice {
 
 impl NoopDevice {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.inner.key }
+    #[allow(dead_code)]
+    #[inline] pub(crate) fn mipmap_cache(&self) -> &crate::mipmap::DeviceMipmapCache { &self.mipmap_cache }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.inner.hub.is_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.inner.hub.error_gen() }
     #[must_use] pub fn features(&self) -> Features { self.inner.features }
@@ -348,6 +357,7 @@ impl NoopDevice {
     /// [`Self::poll`] (matching `window/gpu_surface_tests.rs`).
     pub fn destroy(&self) {
         self.inner.hub.destroy();
+        self.mipmap_cache.destroy();
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
@@ -511,11 +521,16 @@ impl NoopQueue {
         texture.texture.write_texels(texture.mip_level, texture.origin, data, data_layout, size);
     }
 
+    #[inline]
     pub fn submit<I: IntoIterator<Item = NoopCommandBuffer>>(
         &self,
         command_buffers: I,
     ) -> SubmissionIndex {
-        let batch: Vec<NoopCommandBuffer> = command_buffers.into_iter().collect();
+        self.submit_vec(command_buffers.into_iter().collect())
+    }
+
+    #[inline(never)]
+    fn submit_vec(&self, batch: Vec<NoopCommandBuffer>) -> SubmissionIndex {
         if batch.is_empty() {
             return SubmissionIndex::new(self.inner.last_submission.load(Ordering::Acquire));
         }
@@ -773,3 +788,80 @@ pub mod exports {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod submit_iter_drop_tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::types::{
+        Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor,
+        Extent3d, InstanceDescriptor, Origin3d, RequestAdapterOptions, TexelCopyBufferInfo,
+        TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDimension,
+        TextureFormat, TextureUsages,
+    };
+
+    use super::exports;
+
+    #[test]
+    fn submit_drops_iterator_before_uncaptured_error_handler() {
+        let mut desc = InstanceDescriptor::new_without_display_handle();
+        desc.backends = Backends::NOOP;
+        desc.backend_options.noop.enable = true;
+        let instance = exports::Instance::new(desc);
+        let adapter = rune_core::task::block_on(
+            instance.request_adapter(&RequestAdapterOptions::default()),
+        )
+        .expect("noop adapter");
+        let (device, queue) =
+            rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+                .expect("noop device");
+
+        let lock = Arc::new(Mutex::new(0usize));
+        let ran = Arc::new(AtomicBool::new(false));
+        let (lock_cb, ran_cb) = (Arc::clone(&lock), Arc::clone(&ran));
+        device.on_uncaptured_error(Arc::new(move |_| {
+            assert!(
+                lock_cb.try_lock().is_ok(),
+                "iterator guard must be dropped before uncaptured error handler runs"
+            );
+            ran_cb.store(true, Ordering::Release);
+        }));
+
+        let bc1 = device.create_texture(&exports::TextureDescriptor {
+            label: Some("bc1_iter_drop"),
+            size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Bc1RgbaUnorm,
+            usage: TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let src = device.create_buffer(&BufferDescriptor {
+            label: Some("bc1_iter_drop_src"),
+            size: 16,
+            usage: BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_texture(
+            TexelCopyBufferInfo { buffer: &src, layout: TexelCopyBufferLayout::default() },
+            TexelCopyTextureInfo {
+                texture: &bc1,
+                mip_level: 0,
+                origin: Origin3d { x: 2, y: 0, z: 0 },
+                aspect: TextureAspect::All,
+            },
+            Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        );
+        let mut guard = lock.lock().unwrap();
+        let mut pending = vec![enc.finish()];
+        let idx = queue.submit(core::iter::from_fn(move || {
+            *guard += 1;
+            pending.pop()
+        }));
+        assert_eq!(idx.index, 1);
+        assert!(ran.load(Ordering::Acquire));
+    }
+}

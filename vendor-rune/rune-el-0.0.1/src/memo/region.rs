@@ -19,8 +19,10 @@ const REGION: u64 = 0x7265_6769_6f6e_0001;
 /// subtree is reused whole, as a [`memo`](super::memo)'s is, with the same node ids and state.
 ///
 /// A region must read the state it shows through `Tracked` values: anything else it reads (a
-/// plain field, a global, a `Cell`) can change without it noticing. Debug builds build every
-/// reused region again and print the first element that differs, naming the region.
+/// plain field, a global, a `Cell`) can change without it noticing. When debug verification is
+/// enabled (`RUNE_VERIFY_REGION`, `RUNE_VERIFY_MEMO`, `RUNE_MEMO_AUDIT`, [`set_verify_mode`](super::set_verify_mode),
+/// or `Runtime::verify_memos`), debug builds rebuild reused regions and print the first element
+/// that differs, naming the region.
 ///
 /// An enclosing region rebuilds whenever a descendant region's reads change, visiting its direct
 /// children in linear time. For containers with thousands of rows, prefer
@@ -33,7 +35,9 @@ pub fn region(id: impl IntoMemoKey, build: impl FnOnce() -> El) -> El {
 
 /// [`region`] that also rebuilds when `inputs` change: values the closure uses that aren't
 /// [`Tracked`](crate::Tracked) or read inside it, such as a palette or a size computed by the
-/// caller. Debug builds check its reuse as `region`'s.
+/// caller. Debug reuse verification is opt-in, matching [`region`] (`RUNE_VERIFY_REGION`,
+/// `RUNE_VERIFY_MEMO`, `RUNE_MEMO_AUDIT`, [`set_verify_mode`](super::set_verify_mode), or
+/// `Runtime::verify_memos`).
 #[inline]
 #[cfg_attr(debug_assertions, track_caller)]
 pub fn region_with(id: impl IntoMemoKey, inputs: impl Hash, build: impl FnOnce() -> El) -> El {
@@ -44,6 +48,7 @@ pub fn region_with(id: impl IntoMemoKey, inputs: impl Hash, build: impl FnOnce()
     })
 }
 
+#[inline(never)]
 #[cfg_attr(debug_assertions, track_caller)]
 fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut() -> El) -> El {
     #[cfg(not(debug_assertions))]
@@ -57,12 +62,13 @@ fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut()
             called = true;
             build()
         });
-        // Reused: debug builds build it again to show it was right to.
-        if !called {
+        // Reused: only rebuild and compare when opt-in debug verification is enabled.
+        if !called && super::verify::should_verify_region_hit().is_some() {
             let check = key.as_str();
             // memo_inner keys the cached root; compare the fresh tree with that same key.
             let fresh = {
                 let _verify = Verification::enter();
+                let _probe = super::verify::enter_probe(check);
                 build().key(check)
             };
             let (mut a, mut b) = (Vec::new(), Vec::new());
@@ -87,11 +93,13 @@ fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut()
 }
 
 #[cfg(debug_assertions)]
-thread_local! {
+rune_core::tls::thread_local! {
     static REGION_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The stale-region warnings debug builds printed (`region`); always empty in release builds.
+/// The stale-region warnings previously recorded on this thread while debug verification was
+/// enabled (`region` / `region_with`); disabling verification stops recording new warnings without
+/// clearing earlier ones. Always empty in release builds (without `debug_assertions`).
 pub fn region_warnings() -> Vec<String> {
     #[cfg(debug_assertions)]
     { REGION_WARNINGS.with_borrow(Clone::clone) }

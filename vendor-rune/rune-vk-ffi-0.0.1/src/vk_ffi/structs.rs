@@ -183,6 +183,10 @@ vk_plain_struct!(PhysicalDeviceProperties, {
 vk_out_struct!(PhysicalDeviceProperties2, PHYSICAL_DEVICE_PROPERTIES_2, {
     properties: PhysicalDeviceProperties,
 });
+vk_out_struct!(PhysicalDeviceIDProperties, PHYSICAL_DEVICE_ID_PROPERTIES, {
+    device_uuid: [u8; UUID_SIZE], driver_uuid: [u8; UUID_SIZE], device_luid: [u8; LUID_SIZE],
+    device_node_mask: u32, device_luid_valid: Bool32,
+});
 vk_out_struct!(PhysicalDeviceDrmPropertiesEXT, PHYSICAL_DEVICE_DRM_PROPERTIES_EXT, {
     has_primary: Bool32, has_render: Bool32, primary_major: i64, primary_minor: i64, render_major: i64,
     render_minor: i64,
@@ -220,6 +224,16 @@ vk_out_struct!(PhysicalDeviceTimelineSemaphoreFeatures, PHYSICAL_DEVICE_TIMELINE
 });
 vk_out_struct!(PhysicalDeviceSamplerYcbcrConversionFeatures, PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES, {
     sampler_ycbcr_conversion: Bool32,
+});
+vk_out_struct!(PhysicalDevice16BitStorageFeatures, PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, {
+    storage_buffer16_bit_access: Bool32,
+    uniform_and_storage_buffer16_bit_access: Bool32,
+    storage_push_constant16: Bool32,
+    storage_input_output16: Bool32,
+});
+vk_out_struct!(PhysicalDeviceShaderFloat16Int8Features, PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, {
+    shader_float16: Bool32,
+    shader_int8: Bool32,
 });
 vk_out_struct!(PhysicalDeviceDescriptorIndexingFeatures, PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, {
     shader_input_attachment_array_dynamic_indexing: Bool32,
@@ -611,6 +625,15 @@ vk_plain_struct!(PresentRegionKHR, { rectangle_count: u32, p_rectangles: *const 
 vk_in_struct!(PresentRegionsKHR, PRESENT_REGIONS_KHR, {
     swapchain_count: u32, p_regions: *const PresentRegionKHR,
 });
+vk_val_struct!(RefreshCycleDurationGOOGLE, { refresh_duration: u64, });
+vk_val_struct!(PastPresentationTimingGOOGLE, {
+    present_id: u32, desired_present_time: u64, actual_present_time: u64,
+    earliest_present_time: u64, present_margin: u64,
+});
+vk_val_struct!(PresentTimeGOOGLE, { present_id: u32, desired_present_time: u64, });
+vk_in_struct!(PresentTimesInfoGOOGLE, PRESENT_TIMES_INFO_GOOGLE, {
+    swapchain_count: u32, p_times: *const PresentTimeGOOGLE,
+});
 vk_in_struct!(PresentInfoKHR, PRESENT_INFO_KHR, {
     wait_semaphore_count: u32, p_wait_semaphores: *const Semaphore, swapchain_count: u32,
     p_swapchains: *const SwapchainKHR, p_image_indices: *const u32, p_results: *mut Result,
@@ -647,6 +670,8 @@ const _: () = {
     assert!(size_of::<PhysicalDeviceFeatures>() == 220);
     assert!(size_of::<PhysicalDeviceMemoryProperties>() == 520);
     assert!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>() == 96);
+    assert!(size_of::<PhysicalDevice16BitStorageFeatures>() == 32);
+    assert!(size_of::<PhysicalDeviceShaderFloat16Int8Features>() == 24);
 };
 #[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
 const _: () = {
@@ -657,6 +682,8 @@ const _: () = {
     assert!(size_of::<PhysicalDeviceFeatures>() == 220);
     assert!(size_of::<PhysicalDeviceMemoryProperties>() == 520);
     assert!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>() == 88);
+    assert!(size_of::<PhysicalDevice16BitStorageFeatures>() == 24);
+    assert!(size_of::<PhysicalDeviceShaderFloat16Int8Features>() == 16);
 };
 #[cfg(target_arch = "x86")]
 const _: () = {
@@ -667,4 +694,6 @@ const _: () = {
     assert!(size_of::<PhysicalDeviceFeatures>() == 220);
     assert!(size_of::<PhysicalDeviceMemoryProperties>() == 456);
     assert!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>() == 88);
+    assert!(size_of::<PhysicalDevice16BitStorageFeatures>() == 24);
+    assert!(size_of::<PhysicalDeviceShaderFloat16Int8Features>() == 16);
 };

@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod animated;
 mod place;
 mod pointer;
 mod spacing;
@@ -85,7 +86,7 @@ macro_rules! el_cold_setters {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $($a: $T),*) -> Self {
             let v = $val;
-            if v != $default || self.vis.cold.$field != $default { self.vis.cold_mut().$field = v; }
+            if self.vis.cold.$field != v { self.vis.cold_mut().$field = v; }
             self
         }
     };
@@ -93,7 +94,7 @@ macro_rules! el_cold_setters {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $($a: $T),*) -> Self {
             let v = $val;
-            if v.is_some() || self.vis.cold.$field.is_some() { self.vis.cold_mut().$field = v; }
+            if self.vis.cold.$field != v { self.vis.cold_mut().$field = v; }
             self
         }
     };
@@ -119,16 +120,28 @@ macro_rules! el_cold_setters {
     };
     (@one $(#[$m:meta])* [a11y($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
         $(#[$m])* #[inline]
-        pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().a11y.$field = $val; self }
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            let v = $val;
+            if self.cold.a11y.$field != v { self.cold_mut().a11y.$field = v; }
+            self
+        }
     };
     (@one $(#[$m:meta])* [a11y_more($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
         $(#[$m])* #[inline]
-        pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().a11y.more().$field = $val; self }
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            let v = $val;
+            if self.cold.a11y.more.as_deref().map_or(v.is_some(), |m| m.$field != v) {
+                self.cold_mut().a11y.more().$field = v;
+            }
+            self
+        }
     };
     (@one $(#[$m:meta])* [a11y_more_bool($field:ident)] $f:ident ($a:ident : $T:ty)) => {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $a: $T) -> Self {
-            if $a || self.cold.a11y.more.is_some() { self.cold_mut().a11y.more().$field = $a; }
+            if self.cold.a11y.more.as_deref().is_some_and(|m| m.$field) != $a {
+                self.cold_mut().a11y.more().$field = $a;
+            }
             self
         }
     };
@@ -153,23 +166,30 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [focus_bool($($field:ident).+)] $f:ident ($a:ident : $T:ty)) => {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $a: $T) -> Self {
-            if $a || !self.cold.focus.is_empty() { self.cold_mut().focus.$($field).+ = $a; }
+            if self.cold.focus.$($field).+ != $a { self.cold_mut().focus.$($field).+ = $a; }
             self
         }
     };
     (@one $(#[$m:meta])* [focus_default($($field:ident).+, $default:expr)] $f:ident ($a:ident : $T:ty)) => {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $a: $T) -> Self {
-            if $a != $default || !self.cold.focus.is_empty() { self.cold_mut().focus.$($field).+ = $a; }
+            if self.cold.focus.$($field).+ != $a { self.cold_mut().focus.$($field).+ = $a; }
             self
         }
     };
+    (@cb_ty key) => { $crate::el::InputKeyFn }; (@cb_ty key_preview) => { $crate::el::InputKeyFn };
+    (@cb_ty step_limit) => { $crate::el::WindowFocusFn }; (@cb_ty set_value) => { $crate::el::SetValueFn };
+    (@cb_ty on_focus_change) => { $crate::el::WindowFocusFn }; (@cb_ty on_focus_within_change) => { $crate::el::WindowFocusFn };
+    (@cb_ty on_spellcheck_languages) => { $crate::el::LanguagesFn };
+    (@cb_ty change) => { $crate::el::PressFn }; (@cb_ty selection_change) => { $crate::el::PressFn };
+    (@cb_ty paste) => { $crate::el::InputPasteFn }; (@cb_ty copy) => { $crate::el::InputCopyFn };
     (@one $(#[$m:meta])* [focus_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
-            self.cold_mut().focus.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
-                $cb($crate::states::downcast::<$S>(s), a, tx)
+            self.cold_mut().focus.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, $S, _>($cb, |f| -> Slot {
+                std::rc::Rc::new(move |s, a, tx| f($crate::states::downcast::<$S>(s), a, tx))
             }));
             self
         }
@@ -177,9 +197,10 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [handlers_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
-            self.handlers.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
-                $cb($crate::states::downcast::<$S>(s), a, tx)
+            self.handlers.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, $S, _>($cb, |f| -> Slot {
+                std::rc::Rc::new(move |s, a, tx| f($crate::states::downcast::<$S>(s), a, tx))
             }));
             self
         }
@@ -187,8 +208,11 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [handlers_any1($slot:ident)] $f:ident ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
-            self.handlers.$slot = Some(std::rc::Rc::new(move |_, a, tx| $cb(a, tx)));
+            self.handlers.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, (), _>($cb, |f| -> Slot {
+                std::rc::Rc::new(move |_, a, tx| f(a, tx))
+            }));
             self
         }
     };
@@ -204,10 +228,11 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [input_cb0($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
             if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-                input.$slot = Some(std::rc::Rc::new(move |s, tx| {
-                    $cb($crate::states::downcast::<$S>(s), tx)
+                input.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, $S, _>($cb, |f| -> Slot {
+                    std::rc::Rc::new(move |s, tx| f($crate::states::downcast::<$S>(s), tx))
                 }));
             }
             self
@@ -216,10 +241,11 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [input_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            struct Tag; type Slot = $crate::el::layout::el_cold_setters!(@cb_ty $slot);
             rune_core::render_used::mark_layer_isolation();
             if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-                input.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
-                    $cb($crate::states::downcast::<$S>(s), a, tx)
+                input.$slot = Some(<Slot as $crate::el::handlers::zst_cache::CachedHandler>::get_or_init::<Tag, $S, _>($cb, |f| -> Slot {
+                    std::rc::Rc::new(move |s, a, tx| f($crate::states::downcast::<$S>(s), a, tx))
                 }));
             }
             self
@@ -587,7 +613,7 @@ fn chain_any_tx<T: Copy + 'static>(
 }
 
 impl PathBind {
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move_any(
         &mut self,
         f: impl Fn(PointerEvent, &mut Tx) + 'static,
@@ -600,7 +626,7 @@ impl PathBind {
         self
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover_change_any(&mut self, f: impl Fn(bool, &mut Tx) + 'static) -> &mut Self {
         chain_any_tx(&mut self.on_hover_change, f);
         #[cfg(debug_assertions)]
@@ -646,4 +672,123 @@ impl PathBind {
         self.children.push(child);
         self
     }
+}
+/// Maximum element-tree depth traversed by [`intrinsic_width_with`].
+const MAX_INTRINSIC_DEPTH: usize = 32;
+
+fn intrinsic_finite(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn intrinsic_signed_finite(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn intrinsic_signed_len(raw: CompactLength) -> Option<f32> {
+    raw.resolve_to_option(None).filter(|v| v.is_finite())
+}
+
+fn intrinsic_len(raw: CompactLength) -> Option<f32> {
+    intrinsic_signed_len(raw).map(|v| v.max(0.0))
+}
+
+fn intrinsic_chrome(style: &CompactStyle) -> f32 {
+    let pad = style.padding();
+    let border = style.border();
+    intrinsic_finite(
+        intrinsic_len(pad.left.into_raw()).unwrap_or(0.0)
+            + intrinsic_len(pad.right.into_raw()).unwrap_or(0.0)
+            + intrinsic_len(border.left.into_raw()).unwrap_or(0.0)
+            + intrinsic_len(border.right.into_raw()).unwrap_or(0.0),
+    )
+}
+
+fn intrinsic_margin(style: &CompactStyle) -> f32 {
+    let m = style.margin();
+    intrinsic_signed_finite(
+        intrinsic_signed_len(m.left.into_raw()).unwrap_or(0.0)
+            + intrinsic_signed_len(m.right.into_raw()).unwrap_or(0.0),
+    )
+}
+
+fn clamp_intrinsic_width(w: f32, style: &CompactStyle, chrome: f32) -> f32 {
+    let content_box = matches!(style.box_sizing(), BoxSizing::ContentBox);
+    let to_border = |v: f32| if content_box { intrinsic_finite(v + chrome) } else { v };
+    let mut out = intrinsic_finite(w);
+    if let Some(max_w) = intrinsic_len(style.max_size().width.into_raw()) {
+        out = out.min(to_border(max_w));
+    }
+    if let Some(min_w) = intrinsic_len(style.min_size().width.into_raw()) {
+        out = out.max(to_border(min_w));
+    }
+    out.max(chrome)
+}
+
+fn intrinsic_node_width(
+    el: &El,
+    depth: usize,
+    measure_text: &mut impl FnMut(&str, &[Span], TextStyle) -> f32,
+) -> f32 {
+    if el.style.is_hidden() {
+        return 0.0;
+    }
+    let chrome = intrinsic_chrome(&el.style);
+    if let Some(explicit) = intrinsic_len(el.style.size().width.into_raw()) {
+        let border_w = if matches!(el.style.box_sizing(), BoxSizing::ContentBox) {
+            intrinsic_finite(explicit + chrome)
+        } else {
+            explicit
+        };
+        return clamp_intrinsic_width(border_w, &el.style, chrome);
+    }
+    let mut inner = 0.0f32;
+    if let Some(ts) = &el.text {
+        inner = inner.max(intrinsic_finite(measure_text(
+            ts.content.as_str(),
+            ts.spans.as_slice(),
+            ts.style,
+        )));
+    }
+    if !el.children.is_empty() && depth < MAX_INTRINSIC_DEPTH {
+        let is_row =
+            matches!(el.style.display(), Display::Flex) && el.style.flex_direction().is_row();
+        let mut flow_count = 0usize;
+        let mut children_w = 0.0f32;
+        for child in &el.children {
+            if child.style.is_hidden() || child.style.position().is_out_of_flow() {
+                continue;
+            }
+            let cw = intrinsic_signed_finite(
+                intrinsic_node_width(child, depth + 1, measure_text)
+                    + intrinsic_margin(&child.style),
+            );
+            if is_row {
+                children_w = intrinsic_signed_finite(children_w + cw);
+                flow_count += 1;
+            } else {
+                children_w = children_w.max(cw);
+            }
+        }
+        if is_row && flow_count > 1 {
+            let gap = intrinsic_len(el.style.gap().width.into_raw()).unwrap_or(0.0);
+            children_w = intrinsic_signed_finite(children_w + gap * (flow_count - 1) as f32);
+        }
+        inner = inner.max(intrinsic_finite(children_w));
+    }
+    clamp_intrinsic_width(intrinsic_finite(inner + chrome), &el.style, chrome)
+}
+
+/// Computes the unwrapped natural (max-content) border-box width of `el` in logical points,
+/// delegating text shaping to `measure_text`.
+///
+/// Definite pixel `width` / `min_width` / `max_width`, horizontal padding, layout border, child
+/// margins, flex `row` summation with column gaps, and `column` / block max are resolved without
+/// requiring a live `Runtime`. Hidden (`display: none`) and out-of-flow (`absolute` / `fixed`)
+/// children are excluded, and percentage widths are treated as `auto` for intrinsic sizing.
+#[doc(hidden)]
+pub fn intrinsic_width_with(
+    el: &El,
+    measure_text: &mut impl FnMut(&str, &[Span], TextStyle) -> f32,
+) -> f32 {
+    intrinsic_node_width(el, 0, measure_text)
 }

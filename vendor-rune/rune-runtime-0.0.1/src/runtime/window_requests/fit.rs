@@ -4,6 +4,28 @@ use crate::runtime::*;
 
 use super::FitHold;
 
+/// Monotonic last-call-wins whole-app hide/unhide slot stored on [`HostState`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AppHideSlot {
+    pending: Option<(std::num::NonZeroU64, crate::AppHideRequest)>,
+    last_order: u64,
+}
+
+impl HostState {
+    #[inline]
+    #[doc(hidden)] pub fn window_origin(&self) -> (f32, f32) {
+        self.window_origin
+    }
+
+    /// Updates the cached global screen origin; returns true when it changed.
+    #[inline]
+    #[doc(hidden)] pub fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
+        if !origin.0.is_finite() || !origin.1.is_finite() || self.window_origin == origin { return false; }
+        self.window_origin = origin;
+        true
+    }
+}
+
 impl HostState {
     /// Asks the window for the content's new height, on this commit's spring. The first
     /// commit, a viewport change and `Tx::instant` jump.
@@ -72,6 +94,32 @@ impl HostState {
         self.resize_anchor = anchor;
     }
 
+    /// Latches a whole-app hide/unhide request when `order` is strictly newer than any request
+    /// already latched or consumed.
+    #[inline]
+    #[doc(hidden)] pub fn latch_app_hide(&mut self, order: std::num::NonZeroU64, req: crate::AppHideRequest) {
+        if order.get() > self.app_hide.last_order {
+            self.app_hide.last_order = order.get();
+            self.app_hide.pending = Some((order, req));
+        }
+    }
+
+    /// Whether a whole-app hide/unhide request is currently latched.
+    #[inline]
+    #[doc(hidden)] pub fn has_app_hide_request(&self) -> bool { self.app_hide.pending.is_some() }
+
+    /// Takes and clears the latched whole-app hide/unhide request with its monotonic call order.
+    #[inline]
+    #[doc(hidden)] pub fn take_app_hide_ordered(&mut self) -> Option<(std::num::NonZeroU64, crate::AppHideRequest)> {
+        self.app_hide.pending.take()
+    }
+
+    /// Takes and clears the latched whole-app hide/unhide request.
+    #[inline]
+    #[doc(hidden)] pub fn take_app_hide_request(&mut self) -> Option<crate::AppHideRequest> {
+        self.app_hide.pending.take().map(|(_, req)| req)
+    }
+
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub const fn fit_height(&self) -> bool {
@@ -126,8 +174,8 @@ impl RuntimeCore {
     /// Current fitted-window vertical anchor offset for the committed root.
     #[inline]
     #[doc(hidden)] pub fn fit_anchor_offset(&self) -> f32 {
-        let Some(root) = self.tree.nodes.first() else { return 0.0 };
-        self.fit_anchor_offset_for(root.local.h, self.host.resize_anchor)
+        let Some(root) = self.tree.root_slot().map(|r| self.tree.node(r)) else { return 0.0 };
+        self.fit_anchor_offset_for(self.node_h(root), self.host.resize_anchor)
     }
 
     /// The root's natural height at the current width, in window points (the view's times its
@@ -135,7 +183,7 @@ impl RuntimeCore {
     /// height.
     #[doc(hidden)] pub fn content_height(&mut self, app: &dyn ViewDriver) -> f32 {
         let measured = self.measure_pass(app, &Tx::default(), false);
-        let height = measured.nodes.first().map_or(self.viewport.1, |root| root.local.h);
+        let height = measured.probe_tree.as_deref().and_then(|t| t.root_slot().map(|r| measured.geom(t).h(t.node(r)))).unwrap_or(self.viewport.1);
         self.discard_measured(measured);
         self.host.content_height_from(height)
     }
@@ -146,7 +194,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn measure_content(&mut self, app: &dyn ViewDriver) -> (f32, f32) {
         let measured = self.measure_pass(app, &Tx::default(), false);
         let zoom = measured.zoom;
-        let size = measured.nodes.first().map_or(self.viewport, |root| (root.local.w, root.local.h));
+        let size = measured.probe_tree.as_deref().and_then(|t| t.root_slot().map(|r| measured.geom(t).size(t.node(r)))).unwrap_or(self.viewport);
         self.discard_measured(measured);
         (size.0 * zoom, size.1 * zoom)
     }
@@ -155,8 +203,9 @@ impl RuntimeCore {
     /// layout (not interpolated spring rects).
     #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]
     #[doc(hidden)] pub fn committed_content_size(&self) -> Option<(f32, f32)> {
-        let root = self.tree.nodes.first()?;
-        Some((root.local.w * self.host.zoom.k, root.local.h * self.host.zoom.k))
+        let root = self.tree.node(self.tree.root_slot()?);
+        let (w, h) = self.node_size(root);
+        Some((w * self.host.zoom.k, h * self.host.zoom.k))
     }
 
     /// Someone resized a window that fits its content (not a page's band) to `height`: it

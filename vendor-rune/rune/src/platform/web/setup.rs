@@ -1,5 +1,6 @@
 //! Primary web app startup (`Browser::start_app`), error overlay rendering, and startup diagnostics.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 
 use rune_window::{
@@ -11,7 +12,8 @@ use crate::{Env, time::Instant};
 
 use super::{
     Browser, Running, Start, Wake, app, cpu_canvas, frame, full_faces, gpu::{self, Draw},
-    health, input, islands, lifecycle, location, network, page_fonts, panic_hook, web_math,
+    health, input, islands, lifecycle, location, network, page_fonts, panic_hook, service_worker,
+    web_math,
     windows,
 };
 
@@ -91,30 +93,38 @@ pub(super) fn error_with_options(
     }) {
         return;
     }
+    let parent = target.and_then(|canvas| canvas.parent_node());
+    let placement = web_math::gpu_recovery::error_overlay_placement(embedded, parent.is_some());
+    if placement == web_math::gpu_recovery::ErrorOverlayPlacement::ConsoleOnly {
+        return;
+    }
     if let Ok(label) = doc.create_element("pre") {
         label.set_attribute("data-rune-error", "").ok();
         label.set_text_content(Some(message));
-        if embedded
-            && let Some(canvas) = target
-            && let Some(parent) = canvas.parent_element()
-        {
-            label
-                .set_attribute(
-                    "style",
-                    "margin:0;padding:16px;white-space:pre-wrap;background:Canvas;color:CanvasText;border:1px solid #444;border-radius:8px",
-                )
-                .ok();
-            parent.insert_before(&label, Some(canvas)).ok();
-            return;
-        }
-        if let Some(body) = doc.body() {
-            label
-                .set_attribute(
-                    "style",
-                    "position:fixed;inset:0;z-index:1;padding:24px;white-space:pre-wrap;background:Canvas;color:CanvasText",
-                )
-                .ok();
-            body.append_child(&label).ok();
+        match placement {
+            web_math::gpu_recovery::ErrorOverlayPlacement::Inline => {
+                if let (Some(canvas), Some(parent)) = (target, parent) {
+                    label
+                        .set_attribute(
+                            "style",
+                            "margin:0;padding:16px;white-space:pre-wrap;background:Canvas;color:CanvasText;border:1px solid #444;border-radius:8px",
+                        )
+                        .ok();
+                    parent.insert_before(&label, Some(canvas)).ok();
+                }
+            }
+            web_math::gpu_recovery::ErrorOverlayPlacement::FullPage => {
+                if let Some(body) = doc.body() {
+                    label
+                        .set_attribute(
+                            "style",
+                            "position:fixed;inset:0;z-index:2147483647;padding:24px;white-space:pre-wrap;background:Canvas;color:CanvasText",
+                        )
+                        .ok();
+                    body.append_child(&label).ok();
+                }
+            }
+            web_math::gpu_recovery::ErrorOverlayPlacement::ConsoleOnly => {}
         }
     }
 }
@@ -194,7 +204,7 @@ impl Browser {
         let ambient_period = pending.ambient_period;
         let unfocused_period = pending.unfocused_period;
         let rest_after = pending.rest_after;
-        let idle_surface_after = pending.web_idle_surface_reconfigure;
+        let (idle_surface_after, whole_frames) = (pending.web_idle_surface_reconfigure, pending.whole_frames);
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
@@ -370,8 +380,7 @@ impl Browser {
                     }
                     let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
                     self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
-                    app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-                    app.rt_mut().set_gpu_adapter_info(Some(adapter_info));
+                    super::draw::sync_rt_gpu(app.rt_mut(), Some(adapter_info));
                     Draw::Gpu(side)
                 }
                 Err(e) if !gpu_first => {
@@ -382,7 +391,7 @@ impl Browser {
                     let Some(canvas) = window.html_canvas() else {
                         return;
                     };
-                    let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
+                    let Some(mut cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
                         error(
                             "This page couldn't make a canvas to draw in.",
                             Some(&canvas),
@@ -392,15 +401,13 @@ impl Browser {
                         self.end(event_loop);
                         return;
                     };
+                    cpu.set_wake(&self.proxy);
                     crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                    let reason = web_math::draw_mode::CpuReason::InitFailed;
                     self.shared.set_gpu_adapter_info(None);
-                    app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
-                    app.rt_mut().set_gpu_adapter_info(None);
+                    super::draw::sync_rt_cpu(app.rt_mut(), reason.render_tier());
                     early_gpu_fallback = Some(e);
-                    Draw::Cpu {
-                        cpu,
-                        reason: web_math::draw_mode::CpuReason::InitFailed,
-                    }
+                    Draw::Cpu { cpu, reason }
                 }
                 Err(e) => {
                     if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
@@ -423,7 +430,7 @@ impl Browser {
                     cpu_canvas::CpuCanvas::under(&canvas, self.transparent)
                         .ok_or("This page couldn't make a canvas to draw in.")
                 };
-                let cpu = match cpu {
+                let mut cpu = match cpu {
                     Ok(cpu) => cpu,
                     Err(msg) => {
                         error(msg, Some(&canvas), self.embedded, self.document);
@@ -433,10 +440,13 @@ impl Browser {
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
-                self.shared.set_gpu_adapter_info(None);
-                app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
-                app.rt_mut().set_gpu_adapter_info(None);
                 let reason = web_math::draw_mode::CpuReason::for_start(self.start);
+                self.shared.set_gpu_adapter_info(None);
+                super::draw::sync_rt_cpu(app.rt_mut(), reason.render_tier());
+                cpu.set_wake(&self.proxy);
+                if reason == web_math::draw_mode::CpuReason::CpuOnly {
+                    cpu.disable_gl();
+                }
                 let cpu = cpu.with_cap(web_math::cpu_canvas::CpuBackingCap::for_reason(reason));
                 Draw::Cpu { cpu, reason }
             }
@@ -487,6 +497,9 @@ impl Browser {
         });
         let _location_watch =
             location::LocationWatch::start(std::rc::Rc::downgrade(&self.running), window.clone());
+        let _service_worker_watch = app.has_on_service_worker_update().then(|| {
+            service_worker::ServiceWorkerWatch::start(std::rc::Rc::downgrade(&self.running), window.clone())
+        });
         let mut in_canvas = windows::WebWindows::new(
             &window_key,
             (physical.0 as f32 / scale, physical.1 as f32 / scale),
@@ -500,6 +513,7 @@ impl Browser {
             initial_overlays,
         );
         in_canvas.manager.set_wall_start(now);
+        in_canvas.set_cpu_render_tier(draw.cpu_render_tier());
         app.rt_mut().set_gpu_resources_hosted(true);
         let window_handle = crate::WindowHandle::new(&window_key);
         let _memory = super::memory::Registration::register(
@@ -527,7 +541,7 @@ impl Browser {
             ),
             rest: crate::window::Rest::default(),
             rest_after,
-            idle_surface_after,
+            idle_surface_after, whole_frames,
             idle_surface_config: Default::default(),
             idle_surface: Default::default(),
             suspended: initial_suspended,
@@ -561,6 +575,7 @@ impl Browser {
             _dev_state,
             _font_watch,
             _location_watch,
+            _service_worker_watch,
             panic_target: target_ref,
             _gpu_panic_cleanup: None,
             _menus: menus,
@@ -604,8 +619,16 @@ impl Browser {
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &reason);
         } else if should_end || is_quitting {
             self.retire_primary_or_end(event_loop);
-        } else if !start_covered {
-            self.request_primary_redraw();
+        } else {
+            match web_math::web_startup_wake(start_covered, initial_suspended) {
+                web_math::WebStartupWake::RequestRedraw => self.request_primary_redraw(),
+                web_math::WebStartupWake::ResetCachedSize => {
+                    if let Some(window) = &self.window {
+                        window.reset_cached_size();
+                    }
+                }
+                web_math::WebStartupWake::WaitForReveal => {}
+            }
         }
     }
 }

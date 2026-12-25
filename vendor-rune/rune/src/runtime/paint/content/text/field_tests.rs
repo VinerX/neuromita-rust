@@ -22,9 +22,7 @@ fn multiline_misspelled_edit() -> TextEdit {
 
 fn find_field_node<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing field node `{key}`"))
 }
 
@@ -65,7 +63,7 @@ fn leaf_for(i: usize, origin: [f32; 2], shown: [f32; 2]) -> TextLeaf {
         caret: None,
         selected_ink: None,
         rows: 0.0..0.0,
-        inline_image_wake: None,
+        inline_image_wake: None, ca_caret_eligible: false, caret_mark: 0,
     }
 }
 
@@ -108,7 +106,7 @@ fn spellcheck_multiline_field_off_viewport_clip_above_and_below_does_not_panic()
     rt_above.frame(0.0);
     let idx_above = find_field_node(&rt_above, "composer");
     assert!(
-        matches!(rt_above.tree.nodes[idx_above].text_layout(), Some(crate::text::TextLayout::Paragraphs(_))),
+        matches!(rt_above.tree.node(idx_above).text_layout(), Some(crate::text::TextLayout::Paragraphs(_))),
         "multi-line text_input must use TextLayout::Paragraphs"
     );
 
@@ -124,7 +122,7 @@ fn spellcheck_multiline_field_off_viewport_clip_above_and_below_does_not_panic()
     rt_below.frame(0.016);
     let idx_below = find_field_node(&rt_below, "composer");
     assert!(
-        matches!(rt_below.tree.nodes[idx_below].text_layout(), Some(crate::text::TextLayout::Paragraphs(_))),
+        matches!(rt_below.tree.node(idx_below).text_layout(), Some(crate::text::TextLayout::Paragraphs(_))),
         "scrolled multi-line text_input must use TextLayout::Paragraphs"
     );
 }
@@ -160,11 +158,11 @@ fn spellcheck_multiline_field_with_display_transforms_and_empty_clip_does_not_pa
     rt.frame(0.0);
     let idx = find_field_node(&rt, "composer");
     assert!(
-        matches!(rt.tree.nodes[idx].text_layout(), Some(crate::text::TextLayout::Paragraphs(_))),
+        matches!(rt.tree.node(idx).text_layout(), Some(crate::text::TextLayout::Paragraphs(_))),
         "multi-line transformed text_input must use TextLayout::Paragraphs"
     );
     assert!(
-        rt.tree.nodes[idx].input.as_ref().is_some_and(|inp| inp.edit.has_display_transforms()),
+        rt.tree.node(idx).input.as_ref().is_some_and(|inp| inp.edit.has_display_transforms()),
         "field must have active display transforms"
     );
 }
@@ -200,7 +198,7 @@ fn paint_text_field_empty_inverted_and_off_viewport_shown_bands_skip_marks_and_p
         rt.frame(0.0);
         let idx = find_field_node(&rt, "composer");
         assert!(matches!(
-            rt.tree.nodes[idx].text_layout(),
+            rt.tree.node(idx).text_layout(),
             Some(crate::text::TextLayout::Paragraphs(_))
         ));
 
@@ -252,7 +250,7 @@ fn glyph_x_bounds<S: 'static>(rt: &Runtime<S>, key: &str, scale: f32) -> (f32, f
     let mut hi = f32::NEG_INFINITY;
     let mut count = 0usize;
     for inst in &rt.instances {
-        if inst.params[1] != crate::render::KIND_GLYPH || inst.fill[3] <= 0.0 {
+        if inst.kind() != Some(crate::render::Kind::Glyph) || inst.fill[3] <= 0.0 {
             continue;
         }
         let cy = inst.rect[1] + inst.rect[3] * 0.5;
@@ -337,9 +335,9 @@ fn render_align_pair(case: AlignPairCase, scale: f32) -> ((f32, f32), (f32, f32)
     let filled_bounds = glyph_x_bounds(&rt, "filled", scale);
     let rect = rt.presented("empty").expect("empty rect").0;
     let empty_idx = find_field_node(&rt, "empty");
-    let inset = rt.tree.tables.node_inset(&rt.tree.nodes[empty_idx]);
+    let inset = rt.node_inset(rt.tree.node(empty_idx));
     let filled_idx = find_field_node(&rt, "filled");
-    let flow = rt.tree.nodes[filled_idx]
+    let flow = rt.tree.node(filled_idx)
         .text_layout()
         .as_ref()
         .expect("filled layout")

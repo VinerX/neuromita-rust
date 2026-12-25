@@ -32,7 +32,7 @@
 #[doc(hidden)] pub use arena as gesture_arena;
 pub use cx::{
     Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation,
-    DisplayFeatureState, EdrHeadroom, Env, KeyboardCurve, Provided, Waker, commit_generation,
+    DisplayFeatureState, EdrHeadroom, Env, KeyboardCurve, KeyboardShift, Provided, Waker, commit_generation,
     provided,
 };
 #[doc(hidden)] pub use cx::{
@@ -41,7 +41,7 @@ pub use cx::{
     note_shader_read, safe_area_insets, with_provided,
 };
 pub use element_path::{child_path, path_segment};
-pub use elements::{ElementInfo, ResolvedTextStyle};
+pub use elements::{ElementInfo, LayoutNode, ResolvedTextStyle};
 pub use elements::text_hit::TextHit;
 pub use field_lines::TextLine;
 pub use help_look::HelpLook;

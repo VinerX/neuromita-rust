@@ -86,12 +86,6 @@ fn preview(s: &State, u: &GalleryRead<'_>, image: &rune::Image) -> El {
         .child(surface)
 }
 pub fn view(s: &State) -> El {
-    view_impl(s, false)
-}
-#[cfg(test)]
-pub(super) const GALLERY_TEST_LAYER: rune::present::RetainedLayerId =
-    rune::present::RetainedLayerId(0x4e4d_0002);
-pub(super) fn view_impl(s: &State, _retained_probe: bool) -> El {
     let Some(u) = s.gallery_read() else {
         return el();
     };
@@ -326,25 +320,6 @@ pub(super) fn view_impl(s: &State, _retained_probe: bool) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(body);
-    #[cfg(test)]
-    let viewport = if _retained_probe
-        && !u.loading
-        && !u.thumbnails.is_empty()
-        && u.thumbnails
-            .iter()
-            .all(|(_, i)| i.is_ready() && !i.is_animated())
-    {
-        viewport.retained_layer(
-            rune::present::RetainedLayerSpec::new(GALLERY_TEST_LAYER).with_scroll(
-                rune::present::ScrollConfig::vertical(
-                    rune::present::PopulatedRange::default(),
-                    0.0,
-                ),
-            ),
-        )
-    } else {
-        viewport
-    };
     content.child(viewport).child(
         row()
             .w_full()

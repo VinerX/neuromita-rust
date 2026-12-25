@@ -23,7 +23,9 @@ use super::command::{VulkanCommandEncoder, VulkanComputePass, VulkanRenderPass};
 use super::descriptors::VulkanTextureView;
 use super::device::{TextureMemoryKind, VulkanDeviceShared, VulkanTexture};
 use super::readback::VulkanBuffer;
+use super::copy_check::{BufferSpan, CopyTextureMeta};
 use super::sync::RetainedObject;
+use super::sync::pending_init::{is_full_texture_clear_range, is_full_texture_copy_overwrite};
 use super::{VulkanError, check_same_device, state_for_layout, validate_buffer_span};
 
 /// Live atomic resource counters reported via `Device::get_internal_counters`.
@@ -78,7 +80,9 @@ pub(crate) struct VulkanQuerySetInner {
 
 impl VulkanQuerySetInner {
     pub(crate) fn mark_used(&self, serial: u64) {
-        self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        if self.last_used_serial.load(Ordering::Relaxed) < serial {
+            self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        }
     }
 }
 
@@ -304,6 +308,7 @@ impl VulkanCommandEncoder {
         let dst_base_layer = if dst_is_3d { 0 } else { dst_origin.z };
         let src_layer_count = if src_is_3d { 1 } else { slices };
         let dst_layer_count = if dst_is_3d { 1 } else { slices };
+        self.flush_pending_transfer_barrier();
 
         let (src_layout, dst_layout) = if same_3d_subresource {
             self.transition_subresources(src, src_mip, 1, 0, 1, state_for_layout(vk::ImageLayout::GENERAL));
@@ -313,9 +318,11 @@ impl VulkanCommandEncoder {
                 src, src_mip, 1, src_base_layer, src_layer_count,
                 state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
             );
-            self.transition_subresources(
+            let full_dst = !Arc::ptr_eq(&src.inner, &dst.inner)
+                && is_full_texture_copy_overwrite(src.format(), src_aspect, CopyTextureMeta::from_texture(dst), dst_mip, dst_origin, extent, dst_aspect);
+            self.transition_subresources_overwrite(
                 dst, dst_mip, 1, dst_base_layer, dst_layer_count,
-                state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+                state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL), full_dst,
             );
             (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         };
@@ -396,15 +403,15 @@ impl VulkanCommandEncoder {
         if len == 0 {
             return Ok(());
         }
+        let dst_span = BufferSpan::new(buffer.raw(), offset, offset + len);
+        self.prepare_buffer_transfer(BufferSpan::empty(), dst_span, buffer);
         // SAFETY: `buffer` is bounds-checked, 4-byte aligned, and retained.
         unsafe {
-            self.shared
-                .raw
-                .cmd_fill_buffer(self.active, buffer.raw(), offset, len, 0);
+            self.shared.raw.cmd_fill_buffer(self.active, buffer.raw(), offset, len, 0);
         }
-        self.emit_transfer_write_barrier();
         self.uses.buffers.push(buffer.clone());
-        self.record_cmd(2);
+        self.record_cmd(1);
+        self.finish_buffer_copy(None, BufferSpan::empty(), buffer, dst_span);
         Ok(())
     }
 
@@ -423,9 +430,14 @@ impl VulkanCommandEncoder {
             return Ok(());
         };
         let (mip_count, layer_count) = (vk_range.level_count, vk_range.layer_count);
-        self.transition_subresources(
+        self.flush_pending_transfer_barrier();
+        let full_clear = is_full_texture_clear_range(
+            CopyTextureMeta::from_texture(texture),
+            range.base_mip_level, mip_count, range.base_array_layer, layer_count, range.aspect,
+        );
+        self.transition_subresources_overwrite(
             texture, range.base_mip_level, mip_count, range.base_array_layer, layer_count,
-            state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+            state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL), full_clear,
         );
         if texture.format().is_depth_stencil_format() {
             let val = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
@@ -473,6 +485,7 @@ impl VulkanCommandEncoder {
         if count == 0 {
             return Ok(());
         }
+        self.flush_pending_transfer_barrier();
         // SAFETY: `query_set` is valid on `self.shared.raw` and reset outside a render pass.
         unsafe {
             self.shared
@@ -498,6 +511,7 @@ impl VulkanCommandEncoder {
             query_index,
             self.shared.features,
         )?;
+        self.flush_pending_transfer_barrier();
         // SAFETY: `query_set` is a timestamp pool on `self.shared.raw` with `query_index` in bounds,
         // timestamp queries are supported by `self.shared.features`, and `query_set` is retained.
         unsafe {
@@ -548,6 +562,8 @@ impl VulkanCommandEncoder {
                 "resolve_query_set cannot resolve unwritten queries (would stall WAIT)",
             ));
         }
+        self.flush_pending_transfer_barrier();
+        self.ensure_pre_transfer_buffer_barrier(destination);
         // SAFETY: `query_set` and `destination` are validated and retained.
         unsafe {
             self.shared.raw.cmd_copy_query_pool_results(
@@ -561,6 +577,7 @@ impl VulkanCommandEncoder {
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             );
         }
+        self.note_buffer_access(destination, super::buffer_hazard::ACCESS_TRANSFER | super::buffer_hazard::ACCESS_TRANSFER_WRITE, false);
         self.emit_transfer_write_barrier();
         self.uses.query_sets.push(query_set.clone());
         self.uses.buffers.push(destination.clone());
@@ -593,6 +610,9 @@ impl VulkanCommandEncoder {
         &mut self,
         f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
     ) -> R {
+        self.flush_pending_transfer_barrier();
+        self.pre_transfer.reset();
+        self.uses.mark_raw_vk_cmd();
         self.record_cmd(1);
         f(&self.shared.raw, self.active)
     }
@@ -613,6 +633,20 @@ fn push_immediates_checked(
     )? else {
         return Ok(());
     };
+    if encoder.pass_binds.needs_push_constants_zero(&pl) {
+        let zeros = [0u8; 256];
+        for range in &pl.push_ranges {
+            let mut pos = range.offset;
+            let end = range.offset.saturating_add(range.size);
+            while pos < end {
+                let chunk = ((end - pos) as usize).min(zeros.len());
+                // SAFETY: `pl.raw()` is live and `pos..pos + chunk` is a 4-byte-aligned subrange of `range`.
+                unsafe { encoder.shared.raw.cmd_push_constants(encoder.active, pl.raw(), range.stage_flags, pos, &zeros[..chunk]) };
+                encoder.record_cmd(1);
+                pos += chunk as u32;
+            }
+        }
+    }
     // SAFETY: `pl.raw()` is live and `data` is bounds-checked and stage-matched against `pl.push_ranges`.
     unsafe { encoder.shared.raw.cmd_push_constants(encoder.active, pl.raw(), stages, offset, data) };
     encoder.pass_binds.note_push_constants(&pl);
@@ -637,6 +671,7 @@ impl VulkanRenderPass<'_> {
                 .raw
                 .cmd_draw_indirect(self.encoder.active, buffer.raw(), offset, 1, 16);
         }
+        self.encoder.note_buffer_access(buffer, super::buffer_hazard::ACCESS_DRAW_INDIRECT, false);
         self.encoder.uses.buffers.push(buffer.clone());
         self.encoder.record_cmd(1);
         Ok(())
@@ -649,6 +684,7 @@ impl VulkanRenderPass<'_> {
     ) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
         validate::validate_indirect_buffer(buffer.usage(), buffer.size(), offset, 20)?;
+        self.encoder.pass_binds.validate_index_buffer()?;
         super::pass_state::flush_graphics(self.encoder)?;
         // SAFETY: `buffer` is bounds-checked and retained in `self.encoder.uses`.
         unsafe {
@@ -660,6 +696,7 @@ impl VulkanRenderPass<'_> {
                 20,
             );
         }
+        self.encoder.note_buffer_access(buffer, super::buffer_hazard::ACCESS_DRAW_INDIRECT, false);
         self.encoder.uses.buffers.push(buffer.clone());
         self.encoder.record_cmd(1);
         Ok(())
@@ -748,6 +785,7 @@ impl VulkanComputePass<'_> {
                 .raw
                 .cmd_dispatch_indirect(self.encoder.active, buffer.raw(), offset);
         }
+        self.encoder.note_buffer_access(buffer, super::buffer_hazard::ACCESS_DRAW_INDIRECT, false);
         self.encoder.emit_compute_write_barrier();
         self.encoder.uses.buffers.push(buffer.clone());
         self.encoder.record_cmd(2);

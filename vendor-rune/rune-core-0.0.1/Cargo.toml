@@ -40,6 +40,9 @@ name = "handoff_scrub"
 path = "tests/handoff_scrub.rs"
 harness = false
 
+[dependencies.rune-alloc]
+path = '..\rune-alloc'
+
 [dependencies.rune-json]
 path = '..\rune-json'
 optional = true

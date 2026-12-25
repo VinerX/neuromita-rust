@@ -27,7 +27,7 @@ struct LocalLanguage {
     chosen: Option<Language>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static LOCAL: RefCell<LocalLanguage> = const {
         RefCell::new(LocalLanguage { active: false, epoch: 0, chosen: None })
     };
@@ -299,15 +299,154 @@ pub const KOREAN: Writing = Writing {
     not: &[],
 };
 pub const SIMPLIFIED: Writing = Writing {
-    families: &["PingFang SC", "Microsoft YaHei", "CJK SC", "Noto Sans SC", "Source Han Sans SC", "Hiragino Sans GB"],
+    families: &[
+        "PingFang UI SC",
+        "PingFang SC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
     not: &[],
 };
 pub const TRADITIONAL: Writing = Writing {
-    families: &["PingFang TC", "Microsoft JhengHei", "CJK TC", "Noto Sans TC", "Source Han Sans TC"],
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+    families: &[
+        "PingFang UI TC",
+        "PingFang TC",
+        "PingFang UI SC",
+        "PingFang SC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
+    families: &[
+        "PingFang UI TC",
+        "PingFang TC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "PingFang UI SC",
+        "PingFang SC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
     not: &[],
 };
 pub const HONG_KONG: Writing = Writing {
-    families: &["PingFang HK", "CJK HK", "Noto Sans HK", "Source Han Sans HC", "PingFang TC", "Microsoft JhengHei", "CJK TC", "Noto Sans TC"],
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+    families: &[
+        "PingFang UI HK",
+        "PingFang HK",
+        "PingFang UI TC",
+        "PingFang TC",
+        "PingFang UI SC",
+        "PingFang SC",
+        "CJK HK",
+        "Noto Sans HK",
+        "Source Han Sans HC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
+    families: &[
+        "PingFang UI HK",
+        "PingFang HK",
+        "CJK HK",
+        "Noto Sans HK",
+        "Source Han Sans HC",
+        "PingFang UI TC",
+        "PingFang TC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "PingFang UI SC",
+        "PingFang SC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
+    not: &[],
+};
+pub const MACAU: Writing = Writing {
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+    families: &[
+        "PingFang UI MO",
+        "PingFang MO",
+        "PingFang UI TC",
+        "PingFang TC",
+        "PingFang UI SC",
+        "PingFang SC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
+    families: &[
+        "PingFang UI MO",
+        "PingFang MO",
+        "PingFang UI TC",
+        "PingFang TC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "PingFang UI SC",
+        "PingFang SC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
     not: &[],
 };
 
@@ -360,12 +499,23 @@ pub fn order(names: &[Option<String>], writing: &Writing) -> Vec<usize> {
 /// Sets `fallbacks` (every CJK font, in load order) as each CJK script's, ordered for the
 /// writing each script and language implies: Han by language (Simplified Chinese when none),
 /// kana for Japanese, Hangul for Korean, Bopomofo for Traditional Chinese.
-pub fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
+///
+/// Returns `true` when any previously non-empty fallback list was reordered, shortened, or had an
+/// entry inserted ahead of an existing entry (`!next.starts_with(&prev)`), and `false` for
+/// first-time registrations and pure tail appends.
+pub fn register(collection: &mut Collection, fallbacks: &[FamilyId]) -> bool {
     let names: Vec<Option<String>> = fallbacks.iter().map(|id| collection.family_name(*id).map(|s| s.to_string())).collect();
     let ordered = |writing: &Writing| order(&names, writing).into_iter().map(|i| fallbacks[i]).collect::<Vec<_>>();
+    let mut reordered = false;
     let mut add = |script: &[u8; 4], locale: Option<&str>, writing: &Writing| {
         let locale = locale.and_then(|tag| Language::parse(tag).ok());
-        collection.set_fallbacks(FallbackKey::new(Script::from_bytes(*script), locale.as_ref()), ordered(writing));
+        let key = FallbackKey::new(Script::from_bytes(*script), locale.as_ref());
+        let prev = collection.fallback_families(key);
+        let next = ordered(writing);
+        let changed_prefix = !prev.is_empty() && !next.starts_with(&prev);
+        if collection.set_fallbacks(key, next) && changed_prefix {
+            reordered = true;
+        }
     };
     // `zh-CN` is Han's default key, the one text with no language uses.
     add(b"Hani", None, &SIMPLIFIED);
@@ -374,9 +524,10 @@ pub fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
     add(b"Hani", Some("ko"), &KOREAN);
     add(b"Hani", Some("zh-TW"), &TRADITIONAL);
     add(b"Hani", Some("zh-HK"), &HONG_KONG);
-    add(b"Hani", Some("zh-MO"), &HONG_KONG);
+    add(b"Hani", Some("zh-MO"), &MACAU);
     add(b"Hira", None, &JAPANESE);
     add(b"Kana", None, &JAPANESE);
     add(b"Hang", None, &KOREAN);
     add(b"Bopo", None, &TRADITIONAL);
+    reordered
 }

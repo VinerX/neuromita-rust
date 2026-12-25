@@ -2,11 +2,12 @@
 //! hysteresis and `time_scale` scaling), low-velocity sub-pixel settle-tail continuity, and
 //! `loop_step_checked` parity across `slow -> fast` and `fast -> slow` mode transitions.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::{
     FAST_WHEEL_SNAP_ENTER_PX_PER_SEC, FAST_WHEEL_SNAP_EXIT_PX_PER_SEC, TEST_SCROLL_PIXEL_SNAP,
     should_snap_fast_wheel_axis,
 };
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::text::outline::Support;
 use crate::{
     Color, Cx, El, Env, FontSmoothing, GesturePhase, Runtime, ScrollSpec, TextStyle, WheelCurve,
@@ -35,7 +36,7 @@ fn whole(v: f32) -> bool {
 fn fill_coord_by_alpha<S: 'static>(rt: &Runtime<S>, alpha: f32, axis: usize) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - alpha).abs() < 0.02)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.fill[3] - alpha).abs() < 0.02)
         .unwrap_or_else(|| panic!("missing KIND_RECT with alpha ~ {alpha}"))
         .rect[axis]
 }
@@ -82,6 +83,7 @@ fn should_snap_fast_wheel_axis_respects_hysteresis_time_scale_and_env_override()
 
 #[test]
 fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glides_outlines() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -125,8 +127,8 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
         rt.pointer_move(120.0, 120.0);
         rt.frame(1.0 / 120.0);
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-        let scroll_id = rt.tree.nodes[scroll_idx].id;
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+        let scroll_id = rt.tree.node(scroll_idx).id;
 
         rt.wheel_event(WheelEvent::new(0.0, -100.0).at(120.0, 120.0).notch(true));
 
@@ -176,7 +178,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
                 let glyphs: Vec<_> = rt
                     .instances
                     .iter()
-                    .filter(|q| q.params[1] == KIND_GLYPH)
+                    .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
                     .collect();
                 assert!(!glyphs.is_empty());
                 if glyphs.iter().all(|g| g.radii[3] == 0.0) {
@@ -195,7 +197,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
                 let glyphs: Vec<_> = rt
                     .instances
                     .iter()
-                    .filter(|q| q.params[1] == KIND_GLYPH)
+                    .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
                     .collect();
                 assert!(!glyphs.is_empty());
                 if glyphs.iter().all(|g| g.radii[3] == 1.0) {
@@ -245,7 +247,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
         assert!(
             rt.instances
                 .iter()
-                .filter(|q| q.params[1] == KIND_GLYPH)
+                .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
                 .all(|g| g.radii[3] == 0.0),
             "scale={scale} curve={curve:?}: settled text must return to Emit::Atlas"
         );
@@ -263,8 +265,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
     rt_cont.frame(1.0 / 120.0);
     let scroll_id = rt_cont
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named("scroll"))
         .unwrap()
         .id;
@@ -328,8 +329,8 @@ fn consecutive_chromium_notches_hold_fast_snap_across_hysteresis_band_without_ch
     rt.pointer_move(120.0, 120.0);
     rt.frame(1.0 / 120.0);
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
 
     // First notch (-40 pt @ 1.5x = 60 px) peaks ~490 px/s, then decelerates into the 200..320 px/s
     // hysteresis band around step 19..20 where a second notch retargets the curve upward again.
@@ -390,6 +391,7 @@ fn consecutive_chromium_notches_hold_fast_snap_across_hysteresis_band_without_ch
 
 #[test]
 fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), cx: &mut Cx<()>) -> El {
         cx.time_scale(0.25);
         col()
@@ -427,8 +429,8 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
 
     let mut frac_outline_frames = 0usize;
     let mut fast_snapped_mid_curve = 0usize;
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
 
     for _ in 0..80 {
         let moving = rt.frame(1.0 / 120.0);
@@ -446,7 +448,7 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
                 && rt
                     .instances
                     .iter()
-                    .filter(|q| q.params[1] == KIND_GLYPH)
+                    .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
                     .all(|g| g.radii[3] == 1.0)
             {
                 frac_outline_frames += 1;
@@ -469,6 +471,7 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
 
 #[test]
 fn fast_fallback_wheel_ease_snaps_only_active_axis_on_scroll_xy() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let grid = col().key("grid").children((0..30).map(|r| {
             row().key(format!("r{r}")).children((0..20).map(move |c| {
@@ -492,7 +495,7 @@ fn fast_fallback_wheel_ease_snaps_only_active_axis_on_scroll_xy() {
     rt.pointer_move(110.0, 110.0);
     rt.frame(1.0 / 120.0);
 
-    let board_id = rt.tree.nodes.iter().find(|n| n.named("board")).unwrap().id;
+    let board_id = rt.tree.iter_nodes().find(|n| n.named("board")).unwrap().id;
     // Start a slow horizontal glide (< 320 px/s peak) while delivering a fast vertical WheelEase notch.
     rt.update(|_, tx| tx.scroll_to("board", 20.0, 0.0));
     rt.frame(1.0 / 120.0);
@@ -528,6 +531,7 @@ fn fast_fallback_wheel_ease_snaps_only_active_axis_on_scroll_xy() {
 
 #[test]
 fn wheel_ease_loop_step_checked_bails_and_matches_across_slow_to_fast_and_fast_to_slow() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 120.0;
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -569,7 +573,7 @@ fn wheel_ease_loop_step_checked_bails_and_matches_across_slow_to_fast_and_fast_t
     rt.pointer_move(150.0, 150.0);
     rt.frame(DT);
 
-    let vp_idx = rt.tree.nodes.iter().position(|n| n.named("vp")).unwrap();
+    let vp_idx = rt.tree.find_slot(|n| n.named("vp")).unwrap();
     // -75 pt @ 1.5x = 112.5 px on Chromium: ramps smoothly (< 320 px/s), crosses slow -> fast
     // (>= 320 px/s), cruises fast-snapped (>= 200 px/s), crosses fast -> slow (< 200 px/s), and
     // finishes in a smooth sub-pixel settle tail while keeping all visible cards in the safe band.
@@ -647,6 +651,7 @@ fn wheel_ease_loop_step_checked_bails_and_matches_across_slow_to_fast_and_fast_t
 
 #[test]
 fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_from_frame_zero() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -668,7 +673,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
     let _default_env = ScopedScrollPixelSnap::set(None);
     let scale = 1.5_f32;
     let assert_all_atlas = |rt: &Runtime<()>, label: &str| {
-        let glyphs: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty(), "{label}: must emit glyphs");
         assert!(
             glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -691,7 +696,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
         rt.pointer_move(120.0, 120.0);
         rt.frame(1.0 / 120.0);
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
         rt.wheel_event(WheelEvent::new(0.0, -100.0).at(120.0, 120.0).notch(true));
         rt.frame(1.0 / 120.0); // Frame 0 of wheel_notch
         assert!(
@@ -732,14 +737,14 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
         rt.set_paint_keep_copies(true);
         rt.frame(0.0);
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
         rt.update(|_, tx| tx.scroll_to("scroll", 0.0, 420.0));
         let (mut snapped_frames, mut snapped_atlas, mut kept_frames) = (0usize, 0usize, 0usize);
         for step in 1..=140 {
             let moving = rt.frame(1.0 / 120.0);
             if !rt.paint.inh_cold_of(&rt.paint.inh_scratch[scroll_idx]).rigid_gliding[1] {
                 snapped_frames += 1;
-                if rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0) {
+                if rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).all(|g| g.radii[3] == 0.0) {
                     snapped_atlas += 1;
                 }
             }
@@ -775,13 +780,13 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
         rt.frame(1.0 / 60.0);
         rt.wheel_event(WheelEvent::new(0.0, 0.0).at(120.0, 120.0).phase(GesturePhase::Ended).precise(true));
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
         let (mut snapped_frames, mut snapped_atlas, mut kept_frames) = (0usize, 0usize, 0usize);
         for step in 1..=520 {
             let moving = rt.frame(1.0 / 120.0);
             if !rt.paint.inh_cold_of(&rt.paint.inh_scratch[scroll_idx]).rigid_gliding[1] {
                 snapped_frames += 1;
-                if rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0) {
+                if rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).all(|g| g.radii[3] == 0.0) {
                     snapped_atlas += 1;
                 }
             }
@@ -802,6 +807,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
 
 #[test]
 fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -829,8 +835,8 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
     fast.pointer_move(120.0, 120.0);
     fast.frame(1.0 / 60.0);
 
-    let scroll_idx = fast.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = fast.tree.nodes[scroll_idx].id;
+    let scroll_idx = fast.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = fast.tree.node(scroll_idx).id;
     let (mut snapped_frames, mut landed_atlas_frames, mut kept_frames) = (0usize, 0usize, 0usize);
     let mut prev_gliding = false;
     for step in 0..14 {
@@ -842,7 +848,7 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
         if !gliding {
             snapped_frames += 1;
             assert!(whole(fill_coord_by_alpha(&fast, 0.85, 1)), "step={step}: fast direct pan must snap to whole px");
-            let glyphs: Vec<_> = fast.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = fast.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty(), "step={step}: fast direct pan must emit glyphs");
             // Only the immediate `gliding -> !gliding` transition frame runs `RasterPath::Landing`
             // (`PlaceMasks`); every subsequent snapped frame must stay strictly on `Emit::Atlas`.
@@ -874,7 +880,7 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
     mixed.pointer_move(120.0, 120.0);
     mixed.frame(1.0 / 120.0);
 
-    let mixed_idx = mixed.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+    let mixed_idx = mixed.tree.find_slot(|n| n.named("scroll")).unwrap();
     let (mut mixed_snapped, mut mixed_landed_atlas) = (0usize, 0usize);
     let mut mixed_prev_gliding = false;
     for tick in 0..24 {
@@ -887,7 +893,7 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
         if !gliding {
             mixed_snapped += 1;
             assert!(whole(fill_coord_by_alpha(&mixed, 0.85, 1)), "tick={tick}: 60Hz-on-120Hz fast pan must snap");
-            let glyphs: Vec<_> = mixed.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = mixed.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty(), "tick={tick}: 60Hz-on-120Hz fast pan must emit glyphs");
             if !mixed_prev_gliding {
                 assert!(
@@ -914,7 +920,7 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
     slow.pointer_move(120.0, 120.0);
     slow.frame(1.0 / 60.0);
 
-    let slow_idx = slow.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+    let slow_idx = slow.tree.find_slot(|n| n.named("scroll")).unwrap();
     let mut frac_frames = 0usize;
     for step in 0..10 {
         let phase = if step == 0 { GesturePhase::Began } else { GesturePhase::Moved };
@@ -929,6 +935,6 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
     for _ in 0..40 {
         if !slow.frame(1.0 / 120.0) { break; }
     }
-    assert!(slow.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
+    assert!(slow.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).all(|g| g.radii[3] == 0.0));
     assert_eq!(slow.paint_keep_mismatches(), 0, "slow pan settled");
 }

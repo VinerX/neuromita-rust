@@ -6,24 +6,26 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
 use super::super::vk_ffi as vk;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
     BufferAddress, BufferSize, DisplayHdrInfo, Extent3d, SubmissionIndex, SurfaceCapabilities,
     SurfaceConfiguration, SurfaceStatus, SurfaceTarget, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureDimension, TextureFormat, TextureUsages,
+    TexelCopyTextureInfo, TextureFormat, TextureUsages,
 };
 
-use super::super::device::{
-    TextureMemoryKind, VulkanDevice, VulkanTexture, VulkanTextureInner,
-};
+use super::super::device::VulkanDevice;
 use super::super::surface::VulkanSurface;
 use super::super::swapchain::{AcquireOutcome, VulkanSurfaceTexture};
 use super::super::sync::VulkanQueue;
 use super::command::CommandBuffer;
-use super::resources::{self, Buffer, QueueWriteBufferView, Texture};
+use super::resources::{self, Buffer, QueueWriteBufferView, Texture, TextureView};
 use super::{Adapter, Device};
+
+#[path = "surface_views.rs"]
+mod views;
 
 type SharedFrameSlot = Arc<Mutex<Option<VulkanSurfaceTexture>>>;
 type LiveFrame = (SharedFrameSlot, Arc<AtomicBool>);
@@ -50,7 +52,7 @@ impl Queue {
     }
 
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
-        let Some(raw) = &buffer.raw else { return };
+        let Some(raw) = buffer.raw_vulkan() else { return };
         if let Err(err) = self.0.write_buffer(raw, offset, data) {
             resources::report_vk_error(&self.0.shared.error_hub, &err);
         }
@@ -63,11 +65,7 @@ impl Queue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<QueueWriteBufferView<'a>> {
-        let len = usize::try_from(size.get()).ok()?;
-        if offset.checked_add(size.get())? > buffer.size() {
-            return None;
-        }
-        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+        QueueWriteBufferView::new(self, buffer, offset, size)
     }
 
     pub fn write_texture(
@@ -77,7 +75,7 @@ impl Queue {
         layout: TexelCopyBufferLayout,
         size: Extent3d,
     ) {
-        let Some(tex) = &texture.texture.raw else { return };
+        let Some(tex) = texture.texture.raw_vulkan() else { return };
         let start = usize::try_from(layout.offset).unwrap_or(data.len());
         let slice = data.get(start..).unwrap_or(&[]);
         if let Err(err) = self.0.write_texture(
@@ -93,41 +91,48 @@ impl Queue {
         }
     }
 
-    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        let cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
+    #[inline]
+    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex { self.submit_vec(command_buffers.into_iter().filter_map(|cb| cb.raw).collect()) }
+    #[inline(never)]
+    fn submit_vec(&self, cbs: Vec<super::super::command::VulkanCommandBuffer>) -> SubmissionIndex {
         // P0-2: ONLY attach swapchain acquire sync when the submitted command buffers actually
         // touch that exact swapchain `VkImage` — intervening uploads or other windows' submits
         // never steal an acquired frame. Peek without removing so failed submits (such as mapped
         // buffers) can retry and multi-submit frames share the slot until `present`, `Drop`, or
         // `invalidate_live_frame`; defer `PRESENT_SRC_KHR` and present-semaphore signaling to
         // `SurfaceTexture::present`.
-        let matched_slots = peek_matching_active_surfaces(&self.0.shared.active_surfaces, &cbs);
-        if !matched_slots.is_empty() {
-            let mut guards: Vec<_> = matched_slots
-                .iter()
-                .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()))
-                .collect();
-            let mut targets: Vec<&mut super::super::swapchain::VulkanSurfaceTexture> = guards
-                .iter_mut()
-                .filter_map(|g| g.as_mut())
-                .collect();
-            if !targets.is_empty() {
-                let (res, callbacks) = self.0.submit_for_surfaces_with_mode(cbs, &mut targets, false);
-                drop(targets);
-                drop(guards);
-                for callback in callbacks {
-                    callback();
-                }
-                return match res {
-                    Ok(serial) => SubmissionIndex::new(serial),
-                    Err(err) => {
-                        resources::report_vk_error(&self.0.shared.error_hub, &err);
-                        SubmissionIndex::new(0)
-                    }
-                };
+        // Reject batches referencing ended swapchain acquisitions inside `submit_shared` (before
+        // `pending_writes` and `vkQueueSubmit`) without locking or poisoning live surface slots.
+        let has_stale = cbs.iter().any(super::super::sync::has_stale_swapchain_ref);
+        let matched_slots = if has_stale { SmallBuf::new() } else { peek_matching_active_surfaces(&self.0.shared.active_surfaces, &cbs) };
+        let res = if matched_slots.is_empty() {
+            self.0.submit(cbs)
+        } else {
+            let mut guards: SmallBuf<_, 2> =
+                matched_slots.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner())).collect();
+            let submitted = {
+                let mut it = guards.iter_mut().filter_map(|g| g.as_mut());
+                if let Some(a) = it.next() {
+                    let (mut one, mut two, mut many);
+                    let ts: &mut [&mut VulkanSurfaceTexture] = match it.next() {
+                        None => { one = [a]; &mut one }
+                        Some(b) => match it.next() {
+                            None => { two = [a, b]; &mut two }
+                            Some(c) => { many = vec![a, b, c]; many.extend(it); &mut many }
+                        },
+                    };
+                    let out = self.0.submit_for_surfaces_with_mode(cbs, ts, false);
+                    if out.0.is_err() { for t in ts { t.submit_failed = true; } }
+                    Ok(out)
+                } else { Err(cbs) }
+            };
+            drop(guards);
+            match submitted {
+                Ok((res, callbacks)) => { for cb in callbacks { cb(); } res }
+                Err(cbs) => self.0.submit(cbs),
             }
-        }
-        match self.0.submit(cbs) {
+        };
+        match res {
             Ok(serial) => SubmissionIndex::new(serial),
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -187,6 +192,9 @@ impl Drop for AcquireGuard<'_> {
 }
 
 pub(crate) struct SurfaceInner {
+    /// Declared first so implicit drop order retires cached swapchain `VkImageView`s ahead of
+    /// `raw` (`VulkanSurface`), `live_frame`, and `bound_device`.
+    cached_views: Mutex<Option<views::SwapchainViewCache>>,
     pub(crate) raw: Mutex<RawSurfaceSlot>,
     pub(crate) swapchain_gen: AtomicU64,
     pub(crate) live_frame: Mutex<Option<LiveFrame>>,
@@ -206,6 +214,7 @@ impl SurfaceInner {
         if let Some((_, frame_live)) = &live {
             frame_live.store(false, Ordering::Release);
         }
+        let cached = self.cached_views.lock().unwrap_or_else(|e| e.into_inner()).take();
         let bound_dev = self
             .bound_device
             .lock()
@@ -216,6 +225,7 @@ impl SurfaceInner {
             let mut active = dev.shared.active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
             active.retain(|_, cur| !Arc::ptr_eq(cur, slot));
         }
+        drop(cached);
         if let Some((slot, _)) = live {
             let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(st) = taken {
@@ -243,10 +253,12 @@ pub struct SurfaceTexture {
     pub suboptimal: bool,
     inner: Arc<SurfaceInner>,
     swapchain_gen: u64,
+    cache_slot: Option<u32>,
+    image_info: Option<(u8, bool)>,
     device: VulkanDevice,
     hub: Arc<ErrorHub>,
     raw: SharedFrameSlot,
-    frame_live: Arc<AtomicBool>,
+    frame_live: Option<Arc<AtomicBool>>,
 }
 
 impl PartialEq for SurfaceTexture { fn eq(&self, o: &Self) -> bool { self.texture == o.texture && self.suboptimal == o.suboptimal } }
@@ -261,14 +273,12 @@ impl fmt::Debug for SurfaceTexture {
 }
 
 pub(crate) fn peek_matching_active_surfaces(
-    active_surfaces: &Mutex<std::collections::HashMap<vk::Image, SharedFrameSlot>>,
+    active_surfaces: &Mutex<rune_core::FxHashMap<vk::Image, SharedFrameSlot>>,
     cbs: &[super::super::command::VulkanCommandBuffer],
-) -> Vec<SharedFrameSlot> {
+) -> SmallBuf<SharedFrameSlot, 2> {
     let map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
-    if map.is_empty() {
-        return Vec::new();
-    }
-    let mut matched: Vec<SharedFrameSlot> = Vec::new();
+    if map.is_empty() { return SmallBuf::new(); }
+    let mut matched: SmallBuf<SharedFrameSlot, 2> = SmallBuf::new();
     let mut push_unique = |slot: &SharedFrameSlot| {
         if !matched.iter().any(|existing| Arc::ptr_eq(existing, slot)) {
             matched.push(Arc::clone(slot));
@@ -277,24 +287,29 @@ pub(crate) fn peek_matching_active_surfaces(
     for cb in cbs {
         for &img in &cb.uses.touched_images {
             if let Some(slot) = map.get(&img) {
-                push_unique(slot);
+                if !views::is_stale_swapchain_image(cb, img) { push_unique(slot); }
             }
         }
         for tr in &cb.uses.image_transitions {
             if let Some(slot) = map.get(&tr.texture.raw()) {
-                push_unique(slot);
+                if !views::is_stale_swapchain_texture(&tr.texture) { push_unique(slot); }
             }
         }
     }
-    rune_core::sort::small_sort_unstable_by(&mut matched, |a, b| {
-        Arc::as_ptr(a).addr() < Arc::as_ptr(b).addr()
-    });
+    if matched.len() == 2 && Arc::as_ptr(&matched[1]).addr() < Arc::as_ptr(&matched[0]).addr() {
+        let first = matched.remove(0);
+        matched.push(first);
+    } else if matched.len() > 2 {
+        rune_core::sort::small_sort_unstable_by(matched.make_mut_slice(), |a, b| {
+            Arc::as_ptr(a).addr() < Arc::as_ptr(b).addr()
+        });
+    }
     matched
 }
 
 #[cfg(test)]
 pub(crate) fn take_matching_active_surfaces(
-    active_surfaces: &Mutex<std::collections::HashMap<vk::Image, SharedFrameSlot>>,
+    active_surfaces: &Mutex<rune_core::FxHashMap<vk::Image, SharedFrameSlot>>,
     cbs: &[super::super::command::VulkanCommandBuffer],
 ) -> Vec<SharedFrameSlot> {
     let mut map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,8 +333,23 @@ pub(crate) fn take_matching_active_surfaces(
 }
 
 impl SurfaceTexture {
-    fn release_frame(&self) -> Option<VulkanSurfaceTexture> {
-        self.frame_live.store(false, Ordering::Release);
+    /// Returns `(image_index, image_preserved)` for an unclipped preserving swapchain image, or
+    /// `None` when the swapchain is non-preserving (`clipped = VK_TRUE`) or its index exceeds `u8::MAX`.
+    #[must_use]
+    pub const fn swapchain_image_info(&self) -> Option<(u8, bool)> {
+        self.image_info
+    }
+
+    /// Returns a cached whole-image 2D [`TextureView`] for this swapchain image and optional
+    /// format override, invalidated before reconfigure, `unconfigure`, discard, or drop.
+    #[must_use]
+    pub fn cached_view(&self, format: Option<TextureFormat>) -> TextureView {
+        views::cached_view(self, format)
+    }
+
+    fn release_frame(&mut self) -> Option<VulkanSurfaceTexture> {
+        let frame_live = self.frame_live.take()?;
+        frame_live.store(false, Ordering::Release);
         self.device
             .shared
             .active_surfaces
@@ -339,7 +369,7 @@ impl SurfaceTexture {
         taken
     }
 
-    pub fn present(self) {
+    pub fn present(mut self) {
         let taken = self.release_frame();
         if self.inner.swapchain_gen.load(Ordering::Acquire) != self.swapchain_gen {
             self.inner.present_uncommitted.store(true, Ordering::Release);
@@ -357,8 +387,9 @@ impl SurfaceTexture {
             return;
         };
         let queue = VulkanQueue::new(Arc::clone(&self.device.shared));
+        if !st.acquire_consumed && !st.present_signaled { st.submit_failed = true; }
         if !st.present_signaled {
-            if let Some(raw_tex) = &self.texture.raw {
+            if let Some(raw_tex) = self.texture.raw_vulkan() {
                 st.generation.set_image_layout(st.index, raw_tex.committed_layout(0, 0));
             }
             let transition_cb = super::super::command::VulkanCommandEncoder::new(&self.device.shared)
@@ -406,6 +437,11 @@ impl SurfaceTexture {
 impl Drop for SurfaceTexture {
     fn drop(&mut self) {
         if let Some(st) = self.release_frame() {
+            let cached = {
+                let mut g = self.inner.cached_views.lock().unwrap_or_else(|e| e.into_inner());
+                if g.as_ref().is_some_and(|e| e.matches_generation(&st.generation)) { g.take() } else { None }
+            };
+            drop(cached);
             if let Some(surf) = self.inner.clone_raw() {
                 surf.discard(st);
             }
@@ -463,6 +499,7 @@ impl<'window> Surface<'window> {
     pub(crate) fn new(raw: VulkanSurface, target: Option<SurfaceTarget<'window>>) -> Self {
         Self {
             inner: Arc::new(SurfaceInner {
+                cached_views: Mutex::new(None),
                 raw: Mutex::new(RawSurfaceSlot { surface: Some(Arc::new(raw)), configuring: 0 }),
                 swapchain_gen: AtomicU64::new(0),
                 live_frame: Mutex::new(None),
@@ -520,18 +557,19 @@ impl<'window> Surface<'window> {
             return;
         }
         let cfg_guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.inner.invalidate_live_frame();
-        self.inner.present_uncommitted.store(false, Ordering::Release);
-        // Lock order: `config_lock` -> `live_frame` -> `inner.raw` -> `bound_device` (and
-        // `VulkanSurface::config_lock` outside `inner.raw`). `ConfigureGuard` clears `configuring`
-        // on `Err`/panic so `get_current_texture` never observes an uncommitted swapchain.
+        // Lock order: `config_lock` -> `live_frame` -> `inner.raw` -> `bound_device` /
+        // `VulkanSurface::state` (`cached_views` is a strict leaf lock; `VulkanSurface::config_lock`
+        // stays outside `inner.raw` and `live_frame`). Reserve `configuring` before
+        // `invalidate_live_frame()` so no acquire can slip in and repopulate `cached_views`.
         let (surf, mut guard) = {
             let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(surf) = slot.surface.clone() else {
-                return;
-            };
             slot.configuring += 1;
-            (surf, ConfigureGuard { raw: &self.inner.raw, active: true })
+            (slot.surface.clone(), ConfigureGuard { raw: &self.inner.raw, active: true })
+        };
+        self.inner.invalidate_live_frame();
+        self.inner.present_uncommitted.store(false, Ordering::Release);
+        let Some(surf) = surf else {
+            return;
         };
         match surf.configure(&device.0, config) {
             Ok(()) => {
@@ -552,12 +590,12 @@ impl<'window> Surface<'window> {
 
     pub fn unconfigure(&self) {
         let _cfg = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.inner.invalidate_live_frame();
         let (surf, mut guard) = {
             let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
             slot.configuring += 1;
             (slot.surface.clone(), ConfigureGuard { raw: &self.inner.raw, active: true })
         };
+        self.inner.invalidate_live_frame();
         if let Some(s) = surf {
             s.unconfigure();
         }
@@ -587,6 +625,10 @@ impl<'window> Surface<'window> {
         self.with_raw(|s| s.set_next_acquire_timeout(timeout))
             .unwrap_or(false)
     }
+    #[must_use] pub fn supports_display_timing(&self) -> bool { self.with_raw(VulkanSurface::supports_display_timing).unwrap_or(false) }
+    pub fn set_next_present_id(&self, id: u32) { self.with_raw(|s| s.set_next_present_id(id)); }
+    #[must_use] pub fn refresh_cycle_duration_ns(&self) -> Option<u64> { self.with_raw(VulkanSurface::refresh_cycle_duration_ns).flatten() }
+    pub fn take_past_presentation_timings(&self, out: &mut Vec<crate::types::PastPresentationTiming>) { self.with_raw(|s| s.take_past_presentation_timings(out)); }
 
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
@@ -651,12 +693,13 @@ impl<'window> Surface<'window> {
         st: VulkanSurfaceTexture,
     ) -> CurrentSurfaceTexture {
         let suboptimal = st.is_suboptimal();
+        let image_info = st.generation.allows_preserving.then(|| u8::try_from(st.image_index()).ok().map(|i| (i, st.image_preserved()))).flatten();
         let init_layout = st.generation.image_layout(st.index);
         let raw_image = st.raw_image();
         let format = st.format();
         let extent = st.extent();
         let mut live_guard = self.inner.live_frame.lock().unwrap_or_else(|e| e.into_inner());
-        let (still_live, valid) = {
+        let (still_live, valid, cacheable) = {
             let slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
             let still_live = slot.surface.is_some();
             let bound_matches = self
@@ -675,7 +718,8 @@ impl<'window> Surface<'window> {
                 && slot.configuring == 0
                 && bound_matches
                 && self.inner.swapchain_gen.load(Ordering::Acquire) == generation;
-            (still_live, valid)
+            let cacheable = valid && slot.surface.as_ref().is_some_and(|s| s.has_active_swapchain());
+            (still_live, valid, cacheable)
         };
         if !valid {
             drop(live_guard);
@@ -695,26 +739,11 @@ impl<'window> Surface<'window> {
             return CurrentSurfaceTexture::Validation;
         }
         let frame_live = Arc::new(AtomicBool::new(true));
-        let tex = VulkanTexture {
-            inner: Arc::new(VulkanTextureInner {
-                shared: Arc::clone(&device.shared),
-                raw: raw_image,
-                memory: TextureMemoryKind::Swapchain,
-                format,
-                extent,
-                mip_level_count: 1,
-                array_layer_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                usage,
-                view_formats,
-                view_components: vk::ComponentMapping::default(),
-                subresource_states: Mutex::new(vec![super::super::state_for_layout(init_layout)]),
-                last_used_serial: AtomicU64::new(0),
-                swapchain_frame: Some((Arc::clone(&st.generation), Arc::clone(&frame_live))),
-                _live: None,
-            }),
-        };
+        let cache_slot = (cacheable && (st.index as usize) < st.generation.images.len()).then_some(st.index);
+        let tex = views::new_swapchain_texture(
+            &device, &st.generation, raw_image, format, extent, usage, view_formats, init_layout,
+            &frame_live,
+        );
         let shared_st: SharedFrameSlot = Arc::new(Mutex::new(Some(st)));
         let prev_live = live_guard.replace((Arc::clone(&shared_st), Arc::clone(&frame_live)));
         device
@@ -727,14 +756,16 @@ impl<'window> Surface<'window> {
         drop(prev_live);
         let hub = Arc::clone(&device.shared.error_hub);
         let wrapped = SurfaceTexture {
-            texture: Texture::valid(tex, Arc::clone(&hub)),
+            texture: Texture::valid(tex),
             suboptimal,
             inner: Arc::clone(&self.inner),
             swapchain_gen: generation,
+            cache_slot,
+            image_info,
             device,
             hub,
             raw: shared_st,
-            frame_live,
+            frame_live: Some(frame_live),
         };
         if suboptimal {
             CurrentSurfaceTexture::Suboptimal(wrapped)
@@ -771,7 +802,7 @@ pub mod util {
                 usage: descriptor.usage,
                 mapped_at_creation: true,
             });
-            if buffer.raw.is_none() {
+            if buffer.raw_vulkan().is_none() {
                 return buffer;
             }
             if padded > 0 {

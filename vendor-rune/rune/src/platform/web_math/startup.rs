@@ -269,6 +269,42 @@ pub(crate) fn initial_web_suspended(
     hidden_or_detached || css_size.0 <= 0.0 || (!fit_height && css_size.1 <= 0.0)
 }
 
+/// Whether a `SurfaceHealthEffect::ReportGaveUp` (or swapchain acquisition failure) should record
+/// a pending `Loss::SwapchainError` to trigger CPU fallback or fatal reporting.
+///
+/// Skips when the GPU device is already lost (so `device.lost` recovery owns it) or when an
+/// earlier loss is already queued.
+#[inline]
+pub(crate) const fn should_report_surface_loss(gpu_lost: bool, has_pending_loss: bool) -> bool {
+    !gpu_lost && !has_pending_loss
+}
+
+/// Initial wake action at the end of web app or island startup once `start_covered` and
+/// `initial_suspended` are resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebStartupWake {
+    /// Visible and non-zero at startup: request the initial rAF redraw.
+    RequestRedraw,
+    /// Suspended at startup (`0x0`, `display: none`, or detached): clear any cached non-zero
+    /// `old_size` to `0x0` and re-arm `ResizeObserver` so returning to that same size still emits
+    /// `WindowEvent::Resized`.
+    ResetCachedSize,
+    /// Covered with a non-zero box (hidden tab or occluded): wait for reveal.
+    WaitForReveal,
+}
+
+/// Chooses the post-startup wake action from `start_covered` and `initial_suspended`.
+#[inline]
+pub(crate) const fn web_startup_wake(start_covered: bool, initial_suspended: bool) -> WebStartupWake {
+    if !start_covered {
+        WebStartupWake::RequestRedraw
+    } else if initial_suspended {
+        WebStartupWake::ResetCachedSize
+    } else {
+        WebStartupWake::WaitForReveal
+    }
+}
+
 /// Returns the final `is_intersecting` state from a chronologically ordered
 /// `IntersectionObserverEntry` batch (so rapid `[hide, reveal]` batches observe `reveal`).
 #[cfg(test)]
@@ -300,6 +336,20 @@ pub(crate) const fn gpu_reveal_needs_redraw(
     suspended: bool,
 ) -> bool {
     base_reveal_redraw || (!hidden && !suspended && surface_unconfigured)
+}
+
+/// Like [`gpu_reveal_needs_redraw`], and also requires a redraw on reveal when Frame 0 has not yet
+/// presented (`!presented`, for example when a skipped redraw while occluded cleared `dirty` on an
+/// already-configured `Draw::Gpu` surface).
+#[inline]
+pub(crate) const fn gpu_reveal_needs_redraw_for(
+    base_reveal_redraw: bool,
+    surface_unconfigured: bool,
+    presented: bool,
+    hidden: bool,
+    suspended: bool,
+) -> bool {
+    gpu_reveal_needs_redraw(base_reveal_redraw, surface_unconfigured || !presented, hidden, suspended)
 }
 
 /// Action `resize_surface` should take for a GPU-backed web canvas on a non-zero resize.
@@ -404,11 +454,14 @@ pub(crate) enum GpuStartup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuStartupEvent {
     /// Canvas is ready on a CPU-first page before Frame 0: starts the async WebGPU probe
-    /// immediately in parallel with font boot when `has_navigator_gpu && compiles_async`.
+    /// immediately in parallel with font boot on desktop when
+    /// `has_navigator_gpu && compiles_async && !is_mobile`. On mobile, defers until
+    /// `FirstPresented` (or non-degradable `NeedsGpu`) so Frame 0 presents first.
     CanvasReady {
         has_navigator_gpu: bool,
         compiles_async: bool,
         webgl_enabled: bool,
+        is_mobile: bool,
     },
     FirstPresented {
         at: crate::time::Instant,
@@ -476,9 +529,14 @@ impl GpuStartup {
         match (*self, event) {
             (
                 Self::Idle,
-                GpuStartupEvent::CanvasReady { has_navigator_gpu, compiles_async, webgl_enabled },
+                GpuStartupEvent::CanvasReady {
+                    has_navigator_gpu,
+                    compiles_async,
+                    webgl_enabled,
+                    is_mobile,
+                },
             ) => {
-                if has_navigator_gpu && compiles_async {
+                if has_navigator_gpu && compiles_async && !is_mobile {
                     *self = Self::ProbingEarly { webgl_enabled };
                     Effects::one(GpuStartupEffect::AskWebGpu)
                 } else {

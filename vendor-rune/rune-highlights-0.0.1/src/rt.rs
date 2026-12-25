@@ -11,10 +11,120 @@ pub fn trap() -> ! {
     panic!("highlights: wasm trap")
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+/// Fuel every entry point starts with regardless of size.
+pub(crate) const FUEL_BASE: i64 = 1 << 22;
+/// Fuel per byte of linear memory (which always holds the whole input).
+pub(crate) const FUEL_PER_BYTE: i64 = 32;
+
+/// The fuel budget of one call into `highlights.wasm` whose linear memory is `mem_len` bytes:
+/// one unit per function entry or loop iteration. Linear memory always holds the call's entire
+/// input, so the budget grows with the input.
+#[inline]
+pub(crate) const fn fuel_budget(mem_len: usize) -> i64 {
+    FUEL_BASE.saturating_add(FUEL_PER_BYTE.saturating_mul(mem_len as i64))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces [`fuel_budget`] on this thread while set, so tests can run a call on a small budget.
+    pub(crate) static FUEL_OVERRIDE_FOR_TEST: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Linear-memory offset of `@pierre/highlights` 0.7.0's embedded fence-alias lookup table
+/// (20 little-endian `u16` bucket offsets covering tag lengths `0..19`, where bucket `len`
+/// holds `(lang_id: u8, tag: [u8; len])` entries of stride `len + 1`).
+///
+/// Must match `ALIAS_TABLE_OFFSET` in `src/web.js` (checked by Rust and `web.test.mjs` tests).
+pub(crate) const ALIAS_TABLE_OFFSET: usize = 6976;
+/// Number of length buckets in the embedded fence-alias table (`0..19`).
+const ALIAS_TABLE_BUCKETS: usize = 19;
+/// Byte length of the 20-entry `u16` header (`(19 + 1) * 2`).
+const ALIAS_TABLE_HEADER_LEN: usize = (ALIAS_TABLE_BUCKETS + 1) * 2;
+/// Total byte length of the embedded fence-alias table (`header[19]`).
+///
+/// Must match `ALIAS_TABLE_LEN` in `src/web.js` (checked by Rust and `web.test.mjs` tests).
+pub(crate) const ALIAS_TABLE_LEN: usize = 2698;
+/// Expected `(lang_id, tag)` entries disabled in `@pierre/highlights` 0.7.0's embedded alias table.
+const EXPECTED_DISABLED_ENTRIES: [(u8, &[u8]); 6] = [
+    (9, b"adoc"),
+    (9, b"asciidoc"),
+    (80, b"imba"),
+    (105, b"marko"),
+    (143, b"rst"),
+    (143, b"restructuredtext"),
+];
+
+/// Validates `@pierre/highlights` 0.7.0's embedded fence-alias table and returns each expected
+/// disabled entry's table offset indexed by its slot in [`EXPECTED_DISABLED_ENTRIES`], or `None`
+/// on any structural error, unexpected disabled ID, duplicate, or missing entry.
+fn find_disabled_alias_offsets(table: &[u8]) -> Option<[usize; EXPECTED_DISABLED_ENTRIES.len()]> {
+    if table.len() < ALIAS_TABLE_LEN {
+        return None;
+    }
+    let first = u16::from_le_bytes([table[0], table[1]]) as usize;
+    let last =
+        u16::from_le_bytes([table[ALIAS_TABLE_HEADER_LEN - 2], table[ALIAS_TABLE_HEADER_LEN - 1]])
+            as usize;
+    if first != ALIAS_TABLE_HEADER_LEN || last != ALIAS_TABLE_LEN {
+        return None;
+    }
+    let mut targets = [0usize; EXPECTED_DISABLED_ENTRIES.len()];
+    let mut seen = [false; EXPECTED_DISABLED_ENTRIES.len()];
+    let mut count = 0usize;
+    for len in 0..ALIAS_TABLE_BUCKETS {
+        let s_off = len * 2;
+        let start = u16::from_le_bytes([table[s_off], table[s_off + 1]]) as usize;
+        let end = u16::from_le_bytes([table[s_off + 2], table[s_off + 3]]) as usize;
+        let stride = len + 1;
+        if end < start || end > ALIAS_TABLE_LEN || (end - start) % stride != 0 {
+            return None;
+        }
+        let mut off = start;
+        while off < end {
+            let id = table[off];
+            if crate::is_disabled_lang_id(id) {
+                let tag = &table[off + 1..off + stride];
+                let slot = EXPECTED_DISABLED_ENTRIES
+                    .iter()
+                    .position(|&(exp_id, exp_tag)| exp_id == id && exp_tag == tag)?;
+                if seen[slot] {
+                    return None;
+                }
+                seen[slot] = true;
+                targets[slot] = off;
+                count += 1;
+            }
+            off += stride;
+        }
+    }
+    (count == EXPECTED_DISABLED_ENTRIES.len()).then_some(targets)
+}
+
+/// Validates and zeros the exact expected disabled entries in a table slice starting at
+/// [`ALIAS_TABLE_OFFSET`]. Returns `false` without mutating `table` on any mismatch.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test, all(feature = "wasmi", not(feature = "generated"))))]
+#[must_use]
+pub(crate) fn disable_embedded_aliases_in_table(table: &mut [u8]) -> bool {
+    let Some(targets) = find_disabled_alias_offsets(table) else { return false };
+    for off in targets {
+        table[off] = 0;
+    }
+    true
+}
+
+/// Validates and zeros disabled embedded alias IDs inside a full Wasm linear-memory buffer starting
+/// at byte `0`. Returns `false` without mutating `mem` on any mismatch.
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, all(feature = "wasmi", not(feature = "generated")))))]
+#[must_use]
+pub(crate) fn disable_embedded_aliases(mem: &mut [u8]) -> bool {
+    let Some(table) = mem.get_mut(ALIAS_TABLE_OFFSET..ALIAS_TABLE_OFFSET + ALIAS_TABLE_LEN) else { return false };
+    disable_embedded_aliases_in_table(table)
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 pub use native_rt::{V128, bitmask, lanes, map2};
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 mod native_rt {
     use super::{PAGE, trap};
 
@@ -22,6 +132,34 @@ mod native_rt {
 
     /// Pages a module may grow to (wasm32's 4 GiB).
     const MAX_PAGES: usize = 65536;
+
+    /// Verified disabled-entry offsets for the compiled-in `DATA_BYTES` alias table
+    /// (used solely by `Wasm::new_patched` on freshly copied immutable linear memory).
+    static VERIFIED_DISABLED_OFFSETS: std::sync::OnceLock<[usize; super::EXPECTED_DISABLED_ENTRIES.len()]> =
+        std::sync::OnceLock::new();
+
+    fn disable_cached_embedded_aliases(mem: &mut [u8]) -> bool {
+        let (hdr, len) = (super::ALIAS_TABLE_HEADER_LEN, super::ALIAS_TABLE_LEN);
+        let Some(table) = mem.get_mut(super::ALIAS_TABLE_OFFSET..super::ALIAS_TABLE_OFFSET + len) else { return false };
+        let offsets = if let Some(&cached) = VERIFIED_DISABLED_OFFSETS.get()
+            && u16::from_le_bytes([table[0], table[1]]) as usize == hdr
+            && u16::from_le_bytes([table[hdr - 2], table[hdr - 1]]) as usize == len
+            && cached.iter().zip(super::EXPECTED_DISABLED_ENTRIES.iter()).all(|(&off, &(id, tag))| {
+                off.checked_add(1 + tag.len()).is_some_and(|end| {
+                    off >= hdr && end <= len && table[off] == id && table.get(off + 1..end) == Some(tag)
+                })
+            }) {
+            cached
+        } else {
+            let Some(found) = super::find_disabled_alias_offsets(table) else { return false };
+            if *VERIFIED_DISABLED_OFFSETS.get_or_init(|| found) != found { return false; }
+            found
+        };
+        for off in offsets {
+            table[off] = 0;
+        }
+        true
+    }
 
     #[inline(always)]
     pub fn bitmask(v: V128) -> i32 {
@@ -38,6 +176,12 @@ mod native_rt {
     #[inline(always)]
     pub fn map2(a: V128, b: V128, f: impl Fn(u8, u8) -> u8) -> V128 {
         std::array::from_fn(|i| f(a[i], b[i]))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn out_of_fuel() -> ! {
+        trap()
     }
 
     #[inline(always)]
@@ -67,6 +211,43 @@ mod native_rt {
     }
 
     impl crate::Wasm {
+        /// Spends one unit of fuel: called by the translated code at every function entry and loop
+        /// iteration. Traps once the budget [`refuel`](Self::refuel) set is spent.
+        #[inline(always)]
+        pub fn tick(&mut self) {
+            self.fuel -= 1;
+            if self.fuel < 0 {
+                out_of_fuel();
+            }
+        }
+
+        /// Refills the fuel budget from the current linear memory size; called by every exported
+        /// entry point before it runs.
+        #[inline(always)]
+        pub fn refuel(&mut self) {
+            self.fuel = super::fuel_budget(self.mem.len());
+            #[cfg(test)]
+            if let Some(fuel) = super::FUEL_OVERRIDE_FOR_TEST.get() {
+                self.fuel = fuel;
+            }
+        }
+
+        /// True right after a call trapped because it ran out of fuel (until the next entry point
+        /// refuels).
+        #[inline(always)]
+        pub(crate) fn out_of_fuel(&self) -> bool {
+            self.fuel < 0
+        }
+
+        pub(crate) fn new_patched() -> Self {
+            let mut wasm = Self::new();
+            assert!(
+                disable_cached_embedded_aliases(&mut wasm.mem),
+                "highlights: embedded alias table layout mismatch"
+            );
+            wasm
+        }
+
         #[inline(always)]
         pub fn ld8u(&self, a: i32, off: u64) -> i32 {
             read::<1>(&self.mem, at(a, off))[0] as i32
@@ -238,15 +419,17 @@ mod native_rt {
         }
 
         pub(crate) fn highlight_records(&mut self, lang: crate::Lang, src: &str) -> &[u8] {
-            if lang.0 == 0 || (lang.0 as usize) >= crate::langs::NAMES.len() {
+            if lang.0 == 0 || lang.is_disabled() || (lang.0 as usize) >= crate::langs::NAME_COUNT {
                 trap();
             }
+            let input = self.input_ptr() as u32 as usize;
             let len = src.len();
             let len_u32 = u32::try_from(len).unwrap_or_else(|_| trap());
             let max_pages = MAX_PAGES.min(isize::MAX as usize / PAGE);
-            let pages = len
-                .checked_add(crate::SLACK)
-                .and_then(|n| n.div_ceil(PAGE).checked_add(1))
+            let pages = input
+                .checked_add(len)
+                .and_then(|n| n.checked_add(crate::SLACK))
+                .map(|n| n.div_ceil(PAGE))
                 .unwrap_or_else(|| trap());
             if pages > max_pages {
                 trap();
@@ -259,8 +442,8 @@ mod native_rt {
                 }
                 self.mem.resize(need, 0);
             }
-            self.mem[crate::INPUT..crate::INPUT + len].copy_from_slice(src.as_bytes());
-            self.mem[crate::INPUT + len] = 0;
+            self.mem[input..input + len].copy_from_slice(src.as_bytes());
+            self.mem[input + len] = 0;
             self.mem[0] = lang.0;
             self.mem[1] = crate::RECORDS;
             self.mem[2..6].copy_from_slice(&len_u32.to_le_bytes());

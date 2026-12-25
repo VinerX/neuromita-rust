@@ -5,8 +5,10 @@ mod fast;
 mod grid;
 mod maintenance;
 mod pool;
+mod prob_ring;
 mod retire;
 mod tracker;
+mod width_interval;
 pub(crate) use fast::{KeyMap, L1Cache, PlainHitL0, ShapeIndex};
 pub(crate) use grid::GridLayoutCache;
 use pool::BrokenParagraphPool;
@@ -15,8 +17,9 @@ use retire::ParagraphRetireQueue;
 pub(crate) use tracker::{CacheValue, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::BrokenParagraph;
+use crate::{BrokenParagraph, ShapedParagraph};
 
 #[cfg(test)]
 pub(crate) use crate::atlas::cache_gauge::CACHES_GAUGE;
@@ -42,8 +45,11 @@ pub(crate) struct Cache<T> {
     ghost: Option<Box<evict::ShapeGhostRing>>,
     culled_shapes: Option<Box<culled::CulledShapeCache>>,
     l1: Option<Box<L1Cache>>,
+    prob_ring: Option<Box<prob_ring::ProbRing>>,
+    evict_scratch: Option<Box<retire::EvictScratch>>,
     l1_len: usize,
     has_probationary: bool,
+    prob_ring_state: prob_ring::ProbRingState,
     in_runtime_frame: bool,
     retired_stepped_in_frame: bool,
     used_gen: u32,
@@ -63,8 +69,11 @@ impl<T> Cache<T> {
             ghost: None,
             culled_shapes: None,
             l1: None,
+            prob_ring: None,
+            evict_scratch: None,
             l1_len: 0,
             has_probationary: false,
+            prob_ring_state: prob_ring::ProbRingState::Active,
             in_runtime_frame: false,
             retired_stepped_in_frame: false,
             used_gen: 0,
@@ -123,10 +132,7 @@ impl<T> Cache<T> {
     }
 
     #[inline]
-    pub(super) fn clear_l1(&mut self) {
-        self.l1 = None;
-        self.l1_len = self.map.len();
-    }
+    pub(super) fn clear_l1(&mut self) { self.l1 = None; self.l1_len = self.map.len(); }
 
     #[inline(always)]
     pub(crate) fn last_global_epoch(&self) -> u64 { self.last_global_epoch }
@@ -306,6 +312,7 @@ struct LayoutHints {
     alternate: Box<[(u64, u64)]>,
     alt_cursor: [u8; ALTERNATE_SETS],
     intrinsic: Box<[Intrinsic]>,
+    intervals: Option<Box<width_interval::IntervalTable>>,
     probe_bytes: usize,
     lease: CacheLease,
 }
@@ -313,11 +320,8 @@ struct LayoutHints {
 impl Default for LayoutHints {
     fn default() -> Self {
         Self {
-            alternate: Box::default(),
-            alt_cursor: [0; ALTERNATE_SETS],
-            intrinsic: Box::default(),
-            probe_bytes: 0,
-            lease: CacheLease::default(),
+            alternate: Box::default(), alt_cursor: [0; ALTERNATE_SETS], intrinsic: Box::default(),
+            intervals: None, probe_bytes: 0, lease: CacheLease::default(),
         }
     }
 }
@@ -328,6 +332,7 @@ impl LayoutHints {
             std::mem::size_of::<Self>()
                 + std::mem::size_of_val(&*self.alternate)
                 + std::mem::size_of_val(&*self.intrinsic)
+                + self.intervals.as_deref().map_or(0, width_interval::IntervalTable::heap_bytes)
                 + self.probe_bytes,
         );
     }
@@ -383,6 +388,11 @@ impl Cache<Rc<BrokenParagraph>> {
     }
 
     #[cfg(test)]
+    pub(crate) fn recycled_total_slots(&self) -> usize {
+        self.recycle.as_ref().map_or(0, |p| p.len_slots())
+    }
+
+    #[cfg(test)]
     pub(crate) fn recycled_gauge_bytes(&self) -> usize {
         self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
     }
@@ -409,6 +419,11 @@ impl Cache<Rc<BrokenParagraph>> {
             .and_then(|p| p.take(want))
             .unwrap_or_else(|| (Rc::new(BrokenParagraph::default()), 0));
         (rc, cap, false)
+    }
+
+    pub(super) fn take_recycled_shaped(&mut self, text_len: usize) -> Option<Arc<ShapedParagraph>> {
+        let want = estimate_layout_bytes(text_len);
+        self.recycle.as_mut()?.take_shaped(want)
     }
 
     #[cfg(test)]
@@ -664,6 +679,15 @@ impl<T> Entry<T> {
     }
 
     #[inline]
+    pub(crate) fn promote(&mut self) -> bool {
+        if self.is_promoted() {
+            return false;
+        }
+        self.prepared |= PROMOTED_BIT;
+        true
+    }
+
+    #[inline]
     pub(crate) fn demote(&mut self) {
         self.prepared &= !PROMOTED_BIT;
     }
@@ -787,12 +811,54 @@ pub(super) fn estimate_layout_bytes(text_len: usize) -> usize {
         .saturating_add(LAYOUT_BASE)
 }
 
+impl<T> Cache<Rc<T>> {
+    /// Promotes the cached entry at `key` into the protected SLRU segment without advancing
+    /// `used` when `key` is non-zero and still holds the exact `Rc` allocation `value`.
+    #[inline]
+    pub(crate) fn promote_if_same(&mut self, key: u64, value: &Rc<T>) {
+        if key == 0 {
+            return;
+        }
+        if let Some(entry) = self.map.get_mut(&key)
+            && Rc::ptr_eq(&entry.value, value)
+            && entry.promote()
+        {
+            let cost = entry.cost;
+            self.prob_bytes = self.prob_bytes.saturating_sub(cost as u64);
+        }
+    }
+}
+
+impl crate::TextSystem {
+    /// Promotes `layout`'s cached entry (when still resident) into the protected SLRU segment in
+    /// O(1) without allocating or advancing its commit generation, so parked-subtree layouts
+    /// survive past `PROB_MAX_AGE_COMMITS` after their node handles are dropped while still
+    /// honoring `STALE_BYTES`, `superseded`, `ColdTrim`, and `IdleRest`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn promote_layout(&mut self, layout: &crate::TextLayout) {
+        match layout {
+            crate::TextLayout::Single(rc) => {
+                self.layouts.promote_if_same(rc.cache_key.get(), rc);
+            }
+            crate::TextLayout::Columns(cols) => {
+                self.layouts
+                    .promote_if_same(cols.layout.cache_key.get(), &cols.layout);
+            }
+            crate::TextLayout::Paragraphs(pl) => {
+                if let Some(key) = pl.cache_key_hint() {
+                    self.paragraphs.promote_if_same(key, pl);
+                }
+            }
+            crate::TextLayout::Custom(_) => {}
+        }
+    }
+}
+
 #[path = "cache_evict.rs"]
 mod evict;
 use evict::{evict_shared_slru, evict_to};
-pub(crate) use evict::{
-    STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES,
-};
+pub(crate) use evict::{STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES, SlruScratch};
 
 #[cfg(test)]
 #[path = "cache_tests.rs"]

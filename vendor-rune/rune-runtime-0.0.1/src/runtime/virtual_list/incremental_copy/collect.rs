@@ -3,6 +3,8 @@ use super::{
     SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyResult, SpanPhase, TextSelection,
     ViewDriver, VirtualSpanState,
 };
+use super::super::collect::pinned::{MountedRowIndex, PinnedTextIndex};
+use super::super::order::{next_after_in_subtree, next_preorder_in_subtree};
 use super::super::{OffscreenText, TreeOrder, offscreen_piece};
 
 fn strip_base_in_place(path: &mut String, base: &str) {
@@ -74,8 +76,8 @@ impl RuntimeCore {
         ) else {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
-        let list_end = self.tree.subtree_end(list_node);
         let anc = self.list_ancestor_steps(list_node);
+        let list_rank = self.tree_order_rank(list_node);
         let (first_ord, last_ord) = (self.tree_order(first_end), self.tree_order(last_end));
         let mut prev_mounted = st.prev_mounted_path.as_deref().and_then(|p| self.selection_live(p));
 
@@ -87,13 +89,13 @@ impl RuntimeCore {
             let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
             let b = if end_ref == last_end { last_byte.min(len) } else { len };
             if a >= b {
-                if len == 0 && let Some(spec) = self.tree.nodes[j].text() {
+                if len == 0 && let Some(spec) = self.tree.node(j).text() {
                     out.push_empty(spec, prev.is_some_and(|p| self.beside(p, j)));
                     *prev = Some(j);
                 }
                 return false;
             }
-            let Some(spec) = self.tree.nodes[j].text() else { return false };
+            let Some(spec) = self.tree.node(j).text() else { return false };
             let piece = self.selected_piece(j, a..b, None);
             let capped = out.push(spec, a..b, piece.text(), prev.is_some_and(|p| self.beside(p, j)), max_bytes);
             texts.push(piece);
@@ -102,11 +104,13 @@ impl RuntimeCore {
         };
 
         if st.phase == SpanPhase::BeforeList {
-            for j in (g + 1..list_node).filter(|&j| self.tree.is_descendant(j, g) && self.member(j, g)) {
-                if append_mounted(j, &mut st.out, &mut st.texts, &mut prev_mounted) {
-                    st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
-                    st.phase = SpanPhase::Finishing;
-                    break;
+            if list_node != g && self.tree.contains_descendant(g, list_node) {
+                for j in self.tree.walk_preorder(g).skip(1).take_while(|&j| j != list_node) {
+                    if self.member(j, g) && append_mounted(j, &mut st.out, &mut st.texts, &mut prev_mounted) {
+                        st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
+                        st.phase = SpanPhase::Finishing;
+                        break;
+                    }
                 }
             }
             if st.phase == SpanPhase::BeforeList { st.phase = SpanPhase::Rows; }
@@ -115,6 +119,18 @@ impl RuntimeCore {
         let (mut step_rows, step_bytes_start) = (0usize, st.out.text().len());
         let mut built = Vec::new();
         let mut ignored = Vec::new();
+        let remaining_rows = st
+            .total_rows
+            .saturating_sub(st.next_rel_row)
+            .min(budget.max_rows.max(1));
+        let row_start = st.cached_r0.saturating_add(st.next_rel_row);
+        let mut mounted_rows = MountedRowIndex::for_span(
+            remaining_rows,
+            v,
+            row_start,
+            row_start.saturating_add(remaining_rows),
+        );
+        let mut pinned_texts = PinnedTextIndex::new(v.selection.pins.texts(), remaining_rows);
         while st.phase == SpanPhase::Rows {
             if st.next_rel_row >= st.total_rows {
                 st.phase = SpanPhase::AfterList;
@@ -124,17 +140,15 @@ impl RuntimeCore {
                 && (step_rows >= budget.max_rows
                     || st.out.text().len().saturating_sub(step_bytes_start) >= budget.max_bytes)
             {
-                st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.nodes[i].path.as_str()));
+                st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.node(i).path.as_str()));
                 return Ok(false);
             }
             let r = st.cached_r0 + st.next_rel_row;
             if v.is_mounted(r) {
-                let row_path = crate::runtime::flatten::node_path(&st.list_path, Some(&v.keys[r]), 0);
-                if let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path) {
-                    for j in (row_node..=list_end)
-                        .take_while(|&j| self.tree.is_descendant(j, row_node))
-                        .filter(|&j| self.member(j, g))
-                    {
+                if let Some(row_node) =
+                    mounted_rows.find(self, list_node, &st.list_path, v.keys[r].as_str())
+                {
+                    for j in self.tree.walk_preorder(row_node).filter(|&j| self.member(j, g)) {
                         if append_mounted(j, &mut st.out, &mut st.texts, &mut prev_mounted) {
                             st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
                             st.phase = SpanPhase::Finishing;
@@ -144,12 +158,13 @@ impl RuntimeCore {
                 }
             } else {
                 prev_mounted = None;
-                let row_key = &v.keys[r];
-                let capped = if v.selection.pins.has_text_row(row_key) {
+                let capped = if let Some(row_texts) =
+                    v.keys.get(r).and_then(|rk| pinned_texts.get(rk.as_str()))
+                {
                     push_offscreen_texts(
-                        v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
+                        row_texts,
                         &st.group_path,
-                        |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
+                        |t| TreeOrder::with_row_leaf(&anc, list_rank, r, t.order_in_row),
                         &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
                         &mut st.out, &mut st.texts,
                     )
@@ -173,7 +188,7 @@ impl RuntimeCore {
                     let byte_cap = push_offscreen_texts(
                         built.iter(),
                         &st.group_path,
-                        |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
+                        |t| TreeOrder::with_row_leaf(&anc, list_rank, r, t.order_in_row),
                         &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
                         &mut st.out, &mut st.texts,
                     );
@@ -194,19 +209,23 @@ impl RuntimeCore {
         }
 
         if st.phase == SpanPhase::AfterList {
-            for j in (list_end + 1..self.tree.nodes.len())
-                .take_while(|&j| self.tree.is_descendant(j, g))
-                .filter(|&j| self.member(j, g))
+            if let Some(start) = self.tree.contains_descendant(g, list_node)
+                .then(|| next_after_in_subtree(&self.tree, g, list_node))
+                .flatten()
             {
-                if append_mounted(j, &mut st.out, &mut st.texts, &mut prev_mounted) {
-                    st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
-                    break;
+                for j in std::iter::successors(Some(start), |&c| next_preorder_in_subtree(&self.tree, g, c))
+                    .filter(|&j| self.member(j, g))
+                {
+                    if append_mounted(j, &mut st.out, &mut st.texts, &mut prev_mounted) {
+                        st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
+                        break;
+                    }
                 }
             }
             st.phase = SpanPhase::Finishing;
         }
 
-        st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.nodes[i].path.as_str()));
+        st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.node(i).path.as_str()));
         Ok(st.phase == SpanPhase::Finishing)
     }
 
@@ -234,13 +253,13 @@ impl RuntimeCore {
         let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
         let b = if end_ref == last_end { last_byte.min(len) } else { len };
         if a >= b {
-            if len == 0 && let Some(spec) = self.tree.nodes[j].text() {
+            if len == 0 && let Some(spec) = self.tree.node(j).text() {
                 out.push_empty(spec, prev.is_some_and(|p| self.beside(p, j)));
                 *prev = Some(j);
             }
             return false;
         }
-        let Some(spec) = self.tree.nodes[j].text() else { return false };
+        let Some(spec) = self.tree.node(j).text() else { return false };
         let piece = self.selected_piece(j, a..b, None);
         let capped = out.push(spec, a..b, piece.text(), prev.is_some_and(|p| self.beside(p, j)), max_bytes);
         texts.push(piece);
@@ -254,8 +273,7 @@ impl RuntimeCore {
     fn walk_mounted_row_multi(
         &self,
         app: &dyn ViewDriver,
-        start: usize,
-        end: usize,
+        root: usize,
         g: usize,
         st: &mut MultiVirtualSpanState,
         first_end: EndRef,
@@ -270,41 +288,49 @@ impl RuntimeCore {
         built: &mut Vec<OffscreenText>,
         ignored: &mut Vec<(String, crate::el::SelectionCopy)>,
     ) {
-        let mut j = start;
-        while j <= end && st.phase != MultiPhase::Finishing {
-            let path = self.tree.nodes[j].path.as_str();
+        let mut cur = self.tree.walk_preorder_skip(root);
+        while st.phase != MultiPhase::Finishing
+            && let Some(j) = cur.next()
+        {
+            let path = self.tree.node(j).path.as_str();
             if let Some(inner_v) = self.commit.virtuals.get(path)
                 && !self.subtree_exiting(j)
                 && self.selection_allowed(j)
                 && !inner_v.selection.scope.inert
             {
-                let inner_end = self.tree.subtree_end(j);
-                if !inner_v.keys.is_empty()
+                if inner_v.logical_item_count() > 0
                     && let Some((ir0, ir1)) = self.list_row_span_in_range(j, inner_v, first_ord, last_ord)
                 {
                     let anc = self.list_ancestor_steps(j);
+                    let inner_rank = self.tree_order_rank(j);
+                    let span_rows = ir1.checked_sub(ir0).map_or(0, |d| d.saturating_add(1));
+                    let mut mounted_rows =
+                        MountedRowIndex::for_span(span_rows, inner_v, ir0, ir1.saturating_add(1));
+                    let mut pinned_texts =
+                        PinnedTextIndex::new(inner_v.selection.pins.texts(), span_rows);
                     for ir in ir0..=ir1 {
                         if st.phase == MultiPhase::Finishing {
                             break;
                         }
                         if inner_v.is_mounted(ir) {
-                            let row_path = crate::runtime::flatten::node_path(path, Some(&inner_v.keys[ir]), 0);
-                            if let Some(row_node) = self.tree.direct_child_by_path(j, inner_end + 1, &row_path) {
-                                let row_end = self.tree.subtree_end(row_node);
+                            if let Some(row_node) =
+                                mounted_rows.find(self, j, path, inner_v.keys[ir].as_str())
+                            {
                                 self.walk_mounted_row_multi(
-                                    app, row_node, row_end, g, st, first_end, first_ord, first_byte,
+                                    app, row_node, g, st, first_end, first_ord, first_byte,
                                     last_end, last_ord, last_byte, max_unbuilt, max_bytes,
                                     prev_mounted, built, ignored,
                                 );
                             }
                         } else {
                             *prev_mounted = None;
-                            let row_key = &inner_v.keys[ir];
-                            if inner_v.selection.pins.has_text_row(row_key) {
+                            if let Some(row_texts) =
+                                inner_v.keys.get(ir).and_then(|rk| pinned_texts.get(rk.as_str()))
+                            {
                                 if push_offscreen_texts(
-                                    inner_v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
+                                    row_texts,
                                     &st.group_path,
-                                    |t| TreeOrder::with_row_leaf(&anc, j, ir, t.order_in_row),
+                                    |t| TreeOrder::with_row_leaf(&anc, inner_rank, ir, t.order_in_row),
                                     first_ord, first_byte, last_ord, last_byte, true, max_bytes,
                                     &mut st.out, &mut st.texts,
                                 ) {
@@ -329,7 +355,7 @@ impl RuntimeCore {
                                 let byte_cap = push_offscreen_texts(
                                     built.iter(),
                                     &st.group_path,
-                                    |t| TreeOrder::with_row_leaf(&anc, j, ir, t.order_in_row),
+                                    |t| TreeOrder::with_row_leaf(&anc, inner_rank, ir, t.order_in_row),
                                     first_ord, first_byte, last_ord, last_byte, true, max_bytes,
                                     &mut st.out, &mut st.texts,
                                 );
@@ -344,7 +370,7 @@ impl RuntimeCore {
                         }
                     }
                 }
-                j = inner_end + 1;
+                cur.skip_subtree(j);
                 continue;
             }
             if self.member(j, g)
@@ -357,7 +383,6 @@ impl RuntimeCore {
                 st.phase = MultiPhase::Finishing;
                 break;
             }
-            j += 1;
         }
     }
 
@@ -379,7 +404,6 @@ impl RuntimeCore {
         let Some(g) = self.selection_live(&st.group_path) else {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
-        let g_end = self.tree.subtree_end(g);
         let (first_ord, last_ord) = (self.tree_order(first_end), self.tree_order(last_end));
         let mut prev_mounted = st.prev_mounted_path.as_deref().and_then(|p| self.selection_live(p));
         let (mut step_rows, step_bytes_start) = (0usize, st.out.text().len());
@@ -393,21 +417,30 @@ impl RuntimeCore {
                         .selection_live(&st.segments[st.seg_idx].list_path)
                         .ok_or(SelectionCopyInvalidated::VirtualKeysChanged)?;
                     let scan_start = if st.seg_idx == 0 {
-                        g
+                        Some(g)
                     } else {
                         let prev_ln = self
                             .selection_live(&st.segments[st.seg_idx - 1].list_path)
                             .ok_or(SelectionCopyInvalidated::VirtualKeysChanged)?;
-                        self.tree.subtree_end(prev_ln) + 1
+                        self.tree.contains_descendant(g, prev_ln)
+                            .then(|| next_after_in_subtree(&self.tree, g, prev_ln))
+                            .flatten()
                     };
-                    for j in (scan_start..cur_ln).filter(|&j| self.tree.is_descendant(j, g) && self.member(j, g)) {
-                        if self.append_mounted_multi(
-                            j, first_end, &first_ord, first_byte, last_end, &last_ord, last_byte,
-                            max_bytes, &mut st.out, &mut st.texts, &mut prev_mounted,
-                        ) {
-                            st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
-                            st.phase = MultiPhase::Finishing;
-                            break;
+                    if let Some(start) = scan_start
+                        && self.tree.contains_descendant(g, cur_ln)
+                    {
+                        for j in std::iter::successors(Some(start), |&c| next_preorder_in_subtree(&self.tree, g, c))
+                            .take_while(|&j| j != cur_ln)
+                            .filter(|&j| self.member(j, g))
+                        {
+                            if self.append_mounted_multi(
+                                j, first_end, &first_ord, first_byte, last_end, &last_ord, last_byte,
+                                max_bytes, &mut st.out, &mut st.texts, &mut prev_mounted,
+                            ) {
+                                st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
+                                st.phase = MultiPhase::Finishing;
+                                break;
+                            }
                         }
                     }
                     if st.phase == MultiPhase::BeforeSegment {
@@ -430,93 +463,137 @@ impl RuntimeCore {
                         && (step_rows >= budget.max_rows
                             || st.out.text().len().saturating_sub(step_bytes_start) >= budget.max_bytes)
                     {
-                        st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.nodes[i].path.as_str()));
+                        st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.node(i).path.as_str()));
                         return Ok(false);
                     }
                     let list_path = st.segments[st.seg_idx].list_path.clone();
-                    let r = st.segments[st.seg_idx].cached_r0 + st.next_rel_row;
+                    let cached_r0 = st.segments[st.seg_idx].cached_r0;
                     let (Some(list_node), Some(v)) = (
                         self.selection_live(list_path.as_ref()),
                         self.commit.virtuals.get(list_path.as_ref()),
                     ) else {
                         return Err(SelectionCopyInvalidated::VirtualKeysChanged);
                     };
-                    let list_end = self.tree.subtree_end(list_node);
                     let anc = self.list_ancestor_steps(list_node);
-                    if v.is_mounted(r) {
-                        let row_path = crate::runtime::flatten::node_path(list_path.as_ref(), Some(&v.keys[r]), 0);
-                        if let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path) {
-                            let row_end = self.tree.subtree_end(row_node);
-                            self.walk_mounted_row_multi(
-                                app, row_node, row_end, g, st, first_end, &first_ord, first_byte,
-                                last_end, &last_ord, last_byte, max_unbuilt, max_bytes,
-                                &mut prev_mounted, &mut built, &mut ignored,
-                            );
-                        }
-                    } else {
-                        prev_mounted = None;
-                        let row_key = &v.keys[r];
-                        if v.selection.pins.has_text_row(row_key) {
-                            if push_offscreen_texts(
-                                v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
-                                &st.group_path,
-                                |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
-                                &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
-                                &mut st.out, &mut st.texts,
+                    let list_rank = self.tree_order_rank(list_node);
+                    let remaining_rows = seg_total.saturating_sub(st.next_rel_row).min(
+                        budget
+                            .max_rows
+                            .saturating_sub(step_rows)
+                            .max(usize::from(step_rows == 0)),
+                    );
+                    let row_start = cached_r0.saturating_add(st.next_rel_row);
+                    let mut mounted_rows = MountedRowIndex::for_span(
+                        remaining_rows,
+                        v,
+                        row_start,
+                        row_start.saturating_add(remaining_rows),
+                    );
+                    let mut pinned_texts =
+                        PinnedTextIndex::new(v.selection.pins.texts(), remaining_rows);
+                    loop {
+                        let r = cached_r0 + st.next_rel_row;
+                        if v.is_mounted(r) {
+                            if let Some(row_node) = mounted_rows.find(
+                                self,
+                                list_node,
+                                list_path.as_ref(),
+                                v.keys[r].as_str(),
                             ) {
-                                st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
-                                st.phase = MultiPhase::Finishing;
+                                self.walk_mounted_row_multi(
+                                    app, row_node, g, st, first_end, &first_ord, first_byte,
+                                    last_end, &last_ord, last_byte, max_unbuilt, max_bytes,
+                                    &mut prev_mounted, &mut built, &mut ignored,
+                                );
                             }
-                        } else if st.unbuilt_rows >= max_unbuilt {
-                            st.set(VirtualSpanState::FLAG_ROW_LIMIT);
-                            st.phase = MultiPhase::Finishing;
-                        } else if st.out.text().len() >= max_bytes {
-                            st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
-                            st.phase = MultiPhase::Finishing;
                         } else {
-                            st.unbuilt_rows += 1;
-                            built.clear();
-                            ignored.clear();
-                            let remaining = max_unbuilt.saturating_sub(st.unbuilt_rows);
-                            let (nested_built, nested_trunc) = self.build_unmounted_row_budgeted(
-                                app, list_path.as_ref(), r, remaining, &mut built, &mut ignored,
-                            );
-                            st.unbuilt_rows = st.unbuilt_rows.saturating_add(nested_built);
-                            let byte_cap = push_offscreen_texts(
-                                built.iter(),
-                                &st.group_path,
-                                |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
-                                &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
-                                &mut st.out, &mut st.texts,
-                            );
-                            if byte_cap {
-                                st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
-                                st.phase = MultiPhase::Finishing;
-                            } else if nested_trunc {
+                            prev_mounted = None;
+                            if let Some(row_texts) =
+                                v.keys.get(r).and_then(|rk| pinned_texts.get(rk.as_str()))
+                            {
+                                if push_offscreen_texts(
+                                    row_texts,
+                                    &st.group_path,
+                                    |t| TreeOrder::with_row_leaf(&anc, list_rank, r, t.order_in_row),
+                                    &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
+                                    &mut st.out, &mut st.texts,
+                                ) {
+                                    st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
+                                    st.phase = MultiPhase::Finishing;
+                                }
+                            } else if st.unbuilt_rows >= max_unbuilt {
                                 st.set(VirtualSpanState::FLAG_ROW_LIMIT);
                                 st.phase = MultiPhase::Finishing;
+                            } else if st.out.text().len() >= max_bytes {
+                                st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
+                                st.phase = MultiPhase::Finishing;
+                            } else {
+                                st.unbuilt_rows += 1;
+                                built.clear();
+                                ignored.clear();
+                                let remaining = max_unbuilt.saturating_sub(st.unbuilt_rows);
+                                let (nested_built, nested_trunc) = self.build_unmounted_row_budgeted(
+                                    app, list_path.as_ref(), r, remaining, &mut built, &mut ignored,
+                                );
+                                st.unbuilt_rows = st.unbuilt_rows.saturating_add(nested_built);
+                                let byte_cap = push_offscreen_texts(
+                                    built.iter(),
+                                    &st.group_path,
+                                    |t| TreeOrder::with_row_leaf(&anc, list_rank, r, t.order_in_row),
+                                    &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
+                                    &mut st.out, &mut st.texts,
+                                );
+                                if byte_cap {
+                                    st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
+                                    st.phase = MultiPhase::Finishing;
+                                } else if nested_trunc {
+                                    st.set(VirtualSpanState::FLAG_ROW_LIMIT);
+                                    st.phase = MultiPhase::Finishing;
+                                }
                             }
                         }
+                        if st.phase == MultiPhase::Finishing {
+                            break;
+                        }
+                        st.next_rel_row += 1;
+                        st.rows_processed += 1;
+                        step_rows += 1;
+                        if st.next_rel_row >= seg_total {
+                            if st.seg_idx + 1 < st.segments.len() {
+                                st.seg_idx += 1;
+                                st.next_rel_row = 0;
+                                st.phase = MultiPhase::BeforeSegment;
+                            } else {
+                                st.phase = MultiPhase::AfterLast;
+                            }
+                            break;
+                        }
+                        if step_rows >= budget.max_rows
+                            || st.out.text().len().saturating_sub(step_bytes_start) >= budget.max_bytes
+                        {
+                            st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.node(i).path.as_str()));
+                            return Ok(false);
+                        }
                     }
-                    if st.phase == MultiPhase::Finishing {
-                        break;
-                    }
-                    st.next_rel_row += 1;
-                    st.rows_processed += 1;
-                    step_rows += 1;
                 }
                 MultiPhase::AfterLast => {
                     let last_ln = self
                         .selection_live(&st.segments[st.segments.len() - 1].list_path)
                         .ok_or(SelectionCopyInvalidated::VirtualKeysChanged)?;
-                    let after_start = self.tree.subtree_end(last_ln) + 1;
-                    for j in (after_start..=g_end).filter(|&j| self.member(j, g)) {
-                        if self.append_mounted_multi(
-                            j, first_end, &first_ord, first_byte, last_end, &last_ord, last_byte,
-                            max_bytes, &mut st.out, &mut st.texts, &mut prev_mounted,
-                        ) {
-                            st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
-                            break;
+                    if let Some(start) = self.tree.contains_descendant(g, last_ln)
+                        .then(|| next_after_in_subtree(&self.tree, g, last_ln))
+                        .flatten()
+                    {
+                        for j in std::iter::successors(Some(start), |&c| next_preorder_in_subtree(&self.tree, g, c))
+                            .filter(|&j| self.member(j, g))
+                        {
+                            if self.append_mounted_multi(
+                                j, first_end, &first_ord, first_byte, last_end, &last_ord, last_byte,
+                                max_bytes, &mut st.out, &mut st.texts, &mut prev_mounted,
+                            ) {
+                                st.set(VirtualSpanState::FLAG_BYTE_LIMIT);
+                                break;
+                            }
                         }
                     }
                     st.phase = MultiPhase::Finishing;
@@ -525,7 +602,7 @@ impl RuntimeCore {
             }
         }
 
-        st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.nodes[i].path.as_str()));
+        st.prev_mounted_path = prev_mounted.map(|i| Box::<str>::from(self.tree.node(i).path.as_str()));
         Ok(st.phase == MultiPhase::Finishing)
     }
 
@@ -548,7 +625,7 @@ impl RuntimeCore {
             let capped = match first_end {
                 EndRef::Mounted(i) => {
                     let piece = self.selected_piece(i, first_byte..last_byte, None);
-                    let capped = out.push(self.tree.nodes[i].text()?, first_byte..last_byte, piece.text(), false, max_bytes);
+                    let capped = out.push(self.tree.node(i).text()?, first_byte..last_byte, piece.text(), false, max_bytes);
                     texts.push(piece);
                     capped
                 }
@@ -589,17 +666,17 @@ impl RuntimeCore {
             (text, capped)
         };
         if drawn.is_empty() && !byte_limit_reached { return None; }
-        if let Some(ranges) = mounted_provider_ranges
+        if let Some(mut ranges) = mounted_provider_ranges
             && let (Some(&(first_i, ..)), Some(&(last_i, ..))) = (ranges.first(), ranges.last())
-            && let Some((p, _)) = self.tree.selection_copy_provider(first_i, last_i)
+            && let Some(p) = self.tree.selection_copy_provider(first_i, last_i)
         {
+            if !ranges.is_sorted_by_key(|r| r.0) { ranges.sort_by_key(|r| r.0); }
             let g = self.group_of(first_i);
-            texts = (p..self.tree.nodes.len())
-                .take_while(|&j| self.tree.is_descendant(j, p))
+            texts = self.tree.walk_preorder(p)
                 .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first_i })
                 .map(|j| {
-                    let r = ranges.iter().find(|&&(k, _, _)| k == j).map_or(0..0, |&(_, a, b)| a..b);
+                    let r = crate::runtime::selectable::range_in_sorted(&ranges, j).map_or(0..0, |(a, b)| a..b);
                     self.selected_piece(j, r, None)
                 })
                 .collect();
@@ -621,21 +698,14 @@ impl RuntimeCore {
             EndRef::Offscreen(vi, ti) => self.selection_live(&self.offscreen_text(vi, ti).list_path),
         };
         let (text, html) = if let (Some(n0), Some(n1)) = (node_for(h), node_for(f))
-            && let Some((p, copy_fn)) = self.tree.selection_copy_provider(n0, n1)
+            && let Some(p) = self.tree.selection_copy_provider(n0, n1)
         {
-            let base = self.tree.nodes[p].path.as_str();
+            let base = self.tree.node(p).path.as_str();
             for piece in &mut sel.texts {
                 strip_base_in_place(&mut piece.path, base);
             }
-            if let Some(custom_text) = copy_fn(&sel) {
-                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
-                    Some(h_fn) => h_fn(&sel),
-                    None => self.copy_html(),
-                };
-                (custom_text, html)
-            } else {
-                (sel.text.clone(), self.copy_html())
-            }
+            self.run_selection_copy_hooks(p, &sel)
+                .unwrap_or_else(|| (sel.text.clone(), self.copy_html()))
         } else {
             (sel.text.clone(), self.copy_html())
         };

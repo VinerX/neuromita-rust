@@ -7,13 +7,14 @@ use rune::{Path, Tx};
 
 use super::geometry::{
     edge_midpoint, edge_path, has_ancestor_in, path_midpoint, port_local_anchor_for_size,
-    rects_intersect, resolve_world_position,
+    port_local_anchor_with_side, rects_intersect, resolve_world_position,
 };
 use super::groups::compute_effective_rects;
 use super::machine::NodeGraphPhase;
 use super::routing::{EdgeSlot, routed_multigraph_path, slot_for_edge};
+use super::scratch::NodeIndex;
 use super::state::NodeGraphState;
-use super::types::{GraphEdge, GraphNodeId, PortEndpoint, PortSide, ViewportSnapshot};
+use super::types::{GraphEdge, GraphNodeId, GraphPortId, PortEndpoint, PortSide, ViewportSnapshot};
 use crate::zoom_pan::{CanvasBounds, ZoomPan, ZoomPanGeom, ZoomPanView};
 
 impl NodeGraphState {
@@ -146,6 +147,27 @@ impl NodeGraphState {
         self.nodes.iter().enumerate().map(|(i, n)| (&n.id, i)).collect()
     }
 
+    pub(super) fn port_world_pos_at_idx(
+        &self,
+        rects: &[[f32; 4]],
+        node_idx: usize,
+        port_id: &GraphPortId,
+    ) -> Option<([f32; 2], PortSide)> {
+        let rect = rects[node_idx];
+        let (local, side) = port_local_anchor_with_side(&self.nodes[node_idx], [rect[2], rect[3]], port_id)?;
+        Some(([rect[0] + local[0], rect[1] + local[1]], side))
+    }
+
+    pub(super) fn port_world_pos_with_index(
+        &self,
+        index: &NodeIndex,
+        rects: &[[f32; 4]],
+        endpoint: &PortEndpoint,
+    ) -> Option<([f32; 2], PortSide)> {
+        let idx = index.get(&self.nodes, &endpoint.node)?;
+        self.port_world_pos_at_idx(rects, idx, &endpoint.port)
+    }
+
     pub(crate) fn port_world_pos_with_rects(
         &self,
         index: &HashMap<&GraphNodeId, usize>,
@@ -153,11 +175,7 @@ impl NodeGraphState {
         endpoint: &PortEndpoint,
     ) -> Option<([f32; 2], PortSide)> {
         let &idx = index.get(&endpoint.node)?;
-        let node = &self.nodes[idx];
-        let port = node.find_port(&endpoint.port)?;
-        let rect = rects[idx];
-        let local = port_local_anchor_for_size(node, [rect[2], rect[3]], &endpoint.port)?;
-        Some(([rect[0] + local[0], rect[1] + local[1]], port.side))
+        self.port_world_pos_at_idx(rects, idx, &endpoint.port)
     }
 
     pub(crate) fn resolve_edge_midpoint_with_rects(
@@ -232,33 +250,48 @@ impl NodeGraphState {
 
     /// World-space bounding box `[x, y, width, height]` containing all nodes, or `None` when empty.
     pub fn graph_bounds(&self) -> Option<[f32; 4]> {
-        self.bounds_of(self.nodes.iter().map(|n| &n.id))
+        Self::bounds_of_rects(self.compute_effective_rects())
     }
 
     /// World-space bounding box containing currently selected nodes, or `None` when none selected.
     pub fn selection_bounds(&self) -> Option<[f32; 4]> {
+        if self.selected_nodes.is_empty() {
+            return None;
+        }
         self.bounds_of(self.selected_nodes.iter())
     }
 
     fn bounds_of<'a>(&self, ids: impl IntoIterator<Item = &'a GraphNodeId>) -> Option<[f32; 4]> {
         let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
+        Self::bounds_of_rects(
+            ids.into_iter().filter_map(|id| index.get(id).map(|&idx| rects[idx])),
+        )
+    }
+
+    fn bounds_of_rects(rects: impl IntoIterator<Item = [f32; 4]>) -> Option<[f32; 4]> {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         let mut any = false;
-        for id in ids {
-            let Some(idx) = self.nodes.iter().position(|n| &n.id == id) else {
+        for [x, y, w, h] in rects {
+            let (x2, y2) = (x + w, y + h);
+            if !(x.is_finite() && y.is_finite() && x2.is_finite() && y2.is_finite()) {
                 continue;
-            };
-            let rect = rects[idx];
+            }
             any = true;
-            min_x = min_x.min(rect[0]);
-            min_y = min_y.min(rect[1]);
-            max_x = max_x.max(rect[0] + rect[2]);
-            max_y = max_y.max(rect[1] + rect[3]);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x2);
+            max_y = max_y.max(y2);
         }
-        any.then_some([min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)])
+        any.then_some([
+            min_x,
+            min_y,
+            (max_x - min_x).clamp(1.0, f32::MAX),
+            (max_y - min_y).clamp(1.0, f32::MAX),
+        ])
     }
 
     /// World-space rectangle `[x, y, w, h]` visible in `viewport`, inflated by `overscan` world

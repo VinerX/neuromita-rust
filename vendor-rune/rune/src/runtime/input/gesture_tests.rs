@@ -6,7 +6,7 @@ use crate::{Env, ScrollSpec, col, el};
 
 /// The offset of the element at `path`.
 fn offset(rt: &Runtime<()>, path: &str) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.path == path).unwrap_or_else(|| panic!("{path}")).id;
+    let id = rt.tree.iter_nodes().find(|n| n.path == path).unwrap_or_else(|| panic!("{path}")).id;
     rt.scroll.scrolls[&id].offset
 }
 
@@ -156,7 +156,7 @@ fn a_sideways_wheel_over_a_bar_scrolls_the_viewport_it_follows() {
     across.wheel_xy(293.0, 100.0, -40.0, 0.0);
     across.frame(0.0);
     {
-        let id = across.tree.nodes.iter().find(|n| n.path == "root/area/list").unwrap().id;
+        let id = across.tree.iter_nodes().find(|n| n.path == "root/area/list").unwrap().id;
         assert_eq!(across.scroll.scrolls[&id].x.offset, 40.0, "the sideways wheel over the pane's bar scrolled it across");
         assert_eq!(across.scroll.scrolls[&id].offset, 0.0, "and left it where it was down");
     }
@@ -167,7 +167,7 @@ fn a_sideways_wheel_over_a_bar_scrolls_the_viewport_it_follows() {
     along.wheel_xy(150.0, 106.0, -40.0, 0.0);
     along.frame(0.0);
     {
-        let id = along.tree.nodes.iter().find(|n| n.path == "root/area/table").unwrap().id;
+        let id = along.tree.iter_nodes().find(|n| n.path == "root/area/table").unwrap().id;
         assert_eq!(along.scroll.scrolls[&id].x.offset, 40.0, "the sideways wheel over the table's own bar scrolled the table");
     }
 }
@@ -193,4 +193,49 @@ fn drag_direction_follows_inherited_layout_direction() {
     rt.pointer_up(80.0, 60.0);
     rt.frame(0.0);
     assert_eq!(rt.state, vec![crate::Direction::Rtl; 3]);
+}
+
+#[test]
+fn queue_any_press_preserves_reverse_order_inline_and_spilled() {
+    struct AnyPressState {
+        count: usize,
+        log: Vec<usize>,
+    }
+
+    fn view(s: &AnyPressState, _: &mut crate::Cx<AnyPressState>) -> El {
+        col().size(200.0, 200.0).children((0..s.count).map(|i| {
+            el().key(format!("obs-{i}"))
+                .size(10.0, 10.0)
+                .on_any_press(move |st: &mut AnyPressState, _, _, _| st.log.push(i))
+        }))
+    }
+
+    for count in [3usize, 12usize] {
+        let mut rt = Runtime::new(
+            AnyPressState {
+                count,
+                log: Vec::new(),
+            },
+            view,
+            (200.0, 200.0),
+            Env::default(),
+        );
+        let expected: Vec<usize> = (0..count).rev().collect();
+        rt.frame(0.0);
+        assert!(rt.tree.fresh_input_indices().is_some());
+        rt.pointer_down(5.0, 5.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.log, expected, "count={count} indexed");
+        rt.pointer_up(5.0, 5.0);
+        rt.frame(0.0);
+
+        rt.state.log.clear();
+        rt.tree.input_indices.forget();
+        assert!(rt.tree.fresh_input_indices().is_none());
+        rt.pointer_down(5.0, 5.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.log, expected, "count={count} fallback scan");
+        rt.pointer_up(5.0, 5.0);
+        rt.frame(0.0);
+    }
 }

@@ -2,10 +2,10 @@
 //! viewport and its style move them.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, Live, PointerEvent, ScrollPos};
+use rune_core::FxHashMap;
 
 #[cfg(doc)]
 use super::ScrollBar;
@@ -111,7 +111,7 @@ pub(super) struct Bar {
 }
 
 #[derive(Default)]
-pub(super) struct BarMap(pub(super) HashMap<String, Rc<Bar>>);
+pub(super) struct BarMap(pub(super) FxHashMap<String, Rc<Bar>>);
 
 pub(super) fn bar_map() -> Rc<RefCell<BarMap>> {
     rune::runtime_slot(BarMap::default, None)
@@ -541,20 +541,6 @@ impl Bar {
                 }
             }
         }
-    }
-
-    /// Ends an expired unrevealed post-`PoseOnly` overlay scroll hold directly into `Phase::Hidden`
-    /// and eases opacity to `0.0` via `style.track.leave` without starting a second hold pulse.
-    pub(super) fn expire_pose_hold(&self, now: f64) {
-        let BarState::Overlay { glide, .. } = self.state.get() else {
-            return;
-        };
-        self.note_now(now);
-        self.state.set(BarState::Overlay { phase: Phase::Hidden, glide });
-        self.hit_gate.set(HitGate::Off);
-        self.hit.snap(0.0);
-        self.hover_hit.snap(0.0);
-        self.fade(Opacity::Set(0.0));
     }
 
     /// Sets the bar's opacity at once, eases it, or pulses it up and back down after a hold.

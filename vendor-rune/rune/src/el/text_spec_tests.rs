@@ -152,7 +152,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     assert!(c.highlights.is_empty(), "conceal must clear plaintext highlights");
     assert!(c.helps.is_empty(), "conceal must clear plaintext text_help ranges");
     assert!(c.line_fills.is_empty());
-    assert!(c.isolates.is_empty(), "conceal must clear plaintext isolates");
+    assert!(c.isolates.is_none(), "conceal must clear plaintext isolates");
     assert!(c.inline_boxes.is_empty());
     assert!(c.inline_anchors.is_empty());
     assert!(c.line_widgets.is_empty());
@@ -164,7 +164,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     let c2 = el.text.as_ref().unwrap().cold.get().unwrap();
     assert!(c2.highlights.is_empty());
     assert!(c2.helps.is_empty());
-    assert!(c2.isolates.is_empty());
+    assert!(c2.isolates.is_none());
     assert!(c2.double_strikes.is_empty(), "set_content must clear double_strikes");
     assert!(c2.double_underlines.is_empty(), "set_content must clear double_underlines");
     assert!(c2.line_widgets.is_empty(), "set_content must clear line_widgets");
@@ -232,7 +232,7 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
 
     // Struct size guardrails.
     assert_eq!(std::mem::size_of::<El>(), 160);
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 104);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     assert!(std::mem::size_of::<TextCold>() <= 96);
@@ -351,7 +351,7 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     );
     rt.frame(0.0);
     fn field_node(rt: &Runtime<App>) -> &crate::runtime::Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("f")).unwrap()
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("f")).unwrap()
     }
     let n0 = field_node(&rt);
     assert!(n0.text_spec().unwrap().is_input_plain_content());
@@ -434,7 +434,7 @@ fn plain_text_input_handles_drag_preview_links_highlights_listitem_html_and_text
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich-field")).unwrap();
+        let node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("rich-field")).unwrap();
         assert!(node.text_spec().unwrap().is_input_plain_content());
         let elems = rt.elements();
         let link_el = elems.iter().find(|e| e.role == "link").expect("link element reported");
@@ -551,7 +551,7 @@ fn plain_text_input_handles_drag_preview_links_highlights_listitem_html_and_text
         rt.frame(1.0 / 60.0);
         rt.update(|s, _| s.editing = true);
         rt.frame(2.0 / 60.0);
-        let cell = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cell")).unwrap();
+        let cell = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cell")).unwrap();
         assert!(cell.text_spec().unwrap().is_input_plain_content());
     }
 }
@@ -649,8 +649,7 @@ fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secu
     fn ed_layout(rt: &Runtime<App>) -> Rc<ParagraphLayout> {
         let node = rt
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("ed"))
             .expect("ed node");
         let Some(TextLayout::Paragraphs(pl)) = node.text_layout() else {
@@ -793,8 +792,7 @@ fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secu
     for k in ["inh-direct", "inh-pre"] {
         let node = inh_rt
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(k))
             .expect("inherited secure descendant node");
         let ts = node.text_spec().expect("descendant text spec");
@@ -812,4 +810,84 @@ fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secu
             "{k}: inherited secure container must evict preedit hints"
         );
     }
+}
+
+#[test]
+fn acquire_snapshot_is_uncertified_and_inplace_mutation_does_not_reuse_stale_hash() {
+    use crate::el::InputSpec;
+    use crate::text::ParagraphLayout;
+    use crate::{El, TextEdit, TextStyle};
+
+    std::thread::spawn(|| {
+        InputSpec::clear_pool();
+        let style = TextStyle::new(14.0, 400.0);
+        let model = TextEdit::new("alpha beta gamma\nsecond line");
+        let orig_hash = TextEdit::hash_bytes(model.text.as_bytes());
+        let want_hash = TextEdit::hash_bytes(b"Zlpha beta gamma\nsecond line");
+        assert_ne!(want_hash, orig_hash);
+
+        let check_snapshot = |mut snap: Box<InputSpec>, label: &str| {
+            assert_eq!(
+                snap.edit.certified_text_hash(),
+                None,
+                "{label}: acquire_snapshot must return an uncertified snapshot"
+            );
+            let before = (
+                snap.edit.text.as_ptr(),
+                snap.edit.text.capacity(),
+                snap.edit.text.len(),
+                snap.edit.content_revision(),
+            );
+            snap.edit.text.replace_range(0..1, "Z");
+            assert_eq!(
+                (
+                    snap.edit.text.as_ptr(),
+                    snap.edit.text.capacity(),
+                    snap.edit.text.len(),
+                    snap.edit.content_revision(),
+                ),
+                before,
+                "{label}: same-length replace_range must stay in place"
+            );
+            assert_eq!(snap.edit.certified_text_hash(), None);
+
+            let el = snap.into_text_input(style);
+            let inp = el.cold.input.as_deref().expect("input spec");
+            assert_eq!(
+                inp.edit.certified_text_hash(),
+                Some(want_hash),
+                "{label}: into_text_input must hash mutated bytes live"
+            );
+            assert_eq!(
+                ParagraphLayout::hint_content_hash(inp.edit.text.as_str()),
+                Some(want_hash),
+                "{label}: paragraph hint must record mutated hash, not stale hash"
+            );
+        };
+
+        // Fresh snapshot path.
+        check_snapshot(InputSpec::acquire_snapshot(&model), "fresh");
+
+        // Pooled snapshot path (seed a recycled certified snapshot first).
+        let mut seed = InputSpec::acquire_snapshot(&model);
+        assert_eq!(seed.edit.certify_text_hash(), orig_hash);
+        InputSpec::recycle_box(model.model_id(), seed);
+        assert_eq!(InputSpec::pool_len(), 1);
+        check_snapshot(InputSpec::acquire_snapshot(&model), "pooled");
+
+        // Owned path still clears a stale certified tag after in-place same-length mutation.
+        let mut owned = model.view_snapshot_certified();
+        assert_eq!(owned.certified_text_hash(), Some(orig_hash));
+        owned.text.replace_range(0..1, "Z");
+        let owned_el = El::text_input_owned(owned, style);
+        let owned_inp = owned_el.cold.input.as_deref().expect("owned input spec");
+        assert_eq!(owned_inp.edit.certified_text_hash(), Some(want_hash));
+        assert_eq!(
+            ParagraphLayout::hint_content_hash(owned_inp.edit.text.as_str()),
+            Some(want_hash)
+        );
+        InputSpec::clear_pool();
+    })
+    .join()
+    .unwrap();
 }

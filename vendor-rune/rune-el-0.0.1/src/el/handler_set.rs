@@ -8,13 +8,19 @@
 //!   (`<= 176 B` on 64-bit).
 //! - Tier 3: rare drag/wheel/key/modal/drop/scroll/clipboard observers boxed behind
 //!   `HandlersMid::rare: Cold<HandlersRare>` with zero-allocation auto-deref reads.
+use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 
 use crate::cold::{Cold, Empty};
+use crate::el::visuals::slot::{
+    COLD_POOL_GAUGE, ColdRcPool, clear_cold_rc_pool, park_cold_rc, pop_cold_rc, trim_cold_rc_pool,
+};
 use crate::el::{
-    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn,
+    A11yActionFn, A11yTextActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn,
     DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutTxFn, MagicTapFn, ModalSpec, PasteFn,
-    PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
+    PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollOffsetTxFn, ScrollSnapFn,
+    SelectionChangeFn,
     SelectionCopy, SelectionMenuBuildFn, SelectionMenuPickFn, SystemContextMenuActionFn,
     SystemContextMenuBuildFn, VirtualDocumentCopy,
     VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
@@ -201,6 +207,7 @@ impl DerefMut for HandlersMid {
 #[derive(Clone)]
 #[doc(hidden)] pub struct HandlersRare {
     pub on_a11y_action: Option<A11yActionFn>,
+    pub on_a11y_text_action: Option<A11yTextActionFn>,
     /// `El::a11y_action`: custom accessibility actions (VoiceOver's Actions rotor, AT-SPI
     /// Action interface, web mirror action buttons), boxed so elements without them pay one
     /// pointer inside `Cold<HandlersRare>`.
@@ -297,9 +304,12 @@ impl DerefMut for HandlersMid {
     pub on_unmount: Option<PressFn>,
     /// `El::drawn_rect_into`: where each frame draws the element.
     pub drawn_rect: Option<crate::Live<[f32; 4]>>,
+    /// Companion pre-scale local layout width written alongside `drawn_rect`.
+    pub drawn_layout_width: Option<crate::Live<f32>>,
     /// `El::reveal_caret_into`: trailing caret rect of the last visible revealed grapheme.
     pub reveal_caret: Option<crate::Live<[f32; 4]>>,
     pub on_scroll_offset: Option<ScrollOffsetFn>,
+    pub on_scroll_offset_tx: Option<ScrollOffsetTxFn>,
     pub selection_copy: Option<SelectionCopy>,
     pub selection_copy_html: Option<SelectionCopy>,
     pub virtual_document_copy: Option<VirtualDocumentCopy>,
@@ -633,15 +643,46 @@ impl Empty for Handlers {
 
     const RECYCLES: bool = true;
 
-    #[inline]
     fn alloc_cold_rc() -> std::rc::Rc<Self> {
         crate::el::pool::alloc_handlers_rc()
     }
 
-    #[inline]
     fn recycle_cold_rc(rc: std::rc::Rc<Self>) {
         crate::el::pool::recycle_handlers_rc(rc);
     }
+
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self { Rc::make_mut(rc) }
+}
+
+/// Recycled `Rc<HandlersMid>` cap (`<= 200 B` each, `<= 200 KiB` on 64-bit; drained on `rest()`).
+const MAX_HANDLERS_MID_POOL_LEN: usize = 1_024;
+/// Recycled `Rc<HandlersRare>` cap (trimmed to `COLD_POOL_TRIM_KEEP`; drained on `rest()`).
+const MAX_HANDLERS_RARE_POOL_LEN: usize = 256;
+
+rune_core::tls::thread_local! {
+    static HANDLERS_MID_POOL: RefCell<ColdRcPool<HandlersMid>> = const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
+    static HANDLERS_RARE_POOL: RefCell<ColdRcPool<HandlersRare>> = const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
+}
+
+fn clear_handlers_mid_pool() { clear_cold_rc_pool(&HANDLERS_MID_POOL); }
+fn trim_handlers_mid_pool() { trim_cold_rc_pool(&HANDLERS_MID_POOL); }
+fn clear_handlers_rare_pool() { clear_cold_rc_pool(&HANDLERS_RARE_POOL); }
+fn trim_handlers_rare_pool() { trim_cold_rc_pool(&HANDLERS_RARE_POOL); }
+
+fn recycle_handler_tier<T: Empty>(mut rc: Rc<T>, pool: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>, max: usize, clear: fn(), trim: fn()) {
+    let Some(slot) = Rc::get_mut(&mut rc) else { return };
+    // Reset strictly outside any TLS borrow so nested `Drop`s (and cascading tiers) never re-enter.
+    *slot = T::EMPTY.clone();
+    park_cold_rc(pool, rc, max, clear, trim);
 }
 
 impl Empty for HandlersMid {
@@ -661,11 +702,21 @@ impl Empty for HandlersMid {
         wheel_passes_below: false,
         on_layout_exact: false,
     };
+
+    const RECYCLES: bool = true;
+    fn alloc_cold_rc() -> Rc<Self> { pop_cold_rc(&HANDLERS_MID_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone())) }
+    fn recycle_cold_rc(rc: Rc<Self>) { recycle_handler_tier(rc, &HANDLERS_MID_POOL, MAX_HANDLERS_MID_POOL_LEN, clear_handlers_mid_pool, trim_handlers_mid_pool); }
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) { if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 { Self::recycle_cold_rc(rc); } }
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self { Rc::make_mut(rc) }
 }
 
 impl Empty for HandlersRare {
     const EMPTY: &'static Self = &HandlersRare {
         on_a11y_action: None,
+        on_a11y_text_action: None,
         custom_a11y_actions: None,
         on_magic_tap: None,
         on_paste: None,
@@ -717,8 +768,10 @@ impl Empty for HandlersRare {
         on_mount: None,
         on_unmount: None,
         drawn_rect: None,
+        drawn_layout_width: None,
         reveal_caret: None,
         on_scroll_offset: None,
+        on_scroll_offset_tx: None,
         selection_copy: None,
         selection_copy_html: None,
         virtual_document_copy: None,
@@ -737,4 +790,183 @@ impl Empty for HandlersRare {
             visible_rows_detail: None,
         },
     };
+
+    const RECYCLES: bool = true;
+    fn alloc_cold_rc() -> Rc<Self> { pop_cold_rc(&HANDLERS_RARE_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone())) }
+    fn recycle_cold_rc(rc: Rc<Self>) { recycle_handler_tier(rc, &HANDLERS_RARE_POOL, MAX_HANDLERS_RARE_POOL_LEN, clear_handlers_rare_pool, trim_handlers_rare_pool); }
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) { if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 { Self::recycle_cold_rc(rc); } }
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self { Rc::make_mut(rc) }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use std::cell::Cell;
+
+    use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
+
+    use super::*;
+    use crate::el::visuals::slot::{COLD_POOL_TRIM_KEEP, cold_rc_pool_stats};
+
+    struct DropCount(Rc<Cell<usize>>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn handlers_mid_and_rare_recycle_pointers_reset_fields_and_cascade() {
+        run_thread_rest_hooks();
+        clear_handlers_mid_pool();
+        clear_handlers_rare_pool();
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<crate::El>(), 160);
+            assert!(std::mem::size_of::<Handlers>() <= 128);
+            assert!(std::mem::size_of::<HandlersMid>() <= 176);
+        }
+
+        let drops = Rc::new(Cell::new(0usize));
+        let mid_probe = DropCount(Rc::clone(&drops));
+        let rare_probe = DropCount(Rc::clone(&drops));
+
+        let (mid_addr, rare_addr) = {
+            let mut h: Cold<Handlers> = Cold::NONE;
+            h.on_double_press = Some(Rc::new(move |_, _| {
+                let _ = &mid_probe;
+            }));
+            h.hover_delay = [0.2, 0.3];
+            h.wheel_passes_below = true;
+            h.on_layout_exact = true;
+            h.on_drawn_layout = Some(Rc::new(move |_, _, _| {
+                let _ = &rare_probe;
+            }));
+            h.secondary_repost = true;
+            h.drag_threshold = Some(8.0);
+            let h_ref = h.get().expect("handlers allocated");
+            let ma = std::ptr::from_ref(h_ref.mid.get().expect("mid allocated")).addr();
+            let ra = std::ptr::from_ref(h_ref.rare_get().expect("rare allocated")).addr();
+            (ma, ra)
+        };
+
+        assert_eq!(drops.get(), 2, "recycled mid/rare tiers must drop prior closures immediately");
+
+        for pool in [
+            cold_rc_pool_stats(&HANDLERS_MID_POOL),
+            cold_rc_pool_stats(&HANDLERS_RARE_POOL),
+        ] {
+            let (len, retained, lease) = pool;
+            assert_eq!(len, 1);
+            assert!(retained > 0);
+            if procwatch::gauges_enabled() {
+                assert_eq!(lease, retained);
+            }
+        }
+
+        let mut reused: Cold<Handlers> = Cold::NONE;
+        reused.wheel_passes_below = true;
+        {
+            let mid = reused.get().unwrap().mid.get().unwrap();
+            assert_eq!(std::ptr::from_ref(mid).addr(), mid_addr);
+            assert!(mid.on_double_press.is_none());
+            assert_eq!(mid.hover_delay, [0.0; 2]);
+            assert!(!mid.on_layout_exact);
+            assert!(mid.rare.is_empty());
+        }
+
+        reused.secondary_repost = true;
+        {
+            let rare = reused.get().unwrap().rare_get().unwrap();
+            assert_eq!(std::ptr::from_ref(rare).addr(), rare_addr);
+            assert!(rare.on_drawn_layout.is_none());
+            assert_eq!(rare.drag_threshold, None);
+        }
+
+        drop(reused);
+        run_thread_rest_hooks();
+        assert_eq!(cold_rc_pool_stats(&HANDLERS_MID_POOL), (0, 0, 0));
+        assert_eq!(cold_rc_pool_stats(&HANDLERS_RARE_POOL), (0, 0, 0));
+    }
+
+    #[test]
+    fn handlers_mid_and_rare_skip_shared_enforce_cap_and_drain_on_hooks() {
+        clear_handlers_mid_pool();
+        clear_handlers_rare_pool();
+
+        let mut shared_mid: Cold<HandlersMid> = Cold::NONE;
+        shared_mid.wheel_passes_below = true;
+        let clone_mid = shared_mid.clone();
+        drop(shared_mid);
+        assert_eq!(cold_rc_pool_stats(&HANDLERS_MID_POOL).0, 0);
+        assert!(clone_mid.wheel_passes_below);
+        drop(clone_mid);
+        assert_eq!(cold_rc_pool_stats(&HANDLERS_MID_POOL).0, 1);
+
+        let mut shared_rare: Cold<HandlersRare> = Cold::NONE;
+        shared_rare.secondary_repost = true;
+        let clone_rare = shared_rare.clone();
+        drop(shared_rare);
+        assert_eq!(cold_rc_pool_stats(&HANDLERS_RARE_POOL).0, 0);
+        assert!(clone_rare.secondary_repost);
+        drop(clone_rare);
+        assert_eq!(cold_rc_pool_stats(&HANDLERS_RARE_POOL).0, 1);
+
+        clear_handlers_mid_pool();
+        clear_handlers_rare_pool();
+
+        let mut mid_burst: Vec<Cold<HandlersMid>> =
+            Vec::with_capacity(MAX_HANDLERS_MID_POOL_LEN + 8);
+        for _ in 0..(MAX_HANDLERS_MID_POOL_LEN + 8) {
+            let mut m: Cold<HandlersMid> = Cold::NONE;
+            m.wheel_passes_below = true;
+            mid_burst.push(m);
+        }
+        drop(mid_burst);
+
+        let mut rare_burst: Vec<Cold<HandlersRare>> =
+            Vec::with_capacity(MAX_HANDLERS_RARE_POOL_LEN + 8);
+        for _ in 0..(MAX_HANDLERS_RARE_POOL_LEN + 8) {
+            let mut r: Cold<HandlersRare> = Cold::NONE;
+            r.secondary_repost = true;
+            rare_burst.push(r);
+        }
+        drop(rare_burst);
+
+        let (ml, mr, mlease) = cold_rc_pool_stats(&HANDLERS_MID_POOL);
+        assert_eq!(ml, MAX_HANDLERS_MID_POOL_LEN);
+        #[cfg(target_pointer_width = "64")]
+        assert!(mr <= 256 * 1024);
+        if procwatch::gauges_enabled() {
+            assert_eq!(mlease, mr);
+        }
+
+        let (rl, rr, rlease) = cold_rc_pool_stats(&HANDLERS_RARE_POOL);
+        assert_eq!(rl, MAX_HANDLERS_RARE_POOL_LEN);
+        assert!(rr > 0);
+        if procwatch::gauges_enabled() {
+            assert_eq!(rlease, rr);
+        }
+
+        run_thread_trim_hooks();
+        let (ml, mr, mlease) = cold_rc_pool_stats(&HANDLERS_MID_POOL);
+        assert_eq!(ml, COLD_POOL_TRIM_KEEP);
+        if procwatch::gauges_enabled() {
+            assert_eq!(mlease, mr);
+        }
+        let (rl, rr, rlease) = cold_rc_pool_stats(&HANDLERS_RARE_POOL);
+        assert_eq!(rl, COLD_POOL_TRIM_KEEP);
+        if procwatch::gauges_enabled() {
+            assert_eq!(rlease, rr);
+        }
+
+        run_thread_rest_hooks();
+        assert_eq!(cold_rc_pool_stats(&HANDLERS_MID_POOL), (0, 0, 0));
+        assert_eq!(cold_rc_pool_stats(&HANDLERS_RARE_POOL), (0, 0, 0));
+    }
 }

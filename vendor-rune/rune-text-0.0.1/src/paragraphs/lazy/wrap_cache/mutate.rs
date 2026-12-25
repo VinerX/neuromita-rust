@@ -6,13 +6,23 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::super::super::TextInput;
+use super::super::super::{Flow, TextInput};
 use super::super::{AsciiLine, FixedWrapCfg};
-use super::stage::{StagedRows, note_merge_peak};
+use super::rows::should_chunk;
+use super::stage::{GroupStage, StagedRows, note_merge_peak};
 use super::{
-    FIXED_WRAP_CACHE_MAX_BYTES, FixedWrapCache, FixedWrapRow, FixedWrapRunDigest,
-    MAX_WRAP_SHIFTS, WrapCacheStamp, WrapShiftSpan, WrapStage, payload_budget, rc_box_bytes,
+    FIXED_WRAP_CACHE_MAX_BYTES, FIXED_WRAP_ROW_MAX_BYTES, FixedWrapCache, FixedWrapRow,
+    FixedWrapRunDigest, MAX_WRAP_SHIFTS, WrapCacheStamp, WrapShiftSpan, WrapStage, payload_budget,
+    rc_box_bytes,
 };
+
+#[derive(Clone, Copy)]
+struct SingleRowProbe<'a> {
+    content: &'a str,
+    doc_len: usize,
+    ascii: &'a AsciiLine,
+    fw: FixedWrapCfg,
+}
 
 #[inline]
 pub(super) fn splice_exact<T>(vec: &mut Vec<T>, lo: usize, hi: usize, insert: Vec<T>) {
@@ -78,6 +88,62 @@ impl FixedWrapCache {
         true
     }
 
+    fn single_row_replacement(
+        &self,
+        probe: SingleRowProbe<'_>,
+        r_lo: usize,
+        old_start: usize,
+        old_end: usize,
+        new_end: usize,
+        old_doc_len: usize,
+        new_doc_len: usize,
+    ) -> Option<FixedWrapRow> {
+        if probe.doc_len != new_doc_len
+            || old_start >= new_end
+            || new_end > new_doc_len
+            || new_end > probe.content.len()
+            || !probe.content.is_char_boundary(old_start)
+            || !probe.content.is_char_boundary(new_end)
+        {
+            return None;
+        }
+        let existing = self.rows.get(r_lo)?;
+        let ex_start = self.row_start_at(r_lo)?;
+        let ex_end = ex_start.checked_add(existing.byte_len())?;
+        let ex_span_end = ex_end.checked_add(existing.sep_len())?;
+        let old_at_eof = old_end == old_doc_len && ex_end == old_doc_len;
+        if ex_start != old_start || (!old_at_eof && ex_span_end != old_end) {
+            return None;
+        }
+        let slice = &probe.content[old_start..new_end];
+        let (words, crlf) = if let Some(raw) = slice.strip_suffix('\n') {
+            if old_at_eof {
+                return None;
+            }
+            raw.strip_suffix('\r').map_or((raw, false), |w| (w, true))
+        } else if old_at_eof && new_end == new_doc_len && probe.content.len() == new_doc_len {
+            if slice.ends_with('\r') {
+                return None;
+            }
+            (slice, false)
+        } else {
+            return None;
+        };
+        if words.is_empty()
+            || words.len() > FIXED_WRAP_ROW_MAX_BYTES
+            || words.as_bytes().contains(&b'\n')
+            || words.as_bytes().contains(&b'\r')
+        {
+            return None;
+        }
+        if !words.is_ascii() {
+            return FixedWrapRow::invalid(old_start, words.len(), crlf);
+        }
+        if !words.bytes().any(|b| b.is_ascii_alphabetic()) { return None; }
+        let metrics = probe.fw.measure_line(probe.ascii, words, false)?;
+        FixedWrapRow::new(old_start, words.len(), metrics, true, crlf)
+    }
+
     /// Removes entries touching `old_start..old_end`, inserts already-normalized entries whose
     /// coordinates lie strictly inside `old_start..new_end`, and shifts the surviving tail by
     /// `new_end - old_end` in `O(log R)` when no rows or runs are removed or inserted.
@@ -89,6 +155,7 @@ impl FixedWrapCache {
         mut new_rows: StagedRows,
         mut new_runs: Vec<FixedWrapRunDigest>,
         max_bytes: usize,
+        single_row: Option<SingleRowProbe<'_>>,
     ) {
         let old_doc_len = self.stamp.doc_len;
         let Some(delta) = isize::try_from(new_end).ok().and_then(|n| n.checked_sub(isize::try_from(old_end).ok()?)) else {
@@ -112,6 +179,20 @@ impl FixedWrapCache {
             self.stamp.doc_len = new_doc_len;
             return;
         }
+        let replaced_single = if new_rows.is_empty()
+            && r_hi - r_lo == 1
+            && self.rows.is_chunked()
+            && should_chunk(self.rows.len(), max_bytes)
+            && let Some(probe) = single_row
+            && let Some(row) = self.single_row_replacement(
+                probe, r_lo, old_start, old_end, new_end, old_doc_len, new_doc_len,
+            )
+        {
+            new_rows = StagedRows::Flat(vec![row], GroupStage::new());
+            true
+        } else {
+            false
+        };
         let budget = payload_budget(max_bytes);
         let row_cap_bytes = self.rows.allocated_bytes();
         let run_cap_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
@@ -130,10 +211,15 @@ impl FixedWrapCache {
             kept_runs.saturating_add(new_runs.len()).saturating_mul(size_of::<FixedWrapRunDigest>()),
         );
         let row_data_budget = data_budget.saturating_sub(next_run_bytes);
-        let (allowed_rows, next_row_bytes) = if r_lo == r_hi && new_rows.is_empty() {
-            (0, row_cap_bytes)
+        let max_row_budget = budget.saturating_sub(next_run_bytes).saturating_sub(shift_cap_bytes);
+        let (allowed_rows, next_row_bytes, in_place_single) = if r_lo == r_hi && new_rows.is_empty() {
+            (0, row_cap_bytes, false)
+        } else if replaced_single && row_cap_bytes <= max_row_budget {
+            (1, row_cap_bytes, true)
         } else {
-            self.rows.plan_splice_budget(kept_rows, new_rows.len(), row_data_budget, max_bytes)
+            let (allowed, bytes) =
+                self.rows.plan_splice_budget(kept_rows, new_rows.len(), row_data_budget, max_bytes);
+            (allowed, bytes, false)
         };
         new_rows.truncate(allowed_rows);
         let shift_remaining = budget
@@ -160,7 +246,14 @@ impl FixedWrapCache {
                 max_shift_cap,
             )
         {
-            self.rows.splice_rows(r_lo, r_hi, new_rows, row_data_budget, max_bytes);
+            let splice_row_budget = if in_place_single {
+                budget
+                    .saturating_sub(next_run_bytes)
+                    .saturating_sub(self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>()))
+            } else {
+                row_data_budget
+            };
+            self.rows.splice_rows(r_lo, r_hi, new_rows, splice_row_budget, max_bytes);
             splice_exact(&mut self.runs, d_lo, d_hi, new_runs);
             self.stamp.doc_len = new_doc_len;
             return;
@@ -187,7 +280,14 @@ impl FixedWrapCache {
                 (d.raw_start, d.raw_end) = (ns, ne);
             }
         }
-        self.rows.splice_rows(r_lo, r_hi, new_rows, row_data_budget, max_bytes);
+        let splice_row_budget = if in_place_single {
+            budget
+                .saturating_sub(next_run_bytes)
+                .saturating_sub(self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>()))
+        } else {
+            row_data_budget
+        };
+        self.rows.splice_rows(r_lo, r_hi, new_rows, splice_row_budget, max_bytes);
         splice_exact(&mut self.runs, d_lo, d_hi, new_runs);
         self.stamp.doc_len = new_doc_len;
     }
@@ -405,14 +505,21 @@ impl FixedWrapCache {
                 }
             }
             if !replaced {
-                if !self.materialize_shifts() {
-                    return;
-                }
                 let shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
                 let run_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
                 let row_budget = budget.saturating_sub(shift_bytes).saturating_sub(run_bytes);
+                let skip = self.row_start_at(0).is_some_and(|first| {
+                    self.rows.misaligned_prefix_cannot_fit(first, &staged_rows, row_budget, max_bytes)
+                });
                 note_merge_peak(self.heap_bytes().saturating_add(staged_rows.allocated_bytes()));
-                self.rows.merge_sorted(staged_rows, row_budget, max_bytes);
+                if skip {
+                    drop(staged_rows);
+                } else {
+                    if !self.materialize_shifts() {
+                        return;
+                    }
+                    self.rows.merge_sorted(staged_rows, row_budget, max_bytes);
+                }
             }
         }
         self.prune_trailing_runs();
@@ -578,6 +685,7 @@ fn update_cache_in_place(
     new_stamp: WrapCacheStamp,
     edit: Option<(usize, usize, usize)>,
     mut staged: WrapStage,
+    single_row: Option<SingleRowProbe<'_>>,
 ) {
     let cap = staged.max_bytes.min(FIXED_WRAP_CACHE_MAX_BYTES);
     if let Some((at, t_old, t_new)) = edit {
@@ -586,9 +694,10 @@ fn update_cache_in_place(
         }
         if !staged.is_empty() && staged.all_inside(at, t_new) {
             let (rows, runs) = staged.into_parts();
-            cache.apply_edit_and_insert(at, t_old, t_new, rows, runs, cap);
+            cache.apply_edit_and_insert(at, t_old, t_new, rows, runs, cap, None);
         } else {
-            cache.apply_edit_and_insert(at, t_old, t_new, StagedRows::empty(), Vec::new(), cap);
+            let probe = if staged.is_empty() { single_row } else { None };
+            cache.apply_edit_and_insert(at, t_old, t_new, StagedRows::empty(), Vec::new(), cap, probe);
             cache.merge_staged_with_cap(staged, cap);
         }
     } else {
@@ -611,6 +720,16 @@ pub(in crate::paragraphs) fn finish_layout_wrap_cache(
     edit: Option<(usize, usize, usize)>,
     staged: WrapStage,
 ) -> Option<Rc<RefCell<FixedWrapCache>>> {
+    finish_layout_wrap_cache_inner(prev, stamps, edit, staged, None)
+}
+
+fn finish_layout_wrap_cache_inner(
+    prev: Option<Rc<RefCell<FixedWrapCache>>>,
+    stamps: Option<(WrapCacheStamp, WrapCacheStamp)>,
+    edit: Option<(usize, usize, usize)>,
+    staged: WrapStage,
+    single_row: Option<SingleRowProbe<'_>>,
+) -> Option<Rc<RefCell<FixedWrapCache>>> {
     let (old_stamp, new_stamp) = stamps?;
     let is_edit = edit.is_some_and(|(at, t_old, t_new)| t_old != t_new || at < old_stamp.doc_len || t_old < old_stamp.doc_len);
     let active_edit = is_edit.then(|| edit.expect("checked is_some"));
@@ -623,7 +742,7 @@ pub(in crate::paragraphs) fn finish_layout_wrap_cache(
         if Rc::strong_count(&wc) == 1 && Rc::weak_count(&wc) == 0 {
             let empty = {
                 let mut c = wc.borrow_mut();
-                update_cache_in_place(&mut c, new_stamp, active_edit, staged);
+                update_cache_in_place(&mut c, new_stamp, active_edit, staged, single_row);
                 c.is_empty()
             };
             return (!empty).then_some(wc);
@@ -631,7 +750,7 @@ pub(in crate::paragraphs) fn finish_layout_wrap_cache(
         if let Ok(c) = wc.try_borrow() {
             let mut next = c.clone_cow();
             drop(c);
-            update_cache_in_place(&mut next, new_stamp, active_edit, staged);
+            update_cache_in_place(&mut next, new_stamp, active_edit, staged, single_row);
             return (!next.is_empty()).then(|| Rc::new(RefCell::new(next)));
         }
         return fresh_from_staged(new_stamp, staged);
@@ -640,6 +759,7 @@ pub(in crate::paragraphs) fn finish_layout_wrap_cache(
 }
 
 /// Resolves the next [`FixedWrapCache`] across an incremental splice pass.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::paragraphs) fn finish_spliced_wrap_cache(
     prev: Option<Rc<RefCell<FixedWrapCache>>>,
@@ -656,11 +776,21 @@ pub(in crate::paragraphs) fn finish_spliced_wrap_cache(
     family_features_hash: u64,
     staged: WrapStage,
 ) -> Option<Rc<RefCell<FixedWrapCache>>> {
-    if !allow_fw_plain || stamped_epoch != epoch_start {
-        return None;
-    }
+    finish_spliced_wrap_cache_with_len(prev, ascii, spec, scale, max_width, style_key, allow_fw_plain, old_len, spec.content.len(), edit, epoch_start, stamped_epoch, family_features_hash, staged)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::paragraphs) fn finish_spliced_wrap_cache_with_len(
+    prev: Option<Rc<RefCell<FixedWrapCache>>>, ascii: &AsciiLine, spec: &TextInput<'_>, scale: f32,
+    max_width: Option<f32>, style_key: u64, allow_fw_plain: bool, old_len: usize, new_len: usize,
+    edit: (usize, usize, usize), epoch_start: u64, stamped_epoch: u64, family_features_hash: u64, staged: WrapStage,
+) -> Option<Rc<RefCell<FixedWrapCache>>> {
+    if !allow_fw_plain || stamped_epoch != epoch_start { return None; }
     let fw = FixedWrapCfg::from_ascii(ascii, spec.style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)?;
+    if !spec.hanging_indent.is_none() { return None; }
     let old_stamp = WrapCacheStamp::from_ascii_cfg(old_len, style_key, epoch_start, family_features_hash, ascii, fw);
-    let new_stamp = WrapCacheStamp::from_ascii_cfg(spec.content.len(), style_key, stamped_epoch, family_features_hash, ascii, fw);
-    finish_layout_wrap_cache(prev, Some((old_stamp, new_stamp)), Some(edit), staged)
+    let new_stamp = WrapCacheStamp::from_ascii_cfg(new_len, style_key, stamped_epoch, family_features_hash, ascii, fw);
+    let probe = (spec.paragraphs_flow() != Some(Flow::Rtl))
+        .then_some(SingleRowProbe { content: spec.content, doc_len: new_len, ascii, fw });
+    finish_layout_wrap_cache_inner(prev, Some((old_stamp, new_stamp)), Some(edit), staged, probe)
 }

@@ -75,7 +75,7 @@ fn blur_live_springs_curves_and_zero_bypass() {
     assert_eq!(rt.instances.len(), 1);
     let commits = rt.stats.commits;
     rt.state.set(2.0); rt.frame(0.0);
-    assert_eq!(rt.instances[0].params[1], KIND_LAYER);
+    assert_eq!(rt.instances[0].kind(), Some(crate::render::Kind::Layer));
     assert_eq!(rt.instances[0].params[2], 4.0);
     assert_eq!(rt.instances[1].params[2], 0.0, "do not also blur each primitive");
     rt.state.set(0.0); rt.frame(0.0);
@@ -113,7 +113,7 @@ fn runtime_keeps_offscreen_blur_sources_and_presence_transitions() {
     let target = Offscreen::new(&gpu.device, 64, 48);
     let mut rt = Runtime::new((), offscreen, (64.0, 48.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_RECT && i.rect[0] < 0.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect[0] < 0.0));
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 48));
     let out = pixels(&gpu, &renderer, &target);
     assert!(out[(18 * 64) * 4 + 3] > 0, "offscreen paint contributes to the visible halo");
@@ -124,10 +124,10 @@ fn runtime_keeps_offscreen_blur_sources_and_presence_transitions() {
     }
     let mut rt = Runtime::new(false, presence, (64.0, 48.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0); rt.state = true; rt.invalidate(); rt.frame(0.0); rt.frame(0.05);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0));
-    assert!(rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).all(|i| i.params[2] == 0.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0));
+    assert!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).all(|i| i.params[2] == 0.0));
     for _ in 0..120 { rt.frame(1.0 / 120.0); }
-    assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
 }
 
 #[test]
@@ -192,7 +192,7 @@ fn nested_targets_bound_ancestor_support_without_losing_halos() {
     let reference = pixels(&gpu, &renderer, &target);
     content[0].clip = clip;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &content, (512, 512));
-    for t in renderer.layers.targets.iter().flatten() {
+    for t in renderer.layers_fx().targets.iter().flatten() {
         assert!(t.texture.width() <= 64 && t.texture.height() <= 64, "bound every nested texture");
     }
     let out = pixels(&gpu, &renderer, &target);
@@ -220,9 +220,9 @@ fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
         let mut content = filtered([12.0, 10.0, width, 16.0], sigma);
         content[0].params[0] = if additive { 1.0 } else { 0.0 };
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &content, (64, 48));
-        assert!(renderer.layers.blur_atlas.has_active(), "width={width} sigma={sigma} additive={additive} stays on BlurAtlas");
+        assert!(renderer.layers_fx().blur_atlas.has_active(), "width={width} sigma={sigma} additive={additive} stays on BlurAtlas");
         let expected = writes + if changed { renderer.blur_passes() } else { 0 };
-        assert_eq!(renderer.layers.blur_atlas.uniform_writes, expected);
+        assert_eq!(renderer.layers_fx().blur_atlas.uniform_writes, expected);
         writes = expected;
     }
 }
@@ -388,11 +388,11 @@ fn blur_replace_cost_and_appearance() {
                     // a linear SDF ramp on rects, half-radius added to shadows, no glyph blur.
                     let mut depth = 0;
                     for i in &mut rt.instances {
-                        match i.params[1] {
-                            KIND_LAYER => { depth += 1; i.params[2] = 0.0; }
-                            KIND_LAYER_END => depth -= 1,
-                            KIND_RECT if depth > 0 => i.params[2] = 4.0 * (1.0 - alpha) * 2.0,
-                            KIND_SHADOW if depth > 0 => i.params[2] += 4.0 * (1.0 - alpha),
+                        match i.kind() {
+                            Some(crate::render::Kind::Layer) => { depth += 1; i.params[2] = 0.0; }
+                            Some(crate::render::Kind::LayerEnd) => depth -= 1,
+                            Some(crate::render::Kind::Rect) if depth > 0 => i.params[2] = 4.0 * (1.0 - alpha) * 2.0,
+                            Some(crate::render::Kind::Shadow) if depth > 0 => i.params[2] += 4.0 * (1.0 - alpha),
                             _ => {},
                         }
                     }
@@ -489,7 +489,7 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 24.0), viewport);
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
     assert_eq!(bpp, 4, "SDR OFFSCREEN_FORMAT uses 4 B/px layers");
-    let p0 = &renderer.layers.blur_atlas.active_pages()[0];
+    let p0 = &renderer.layers_fx().blur_atlas.active_pages()[0];
     let reduced_primary = u64::from(p0.texture.width()) * u64::from(p0.texture.height()) * bpp;
     let reduced_total = renderer.layer_stats().bytes;
     let expected_scratch = 2 * (192u64 * 128 * bpp);
@@ -501,9 +501,9 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
 
     // Returning to Direct mode (sigma = 2.0) drops `work` and keeps only one primary-sized scratch.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 2.0), viewport);
-    let p1 = &renderer.layers.blur_atlas.active_pages()[0];
+    let p1 = &renderer.layers_fx().blur_atlas.active_pages()[0];
     let direct_primary = u64::from(p1.texture.width()) * u64::from(p1.texture.height()) * bpp;
-    let direct_rect = renderer.layers.planner.dispositions[0].rect();
+    let direct_rect = renderer.layers_fx().planner.dispositions[0].rect();
     let direct_scratch_w = (direct_rect[2].ceil() as u32).next_multiple_of(64);
     let direct_scratch_h = (direct_rect[3].ceil() as u32).next_multiple_of(64);
     let direct_total = renderer.layer_stats().bytes;

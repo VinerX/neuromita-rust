@@ -35,6 +35,10 @@ path = "src/lib.rs"
 name = "conformance"
 path = "tests/conformance.rs"
 
+[[test]]
+name = "unzeroed"
+path = "tests/unzeroed.rs"
+
 [dependencies]
 
 [lints.clippy]

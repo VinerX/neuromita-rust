@@ -1,99 +1,114 @@
 //! Auto-sized group bounds derivation, member world-position preservation, and drag-to-reparent
 //! hit testing.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::geometry::{ancestor_depth, has_ancestor_in, point_in_rect, resolve_world_position};
+use super::geometry::{has_ancestor_in, point_in_rect, resolve_world_position};
 use super::machine::NodeGraphPhase;
+use super::scratch::{LayoutScratch, NodeGraphScratch, NodeIndex, with_node_graph_scratch};
 use super::state::NodeGraphState;
 use super::types::{GraphNode, GraphNodeId, GroupLayout, GroupPadding};
 
-struct Hierarchy {
-    parent_idx: Vec<Option<usize>>,
-    children_of: Vec<Vec<usize>>,
-    in_cycle: Vec<bool>,
-    acyclic_bottom_up: Vec<usize>,
+const NO_CHILD: usize = usize::MAX;
+
+/// Builds a first-match `GraphNodeId -> index` table backed by std SipHash.
+pub(super) fn build_node_index(nodes: &[GraphNode]) -> HashMap<&GraphNodeId, usize> {
+    let mut index = HashMap::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        index.entry(&node.id).or_insert(i);
+    }
+    index
 }
 
-/// Builds an O(N) parent/child hierarchy, detects every node in or descending from a parent cycle
-/// (including self-parenting), and computes a deterministic bottom-up order over acyclic nodes.
-fn build_hierarchy(nodes: &[GraphNode]) -> Hierarchy {
+/// Builds an O(N) parent/child hierarchy into `h`, detects every node in or descending from a
+/// parent cycle (including self-parenting), and computes a deterministic bottom-up order over
+/// acyclic nodes (reusing `h.acyclic_bottom_up` directly as Kahn's FIFO queue).
+fn build_hierarchy_into(nodes: &[GraphNode], index: &NodeIndex, h: &mut LayoutScratch) {
     let n = nodes.len();
-    let index: HashMap<&GraphNodeId, usize> =
-        nodes.iter().enumerate().map(|(i, node)| (&node.id, i)).collect();
-    let mut parent_idx: Vec<Option<usize>> = vec![None; n];
-    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, node) in nodes.iter().enumerate() {
+    h.parent_idx.clear();
+    h.parent_idx.resize(n, None);
+    h.child_head.clear();
+    h.child_head.resize(n, NO_CHILD);
+    h.child_next.clear();
+    h.child_next.resize(n, NO_CHILD);
+    // Iterate in reverse so prepending into each parent's intrusive list preserves ascending
+    // node-index (FIFO) order without a separate tail array or reversal pass.
+    for (i, node) in nodes.iter().enumerate().rev() {
         if let Some(pid) = &node.parent
-            && let Some(&p) = index.get(pid)
+            && let Some(p) = index.get(nodes, pid)
         {
-            parent_idx[i] = Some(p);
+            h.parent_idx[i] = Some(p);
             if p != i {
-                children_of[p].push(i);
+                h.child_next[i] = h.child_head[p];
+                h.child_head[p] = i;
             }
         }
     }
 
     // 3-state traversal: 0 = unvisited, 1 = visiting, 2 = acyclic, 3 = cyclic.
-    let mut state = vec![0u8; n];
-    let mut in_cycle = vec![false; n];
-    let mut chain = Vec::new();
+    h.visit_state.clear();
+    h.visit_state.resize(n, 0);
+    h.in_cycle.clear();
+    h.in_cycle.resize(n, false);
     for start in 0..n {
-        if state[start] >= 2 {
+        if h.visit_state[start] >= 2 {
             continue;
         }
-        chain.clear();
+        h.chain.clear();
         let mut cur = Some(start);
         let outcome: u8 = loop {
             let Some(u) = cur else {
                 break 2;
             };
-            match state[u] {
+            match h.visit_state[u] {
                 0 => {
-                    state[u] = 1;
-                    chain.push(u);
-                    cur = parent_idx[u];
+                    h.visit_state[u] = 1;
+                    h.chain.push(u);
+                    cur = h.parent_idx[u];
                 }
                 1 | 3 => break 3,
                 _ => break 2,
             }
         };
-        for &u in &chain {
-            state[u] = outcome;
+        for &u in &h.chain {
+            h.visit_state[u] = outcome;
             if outcome == 3 {
-                in_cycle[u] = true;
+                h.in_cycle[u] = true;
             }
         }
     }
 
     // Kahn's bottom-up order strictly over acyclic nodes (every acyclic child before its parent).
-    let mut remaining_children = vec![0usize; n];
-    for i in 0..n {
-        if in_cycle[i] {
-            continue;
-        }
-        if let Some(p) = parent_idx[i]
-            && !in_cycle[p]
+    h.remaining_children.clear();
+    h.remaining_children.resize(n, 0);
+    for (&in_cyc, &parent) in h.in_cycle.iter().zip(&h.parent_idx) {
+        if !in_cyc
+            && let Some(p) = parent
+            && !h.in_cycle[p]
         {
-            remaining_children[p] += 1;
+            h.remaining_children[p] += 1;
         }
     }
-    let mut queue: VecDeque<usize> =
-        (0..n).filter(|&i| !in_cycle[i] && remaining_children[i] == 0).collect();
-    let mut acyclic_bottom_up = Vec::with_capacity(n);
-    while let Some(i) = queue.pop_front() {
-        acyclic_bottom_up.push(i);
-        if let Some(p) = parent_idx[i]
-            && !in_cycle[p]
+    h.acyclic_bottom_up.clear();
+    h.acyclic_bottom_up.reserve(n);
+    for (i, (&in_cyc, &rem)) in h.in_cycle.iter().zip(&h.remaining_children).enumerate() {
+        if !in_cyc && rem == 0 {
+            h.acyclic_bottom_up.push(i);
+        }
+    }
+    let mut head = 0usize;
+    while head < h.acyclic_bottom_up.len() {
+        let i = h.acyclic_bottom_up[head];
+        head += 1;
+        if let Some(p) = h.parent_idx[i]
+            && !h.in_cycle[p]
         {
-            remaining_children[p] = remaining_children[p].saturating_sub(1);
-            if remaining_children[p] == 0 {
-                queue.push_back(p);
+            h.remaining_children[p] = h.remaining_children[p].saturating_sub(1);
+            if h.remaining_children[p] == 0 {
+                h.acyclic_bottom_up.push(p);
             }
         }
     }
-
-    Hierarchy { parent_idx, children_of, in_cycle, acyclic_bottom_up }
 }
 
 /// Computes each node's effective world-space rectangle `[x, y, w, h]` in O(N), accounting for
@@ -104,11 +119,34 @@ pub(crate) fn compute_effective_rects(
     groups: &BTreeMap<GraphNodeId, GroupLayout>,
     phase: &NodeGraphPhase,
 ) -> Vec<[f32; 4]> {
-    let n = nodes.len();
-    if n == 0 {
+    if nodes.is_empty() {
         return Vec::new();
     }
-    let h = build_hierarchy(nodes);
+    with_node_graph_scratch(|scratch| {
+        compute_effective_rects_into(nodes, groups, phase, scratch);
+        scratch.layout.rects.clone()
+    })
+}
+
+/// Populates `scratch.index` (first-match SipHash) and `scratch.layout.rects` in O(N) using only
+/// pooled buffers so callers (such as `sync_live_shapes` and `hit_test_edge`) reuse both across
+/// edge and overlay passes with zero warm-frame container allocations.
+pub(super) fn compute_effective_rects_into(
+    nodes: &[GraphNode],
+    groups: &BTreeMap<GraphNodeId, GroupLayout>,
+    phase: &NodeGraphPhase,
+    scratch: &mut NodeGraphScratch,
+) {
+    let index = &mut scratch.index;
+    let h = &mut scratch.layout;
+    let n = nodes.len();
+    if n == 0 {
+        index.clear();
+        h.rects.clear();
+        return;
+    }
+    index.build(nodes);
+    build_hierarchy_into(nodes, index, h);
     let drag_info: Option<(&[(GraphNodeId, [f32; 2])], [f32; 2])> = match phase {
         NodeGraphPhase::DraggingNodes { origins, delta, moved: true, .. } => {
             Some((origins.as_slice(), *delta))
@@ -116,54 +154,58 @@ pub(crate) fn compute_effective_rects(
         _ => None,
     };
 
-    let mut is_detached = vec![false; n];
+    h.is_detached.clear();
+    h.is_detached.resize(n, false);
     if let Some((origins, _)) = drag_info {
-        for (i, node) in nodes.iter().enumerate() {
-            if origins.iter().any(|(oid, _)| oid == &node.id) {
-                is_detached[i] = true;
+        for (oid, _) in origins {
+            if let Some(i) = index.get(nodes, oid) {
+                h.is_detached[i] = true;
             }
         }
     }
 
     // Compute world positions and active drag propagation top-down for acyclic nodes in O(N).
-    let mut base_world = vec![[0.0; 2]; n];
-    let mut is_moving = is_detached.clone();
+    h.world_pos.clear();
+    h.world_pos.resize(n, [0.0; 2]);
+    h.is_moving.clear();
+    h.is_moving.extend_from_slice(&h.is_detached);
     for &i in h.acyclic_bottom_up.iter().rev() {
         if let Some(p) = h.parent_idx[i] {
-            base_world[i] = [
-                base_world[p][0] + nodes[i].position[0],
-                base_world[p][1] + nodes[i].position[1],
+            let parent_pos = h.world_pos[p];
+            h.world_pos[i] = [
+                parent_pos[0] + nodes[i].position[0],
+                parent_pos[1] + nodes[i].position[1],
             ];
-            if is_moving[p] {
-                is_moving[i] = true;
+            if h.is_moving[p] {
+                h.is_moving[i] = true;
             }
         } else {
-            base_world[i] = nodes[i].position;
+            h.world_pos[i] = nodes[i].position;
         }
     }
-    for i in 0..n {
+    for (i, node) in nodes.iter().enumerate() {
         if h.in_cycle[i] {
-            base_world[i] = resolve_world_position(nodes, &nodes[i].id).unwrap_or(nodes[i].position);
-            if !is_moving[i]
+            h.world_pos[i] = resolve_world_position(nodes, &node.id).unwrap_or(node.position);
+            if !h.is_moving[i]
                 && let Some((origins, _)) = drag_info
             {
-                is_moving[i] = has_ancestor_in(nodes, &nodes[i].id, |aid| {
+                h.is_moving[i] = has_ancestor_in(nodes, &node.id, |aid| {
                     origins.iter().any(|(oid, _)| oid == aid)
                 });
             }
         }
     }
 
-    let mut moved_world = base_world;
     if let Some((_, delta)) = drag_info {
-        for i in 0..n {
-            if is_moving[i] {
-                moved_world[i] = [moved_world[i][0] + delta[0], moved_world[i][1] + delta[1]];
+        for (pos, &moving) in h.world_pos.iter_mut().zip(&h.is_moving) {
+            if moving {
+                *pos = [pos[0] + delta[0], pos[1] + delta[1]];
             }
         }
     }
 
-    let mut rects = vec![[0.0; 4]; n];
+    h.rects.clear();
+    h.rects.resize(n, [0.0; 4]);
     for &i in &h.acyclic_bottom_up {
         if let Some(layout) = groups.get(&nodes[i].id) {
             let mut min_x = f32::INFINITY;
@@ -171,15 +213,17 @@ pub(crate) fn compute_effective_rects(
             let mut max_x = f32::NEG_INFINITY;
             let mut max_y = f32::NEG_INFINITY;
             let mut any = false;
-            for &c in &h.children_of[i] {
-                if !h.in_cycle[c] && !is_detached[c] {
-                    let r = rects[c];
+            let mut c = h.child_head[i];
+            while c != NO_CHILD {
+                if !h.in_cycle[c] && !h.is_detached[c] {
+                    let r = h.rects[c];
                     min_x = min_x.min(r[0]);
                     min_y = min_y.min(r[1]);
                     max_x = max_x.max(r[0] + r[2]);
                     max_y = max_y.max(r[1] + r[3]);
                     any = true;
                 }
+                c = h.child_next[c];
             }
             if any {
                 let pad = layout.padding;
@@ -187,21 +231,23 @@ pub(crate) fn compute_effective_rects(
                 let gy = min_y - pad.top;
                 let gw = ((max_x + pad.right) - gx).max(24.0);
                 let gh = ((max_y + pad.bottom) - gy).max(24.0);
-                rects[i] = [gx, gy, gw, gh];
+                h.rects[i] = [gx, gy, gw, gh];
             } else {
                 let fb = [layout.fallback_size[0].max(24.0), layout.fallback_size[1].max(24.0)];
-                rects[i] = [moved_world[i][0], moved_world[i][1], fb[0], fb[1]];
+                let pos = h.world_pos[i];
+                h.rects[i] = [pos[0], pos[1], fb[0], fb[1]];
             }
         } else {
-            rects[i] = [moved_world[i][0], moved_world[i][1], nodes[i].size[0], nodes[i].size[1]];
+            let pos = h.world_pos[i];
+            h.rects[i] = [pos[0], pos[1], nodes[i].size[0], nodes[i].size[1]];
         }
     }
-    for i in 0..n {
+    for (i, node) in nodes.iter().enumerate() {
         if h.in_cycle[i] {
-            rects[i] = [moved_world[i][0], moved_world[i][1], nodes[i].size[0], nodes[i].size[1]];
+            let pos = h.world_pos[i];
+            h.rects[i] = [pos[0], pos[1], node.size[0], node.size[1]];
         }
     }
-    rects
 }
 
 /// Derives every acyclic auto-sized group's committed position and size bottom-up from its members
@@ -215,72 +261,112 @@ pub(crate) fn refit_groups_in_place(
     if n == 0 || groups.is_empty() {
         return;
     }
-    let h = build_hierarchy(nodes);
+    with_node_graph_scratch(|scratch| {
+        scratch.index.build(nodes);
+        let h = &mut scratch.layout;
+        build_hierarchy_into(nodes, &scratch.index, h);
 
-    // Top-down world positions for acyclic nodes only.
-    let mut world_pos = vec![[0.0; 2]; n];
-    for &i in h.acyclic_bottom_up.iter().rev() {
-        world_pos[i] = match h.parent_idx[i] {
-            Some(p) => [
-                world_pos[p][0] + nodes[i].position[0],
-                world_pos[p][1] + nodes[i].position[1],
-            ],
-            None => nodes[i].position,
-        };
-    }
-
-    let mut rects = vec![[0.0; 4]; n];
-    for &i in &h.acyclic_bottom_up {
-        if let Some(layout) = groups.get(&nodes[i].id) {
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            let mut any = false;
-            for &c in &h.children_of[i] {
-                if !h.in_cycle[c] {
-                    let r = rects[c];
-                    min_x = min_x.min(r[0]);
-                    min_y = min_y.min(r[1]);
-                    max_x = max_x.max(r[0] + r[2]);
-                    max_y = max_y.max(r[1] + r[3]);
-                    any = true;
+        // Top-down world positions for acyclic nodes only.
+        h.world_pos.clear();
+        h.world_pos.resize(n, [0.0; 2]);
+        for &i in h.acyclic_bottom_up.iter().rev() {
+            h.world_pos[i] = match h.parent_idx[i] {
+                Some(p) => {
+                    let parent_pos = h.world_pos[p];
+                    [parent_pos[0] + nodes[i].position[0], parent_pos[1] + nodes[i].position[1]]
                 }
-            }
-            if any {
-                let pad = layout.padding;
-                let gx = min_x - pad.left;
-                let gy = min_y - pad.top;
-                let gw = ((max_x + pad.right) - gx).max(24.0);
-                let gh = ((max_y + pad.bottom) - gy).max(24.0);
-                world_pos[i] = [gx, gy];
-                nodes[i].size = [gw, gh];
-                rects[i] = [gx, gy, gw, gh];
-            } else {
-                let fb = [layout.fallback_size[0].max(24.0), layout.fallback_size[1].max(24.0)];
-                nodes[i].size = fb;
-                rects[i] = [world_pos[i][0], world_pos[i][1], fb[0], fb[1]];
-            }
-        } else {
-            rects[i] = [world_pos[i][0], world_pos[i][1], nodes[i].size[0], nodes[i].size[1]];
+                None => nodes[i].position,
+            };
         }
-    }
 
-    // Rewrite local positions strictly for acyclic groups and acyclic children of acyclic groups.
-    for &i in &h.acyclic_bottom_up {
-        let is_grp = groups.contains_key(&nodes[i].id);
-        let parent_is_grp = h.parent_idx[i].is_some_and(|p| groups.contains_key(&nodes[p].id));
-        if !is_grp && !parent_is_grp {
-            continue;
+        h.rects.clear();
+        h.rects.resize(n, [0.0; 4]);
+        for &i in &h.acyclic_bottom_up {
+            if let Some(layout) = groups.get(&nodes[i].id) {
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                let mut any = false;
+                let mut c = h.child_head[i];
+                while c != NO_CHILD {
+                    if !h.in_cycle[c] {
+                        let r = h.rects[c];
+                        min_x = min_x.min(r[0]);
+                        min_y = min_y.min(r[1]);
+                        max_x = max_x.max(r[0] + r[2]);
+                        max_y = max_y.max(r[1] + r[3]);
+                        any = true;
+                    }
+                    c = h.child_next[c];
+                }
+                if any {
+                    let pad = layout.padding;
+                    let gx = min_x - pad.left;
+                    let gy = min_y - pad.top;
+                    let gw = ((max_x + pad.right) - gx).max(24.0);
+                    let gh = ((max_y + pad.bottom) - gy).max(24.0);
+                    h.world_pos[i] = [gx, gy];
+                    nodes[i].size = [gw, gh];
+                    h.rects[i] = [gx, gy, gw, gh];
+                } else {
+                    let fb = [layout.fallback_size[0].max(24.0), layout.fallback_size[1].max(24.0)];
+                    let pos = h.world_pos[i];
+                    nodes[i].size = fb;
+                    h.rects[i] = [pos[0], pos[1], fb[0], fb[1]];
+                }
+            } else {
+                let pos = h.world_pos[i];
+                h.rects[i] = [pos[0], pos[1], nodes[i].size[0], nodes[i].size[1]];
+            }
         }
-        nodes[i].position = match h.parent_idx[i] {
-            Some(p) => [
-                world_pos[i][0] - world_pos[p][0] + 0.0,
-                world_pos[i][1] - world_pos[p][1] + 0.0,
-            ],
-            None => [world_pos[i][0] + 0.0, world_pos[i][1] + 0.0],
-        };
+
+        // Rewrite local positions strictly for acyclic groups and acyclic children of acyclic groups.
+        for &i in &h.acyclic_bottom_up {
+            let is_grp = groups.contains_key(&nodes[i].id);
+            let parent_is_grp = h.parent_idx[i].is_some_and(|p| groups.contains_key(&nodes[p].id));
+            if !is_grp && !parent_is_grp {
+                continue;
+            }
+            let pos = h.world_pos[i];
+            nodes[i].position = match h.parent_idx[i] {
+                Some(p) => {
+                    let parent_pos = h.world_pos[p];
+                    [pos[0] - parent_pos[0] + 0.0, pos[1] - parent_pos[1] + 0.0]
+                }
+                None => [pos[0] + 0.0, pos[1] + 0.0],
+            };
+        }
+    });
+}
+
+/// Walks precomputed `parent_idx` offsets with a `nodes.len()` cycle guard, matching
+/// [`resolve_world_position`] for canonical starting indices.
+fn resolve_world_position_indexed(
+    nodes: &[GraphNode],
+    parent_idx: &[Option<usize>],
+    mut current: usize,
+) -> [f32; 2] {
+    let mut pos = nodes[current].position;
+    for _ in 0..nodes.len() {
+        let Some(p) = parent_idx[current] else { break };
+        pos[0] += nodes[p].position[0];
+        pos[1] += nodes[p].position[1];
+        current = p;
     }
+    pos
+}
+
+/// Returns `true` when `needle` is a strict ancestor of `current` in `parent_idx` (cycle-guarded).
+fn has_ancestor_idx(parent_idx: &[Option<usize>], mut current: usize, needle: usize) -> bool {
+    for _ in 0..parent_idx.len() {
+        let Some(p) = parent_idx[current] else { return false };
+        if p == needle {
+            return true;
+        }
+        current = p;
+    }
+    false
 }
 
 /// Reparents every eligible node in `ids` to `parent` (`None` = root) while preserving each
@@ -291,42 +377,60 @@ pub(crate) fn apply_reparent_in_place(
     ids: &[GraphNodeId],
     parent: Option<GraphNodeId>,
 ) -> Vec<GraphNodeId> {
-    if ids.is_empty() {
+    let n = nodes.len();
+    if ids.is_empty() || n == 0 {
         return Vec::new();
     }
-    let target_world = if let Some(pid) = &parent {
-        let Some(pos) = resolve_world_position(nodes, pid) else {
-            return Vec::new();
-        };
-        pos
+    let index = build_node_index(nodes);
+    let target_idx = if let Some(pid) = &parent {
+        let Some(&i) = index.get(pid) else { return Vec::new() };
+        Some(i)
     } else {
-        [0.0, 0.0]
+        None
     };
-
-    let world_before: Vec<[f32; 2]> = nodes
-        .iter()
-        .map(|n| resolve_world_position(nodes, &n.id).unwrap_or(n.position))
-        .collect();
-
-    let mut changed = Vec::new();
+    let cap = ids.len().min(n);
+    let mut seen: Option<HashSet<&GraphNodeId>> =
+        (ids.len() > 8).then(|| HashSet::with_capacity(cap));
+    let mut candidates: Vec<(&GraphNodeId, usize)> = Vec::with_capacity(cap);
     for id in ids {
-        if changed.contains(id) {
-            continue;
-        }
-        let Some(idx) = nodes.iter().position(|n| &n.id == id) else {
-            continue;
-        };
+        let Some(&idx) = index.get(id) else { continue };
         if nodes[idx].parent == parent {
             continue;
         }
-        if let Some(pid) = &parent
-            && (pid == id || has_ancestor_in(nodes, pid, |aid| aid == id))
+        let fresh = match &mut seen {
+            Some(set) => set.insert(id),
+            None => !candidates.iter().any(|&(_, prev)| prev == idx),
+        };
+        if fresh {
+            candidates.push((id, idx));
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut parent_idx: Vec<Option<usize>> = nodes
+        .iter()
+        .map(|node| node.parent.as_ref().and_then(|pid| index.get(pid).copied()))
+        .collect();
+    // Resolve pre-mutation positions child-to-root for target + candidates only so f32 rounding
+    // stays bit-exact with `resolve_world_position` without touching unrelated nodes.
+    let target_world = target_idx
+        .map_or([0.0, 0.0], |i| resolve_world_position_indexed(nodes, &parent_idx, i));
+    let candidate_worlds: Vec<[f32; 2]> = candidates
+        .iter()
+        .map(|&(_, idx)| resolve_world_position_indexed(nodes, &parent_idx, idx))
+        .collect();
+
+    let mut changed = Vec::with_capacity(candidates.len());
+    for ((id, idx), w) in candidates.into_iter().zip(candidate_worlds) {
+        if let Some(t_idx) = target_idx
+            && (t_idx == idx || has_ancestor_idx(&parent_idx, t_idx, idx))
         {
             continue;
         }
-        let w = world_before[idx];
         nodes[idx].parent = parent.clone();
         nodes[idx].position = [w[0] - target_world[0] + 0.0, w[1] - target_world[1] + 0.0];
+        parent_idx[idx] = target_idx;
         changed.push(id.clone());
     }
     changed
@@ -357,36 +461,78 @@ pub(crate) fn hit_test_group_in(
     world_point: [f32; 2],
     excluded_roots: &[GraphNodeId],
 ) -> Option<GraphNodeId> {
-    if groups.is_empty() {
+    let n = nodes.len();
+    if groups.is_empty() || n == 0 {
         return None;
     }
-    let mut best: Option<(usize, usize, f32)> = None; // (idx, depth, area)
-    for (idx, node) in nodes.iter().enumerate() {
-        if !groups.contains_key(&node.id) {
-            continue;
-        }
-        if excluded_roots.contains(&node.id)
-            || has_ancestor_in(nodes, &node.id, |aid| excluded_roots.contains(aid))
-        {
-            continue;
-        }
-        let rect = rects[idx];
-        if !point_in_rect(world_point, rect) {
-            continue;
-        }
-        let depth = ancestor_depth(nodes, &node.id);
-        let area = rect[2] * rect[3];
-        let replace = match best {
-            None => true,
-            Some((_, best_depth, best_area)) => {
-                depth > best_depth || (depth == best_depth && area <= best_area)
-            }
+    with_node_graph_scratch(|scratch| {
+        let index = &mut scratch.index;
+        let h = &mut scratch.layout;
+        index.build(nodes);
+        build_hierarchy_into(nodes, index, h);
+        let excluded_set: Option<HashSet<&GraphNodeId>> =
+            (excluded_roots.len() > 8).then(|| excluded_roots.iter().collect());
+        let is_excluded = |id: &GraphNodeId| match &excluded_set {
+            Some(set) => set.contains(id),
+            None => excluded_roots.contains(id),
         };
-        if replace {
-            best = Some((idx, depth, area));
+        // Reuse `is_detached` as `excluded` and `remaining_children` as `depth` (dead after Kahn).
+        h.is_detached.clear();
+        h.is_detached.resize(n, false);
+        h.remaining_children.clear();
+        h.remaining_children.resize(n, 0);
+        for &i in h.acyclic_bottom_up.iter().rev() {
+            if let Some(p) = h.parent_idx[i] {
+                let parent_excluded = h.is_detached[p];
+                let parent_depth = h.remaining_children[p];
+                h.is_detached[i] = parent_excluded || is_excluded(&nodes[i].id);
+                h.remaining_children[i] = parent_depth + 1;
+            } else {
+                h.is_detached[i] = is_excluded(&nodes[i].id)
+                    || nodes[i].parent.as_ref().is_some_and(is_excluded);
+            }
         }
-    }
-    best.map(|(idx, _, _)| nodes[idx].id.clone())
+        let mut best: Option<(usize, usize, f32)> = None; // (idx, depth, area)
+        for (idx, node) in nodes.iter().enumerate() {
+            if !groups.contains_key(&node.id) {
+                continue;
+            }
+            let Some(canon) = index.get(nodes, &node.id) else { continue };
+            let skip = !excluded_roots.is_empty()
+                && if h.in_cycle[canon] {
+                    let mut hit = is_excluded(&node.id);
+                    if !hit {
+                        let mut cur = canon;
+                        for _ in 0..n {
+                            let Some(pid) = &nodes[cur].parent else { break };
+                            if is_excluded(pid) {
+                                hit = true;
+                                break;
+                            }
+                            let Some(p) = h.parent_idx[cur] else { break };
+                            cur = p;
+                        }
+                    }
+                    hit
+                } else {
+                    h.is_detached[canon]
+                };
+            if skip {
+                continue;
+            }
+            let rect = rects[idx];
+            if !point_in_rect(world_point, rect) {
+                continue;
+            }
+            // Cyclic chains never terminate, so ancestor_depth hits its nodes.len() guard.
+            let d = if h.in_cycle[canon] { n } else { h.remaining_children[canon] };
+            let area = rect[2] * rect[3];
+            if best.is_none_or(|(_, bd, ba)| d > bd || (d == bd && area <= ba)) {
+                best = Some((idx, d, area));
+            }
+        }
+        best.map(|(idx, _, _)| nodes[idx].id.clone())
+    })
 }
 
 impl NodeGraphState {

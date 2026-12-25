@@ -125,7 +125,7 @@ fn make_rt(state: State) -> Runtime<State> {
 
 fn scroll_offset_max(rt: &Runtime<State>) -> (f64, f64) {
     let i = rt.scroll_viewport("scroll").expect("scroll viewport");
-    let id = rt.tree.nodes[i].id;
+    let id = rt.tree.node(i).id;
     let st = rt.scroll.scrolls.get(&id).expect("scroll state");
     (st.offset, st.max)
 }
@@ -581,5 +581,5 @@ fn stop_state_reuses_rc_and_preserves_type_sizes_and_scroll_spec_copy() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136);
+    assert!(std::mem::size_of::<Node>() <= 104);
 }

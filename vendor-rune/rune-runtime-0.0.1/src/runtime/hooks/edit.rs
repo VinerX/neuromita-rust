@@ -23,7 +23,7 @@
 use std::sync::OnceLock;
 
 #[doc(hidden)] pub use a11y::{
-    EditA11yHooks, InputPrepFlags, input_prep_flags, placeholder_measure_key,
+    DEFAULT_EDIT_A11Y, EditA11yHooks, InputPrepFlags, input_prep_flags, placeholder_measure_key,
     prepare_secure_input_text, register_edit_a11y, register_edit_a11y_bootstrap,
 };
 #[doc(hidden)] pub use a11y::{
@@ -44,11 +44,17 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
 use crate::runtime::{AppDriver, RuntimeCore, field_menu, frame, paint, selection};
 
 /// Paint sub-table for text-field rendering registered before `EDIT_HOOK` is published.
+#[derive(Clone, Copy)]
 #[doc(hidden)]
 pub struct EditPaintHooks {
     #[doc(hidden)]
-    pub paint_text_field: fn(&mut RuntimeCore, &mut paint::content::TextLeaf),
+    pub paint_text_field: fn(&mut RuntimeCore, &mut paint::state::TextLeaf),
 }
+
+#[doc(hidden)]
+pub const DEFAULT_EDIT_PAINT_HOOKS: EditPaintHooks = EditPaintHooks {
+    paint_text_field: |_, _| {},
+};
 
 /// Dispatch table for text-field editing, spellcheck, IME, field context menus, and field paint.
 #[allow(clippy::type_complexity)]
@@ -155,14 +161,11 @@ pub struct EditPaintHooks {
         fn(&mut RuntimeCore, &mut dyn AppDriver, String, f32, f32, &mut Tx) -> bool,
     #[doc(hidden)] pub drag_field_handle_view:
         fn(&mut RuntimeCore, &mut dyn AppDriver, f32, f32) -> bool,
-    #[doc(hidden)] pub step_text_drag_move: fn(&mut RuntimeCore, f32, f32, bool),
-    #[doc(hidden)] pub handoff_text_drag_to_drag_out: fn(&mut RuntimeCore, (f32, f32)) -> bool,
-    #[doc(hidden)] pub finish_text_drag_on_release: fn(&mut RuntimeCore, f32, f32) -> bool,
     #[doc(hidden)] pub run_text_drag_drop:
         fn(&mut RuntimeCore, &mut dyn AppDriver, selection::drag::TextDragDrop, &mut Tx) -> bool,
     #[doc(hidden)] pub run_text_drag_os_end:
         fn(&mut RuntimeCore, &mut dyn AppDriver, &str, crate::DragOutcome, &mut Tx) -> bool,
-    #[doc(hidden)] pub paint_text_field: fn(&mut RuntimeCore, &mut paint::content::TextLeaf),
+    #[doc(hidden)] pub paint_text_field: fn(&mut RuntimeCore, &mut paint::state::TextLeaf),
     #[doc(hidden)] pub single_line_scroll: fn(
         &mut selection::caret::TextInputState,
         &crate::text::TextSystem,
@@ -232,21 +235,31 @@ fn ensure_edit_paint() {
     if EDIT_PAINT_HOOK.get().is_some() {
         return;
     }
-    if let Some(boot) = EDIT_PAINT_BOOTSTRAP.get() {
-        boot();
+    if EDIT_PAINT_BOOTSTRAP.get().is_none() {
+        crate::runtime::host_hooks::ensure_el_hooks();
         if EDIT_PAINT_HOOK.get().is_some() {
             return;
         }
     }
-    // Temporary default bootstrap until `rune-runtime-paint` is extracted into its own crate.
-    register_edit_paint(EditPaintHooks {
-        paint_text_field: RuntimeCore::paint_text_field_impl,
-    });
+    if let Some(boot) = EDIT_PAINT_BOOTSTRAP.get() {
+        boot();
+    }
 }
 
 #[cfg(feature = "text-edit")]
-fn paint_text_field_dispatch(core: &mut RuntimeCore, leaf: &mut paint::content::TextLeaf) {
-    if let Some(h) = EDIT_PAINT_HOOK.get() {
+#[cold]
+#[inline(never)]
+fn edit_paint_cold() -> Option<&'static EditPaintHooks> {
+    ensure_edit_paint();
+    EDIT_PAINT_HOOK
+        .get()
+        .or(Some(&DEFAULT_EDIT_PAINT_HOOKS))
+}
+
+#[cfg(feature = "text-edit")]
+fn paint_text_field_dispatch(core: &mut RuntimeCore, leaf: &mut paint::state::TextLeaf) {
+    let h = EDIT_PAINT_HOOK.get().or_else(edit_paint_cold);
+    if let Some(h) = h {
         (h.paint_text_field)(core, leaf);
     }
 }
@@ -322,9 +335,6 @@ fn register_edit_cold() {
         input_drag: RuntimeCore::input_drag_impl,
         focus_input: RuntimeCore::focus_input_impl,
         drag_field_handle_view: RuntimeCore::drag_field_handle_view_impl,
-        step_text_drag_move: RuntimeCore::step_text_drag_move_impl,
-        handoff_text_drag_to_drag_out: RuntimeCore::handoff_text_drag_to_drag_out_impl,
-        finish_text_drag_on_release: RuntimeCore::finish_text_drag_on_release_impl,
         run_text_drag_drop: RuntimeCore::run_text_drag_drop_impl,
         run_text_drag_os_end: RuntimeCore::run_text_drag_os_end_impl,
         paint_text_field: paint_text_field_dispatch,

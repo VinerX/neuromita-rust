@@ -343,6 +343,13 @@ impl<S: 'static> Runtime<S> {
         /// (`[x, y, width, height]`), converted via [`Self::to_window`], or `None` when
         /// [`Self::ime_area`] is `None`.
         core pub fn window_ime_area(&self) -> Option<[f32; 4]>;
+        /// Whether the active [`El::ime_cursor`](crate::El::ime_cursor) asks for Option/Alt to act
+        /// as Alt, or `OptionAsAlt::None` when none is active or focused IME is secure.
+        core pub fn ime_option_as_alt(&self) -> crate::OptionAsAlt;
+        /// Content purpose hint advertised by the active
+        /// [`El::ime_cursor`](crate::El::ime_cursor), or `ImePurpose::Normal` when none is active
+        /// or focused IME is secure.
+        core pub fn ime_purpose(&self) -> crate::ImePurpose;
         /// The focused editable field's text window around its selection for platform input
         /// methods (reconversion and context-aware conversion), or `None` when no editable field
         /// is focused, while a composition is open, or when the focused field is secure or inside
@@ -356,6 +363,8 @@ impl<S: 'static> Runtime<S> {
         core pub fn has_focus(&self) -> bool;
         core_mut pub fn set_modifier_keys(&mut self, enabled: bool);
         core pub fn modifier_keys(&self) -> bool;
+        core_mut #[doc(hidden)] pub fn seed_held_modifiers(&mut self, keys: &[(crate::PhysicalKeyCode, Option<crate::Modifier>)]);
+        core_mut #[doc(hidden)] pub fn unseed_held_modifiers(&mut self, keys: &[(crate::PhysicalKeyCode, Option<crate::Modifier>)]);
         /// Set the extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
         core_mut pub fn set_key_modifier_state(&mut self, state: crate::KeyModifierState);
         /// Current extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).

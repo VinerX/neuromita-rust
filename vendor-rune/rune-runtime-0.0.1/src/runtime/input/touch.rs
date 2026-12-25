@@ -20,6 +20,7 @@ use super::touch_machine::{
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod press_delay;
 #[doc(hidden)] pub mod raw;
+mod two_finger;
 #[cfg(any(test, feature = "test-helpers"))]
 use hold::{HOST_HOLD_FALLBACK, compensated_hold_due, hold_duration};
 use hold::{LONG_PRESS, sanitize_long_press};
@@ -27,6 +28,24 @@ use hold::{LONG_PRESS, sanitize_long_press};
 #[doc(hidden)] pub use hold::{HoldEffect, HoldEvent, HoldState, step_hold};
 #[doc(hidden)] pub use raw::RawTouchAction;
 use super::*;
+
+/// Snapshot of visibly observable state an active single-finger scroll pan can mutate on
+/// `TouchPhase::Moved`, letting web skip redundant redraws on zero-delta off-axis/clamped moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct TouchPanPose {
+    #[doc(hidden)] pub scroll: NodeId,
+    #[doc(hidden)] pub horizontal: bool,
+    #[doc(hidden)] pub offset_bits: u64,
+    #[doc(hidden)] pub has_press: bool,
+    #[doc(hidden)] pub hover_dirty: bool,
+    #[doc(hidden)] pub needs_commit: bool,
+    #[doc(hidden)] pub keyboard_dismiss: bool,
+    #[doc(hidden)] pub scroll_active: bool,
+    #[doc(hidden)] pub pending_pose: bool,
+    #[doc(hidden)] pub scene_mutation_gen: u64,
+    #[doc(hidden)] pub touch_seq: u64,
+    #[doc(hidden)] pub store_active_len: usize,
+}
 
 pub use rune_el::runtime::touch::TouchPhase;
 
@@ -177,9 +196,9 @@ impl RuntimeCore {
         if phase != TouchPhase::Cancelled { self.sync_primary_pointer(pointer); }
         if self.enqueue_raw_touch(id, phase, x, y, time, pointer) { return; }
         match phase {
-            TouchPhase::Started => self.touch_down(app, id, x, y, time),
-            TouchPhase::Moved => self.touch_move(app, id, x, y, time),
-            TouchPhase::Ended | TouchPhase::Cancelled => self.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled),
+            TouchPhase::Started => self.observe_pointer_down(x, y, true, Some(id), |rt| rt.touch_down(app, id, x, y, time)),
+            TouchPhase::Moved => self.observe_pointer_touch_move(x, y, |rt| rt.touch_move(app, id, x, y, time)),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.observe_pointer_up(x, y, true, Some(id), phase == TouchPhase::Cancelled, |rt| rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled)),
         }
     }
 
@@ -205,6 +224,23 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn touch_pan_active_for(&self, id: u64) -> bool {
         self.touch_pan_viewport(Some(id)).is_some()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn touch_pan_pose(&self, id: u64) -> Option<TouchPanPose> {
+        let scroll = self.touch_pan_viewport(Some(id))?;
+        let Mode::Pan { horizontal, .. } = self.pointer.touch.state.single()?.mode else { return None };
+        let st = self.scroll.scrolls.get(&scroll)?;
+        let offset = if horizontal { st.x.offset } else { st.offset };
+        Some(TouchPanPose {
+            scroll, horizontal, offset_bits: (offset + 0.0).to_bits(),
+            has_press: self.pointer.press.path().is_some(), hover_dirty: self.pointer.hover_dirty,
+            needs_commit: self.needs_commit(), keyboard_dismiss: self.keyboard_dismiss_requested(),
+            scroll_active: !matches!(st.mode, ScrollMode::Rest(_)) || st.coast() != 0.0 || st.x.coast() != 0.0,
+            pending_pose: false,
+            scene_mutation_gen: self.scene.mutation_gen(),
+            touch_seq: self.scene.store().touch_seq(), store_active_len: self.scene.store().active_len(),
+        })
     }
 
     #[inline]
@@ -323,13 +359,13 @@ impl RuntimeCore {
         let mut at = self.chain_start(mid.0, mid.1);
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) { break; }
-            if let Some(g) = self.tree.nodes[i].handlers.gestures.as_deref() {
+            if let Some(g) = self.tree.node(i).handlers.gestures.as_deref() {
                 targets.wheel |= g.wheel.is_some();
                 targets.magnify |= g.magnify.is_some();
                 targets.rotate |= g.rotate.is_some();
                 if targets.wheel && targets.magnify && targets.rotate { break; }
             }
-            at = self.tree.nodes[i].parent();
+            at = self.tree.node(i).parent();
         }
         targets
     }
@@ -355,15 +391,7 @@ impl RuntimeCore {
                     self.begin_touch_keyboard_dismiss(origin, horizontal, pan_id, self.pointer.touch.down_time);
                 }
                 TouchEffect::PanMove { scroll, along } => {
-                    let before_offset = self
-                        .paint
-                        .has_active_retained_layers()
-                        .then(|| self.scroll.scrolls.get(&scroll).map(|s| (s.x.offset, s.offset)))
-                        .flatten();
                     self.touch_scroll_move(scroll, along);
-                    if self.paint.has_active_retained_layers() {
-                        let _ = self.route_touch_scroll_to_retained_pose(scroll, before_offset);
-                    }
                 }
                 TouchEffect::EndScroll { scroll, velocity } => {
                     self.finish_touch_keyboard_dismiss(true);
@@ -410,18 +438,9 @@ impl RuntimeCore {
                 TouchEffect::EndHoldSelectionDrag { pos: (x, y), cancelled } => {
                     self.end_hold_selection_drag(app, x, y, cancelled);
                 }
-                TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase, cancelled } => {
-                    self.touch_wheel_event_at(
-                        crate::WheelEvent::new(dx, dy).at(mid.0, mid.1).phase(phase).cancelled(cancelled).precise(true).touch(true),
-                        hit,
-                    );
-                }
-                TouchEffect::EmitMagnify { delta, mid, hit, phase, cancelled } => {
-                    self.magnify_event_at(crate::MagnifyEvent::new(delta).at(mid.0, mid.1).phase(phase).cancelled(cancelled), hit);
-                }
-                TouchEffect::EmitRotate { degrees, mid, hit, phase, cancelled } => {
-                    self.rotate_event_at(crate::RotateEvent::new(degrees).at(mid.0, mid.1).phase(phase).cancelled(cancelled), hit);
-                }
+                TouchEffect::EmitTouchWheel { .. }
+                | TouchEffect::EmitMagnify { .. }
+                | TouchEffect::EmitRotate { .. } => self.emit_two_finger_effect(effect),
             }
         }
     }
@@ -456,13 +475,7 @@ impl RuntimeCore {
             || self.modal_blocking_point(x, y).is_some()
             || match (target, start.caught) {
                 (None, _) => self.host.titlebar.in_native_band(y),
-                (Some(ti), Some(caught)) => {
-                    self.bare_resize_edge(ti).is_some()
-                        || self.bare_drag_region(ti)
-                        || self.tree.node_index.get(&caught.id).is_none_or(|&ci| {
-                            !self.node_holds(ci, ti) || self.has_direct_drag_in_subtree(ti, ci)
-                        })
-                }
+                (Some(ti), Some(caught)) => self.touch_target_bypasses_catch(ti, caught.id),
                 (Some(_), None) => false,
             };
         let (mode, start_hold) = if let Some(caught) = start.caught && !bypass_catch {
@@ -471,7 +484,6 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks(); let _ = self.disarm_space_for_pointer(None);
             let _ = self.pointer.press.take_first();
             self.host.titlebar.other_press();
-            self.sync_presented_scroll_chrome_for_input();
             let caught_vel = self.caught_finger_velocity(caught);
             (
                 Mode::Caught {
@@ -542,9 +554,9 @@ impl RuntimeCore {
                 Some(SlopResolution { select_drag, ..SlopResolution::default() })
             } else {
                 rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
-                    let (press_drags, drag_axis) = (rt.press_drags(), rt.press_drag_axis());
                     let across = horizontal_bias.then(|| rt.touch_scroll_at_axis(origin.0, origin.1, true)).flatten();
                     let same_axis_scroll = if horizontal_bias { across } else { scroll };
+                    let (press_drags, drag_axis) = (rt.press_drags(), rt.effective_touch_drag_axis(horizontal_bias, same_axis_scroll));
                     let claim = match caught_axis {
                         Some(caught_h) => (horizontal_bias != caught_h)
                             .then(|| rt.touch_drag_claim_at(origin, horizontal_bias, same_axis_scroll))
@@ -557,6 +569,7 @@ impl RuntimeCore {
                     SlopResolution { press_drags, drag_axis, across, claim, select_drag: false }
                 })
             };
+            rt.flush_two_finger_before_move(id, time);
             let effects = step_touch(&mut rt.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
             if rt.pointer.touch.active_edge.is_none()
                 && rt.pointer.touch.state.single().is_some_and(|f| matches!(f.mode, Mode::Edge { .. }))
@@ -582,6 +595,7 @@ impl RuntimeCore {
                 }
                 rt.finish_touch_keyboard_dismiss(cancelled);
             }
+            rt.flush_two_finger_before_end(id, (x, y), time, cancelled);
             rt.dispatch_touch(app, TouchInput::End { id, pos: (x, y), time, cancelled });
             if !rt.pointer.touch.state.is_active() {
                 rt.pointer.touch.down_telemetry = None;
@@ -671,11 +685,11 @@ impl RuntimeCore {
 
     /// Whether `ti` (or an enclosing control strictly inside `caught_idx`) is a direct
     /// `on_drag` or `El::touch_drags_at_once` control that should bypass `Mode::Caught`.
-    fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize) -> bool {
-        focus::ancestor_indices(&self.tree.nodes, Some(ti))
+    pub(crate) fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize) -> bool {
+        focus::ancestor_indices(&self.tree, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
-                let n = &self.tree.nodes[p];
+                let n = self.tree.node(p);
                 let h = &*n.handlers;
                 let has_payload = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
                 let has_drag = !self.drags_out(n) && h.on_drag.is_some();
@@ -685,8 +699,8 @@ impl RuntimeCore {
 
     /// Returns the held drag/payload source's handlers and whether it is an in-app payload source
     /// (`true`) vs a direct `on_drag` source (`false`).
-    fn press_drag_source(&self) -> Option<(&crate::el::Handlers, bool)> {
-        let n = &self.tree.nodes[self.live_index(self.pointer.press.path()?)?];
+    pub(crate) fn press_drag_source(&self) -> Option<(&crate::el::Handlers, bool)> {
+        let n = self.tree.node(self.live_index(self.pointer.press.path()?)?);
         let h = &*n.handlers;
         if h.app_drag.as_ref().is_some_and(|s| s.payload.is_some()) { return Some((h, true)); }
         (!self.drags_out(n) && h.on_drag.is_some()).then_some((h, false))
@@ -723,7 +737,7 @@ impl RuntimeCore {
         if target.and_then(|t| self.textbox_input(t)).is_none() { self.edit.clear_input_click(); }
         self.press_selection(target, x, y);
         if target.is_some_and(|t| {
-            let h = &self.tree.nodes[t].handlers;
+            let h = &self.tree.node(t).handlers;
             h.on_drag.is_some() || h.drag_out.is_some() || h.app_drag.is_some()
         }) {
             self.select_step(selectable::phase::Event::Release);
@@ -750,8 +764,12 @@ impl RuntimeCore {
             .is_some_and(|(h, app_drag)| h.touch_at_once || (!app_drag && h.on_secondary_press.is_none()))
     }
 
-    /// Touch drag axis constraint (`El::touch_drag_axis`) on the held drag or payload source.
-    #[doc(hidden)] pub fn press_drag_axis(&self) -> Option<bool> { self.press_drag_source().and_then(|(h, _)| h.touch_drag_axis) }
+    /// Touch drag axis constraint (`El::touch_drag_axis`, or `El::claims_drag_axis` on direct
+    /// `on_drag` sources) for the held drag or payload source.
+    #[doc(hidden)] pub fn press_drag_axis(&self) -> Option<bool> {
+        self.press_drag_source()
+            .and_then(|(h, app_drag)| h.touch_drag_axis.or(h.claims_drag_axis.filter(|_| !app_drag)))
+    }
 
     /// Whether the held press immediately claims touch moves past slop instead of panning scroll
     /// views: any `on_drag`, or a payload source opting into `touch_drags_at_once` or

@@ -7,7 +7,7 @@ use super::super::pool::{RECYCLE_POOL_MAX_BYTES, RECYCLE_POOL_MAX_SLOTS};
 use super::super::{Cache, CachedElision, Entry, LAYOUTS_GAUGE, ShapeIndex};
 use super::{
     PROB_MAX_AGE_COMMITS, PROB_STALE_BYTES, SHAPE_GHOST_CAP, STALE_BYTES, ShapeGhostRing,
-    evict_shared_slru,
+    SlruScratch, evict_shared_slru,
 };
 use crate::{BrokenParagraph, ParagraphLayout, TextStyle, TextSystem};
 
@@ -59,7 +59,8 @@ fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_r
         shapes.insert(shape, k);
     }
     let budget = 8 * unit + layouts.map_bytes() + paragraphs.map_bytes();
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 8, budget, None, true);
+    let mut scratch = SlruScratch::default();
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 8, budget, None, true, &mut scratch);
 
     assert!(!layouts.contains_key(&10), "oldest probationary key evicted under 20% probationary cap");
     assert!(layouts.ghost_len() >= 3, "evicted probationary shape keys recorded in ghost ring");
@@ -78,7 +79,7 @@ fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_r
     assert!(!layouts.get(&99).unwrap().is_promoted());
 
     // ColdTrim (`recycle = false`) clears the ghost ring immediately.
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 9, budget, None, false);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 9, budget, None, false, &mut scratch);
     assert_eq!(layouts.ghost_len(), 0, "ColdTrim (recycle=false) must clear ghost ring");
     assert_eq!(layouts.ghost_gauge_bytes(), 0);
 }
@@ -491,6 +492,7 @@ fn oversized_probationary_entry_never_starves_promoted_working_set() {
         budget,
         None,
         true,
+        &mut SlruScratch::default(),
     );
 
     let kept = layouts
@@ -585,7 +587,8 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     // Commit 1 end: all entries have `used == 1`, `oldest_prob_gen == 1` (`age == 0 <= 2`) ->
     // `max_stale == 0` -> skips `scan_stale` completely in O(1)!
     take_stale_scans();
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 1, budget, None, true);
+    let mut scratch = SlruScratch::default();
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 1, budget, None, true, &mut scratch);
     assert_eq!(take_stale_scans(), 0, "all-current-gen commit must skip scan_stale in O(1)");
     assert_eq!(layouts.len(), 20);
 
@@ -593,23 +596,27 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, 2).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 2, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 2, budget, None, true, &mut scratch);
     assert_eq!(take_stale_scans(), 0, "re-hit commit within PROB_MAX_AGE_COMMITS must skip scan_stale");
     assert_eq!(layouts.len(), 20);
 
-    // Commit 4 (`age = 4 - 1 = 3 > PROB_MAX_AGE_COMMITS`): touch all 20 entries again; one
-    // `scan_stale` runs to clear stale `has_probationary`, then commit 5 skips `scan_stale` in O(1)!
+    // Commit 4 (`age = 4 - 1 = 3 > PROB_MAX_AGE_COMMITS`): touch all 20 entries again; `ProbRing`
+    // drains the stale bucket lazily and clears `has_probationary` with zero `scan_stale` calls.
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, 4).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 4, budget, None, true);
-    assert_eq!(take_stale_scans(), 1, "one scan clears has_probationary after promotion");
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 4, budget, None, true, &mut scratch);
+    assert_eq!(
+        take_stale_scans(),
+        0,
+        "ProbRing clears has_probationary after promotion without scan_stale",
+    );
     assert!(!layouts.has_probationary());
 
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, 5).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 5, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 5, budget, None, true, &mut scratch);
     assert_eq!(take_stale_scans(), 0, "steady promoted live cache must skip scan_stale in O(1)");
     assert_eq!(layouts.len(), 20);
 
@@ -623,14 +630,16 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
         for i in 0..20u64 {
             let _ = layouts.get_hit_rc(i + 1, g).expect("warm hit");
         }
-        evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, g, budget, None, true);
+        evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, g, budget, None, true, &mut scratch);
         assert!(layouts.contains_key(&999), "probationary entry must survive at commit {g}");
     }
     let evict_gen = last_keep + 1;
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, evict_gen).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, evict_gen, budget, None, true);
+    take_stale_scans();
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, evict_gen, budget, None, true, &mut scratch);
+    assert_eq!(take_stale_scans(), 0, "ProbRing evicts expired single-hit entry without scan_stale");
     assert!(
         !layouts.contains_key(&999),
         "probationary entry must evict once age crosses PROB_MAX_AGE_COMMITS",
@@ -671,4 +680,69 @@ fn probationary_age_1_recycles_layout_pool_across_digit_tick() {
     assert_eq!(second.width().to_bits(), reference.width().to_bits());
     assert_eq!(second.height().to_bits(), reference.height().to_bits());
     drop(second);
+}
+
+#[test]
+fn promote_layout_preserves_single_hit_entry_past_prob_max_age_and_updates_prob_bytes() {
+    use crate::TextLayout;
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0);
+
+    let kept = text.layout_rich("Parked tab heading stays warm", &[], style, 1.0, Some(320.0));
+    let dropped = text.layout_rich("Transient scroll row ages out", &[], style, 1.0, Some(320.0));
+    let kept_key = kept.cache_key.get();
+    let dropped_key = dropped.cache_key.get();
+    assert_ne!(kept_key, 0);
+    assert_ne!(dropped_key, 0);
+    assert_ne!(kept_key, dropped_key);
+
+    let kept_cost = text.layouts.get(&kept_key).expect("kept cached").cost as u64;
+    let dropped_cost = text.layouts.get(&dropped_key).expect("dropped cached").cost as u64;
+    assert_eq!(text.layouts.prob_bytes(), kept_cost + dropped_cost);
+    assert!(!text.layouts.get(&kept_key).unwrap().is_promoted());
+    assert!(!text.layouts.get(&dropped_key).unwrap().is_promoted());
+
+    let kept_layout = TextLayout::Single(Rc::clone(&kept));
+    let kept_used = text.layouts.get(&kept_key).unwrap().used;
+    text.promote_layout(&kept_layout);
+    // Repeated promotion, unstamped Rc, and mismatched Rc sharing the same cache key are no-ops.
+    text.promote_layout(&kept_layout);
+    text.promote_layout(&TextLayout::Single(Rc::new(BrokenParagraph::default())));
+    let stale_other = Rc::new(BrokenParagraph::default());
+    stale_other.cache_key.set(dropped_key);
+    text.promote_layout(&TextLayout::Single(stale_other));
+
+    assert!(text.layouts.get(&kept_key).unwrap().is_promoted());
+    assert_eq!(
+        text.layouts.get(&kept_key).unwrap().used,
+        kept_used,
+        "promote_layout must not advance entry.used",
+    );
+    assert_eq!(
+        text.layouts.prob_bytes(),
+        dropped_cost,
+        "prob_bytes must subtract the promoted entry cost exactly once",
+    );
+    assert!(!text.layouts.get(&dropped_key).unwrap().is_promoted());
+
+    drop(kept_layout);
+    drop(kept);
+    drop(dropped);
+    for _ in 0..=(PROB_MAX_AGE_COMMITS + 2) {
+        text.end_commit();
+    }
+    assert!(
+        text.layouts.contains_key(&kept_key),
+        "promoted single-hit layout must survive past PROB_MAX_AGE_COMMITS",
+    );
+    assert!(
+        !text.layouts.contains_key(&dropped_key),
+        "unpromoted single-hit layout must still evict past PROB_MAX_AGE_COMMITS",
+    );
+    assert_eq!(text.layouts.prob_bytes(), 0);
+    assert!(!text.layouts.has_probationary());
+
+    text.rest();
+    assert!(!text.layouts.contains_key(&kept_key), "rest() must still reclaim promoted stale layout");
 }

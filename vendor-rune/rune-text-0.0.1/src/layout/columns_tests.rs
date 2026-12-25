@@ -596,11 +596,12 @@ fn constrained_dp_caps_extreme_column_line_product_without_overflow_or_hang() {
     let bounds: Vec<(f32, f32)> = (0..n_over).map(|i| (i as f32 * 10.0, (i + 1) as f32 * 10.0)).collect();
     let para = vec![(0, n_over); n_over];
     assert!(n_over * n_over > MAX_CONSTRAINED_DP_CELLS);
-    assert_eq!(dp_partition(&bounds, &para, n_over, 100.0, false, 2, 2, true), None);
-    assert_eq!(dp_partition(&bounds, &para, 512, 100.0, false, 2, 2, false), None);
-    assert_eq!(dp_partition(&bounds, &para, usize::MAX, 100.0, false, 2, 2, false), None);
-    assert_eq!(dp_partition(&bounds, &para, 0, 100.0, false, 2, 2, true), None);
-    assert_eq!(dp_partition(&[], &[], 2, 100.0, false, 2, 2, true), None);
+    let mut scratch = DpScratch::default();
+    assert!(DpRun::new(&mut scratch, &bounds, &para, n_over, 2, 2).is_none());
+    assert!(DpRun::new(&mut scratch, &bounds, &para, 512, 2, 2).is_none());
+    assert!(DpRun::new(&mut scratch, &bounds, &para, usize::MAX, 2, 2).is_none());
+    assert!(DpRun::new(&mut scratch, &bounds, &para, 0, 2, 2).is_none());
+    assert!(DpRun::new(&mut scratch, &[], &[], 2, 2, 2).is_none());
 
     assert_eq!(
         partition_sequential_constrained(&bounds, &para, n_over, Some(20.0), 2, 2),
@@ -614,7 +615,8 @@ fn constrained_dp_caps_extreme_column_line_product_without_overflow_or_hang() {
     // Exact cap (512 * 512 == 262_144) remains eligible and reconstructs losslessly via `Vec<u32>`.
     let n_exact = 512usize;
     let para_exact = vec![(0, n_exact); n_exact];
-    let exact = dp_partition(&bounds[..n_exact], &para_exact, n_exact + 1, 10.0, false, 1, 1, true)
+    let exact = DpRun::new(&mut scratch, &bounds[..n_exact], &para_exact, n_exact + 1, 1, 1)
+        .and_then(|mut dp| dp.solve(10.0, false, true))
         .expect("exact cap should run DP");
     assert_eq!(exact.len(), n_exact);
     assert_eq!(exact.first(), Some(&(0..1)));
@@ -753,5 +755,193 @@ fn column_entry_points_sanitize_invalid_scale_before_shaping() {
         ts_spec.layout_text_columns(&spec, cfg, 1.0, Some(340.0), Some(340.0), None, 0, Alignment::Start);
     for (s, got) in bad_scales.into_iter().zip(&bad_spec) {
         check("layout_text_columns", s, got, &want_spec);
+    }
+}
+
+#[test]
+fn build_clamped_handles_inline_and_spilled_bounds_and_ranges() {
+    let mut ts = TextSystem::default();
+    let text = (0..40).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
+    let base = ts.layout_columns(
+        &text,
+        &[],
+        body(),
+        1.0,
+        Some(400.0),
+        None,
+        TextColumns::SINGLE,
+        RichLayoutOptions::new(),
+    );
+    assert_eq!(base.layout.len(), 40);
+    assert_eq!(base.column_count(), 1);
+    assert_eq!(base.columns[0].lines, 0..40);
+
+    // Exercise the 32-line inline `bounds` boundary and heap spill (33, 40) across
+    // inline single-column, inline multi-column (3), and >4-column (6) ranges.
+    for (max_lines, expected_len) in [(32usize, 32usize), (33, 33), (0, 40)] {
+        let single = ColumnLayout::build_clamped(
+            base.layout.clone(),
+            TextColumns::SINGLE,
+            1.0,
+            Some(400.0),
+            None,
+            max_lines,
+        );
+        assert_eq!(single.column_count(), 1);
+        assert_eq!(single.columns[0].lines, 0..expected_len);
+
+        let line_bounds: Vec<(f32, f32)> = (0..expected_len)
+            .map(|li| {
+                let m = base.layout.get(li).expect("line").metrics();
+                (m.block_min_coord, m.block_max_coord.max(m.block_min_coord))
+            })
+            .collect();
+        for col_count in [3usize, 6] {
+            let built = ColumnLayout::build_clamped(
+                base.layout.clone(),
+                TextColumns::new(col_count, 12.0),
+                1.0,
+                Some(600.0),
+                None,
+                max_lines,
+            );
+            let got: Vec<Range<usize>> = built.columns.iter().map(|c| c.lines.clone()).collect();
+            assert_eq!(got, partition_balanced(&line_bounds, col_count));
+        }
+    }
+
+    // Sequential columns with no finite height cap stay in one column, even with orphans/widows.
+    for cfg in [
+        TextColumns::new(3, 12.0).policy(ColumnPolicy::Sequential),
+        TextColumns::new(3, 12.0).policy(ColumnPolicy::Sequential).orphans(2).widows(2),
+    ] {
+        for cap in [None, Some(f32::INFINITY), Some(f32::NEG_INFINITY), Some(f32::NAN)] {
+            let built = ColumnLayout::build(base.layout.clone(), cfg, 1.0, Some(600.0), cap);
+            assert_eq!(built.column_count(), 1);
+            assert_eq!(built.columns[0].lines, 0..40);
+        }
+    }
+}
+
+#[test]
+fn dp_scratch_reuse_matches_fresh_runs_and_paragraph_bounds_matches_two_pass() {
+    let uniform = |n: usize, h: f32| -> Vec<(f32, f32)> {
+        (0..n).map(|i| (i as f32 * h, (i + 1) as f32 * h)).collect()
+    };
+    let mut scratch = DpScratch::default();
+
+    // 1. Growing/shrinking inputs, constraint flips, and mixed reconstruct flags reuse capacity
+    //    without leaving stale state, and defer allocating `next` until `reconstruct == true`.
+    let b12 = uniform(12, 10.0);
+    let p12 = vec![
+        (0, 4), (0, 4), (0, 4), (0, 4),
+        (4, 7), (4, 7), (4, 7),
+        (7, 12), (7, 12), (7, 12), (7, 12), (7, 12),
+    ];
+    let (probe_miss, probe_hit) = {
+        let mut dp = DpRun::new(&mut scratch, &b12, &p12, 3, 2, 2).expect("valid dp");
+        (dp.solve(40.0, false, false), dp.solve(50.0, false, false))
+    };
+    assert_eq!(probe_miss, None);
+    assert_eq!(probe_hit, Some(Vec::new()));
+    assert_eq!(scratch.next.capacity(), 0);
+    let mut caps_12 = [
+        scratch.valid_start.capacity(),
+        scratch.end_ok.capacity(),
+        scratch.max_end.capacity(),
+        scratch.prev_reach.capacity(),
+        scratch.cur_reach.capacity(),
+        scratch.prev_good.capacity(),
+        scratch.prev_good_ok.capacity(),
+    ];
+
+    let b6 = uniform(6, 10.0);
+    let p6 = vec![(0, 6); 6];
+    let p1 = [(0usize, 1usize)];
+    let cases = [
+        (&b6[..], &p6[..], 3usize, 2usize, 2usize, 15.0f64, false, true),
+        (&b6[..], &p6[..], 3, 2, 2, 20.0, false, true),
+        (&b6[..], &p6[..], 2, 2, 3, 30.0, true, false),
+        (&b12[..], &p12[..], 3, 2, 2, 50.0, false, true),
+        (&b12[..], &p12[..], 4, 3, 2, 30.0, true, true),
+        (&b12[..], &p12[..], 4, 1, 1, 30.0, false, true),
+        (&b6[..1], &p1[..], 5, 2, 2, 10.0, false, true),
+    ];
+    for (b, p, cols, o, w, cap, overflow, rec) in cases {
+        let reused = DpRun::new(&mut scratch, b, p, cols, o, w)
+            .and_then(|mut dp| dp.solve(cap, overflow, rec));
+        let mut fresh_scratch = DpScratch::default();
+        let fresh = DpRun::new(&mut fresh_scratch, b, p, cols, o, w)
+            .and_then(|mut dp| dp.solve(cap, overflow, rec));
+        assert_eq!(reused, fresh);
+    }
+    let mut caps_end = [
+        scratch.valid_start.capacity(),
+        scratch.end_ok.capacity(),
+        scratch.max_end.capacity(),
+        scratch.prev_reach.capacity(),
+        scratch.cur_reach.capacity(),
+        scratch.prev_good.capacity(),
+        scratch.prev_good_ok.capacity(),
+    ];
+    caps_12.sort_unstable();
+    caps_end.sort_unstable();
+    assert_eq!(caps_end, caps_12);
+    assert!(scratch.next.capacity() >= 48);
+
+    // 2. Large constrained balanced input across 1..=5 columns plus zero-height and cols >= n.
+    let n = 120usize;
+    let big_b = uniform(n, 16.0);
+    let mut big_p = Vec::with_capacity(n);
+    for i in 0..n {
+        let ps = (i / 10) * 10;
+        big_p.push((ps, (ps + 10).min(n)));
+    }
+    for cols in 1..=5 {
+        let got = partition_balanced_constrained(&big_b, &big_p, cols, 2, 3);
+        assert!(!got.is_empty() && got.len() <= cols);
+        assert_eq!(got[0].start, 0);
+        assert_eq!(got[got.len() - 1].end, n);
+        for pair in got.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+            assert!(pair[0].start < pair[0].end);
+        }
+        for slice in &got {
+            assert!(slice.start < slice.end);
+            let (ps, pe) = big_p[slice.start];
+            if slice.start > ps {
+                assert!(pe - slice.start >= 3);
+            }
+            let (qs, qe) = big_p[slice.end - 1];
+            if slice.end < qe {
+                assert!(slice.end - qs >= 2);
+            }
+        }
+    }
+    let zero_b = vec![(5.0f32, 5.0f32); 4];
+    let zero_p = vec![(0, 4); 4];
+    assert_eq!(partition_balanced_constrained(&zero_b, &zero_p, 8, 2, 2), vec![0..4]);
+
+    // 3. One-pass `paragraph_bounds` matches two-pass explicit-break scanning on real layouts.
+    let mut ts = TextSystem::default();
+    let samples = ["", "Solo", "Solo\n", "A\nB\n\nC", "A\nB\n\nC\n", PROSE];
+    for text in samples {
+        let laid = ts.layout_rich(text, &[], body(), 1.0, Some(120.0));
+        for lc in [0, 1, laid.len() / 2, laid.len(), laid.len() + 2] {
+            let explicit: Vec<bool> = (0..lc)
+                .filter_map(|li| laid.get(li).map(|l| l.break_reason() == BreakReason::Explicit))
+                .collect();
+            let mut want = vec![(0usize, 0usize); explicit.len()];
+            let mut ps = 0usize;
+            while ps < explicit.len() {
+                let mut pe = ps + 1;
+                while pe < explicit.len() && !explicit[pe - 1] {
+                    pe += 1;
+                }
+                want[ps..pe].fill((ps, pe));
+                ps = pe;
+            }
+            assert_eq!(paragraph_bounds(&laid, lc), want, "text={text:?} lc={lc}");
+        }
     }
 }

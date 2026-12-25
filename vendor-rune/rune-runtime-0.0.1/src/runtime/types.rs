@@ -2,19 +2,40 @@
 use super::*;
 
 #[doc(hidden)] pub mod accessors;
+#[doc(hidden)] pub mod commit_delta;
 #[doc(hidden)] pub mod flags;
+#[doc(hidden)] pub mod geom;
 #[doc(hidden)] pub mod node_cold;
 #[doc(hidden)] pub mod node_pack;
+#[doc(hidden)] pub mod old_tree;
+#[doc(hidden)] pub mod solve_meta;
 #[doc(hidden)] pub mod tables;
+#[doc(hidden)] pub mod topo;
 #[doc(hidden)] pub mod tree_state;
 
-#[doc(hidden)] pub use flags::{NodeFlags, NodeLayoutFlags};
+#[doc(hidden)] pub use commit_delta::{CommitDelta, CommitUndo};
+#[doc(hidden)] pub use flags::{NodeFlags, NodeGeomFlags, NodeLayoutFlags};
+#[doc(hidden)] pub use solve_meta::{SCAN_ASPECT_FIT, SCAN_AUTO_LINE_WIDGETS, SCAN_SECURE, SCAN_TRAILING, SCAN_VALID, ScanFlags, SolveMeta};
+#[doc(hidden)] pub use geom::{
+    NodeGeom, copy_geom_from, inset_bits_eq, rect_bits_eq, restore_local_override,
+    save_and_override_local, set_local_override, set_placed_geom, set_zero_geom, set_zero_target,
+};
 #[doc(hidden)] pub use node_cold::{NodeCold, NodeRare};
 #[doc(hidden)] pub use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
+#[doc(hidden)] pub use old_tree::{OldChildrenIter, OldTreeScratch, OldTreeView};
 #[doc(hidden)] pub use rune_present::timing::fast_paths::CrossBoundaryCounts;
 #[doc(hidden)] pub use tables::NodeTables;
-#[doc(hidden)] pub use tree_state::TreeState;
+#[doc(hidden)] pub use topo::{
+    ChildrenIter, ChildrenRevIter, PreorderCursor, PreorderIter, SlotTopo, TOPO_NONE,
+    link_child_after, link_child_tail, rebuild_topo, rebuild_topo_alive, unlink_slot,
+};
+#[cfg(debug_assertions)]
+#[doc(hidden)] pub use topo::debug_verify_topo;
+#[doc(hidden)] pub use tree_state::{ExitingSlots, NodesIter, SavedTreeStorage, SlotNodesIter, TreeLayoutMut, TreeState};
 #[doc(hidden)] pub use tree_state::{HitGeomMeta, InputIndices, reserve_quarter_octave, sync_tracked_slab_gauge};
+
+/// Dense slot index into [`TreeState::nodes`] and [`TreeState::topo`].
+#[doc(hidden)] pub type NodeSlot = usize;
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,10 +75,6 @@ use super::*;
     /// Combined text + cold metadata slot (`8 B` inline on 64-bit).
     #[doc(hidden)] pub cold: NodeColdSlot,
     pub vis: Visual,
-    /// Layout target in root space: x0, y0, x1, y1 in points.
-    pub target: [f32; 4],
-    /// Layout target in parent space.
-    pub local: MRect,
     #[doc(hidden)] pub taffy: SlotId,
     /// A new one each time it's built from its element; a node a region keeps keeps it
     /// (`paint_keep`).
@@ -75,20 +92,19 @@ use super::*;
     /// Per-tree table index for inherited layout spring (`0` = `tok::motion::DEFAULT`, `1` =
     /// `Spring::NONE`, `255` = `NodeRare::motion_overflow`).
     #[doc(hidden)] pub motion_idx: u8,
-    /// Per-tree table index for padding + border inset (`0` = `[0.0; 4]`, `255` =
-    /// `NodeRare::inset_overflow`).
-    #[doc(hidden)] pub inset_idx: u8,
+    /// Bit-packed geometry-source flags (override, RTL parent mirroring, exiting, zero, hidden).
+    #[doc(hidden)] pub geom_flags: NodeGeomFlags,
     /// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` (`NodeLayoutFlags`).
     #[doc(hidden)] pub layout_flags: NodeLayoutFlags,
     /// Per-tree table index for inherited `El::lang` (`0` = none, `255` = `NodeRare::lang_overflow`).
     #[doc(hidden)] pub lang_idx: u8,
 }
 
-// Keep `Node` packed at 136 bytes on 64-bit (down from 144 B via thin 8 B `NodePath`, saving
-// 8 B per node across both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero
-// extra heap boxes on keyed container nodes; text nodes and cold/memo roots share one `NodeExtra` box).
+// Keep `Node` packed at 104 bytes on 64-bit (down from 120 B after moving root-space `target`
+// origins into non-ping-ponged `TreeState::root_origins`, saving 32 B across `nodes` and
+// `spare_nodes` minus 8 B per node in `root_origins` = net 24 B/node).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() == 136);
+const _: () = assert!(std::mem::size_of::<Node>() == 104);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;
@@ -206,6 +222,9 @@ impl GlideTo {
     /// What `El::on_scroll_offset` has been told, and which handler heard it
     /// (`runtime/scroll/watch.rs`).
     #[doc(hidden)] pub watch: super::scroll_watch::Watch,
+    /// What `El::on_scroll_offset_state` / `El::on_scroll_offset_handler` has been told
+    /// (`runtime/scroll/watch.rs`).
+    #[doc(hidden)] pub tx_watch: super::scroll_watch::TxWatch,
     /// Declarative scroll-chrome delivery state (`runtime/scroll/watch.rs`).
     #[doc(hidden)] pub chrome_watch: super::scroll_watch::ChromeWatch,
     /// The spring `Tx::scroll_to_with` gave the running glide, on both axes; `GLIDE` when none.
@@ -416,6 +435,22 @@ impl RowMargin {
     }
 }
 
+/// Geometry and generation stamp validating [`Stack::place_prefix`] across frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct PlacePrefixStamp {
+    #[doc(hidden)] pub scene_before_bits: u64,
+    #[doc(hidden)] pub nodes_gen: u64,
+    #[doc(hidden)] pub presence_gen: u64,
+    #[doc(hidden)] pub mutation_gen: u64,
+    #[doc(hidden)] pub frame_land_gen: u64,
+    #[doc(hidden)] pub live_layout_gen: u64,
+    #[doc(hidden)] pub commits: u64,
+    #[doc(hidden)] pub cp_y_bits: u32,
+    #[doc(hidden)] pub scale_bits: u32,
+    #[doc(hidden)] pub pad_top_bits: u32,
+    #[doc(hidden)] pub gap_bits: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct Stack {
     /// Row ids in presented order, including rows still closing after removal.
@@ -465,9 +500,51 @@ impl RowMargin {
     #[doc(hidden)] pub pinned_scale: f32,
     /// Exiting rows whose growth height collapsed to zero while their presence fade still runs.
     #[doc(hidden)] pub shut_exits: Vec<NodeId>,
+    /// Contiguous leading rows in `order` verified fully idle for `step_growth_cold`.
+    #[doc(hidden)] pub settled_prefix: usize,
+    /// Cached bit-exact `f64` sum of `f64::from(g.h).max(0.0)` across
+    /// `order[..settled_prefix_h_len]` when `margins` and `nested_deficits` are empty.
+    #[doc(hidden)] pub settled_prefix_h: f64,
+    /// Number of leading rows summed into `settled_prefix_h` (`<= settled_prefix`).
+    #[doc(hidden)] pub settled_prefix_h_len: usize,
+    /// Cached exact-settled leading row count for `place_growth_rows_cold` (`<= settled_prefix`).
+    #[doc(hidden)] pub place_prefix: usize,
+    /// Cumulative `y` (points, shifted by `-scene_before`) right after `order[..place_prefix]`.
+    #[doc(hidden)] pub place_prefix_y: f64,
+    /// Maximum pre-order tree index among rows in `order[..place_prefix]`.
+    #[doc(hidden)] pub place_prefix_max_ri: usize,
+    /// `AnimationStore::touch_seq()` when `place_prefix` was last verified clean.
+    #[doc(hidden)] pub place_prefix_touch_seq: u64,
+    /// Stamp validating `place_prefix` / `place_prefix_y` / `place_prefix_max_ri`.
+    #[doc(hidden)] pub place_prefix_stamp: PlacePrefixStamp,
 }
 
 impl Stack {
+    /// Resets cached settled-prefix cursors for `step_growth_cold`, `stack_presented_h`, and
+    /// `place_growth_rows_cold`.
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_prefixes(&mut self) {
+        self.settled_prefix = 0;
+        self.invalidate_settled_prefix_h();
+        self.invalidate_place_prefix();
+    }
+
+    /// Resets only the cached `stack_presented_h` settled prefix sum.
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_settled_prefix_h(&mut self) {
+        self.settled_prefix_h = 0.0;
+        self.settled_prefix_h_len = 0;
+    }
+
+    /// Resets only the cached `place_growth_rows_cold` settled prefix.
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_place_prefix(&mut self) {
+        self.place_prefix = 0;
+        self.place_prefix_y = 0.0;
+        self.place_prefix_max_ri = 0;
+        self.place_prefix_touch_seq = 0;
+        self.place_prefix_stamp = PlacePrefixStamp::default();
+    }
     /// Folds a retiring row's `pinned_after` shift into its immediate surviving predecessor in
     /// `order`, or into `pinned_lead` if none precedes it.
     #[inline]

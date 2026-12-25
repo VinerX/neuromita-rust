@@ -47,10 +47,8 @@ fn run_text(run: &PaintTextRun) -> &str {
 #[test]
 fn hot_struct_sizes_stay_within_budget() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(
-        std::mem::size_of::<crate::runtime::types::Node>(),
-        136,
-        "Node must remain 136 bytes"
+    assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 104,
+        "Node must remain <= 104 bytes"
     );
     assert!(
         std::mem::size_of::<Tx>() <= 400,
@@ -429,6 +427,7 @@ fn carets_report_style_kind_and_element_index_for_primary_secondary_and_browse()
                     .color(Color::WHITE)
                     .selectable(true)
                     .caret_browsing(true)
+                    .caret_on_pointer_focus()
                     .caret(CARET_COLOR, SEL_COLOR)
                     .caret_style(BROWSE_STYLE),
             )
@@ -658,6 +657,7 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
                     .color(Color::WHITE)
                     .selectable(true)
                     .caret_browsing(true)
+                    .caret_on_pointer_focus()
                     .caret(CARET_COLOR, SEL_COLOR),
             )
     }

@@ -161,7 +161,7 @@ fn rect_classification_distinguishes_opaque_flat_fast_and_general_uber() {
     for (label, inst) in general_cases {
         assert!(!is_opaque_flat_rect(&inst), "{label} must NOT be opaque flat");
         assert!(!is_fast_rect(&inst), "{label} must NOT be rect_fast");
-        if inst.params[1] == KIND_RECT {
+        if inst.kind() == Some(crate::render::Kind::Rect) {
             let area = inst.rect[2] * inst.rect[3];
             let expected = if inst.rect[2] > 0.0 && inst.rect[3] > 0.0 && area >= LARGE_IMAGE_MIN_AREA {
                 RunKind::RectLarge
@@ -638,114 +638,56 @@ fn rect_opaque_disables_under_shrunk_and_caller_scaled_viewports() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "macos")]
 #[test]
-fn rect_opaque_disables_on_fractional_and_scaled_pose_only_projections() {
+fn macos_metal_start_pinned_populates_rect_fast_without_validation_errors() {
     let Some(gpu) = super::Gpu::test_headless() else { return };
-    let (device, queue) = (&gpu.device, &gpu.queue);
-    let (w, h) = (192u32, 160u32);
-    let clear = [0.05, 0.07, 0.11, 1.0];
+    if !super::metallib::metallib_enabled() || !super::metallib::native(&gpu.device) {
+        return;
+    }
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    let mut classic = super::Renderer::new_classic(&gpu.device, super::OFFSCREEN_FORMAT);
+    classic.start_pinned(&gpu.device);
+    classic.wait_pinned();
+    let classic_pipe = classic
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("macOS Classic start_pinned must populate PINNED_SLOT_RECT_FAST from builtin_native.metallib");
 
-    let prefix = [Instance {
-        rect: [0.0, 0.0, w as f32, 24.0],
-        fill: [0.12, 0.16, 0.24, 1.0],
-        ..opaque_rect(0.0, 0.0, w as f32, 24.0)
-    }];
-    let retained = [
-        Instance {
-            rect: [12.0, 28.0, 80.0, 68.0],
-            fill: [0.84, 0.28, 0.20, 1.0],
-            ..opaque_rect(12.0, 28.0, 80.0, 68.0)
-        },
-        Instance {
-            rect: [96.0, 32.0, 84.0, 64.0],
-            fill: [0.22, 0.68, 0.42, 1.0],
-            clip: [96.0, 32.0, 176.0, 96.0],
-            ..opaque_rect(96.0, 32.0, 84.0, 64.0)
-        },
-    ];
-    let suffix = [Instance {
-        rect: [0.0, 136.0, w as f32, 24.0],
-        fill: [0.16, 0.20, 0.28, 1.0],
-        ..opaque_rect(0.0, 136.0, w as f32, 24.0)
-    }];
-    let total = (prefix.len() + retained.len() + suffix.len()) as u32;
+    let mut classic_reuse = super::Renderer::new_classic(&gpu.device, super::OFFSCREEN_FORMAT);
+    classic_reuse.start_pinned(&gpu.device);
+    classic_reuse.wait_pinned();
+    let reuse_pipe = classic_reuse
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("second macOS Classic renderer must receive cached PINNED_SLOT_RECT_FAST");
+    assert_eq!(classic_pipe, reuse_pipe, "macOS Classic renderers must share cached PINNED_SLOT_RECT_FAST");
 
-    let make_plan = |frame_id: u64, projection: [f32; 4]| rune_present::PosePlan {
-        encoded_frame_id: rune_present::FrameId(frame_id),
-        layer_id: rune_present::RetainedLayerId(1),
-        content_key: rune_present::LayerContentKey(1),
-        prefix_end: prefix.len() as u32,
-        retained_start: prefix.len() as u32,
-        retained_end: (prefix.len() + retained.len()) as u32,
-        total_instances: total,
-        projection,
-        scissor_px: [0, 24, w, h - 48],
-        chrome_count: 0,
-        chrome: [rune_present::PoseChromeQuad::default(); rune_present::POSE_MAX_CHROME_QUADS],
-    };
-
-    for format in [super::OFFSCREEN_FORMAT, super::OFFSCREEN_FORMAT_LINEAR] {
-        let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
-        let mut renderer = super::Renderer::try_create(device, format, false).expect("windfoil renderer");
-        let slots = build_rect_pinned_slots(device, &renderer, format);
-        let target = super::Offscreen::with_format(device, w, h, format);
-
-        let arm_plan = make_plan(1, [0.0, 0.0, 0.0, 0.0]);
-        renderer.pinned_building.cancel_and_join();
-        assert!(renderer.arm_pose_ui(device, queue, &mut text.atlas, &prefix, &retained, &suffix, (w, h), arm_plan));
-        assert!(renderer.kinds.iter().all(|&k| k == RunKind::RectOpaqueFlatLarge));
-
-        for (step, (label, projection)) in [
-            ("fractional xy scroll", [0.35, -4.4, 0.0, 0.0]),
-            ("non-zero projection.z viewport", [0.0, -4.0, 160.0, 128.0]),
-            ("exact integer scroll", [0.0, -4.0, 0.0, 0.0]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let plan = make_plan(2 + step as u64, projection);
-
-            renderer.pinned = Some(Vec::new());
-            let mut enc = device.create_command_encoder(&Default::default());
-            assert!(renderer.draw_pose_only(device, queue, &mut enc, &target.view, clear, plan));
-            target.copy(&mut enc);
-            renderer.submit(queue, enc);
-            let want = target.read(device);
-
-            renderer.pinned = Some(slots.clone());
-            let mut enc = device.create_command_encoder(&Default::default());
-            assert!(renderer.draw_pose_only(device, queue, &mut enc, &target.view, clear, plan));
-            target.copy(&mut enc);
-            renderer.submit(queue, enc);
-            let got = target.read(device);
-
-            assert_eq!(
-                got, want,
-                "{format:?} ({label}): PoseOnly draw must match uber raw readback byte-for-byte",
-            );
-        }
-
-        // Shrunk PoseOnly target (96x80 attachment for a 192x160 prepared pose) must clamp
-        // scissor restoration to the attachment bounds and match uber raw readback byte-for-byte.
-        let shrunk = super::Offscreen::with_format(device, w / 2, h / 2, format);
-        let plan = make_plan(99, [0.0, -4.0, 0.0, 0.0]);
-        renderer.pinned = Some(Vec::new());
-        let mut enc = device.create_command_encoder(&Default::default());
-        assert!(renderer.draw_pose_only(device, queue, &mut enc, &shrunk.view, clear, plan));
-        shrunk.copy(&mut enc);
-        renderer.submit(queue, enc);
-        let want_shrunk = shrunk.read(device);
-
-        renderer.pinned = Some(slots);
-        let mut enc = device.create_command_encoder(&Default::default());
-        assert!(renderer.draw_pose_only(device, queue, &mut enc, &shrunk.view, clear, plan));
-        shrunk.copy(&mut enc);
-        renderer.submit(queue, enc);
-        let got_shrunk = shrunk.read(device);
-        assert_eq!(
-            got_shrunk, want_shrunk,
-            "{format:?}: shrunk PoseOnly target must match uber raw readback byte-for-byte",
+    let mut windfoil = super::Renderer::try_create(&gpu.device, super::OFFSCREEN_FORMAT, false)
+        .expect("windfoil renderer");
+    windfoil.start_pinned(&gpu.device);
+    windfoil.wait_pinned();
+    let windfoil_pipe = windfoil
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("macOS Windfoil start_pinned must populate PINNED_SLOT_RECT_FAST from builtin_native.metallib");
+    if matches!(windfoil.uber, super::variant::Uber::Windfoil { .. }) {
+        assert_ne!(
+            classic_pipe, windfoil_pipe,
+            "Classic and Windfoil pinned entries must not collide in DevicePipelineCache",
         );
     }
+    assert!(
+        rune_core::task::block_on(scope.pop()).is_none(),
+        "macOS PINNED_SLOT_RECT_FAST creation must emit zero Metal validation errors",
+    );
 }

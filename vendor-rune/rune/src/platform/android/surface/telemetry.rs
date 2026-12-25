@@ -10,6 +10,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+mod display_timing;
+mod touch;
+
+#[allow(unused_imports)]
+pub(crate) use self::display_timing::{
+    SharedDisplayTiming, SharedDisplayTimingHandle, flush_discarded_for_owner,
+    flush_shared_display_timing,
+};
+#[cfg(target_os = "android")]
+pub(crate) use self::touch::{begin_observed_draw, harvest_and_deliver_display_timings, harvest_pending_display_timings};
+#[cfg_attr(not(any(feature = "cpu-boot", test)), allow(unused_imports))]
+pub(crate) use self::touch::deliver_touch_drawn_unavailable;
+#[allow(unused_imports)]
+pub(crate) use self::touch::{
+    clear_touch_latency, deliver_sync_touch_present, deliver_touch_skipped,
+    deliver_touch_unchanged, latch_touch_latency, monotonic_now_ns,
+    should_harvest_display_timings, stage_touch_drawn,
+};
+
+#[cfg(target_os = "android")]
+use crate::frame::stage::{ObserverSession, ResolvedTouchPresent};
 use crate::time::Instant;
 
 static NEXT_ANDROID_DAMAGE_PRODUCER_ID: AtomicU64 = AtomicU64::new(1);
@@ -19,6 +43,190 @@ const ARMED_OBS_CAP: usize = 8;
 
 /// Deduplication key for `FrameObservation::GpuMeta` on an Android page.
 pub(crate) type GpuMetaKey = (u64, rune_gpu::TextureFormat, rune_gpu::PresentMode, u32, bool);
+
+/// Identifies the originating observed frame currently in flight on [`super::AndroidSurface`]'s
+/// shared off-thread `PresentWorker`.
+///
+/// Pairing [`crate::frame::stage::ObserverSession`] with per-page `seq` prevents a frame on a
+/// different page (or after a `FrameGate` disable/re-enable cycle) from attributing a wait to an
+/// unrelated sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentWorkerOrigin {
+    pub(crate) session: crate::frame::stage::ObserverSession,
+    pub(crate) seq: u64,
+}
+
+/// Raw UI-thread measurement of one `wait_present()` call while an off-thread job was in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentWaitRecord {
+    pub(crate) span: crate::ObservationSpan,
+    pub(crate) origin: Option<PresentWorkerOrigin>,
+}
+
+/// Result of one `AndroidSurface::acquire` call paired with its optional measured wait spans.
+#[cfg(target_os = "android")]
+pub(crate) type AcquireSample = (
+    crate::frame::host_step::Acquire<rune_gpu::SurfaceTexture>,
+    Option<PresentWaitRecord>,
+    Option<crate::ObservationSpan>,
+);
+
+/// Resolves `waited_on_seq` for a frame in `current_session` waiting on `origin`, returning `None`
+/// when the prior job was unobserved or belonged to another observer session or gate epoch.
+#[inline]
+pub(crate) fn resolve_waited_on_seq(
+    origin: Option<PresentWorkerOrigin>,
+    current_session: crate::frame::stage::ObserverSession,
+) -> Option<u64> {
+    origin
+        .filter(|o| o.session == current_session)
+        .map(|o| o.seq)
+}
+
+/// Builds a [`crate::FrameAcquireTiming`] for `(current_session, seq)` when at least one wait ran;
+/// returns `None` when neither wait executed or was measured.
+#[inline]
+pub(crate) fn build_frame_acquire_timing(
+    current_session: crate::frame::stage::ObserverSession,
+    seq: u64,
+    worker_wait: Option<PresentWaitRecord>,
+    image_wait: Option<crate::ObservationSpan>,
+) -> Option<crate::FrameAcquireTiming> {
+    let (waited_on_seq, prev_worker_wait) = match worker_wait {
+        Some(rec) => (
+            resolve_waited_on_seq(rec.origin, current_session),
+            Some(rec.span),
+        ),
+        None => (None, None),
+    };
+    if prev_worker_wait.is_none() && image_wait.is_none() {
+        return None;
+    }
+    Some(crate::FrameAcquireTiming {
+        seq,
+        waited_on_seq,
+        prev_worker_wait,
+        image_wait,
+    })
+}
+
+/// Delivers a [`crate::FrameAcquireTiming`] to `reports` when an observer session is active and at
+/// least one wait was measured.
+#[inline]
+pub(crate) fn deliver_acquire_timing(
+    reports: &crate::frame::encoded::FrameReports,
+    worker_wait: Option<PresentWaitRecord>,
+    image_wait: Option<crate::ObservationSpan>,
+) {
+    if let Some((session, seq)) = reports.obs_session()
+        && let Some(ev) = build_frame_acquire_timing(session, seq, worker_wait, image_wait)
+    {
+        reports.deliver_frame_acquire(&ev);
+    }
+}
+
+/// Tracks swapchain image-acquisition wait time strictly when `get_current_texture` actually runs.
+///
+/// Leaves the resulting span as `None` when `measure` is `false` or when `acquire_guarded`'s
+/// inner GPU-loss / missing-surface guard returns early without invoking `get_texture`.
+pub(crate) struct ImageAcquireTimer {
+    measure: bool,
+    reuse_start: Option<Instant>,
+    first_start: Option<Instant>,
+    span: Option<crate::ObservationSpan>,
+}
+
+impl ImageAcquireTimer {
+    #[inline]
+    pub(crate) fn new(measure: bool, worker_wait: Option<PresentWaitRecord>) -> Self {
+        Self {
+            measure,
+            reuse_start: worker_wait.map(|w| w.span.completed_at),
+            first_start: None,
+            span: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        if !self.measure {
+            return f();
+        }
+        let start = *self
+            .first_start
+            .get_or_insert_with(|| self.reuse_start.take().unwrap_or_else(crate::time::now));
+        let out = f();
+        self.span = Some(span_between(start, crate::time::now()));
+        out
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) -> Option<crate::ObservationSpan> {
+        self.span
+    }
+}
+
+/// Stores the clamped `[t0, t1]` worker submit duration (nanoseconds) for ADPF reporting.
+#[cfg(target_os = "android")]
+#[inline]
+pub(crate) fn store_submit_nanos(slot: &AtomicU64, t0: Instant, t1: Instant) {
+    let ns = t1
+        .saturating_duration_since(t0)
+        .as_nanos()
+        .min(u64::MAX as u128) as u64;
+    slot.store(ns, Ordering::Release);
+}
+
+/// Constructs an [`crate::ObservationSpan`] from `start` to `end`.
+#[inline]
+pub(crate) fn span_between(start: Instant, end: Instant) -> crate::ObservationSpan {
+    crate::ObservationSpan {
+        completed_at: end,
+        duration: end.saturating_duration_since(start),
+    }
+}
+
+/// Captures the active observer session, frame sequence, and UI thread ID before offloading a
+/// frame to `PresentWorker`. Returns `None` when `is_inline` or observation is inactive.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn capture_worker_origin(
+    is_inline: bool,
+    reports: &crate::frame::encoded::FrameReports,
+) -> Option<(PresentWorkerOrigin, std::thread::ThreadId)> {
+    if is_inline {
+        return None;
+    }
+    let (session, seq) = reports.obs_session()?;
+    Some((
+        PresentWorkerOrigin { session, seq },
+        std::thread::current().id(),
+    ))
+}
+
+/// Queues a session-tagged [`crate::PresentWorkerTiming`] for submit (`[t0, t1]`) and present
+/// (`[t1, t2]`) only when `origin` is `Some` and execution occurred off `ui_thread`.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn record_offloaded_present_timing(
+    origin: Option<(PresentWorkerOrigin, std::thread::ThreadId)>,
+    t0: Instant,
+    t1: Instant,
+) {
+    if let Some((origin, ui_thread)) = origin
+        && std::thread::current().id() != ui_thread
+    {
+        let t2 = crate::time::now();
+        crate::frame::stage::push_background_present_worker(
+            origin.session,
+            crate::PresentWorkerTiming {
+                seq: origin.seq,
+                submit: Some(span_between(t0, t1)),
+                present: Some(span_between(t1, t2)),
+            },
+        );
+    }
+}
 
 /// Returns whether Android should arm asynchronous GPU timestamp queries for this frame:
 /// enabled whenever API 35+ ADPF `reportActualWorkDuration2` OR a gated `FrameObservation`
@@ -34,16 +242,31 @@ pub(crate) const fn should_arm_gpu_timing(adpf_v2: bool, obs_enabled: bool) -> b
 /// stream carries compositor markers (`El::effect` or non-zero `El::mark`).
 #[cfg(any(target_os = "android", test))]
 #[inline]
+pub(crate) fn compositor_state_blocks_unchanged_skip(
+    has_compositor: bool,
+    draws_own: bool,
+    animating: bool,
+    rt: &crate::runtime::RuntimeCore,
+) -> bool {
+    has_compositor
+        && (draws_own
+            || animating
+            || rt.frame.compositor_redraw_requested()
+            || rt.paint.has_compositor_markers())
+}
+
+#[cfg(test)]
+#[inline]
 pub(crate) fn compositor_blocks_unchanged_skip<S: 'static>(
     compositor: Option<&dyn crate::compose::Compositor<S>>,
     rt: &crate::runtime::RuntimeCore,
 ) -> bool {
-    compositor.is_some_and(|c| {
-        c.draws_own()
-            || c.animating()
-            || rt.frame.compositor_redraw_requested()
-            || rt.paint.has_compositor_markers()
-    })
+    compositor_state_blocks_unchanged_skip(
+        compositor.is_some(),
+        compositor.is_some_and(|c| c.draws_own()),
+        compositor.is_some_and(|c| c.animating()),
+        rt,
+    )
 }
 
 /// Returns whether Android may snapshot the just-presented surface as an unchanged-frame skip
@@ -161,6 +384,8 @@ pub(crate) struct AndroidGpuTelemetry {
     armed_obs_next: usize,
     pending_gpu_times: [Option<crate::CompletedGpuTime>; PENDING_GPU_TIMES_CAP],
     pending_gpu_times_len: usize,
+    display_timing_owner: Option<u64>,
+    display_timing: Option<Weak<RefCell<SharedDisplayTiming>>>,
 }
 
 impl AndroidGpuTelemetry {
@@ -176,12 +401,39 @@ impl AndroidGpuTelemetry {
             armed_obs_next: 0,
             pending_gpu_times: [None; PENDING_GPU_TIMES_CAP],
             pending_gpu_times_len: 0,
+            display_timing_owner: None,
+            display_timing: None,
         }
     }
 
     #[inline]
     pub(crate) fn damage_snapshot(&self) -> crate::DamageFastPathSnapshot {
         self.damage
+    }
+
+    /// Associates this page's observer `owner_id` with the shared swapchain's
+    /// [`SharedDisplayTiming`] coordinator, flushing any prior coordinator if the page moved onto
+    /// a newly created surface.
+    pub(crate) fn bind_display_timing(&mut self, owner_id: u64, handle: &SharedDisplayTimingHandle) {
+        if let Some(prev) = self.display_timing.as_ref().and_then(Weak::upgrade)
+            && !Rc::ptr_eq(&prev, handle)
+            && let Some(prev_owner) = self.display_timing_owner
+        {
+            flush_discarded_for_owner(&prev, prev_owner);
+        }
+        self.display_timing_owner = Some(owner_id);
+        self.display_timing = Some(Rc::downgrade(handle));
+    }
+
+    /// Marks unresolved touch-tracked frames belonging solely to this page as `Discarded` and
+    /// routes them to this page's observation slot if its live `FrameGate` epoch still matches.
+    pub(crate) fn flush_discarded_touch_presents(&mut self) {
+        if let (Some(owner_id), Some(shared)) = (
+            self.display_timing_owner,
+            self.display_timing.as_ref().and_then(Weak::upgrade),
+        ) {
+            flush_discarded_for_owner(&shared, owner_id);
+        }
     }
 
     /// Forces the next observed frame to re-emit `FrameObservation::GpuMeta` (e.g. after
@@ -192,8 +444,8 @@ impl AndroidGpuTelemetry {
         self.pending_gpu_meta = None;
     }
 
-    /// Drops staged per-frame telemetry and in-flight timer correlations when observation turns
-    /// off or the renderer is torn down.
+    /// Drops staged per-frame telemetry and in-flight timer correlations for this page only when
+    /// observation turns off or the renderer is torn down, leaving sibling pages untouched.
     pub(crate) fn clear_pending(&mut self) {
         self.pending_gpu_meta = None;
         self.pending_frame_stats = None;
@@ -201,6 +453,12 @@ impl AndroidGpuTelemetry {
         self.armed_obs_next = 0;
         self.pending_gpu_times = [None; PENDING_GPU_TIMES_CAP];
         self.pending_gpu_times_len = 0;
+        if let (Some(owner_id), Some(shared)) = (
+            self.display_timing_owner,
+            self.display_timing.as_ref().and_then(Weak::upgrade),
+        ) {
+            shared.borrow_mut().clear_owner(owner_id);
+        }
     }
 
     /// Records that surface GPU timer slot `timer_seq` belongs to this page's `obs_frame_seq`.
@@ -302,25 +560,31 @@ impl AndroidGpuTelemetry {
     /// Delivers staged `GpuMeta`, `CompletedGpuTime` backfills, `FrameGpuStats`, and
     /// `FrameFastPaths` for an observed drawn frame after `FrameStageScope::end()`.
     #[cfg(target_os = "android")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn deliver_observed_frame(
         slot: &mut Option<Box<Self>>,
         reports: &mut crate::frame::encoded::FrameReports,
-        gate_epoch: u64,
+        shared: &Option<SharedDisplayTimingHandle>,
+        session: ObserverSession,
         current_seq: u64,
         rt: &crate::runtime::RuntimeCore,
         renderer: &crate::render::Renderer,
-    ) {
-        if let Some(telemetry) = slot.as_deref_mut() {
-            telemetry.deliver_post_frame(reports, current_seq, true);
+    ) -> Option<ResolvedTouchPresent> {
+        if let Some(t) = slot.as_deref_mut() {
+            t.deliver_post_frame(reports, current_seq, true);
         }
+        let deferred = shared.as_ref().and_then(|s| {
+            SharedDisplayTiming::deliver_all(s, Some((session.observer_id, current_seq, session.epoch)))
+        });
         let fast_paths = crate::FrameFastPaths::new(
-            gate_epoch,
+            session.epoch,
             current_seq,
             rt.fast_path_remount_snapshot(),
             Some(renderer.fast_path_upload_snapshot()),
         )
         .with_damage(slot.as_deref().map(Self::damage_snapshot));
         reports.deliver_fast_paths(&fast_paths);
+        deferred
     }
 
     /// Delivers staged `GpuMeta`, `CompletedGpuTime` backfills, and `FrameGpuStats` right after

@@ -6,7 +6,8 @@ use crate::time::Instant;
 use super::super::{
     SurfaceHealth, WebDrawKind,
     cpu_canvas::cpu_reveal_needs_redraw,
-    gpu_reveal_needs_redraw, initial_web_suspended, web_frame_gate, web_surface_covered,
+    gpu_reveal_needs_redraw, gpu_reveal_needs_redraw_for, initial_web_suspended, web_frame_gate,
+    web_surface_covered,
 };
 use super::*;
 
@@ -213,8 +214,8 @@ fn hidden_tab_fallback_clears_suppressed_armed_raf_so_new_wait_until_timer_wakes
 
     // Startup armed rAF, then browser suppressed rAF while hidden/occluded flags had not landed.
     let mut raf = WebRafState::default();
-    let _ = step_web_raf(&mut raf, WebRafEvent::RequestRedraw);
-    assert_eq!(raf.phase, WebRafPhase::Armed);
+    let _ = step_web_raf(&mut raf, WebRafEvent::RequestRedraw { now });
+    assert_eq!(raf.phase, WebRafPhase::Armed { since: now });
     assert_eq!(
         plan_canvas_wake_with_cap(raf, false, false, Some(1.25), None, None, None, None, 1.0, 1.0),
         CanvasWakeAction::WaitOnly,
@@ -243,4 +244,18 @@ fn hidden_tab_fallback_clears_suppressed_armed_raf_so_new_wait_until_timer_wakes
     assert!(reveal_effects.into_iter().any(|e| e == WebRafEffect::NeedsRedraw));
     assert_eq!(raf.phase, WebRafPhase::Idle);
     assert!(!fired(ready.step(WebFirstReadyEvent::Drawn)));
+}
+
+#[test]
+fn reveal_requests_first_frame_even_when_gpu_surface_stays_configured() {
+    // Unpresented surface whose dirty flag was cleared while occluded still redraws once visible.
+    assert!(gpu_reveal_needs_redraw_for(false, false, false, false, false));
+    // Still hidden or suspended: stay quiet until actually visible and non-zero.
+    assert!(!gpu_reveal_needs_redraw_for(false, false, false, true, false));
+    assert!(!gpu_reveal_needs_redraw_for(false, false, false, false, true));
+    // Once Frame 0 has presented and the surface stayed configured, avoid redundant redraws.
+    assert!(!gpu_reveal_needs_redraw_for(false, false, true, false, false));
+    // Already-presented unconfigured surfaces and dirty reveals still trigger a redraw.
+    assert!(gpu_reveal_needs_redraw_for(false, true, true, false, false));
+    assert!(gpu_reveal_needs_redraw_for(true, false, true, false, false));
 }

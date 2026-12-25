@@ -54,6 +54,20 @@ impl El {
         self.cold_mut().window_drag_cold = WindowDrag::DragOnly;
         self
     }
+    /// Like [`El::window_drag`], except Windows answers `HTCLIENT` instead of native `HTCAPTION`
+    /// so pointer drags wait for the system `SM_CXDRAG` / `SM_CYDRAG` threshold before moving the
+    /// window.
+    ///
+    /// Double-press zoom or minimise, secondary-click window menus, touch slop, hit targets inside
+    /// the region, and macOS, Linux, and web behaviour match [`El::window_drag`]. Use this on
+    /// dense toolbars or main titlebars where a slight miss near a button must not grab the window
+    /// immediately on Windows; keep [`El::window_drag`] when native `HTCAPTION` hit-testing is
+    /// wanted.
+    pub fn window_drag_thresholded(mut self) -> Self {
+        self.flags.set_window_drag(WindowDrag::Thresholded);
+        self.cold_mut().window_drag_cold = WindowDrag::Thresholded;
+        self
+    }
     /// A part of a `.window_drag()` or `.window_drag_only()` band that keeps its presses: a press,
     /// double press or secondary click on it, or on a bare child of it, neither moves, zooms nor
     /// opens the menu of the window. Controls (`on_press`, `on_drag`, focusable elements, text
@@ -186,10 +200,10 @@ impl El {
 
     /// Observe the pointer moving over this element, in window points, without making a native
     /// overlay input region. [`El::on_pointer_move_local`] gives the element's own points.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move<S: 'static>(mut self, f: impl Fn(&mut S, PointerPress) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pointer_move = Some(Rc::new(move |s, p, _| f(downcast::<S>(s), p.window())));
+        self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
         self
@@ -209,20 +223,20 @@ impl El {
     /// })
     /// # ;
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move_local<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pointer_move = Some(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)));
+        self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move_local::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
         self
     }
     /// [`El::on_pointer_move_local`] for a component that doesn't read the app's state (a scroll
     /// bar that widens under the pointer), so it works in any app.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move_any(mut self, f: impl Fn(PointerEvent, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pointer_move = Some(Rc::new(move |_, p, tx| f(p, tx)));
+        self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move_any(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
         self
@@ -235,10 +249,10 @@ impl El {
     /// fire until capture releases (pure [`El::press_on_down`] triggers without drag handlers, such
     /// as menubar triggers, keep hover open for press-and-slide). For press-and-scrub gestures
     /// across segments (such as a chart scrubber), drive motion via [`El::on_drag`].
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_hover = Some(Rc::new(move |s, _| f(downcast::<S>(s))));
+        self.handlers.on_hover = Some(crate::el::handlers::zst_cache::cached_on_hover::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover = Some(std::panic::Location::caller()); }
         self
@@ -248,19 +262,19 @@ impl El {
     /// it leaves, descendants included (moving onto a child button is not a leave). It is not a
     /// hit target, so it never takes presses or hover from its children. A held press keeps the
     /// pointer inside until it releases.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_hover_change = Some(Rc::new(move |s, inside, tx| f(downcast::<S>(s), inside, tx)));
+        self.handlers.on_hover_change = Some(crate::el::handlers::zst_cache::cached_on_hover_change::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
         self
     }
     /// [`El::on_hover_change`] for a component that doesn't read the app's state.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_hover_change = Some(Rc::new(move |_, inside, tx| f(inside, tx)));
+        self.handlers.on_hover_change = Some(crate::el::handlers::zst_cache::cached_on_hover_change_any(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
         self
@@ -275,13 +289,13 @@ impl El {
     /// press.
     pub fn on_pressing_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pressing_change = Some(Rc::new(move |s, pressing, tx| f(downcast::<S>(s), pressing, tx)));
+        self.handlers.on_pressing_change = Some(crate::el::handlers::zst_cache::cached_on_pressing_change::<S, _>(f));
         self
     }
     /// [`El::on_pressing_change`] for a component that doesn't read the app's state.
     pub fn on_pressing_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pressing_change = Some(Rc::new(move |_, pressing, tx| f(pressing, tx)));
+        self.handlers.on_pressing_change = Some(crate::el::handlers::zst_cache::cached_on_pressing_change_any(f));
         self
     }
     /// Delay [`Self::on_hover_change`]: `true` arrives once the pointer has rested inside for
@@ -333,6 +347,18 @@ impl El {
     /// ```
     pub fn hover_tracks_bounds(mut self) -> Self {
         self.handlers.hover_tracks_bounds = true;
+        self
+    }
+
+    /// Makes [`Self::on_pressing_change`] report `false` while a held pointer press drags outside
+    /// this element's bounds (or leaves the window) and `true` again if it re-enters before
+    /// release, without attaching a drag handler (so [`Self::on_press`] still fires on release
+    /// inside past `CLICK_SLOP`).
+    ///
+    /// Without this flag, [`Self::on_pressing_change`] tracks press ownership only (`true` on down,
+    /// `false` on release, cancellation, ownership loss, or unmount).
+    pub fn pressing_tracks_bounds(mut self) -> Self {
+        self.set_pressing_tracks_bounds();
         self
     }
 

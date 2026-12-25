@@ -305,10 +305,11 @@ impl RuntimeCore {
         self.host.titlebar.act(Event::SecondaryUp { region });
     }
 
-    /// A `.window_drag()` or `.window_drag_only()` element with nothing of its own to do with a
-    /// press: a press there moves the window, and a secondary click opens the window menu.
+    /// A `.window_drag()`, `.window_drag_only()`, or `.window_drag_thresholded()` element with
+    /// nothing of its own to do with a press: a press there moves the window, and a secondary
+    /// click opens the window menu.
     #[doc(hidden)] pub fn bare_drag_region(&self, t: usize) -> bool {
-        let n = &self.tree.nodes[t];
+        let n = self.tree.node(t);
         n.window_drag().is_drag() && n.handlers.on_press.is_none() && n.handlers.on_double_press.is_none() && n.handlers.on_drag.is_none()
             && n.handlers.drag_out.is_none() && self.textbox_input(t).is_none()
     }
@@ -317,7 +318,7 @@ impl RuntimeCore {
     /// there starts an interactive OS/compositor window resize from `edge`, and hover shows the
     /// matching resize cursor unless overridden.
     #[doc(hidden)] pub fn bare_resize_edge(&self, t: usize) -> Option<crate::ResizeEdge> {
-        let n = &self.tree.nodes[t];
+        let n = self.tree.node(t);
         let crate::el::WindowDrag::Resize(edge) = n.window_drag() else { return None };
         (n.handlers.on_press.is_none()
             && n.handlers.on_double_press.is_none()
@@ -334,13 +335,15 @@ impl RuntimeCore {
         self.commit.commits
     }
 
-    /// A `.window_drag()` element that Windows may answer `HTCAPTION` for directly: bare as
-    /// [`Self::bare_drag_region`] defines it, with no secondary, middle, hover, pointer-move or
-    /// gesture handler of its own that needs client messages over it.
+    /// A `.window_drag()` or `.window_drag_only()` element that Windows may answer `HTCAPTION` for
+    /// directly: bare as [`Self::bare_drag_region`] defines it, not `El::window_drag_thresholded`,
+    /// and with no secondary, middle, hover, pointer-move or gesture handler of its own that needs
+    /// client messages over it.
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn win32_bare_drag_region(&self, t: usize) -> bool {
-        let n = &self.tree.nodes[t];
+        let n = self.tree.node(t);
         self.bare_drag_region(t)
+            && n.window_drag() != crate::el::WindowDrag::Thresholded
             && n.handlers.on_secondary_press.is_none()
             && n.handlers.on_middle_press.is_none()
             && n.handlers.on_hover.is_none()
@@ -350,7 +353,8 @@ impl RuntimeCore {
     }
 
     /// Committed bare `.window_drag()` hit-test region in top-to-bottom paint order and window
-    /// points, empty while any modal is active or when no bare drag region is drawn.
+    /// points, keeping only modal-exempt chrome active while a whole-window modal is open (and
+    /// empty when no bare drag region is eligible).
     ///
     /// Keeps only hits overlapping the union bounds of bare drag regions (from the bottommost bare
     /// drag region upward), plus any non-drag tooltip regions above them, so Windows'
@@ -358,14 +362,15 @@ impl RuntimeCore {
     /// selectable text, `.no_window_drag()` elements, overlays and tooltips in `HTCLIENT`.
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn window_drag_hits(&self) -> Vec<DragHit> {
-        if self.has_window_modal() { return Vec::new(); }
+        let exempt_only = self.has_window_modal();
+        if exempt_only && !self.has_modal_exempt() { return Vec::new(); }
         let help = self.hit.help_hits();
         let init = ([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], None::<usize>, help.len(), Vec::new());
         let (_, _, _, out) = self.visit_window_drag_source_hits(
             init,
             |(bounds, min_idx, _, _), idx, id, r| {
-                let Some(&i) = self.tree.node_index.get(&id) else { return };
-                if self.subtree_exiting(i) || !self.allowed(i) || !self.win32_bare_drag_region(i) { return; }
+                let Some(i) = self.tree.slot_of_id(id) else { return };
+                if self.subtree_exiting(i) || !self.allowed(i) || !self.win32_bare_drag_region(i) || (exempt_only && !self.is_modal_exempt(i)) { return; }
                 let rect = self.to_window(self.hit_screen_rect(id, r));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] { return; }
                 min_idx.get_or_insert(idx);
@@ -380,18 +385,18 @@ impl RuntimeCore {
                 while *hi > 0 && help[*hi - 1].2 > idx {
                     *hi -= 1;
                     let (hid, hr, _, link) = help[*hi];
-                    let Some(&j) = self.tree.node_index.get(&hid) else { continue };
+                    let Some(j) = self.tree.slot_of_id(hid) else { continue };
                     if self.subtree_exiting(j) || !self.allowed(j) || self.win32_bare_drag_region(j) || self.help_text(j, link).is_none() { continue; }
                     let rect = self.to_window(self.hit_screen_rect(hid, hr));
                     if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps(rect) { continue; }
                     out.push(DragHit { rect, drag: false, double_click: false });
                 }
-                let Some(&i) = self.tree.node_index.get(&id) else { return };
+                let Some(i) = self.tree.slot_of_id(id) else { return };
                 if self.subtree_exiting(i) || !self.allowed(i) { return; }
                 let rect = self.to_window(self.hit_screen_rect(id, r));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps(rect) { return; }
-                let drag = self.win32_bare_drag_region(i);
-                let double_click = drag && self.tree.nodes[i].window_drag() == crate::el::WindowDrag::Drag;
+                let drag = self.win32_bare_drag_region(i) && (!exempt_only || self.is_modal_exempt(i));
+                let double_click = drag && self.tree.node(i).window_drag().allows_double_click();
                 out.push(DragHit { rect, drag, double_click });
             },
         );

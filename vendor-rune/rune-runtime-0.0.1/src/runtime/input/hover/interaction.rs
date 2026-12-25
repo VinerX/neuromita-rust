@@ -1,6 +1,25 @@
 //! Retargets the hover, press and press-scale tracks from the current pointer state.
-use super::hold::{FlipKind, retain_active_track, track_active_id};
+use super::hold::{FlipKind, anim_acts_at_target, retain_active_track, track_active_id};
 use super::*;
+
+/// Restores cleared `HoverHold` scratch buffers on return or unwind without `catch_unwind`.
+struct InteractionScratchGuard<'a> {
+    rt: &'a mut RuntimeCore,
+    candidates: Vec<u32>,
+    shared: Vec<Rc<str>>,
+    reuse_candidates: bool,
+}
+
+impl Drop for InteractionScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.clear();
+        self.rt.pointer.hover_hold.shared_hovered = std::mem::take(&mut self.shared);
+        if self.reuse_candidates {
+            self.candidates.clear();
+            self.rt.pointer.hover_hold.candidates = std::mem::take(&mut self.candidates);
+        }
+    }
+}
 
 impl RuntimeCore {
     /// Retargets node `i`'s press paint, scale, and offset tracks (`P_PRESS`, `P_PRESS_SCALE`,
@@ -13,17 +32,21 @@ impl RuntimeCore {
         down: bool,
         active_tracks: &mut Vec<NodeId>,
     ) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let tracks_press = n.vis.tracks_press();
-        let (press_scale, press_offset) =
-            n.handlers.get().map_or((None, None), |h| (h.press_scale_opt(), h.press_offset));
-        if (!tracks_press && press_scale.is_none() && press_offset.is_none())
+        let press_scale = n.press_scale_opt(self.node_target(i));
+        let press_offset = n.handlers.get().and_then(|h| h.press_offset);
+        let snap_reduced = self.reduced_motion && n.press_snap_reduced();
+        let id = n.id;
+        let has_stale_scale = press_scale.is_none()
+            && (self.scene.store().has(id, P_PRESS_SCALE)
+                || self.scene.store().has(id, P_PRESS_SCALE_Y));
+        if (!tracks_press && press_scale.is_none() && !has_stale_scale && press_offset.is_none())
             || self.subtree_exiting(i)
         {
             return false;
         }
         let press_motion = n.vis.cold.get().and_then(|c| c.press_motion.as_deref()).copied();
-        let id = n.id;
         // A touch press cancelled by a scroll pan drops its visual pressed state immediately
         // instead of playing a release spring while the list scrolls.
         if !down && self.is_cancelled_touch_press(n.path.as_str()) {
@@ -51,8 +74,8 @@ impl RuntimeCore {
         }
         if self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != press_want {
             changed = true;
-            if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS, 0.0, press_want) {
-                self.scene.animate(
+            if self.scene_ready_from_rest_at(i, id, P_PRESS, 0.0, press_want) {
+                self.scene_animate_at(i,
                     id,
                     P_PRESS,
                     press_want,
@@ -61,7 +84,7 @@ impl RuntimeCore {
             }
         }
         if let Some([sx, sy]) = press_scale {
-            let active = down && !self.reduced_motion;
+            let active = down && (!self.reduced_motion || snap_reduced);
             let non_uniform = sx != sy;
             let want_x = if active { sx } else { 1.0 };
             let want_y = if active && non_uniform { sy } else { 1.0 };
@@ -69,27 +92,39 @@ impl RuntimeCore {
             // Switching a held node from non-uniform to uniform clears `P_PRESS_SCALE_Y`
             // immediately so it returns cleanly to the zero-layer crisp uniform fast path.
             if active && !non_uniform && self.scene.store().has(id, P_PRESS_SCALE_Y) {
-                self.scene.set(id, P_PRESS_SCALE_Y, 1.0);
+                self.scene_set_at(i, id, P_PRESS_SCALE_Y, 1.0);
                 self.scene.store_mut().remove(id, P_PRESS_SCALE_Y);
                 changed = true;
             }
             let y_active = non_uniform
                 || self.scene.store().is_animating(id, P_PRESS_SCALE_Y)
                 || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
-                || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
+                || self.scene_get_at(i, id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
             if want_x != 1.0 || (y_active && want_y != 1.0) {
                 track_active_id(active_tracks, id);
             }
             if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want_x {
                 changed = true;
-                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want_x) {
-                    self.scene.animate(id, P_PRESS_SCALE, want_x, anim);
+                if snap_reduced {
+                    self.scene_set_at(i, id, P_PRESS_SCALE, want_x);
+                } else if self.scene_ready_from_rest_at(i, id, P_PRESS_SCALE, 1.0, want_x) {
+                    self.scene_animate_at(i, id, P_PRESS_SCALE, want_x, anim);
                 }
             }
             if y_active && self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != want_y {
                 changed = true;
-                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE_Y, 1.0, want_y) {
-                    self.scene.animate(id, P_PRESS_SCALE_Y, want_y, anim);
+                if snap_reduced {
+                    self.scene_set_at(i, id, P_PRESS_SCALE_Y, want_y);
+                } else if self.scene_ready_from_rest_at(i, id, P_PRESS_SCALE_Y, 1.0, want_y) {
+                    self.scene_animate_at(i, id, P_PRESS_SCALE_Y, want_y, anim);
+                }
+            }
+        } else if has_stale_scale {
+            for prop in [P_PRESS_SCALE, P_PRESS_SCALE_Y] {
+                if self.scene.store().has(id, prop) {
+                    self.scene_set_at(i, id, prop, 1.0);
+                    self.scene.store_mut().remove(id, prop);
+                    changed = true;
                 }
             }
         }
@@ -103,8 +138,8 @@ impl RuntimeCore {
             for (prop, target) in [(P_PRESS_OX, want[0]), (P_PRESS_OY, want[1])] {
                 if self.scene.store().target(id, prop).unwrap_or(0.0) != target {
                     changed = true;
-                    if paint_tracks::ready_from_rest(&mut self.scene, id, prop, 0.0, target) {
-                        self.scene.animate(id, prop, target, anim);
+                    if self.scene_ready_from_rest_at(i, id, prop, 0.0, target) {
+                        self.scene_animate_at(i, id, prop, target, anim);
                     }
                 }
             }
@@ -118,11 +153,26 @@ impl RuntimeCore {
         })
     }
 
+    #[doc(hidden)] pub fn press_group_above(&self, i: usize) -> Option<usize> {
+        std::iter::successors(self.tree.node(i).parent(), |&p| self.tree.node(p).parent())
+            .find(|&p| self.tree.node(p).is_press_group())
+    }
+
     fn press_down_node(&self, i: usize, captured: Option<&str>) -> bool {
         if !self.allowed(i) || (self.tree.has_disabled && self.node_disabled(i)) {
             return false;
         }
-        let n = &self.tree.nodes[i];
+        let target = if self.tree.node(i).is_group_press()
+            && let Some(g) = self.press_group_above(i)
+        {
+            if !self.allowed(g) || (self.tree.has_disabled && self.node_disabled(g)) {
+                return false;
+            }
+            g
+        } else {
+            i
+        };
+        let n = self.tree.node(target);
         if self.kbd.armed_space.node() == Some(n.id) {
             return true;
         }
@@ -130,11 +180,11 @@ impl RuntimeCore {
             self.pointer.press_visual_active()
                 && !self.pointer.press_held().is_some_and(|h| h.modified_press.is_some())
         } else if self.pointer.secondary_held() {
-            !self.pointer.left() && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y))
+            !self.pointer.left() && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(target, x, y))
         } else {
             false
         };
-        let tinted = !self.pointer.left() && self.pointer.tint_path() == Some(n.path.as_str()) && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y));
+        let tinted = !self.pointer.left() && self.pointer.tint_path() == Some(n.path.as_str()) && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(target, x, y));
         (captured == Some(n.path.as_str()) && capture_inside) || tinted
     }
 
@@ -154,30 +204,46 @@ impl RuntimeCore {
             return false;
         }
         let top = known_top.unwrap_or_else(|| self.pos_top());
+        if let Some(prev) = self.pointer.last_interaction
+            && top.is_some()
+            && prev.top_pos() == top
+            && !self.pointer.hover_hold.held()
+            && !self.pointer.secondary_held()
+            && self.pointer.tint_path().is_none()
+            && prev == self.interaction_stamp_with_top(Some(top))
+        {
+            if !self.pointer.hover_hold.flips_ready {
+                self.pointer.hover_hold.candidates.clear();
+            }
+            return false;
+        }
+        if self.tree.fresh_node_lists(self.commit.commit_gen()).is_none() {
+            let _ = self.node_lists();
+        }
         // Preserve pending precomputed `candidates` when `refresh_hover_for_build` has already
         // armed `flips_ready` for the upcoming `update_interaction` pass.
         let reuse_candidates = !self.pointer.hover_hold.flips_ready;
-        let mut candidates = if reuse_candidates {
+        let candidates = if reuse_candidates {
             std::mem::take(&mut self.pointer.hover_hold.candidates)
         } else {
             Vec::new()
         };
-        let mut shared = std::mem::take(&mut self.pointer.hover_hold.shared_hovered);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.fill_candidates(top, None, &mut candidates);
-            self.fill_shared_hovered(top, &candidates, &mut shared);
-            self.interaction_changes_in(top, &candidates, &shared)
-        }));
-        shared.clear();
-        self.pointer.hover_hold.shared_hovered = shared;
-        if reuse_candidates {
-            candidates.clear();
-            self.pointer.hover_hold.candidates = candidates;
-        }
-        match res {
-            Ok(changed) => changed,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
+        let shared = std::mem::take(&mut self.pointer.hover_hold.shared_hovered);
+        let mut guard = InteractionScratchGuard {
+            rt: self,
+            candidates,
+            shared,
+            reuse_candidates,
+        };
+        guard.rt.fill_candidates(top, None, &mut guard.candidates);
+        guard
+            .rt
+            .fill_shared_hovered(top, &guard.candidates, &mut guard.shared);
+        let changed = guard
+            .rt
+            .interaction_changes_in(top, &guard.candidates, &guard.shared);
+        drop(guard);
+        changed
     }
 
     fn interaction_changes_in(
@@ -190,9 +256,9 @@ impl RuntimeCore {
         let alone = self.hovered_alone_in(top, candidates);
         for &idx in candidates {
             let i = idx as usize;
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (press_scale, press_offset) =
-                n.handlers.get().map_or((None, None), |h| (h.press_scale_opt(), h.press_offset));
+                (n.press_scale_opt(self.node_target(i)), n.handlers.get().and_then(|h| h.press_offset));
             if self.tree.has_group_motion
                 && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())
                 && self.member_flip(i, top, hover_cap, alone, shared).is_some_and(|f| f.changed)
@@ -218,18 +284,26 @@ impl RuntimeCore {
             if self.hover_flip(i, top, hover_cap, alone, shared).is_some_and(|f| f.changed) {
                 return true;
             }
+            let id = n.id;
+            if press_scale.is_none()
+                && (self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != 1.0
+                    || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
+                    || self.scene_get_at(i, id, P_PRESS_SCALE).unwrap_or(1.0) != 1.0
+                    || self.scene_get_at(i, id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0)
+            {
+                return true;
+            }
             if !n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none() {
                 continue;
             }
             let down = self.press_down_node(i, captured);
-            let id = n.id;
             if n.vis.tracks_press()
                 && self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != down as u8 as f32
             {
                 return true;
             }
             if let Some([sx, sy]) = press_scale {
-                let active = down && !self.reduced_motion;
+                let active = down && (!self.reduced_motion || n.press_snap_reduced());
                 let non_uniform = sx != sy;
                 let want_x = if active { sx } else { 1.0 };
                 if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want_x {
@@ -241,7 +315,7 @@ impl RuntimeCore {
                 let y_active = non_uniform
                     || self.scene.store().is_animating(id, P_PRESS_SCALE_Y)
                     || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
-                    || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
+                    || self.scene_get_at(i, id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
                 if y_active {
                     let want_y = if active && non_uniform { sy } else { 1.0 };
                     if self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != want_y {
@@ -281,7 +355,7 @@ impl RuntimeCore {
         let next_alone = if flips_ready {
             self.pointer.hover_hold.pending_alone
         } else if self.tree.has_hover_or_press_visuals {
-            if self.tree.has_group_motion || self.tree.has_hover_share || self.tree.has_group_scale {
+            if self.tree.fresh_node_lists(self.commit.commit_gen()).is_none() {
                 let _ = self.node_lists();
             }
             let top = self.pos_top();
@@ -297,9 +371,10 @@ impl RuntimeCore {
         if self.tree.has_hover_or_press_visuals {
             for &idx in &candidates {
                 let i = idx as usize;
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let has_press_visual = n.vis.tracks_press()
-                    || n.handlers.get().is_some_and(|h| h.has_press_scale() || h.press_offset.is_some());
+                    || n.has_press_scale()
+                    || n.handlers.get().is_some_and(|h| h.press_offset.is_some());
                 if !has_press_visual || self.subtree_exiting(i) {
                     continue;
                 }
@@ -324,30 +399,39 @@ impl RuntimeCore {
         let mut unseen: Option<Vec<bool>> = None;
         for f in flips.drain(..) {
             if !f.changed {
+                let target = f.on as u8 as f32;
                 if f.on { track_active_id(&mut active_tracks, f.id); }
-                if !self.scene.store().has(f.id, P_HOVER) { self.scene.set(f.id, P_HOVER, 0.0); }
-                self.scene.animate(f.id, P_HOVER, f.on as u8 as f32, f.anim);
+                let store = self.scene.store();
+                if anim_acts_at_target(f.anim)
+                    || store.is_animating(f.id, P_HOVER)
+                    || store.target(f.id, P_HOVER).unwrap_or(0.0) != target
+                {
+                    if !self.scene.store().has(f.id, P_HOVER) {
+                        self.scene_set_at(f.i, f.id, P_HOVER, 0.0);
+                    }
+                    self.scene_animate_at(f.i, f.id, P_HOVER, target, f.anim);
+                }
                 continue;
             }
             if held && !f.now && (f.on || !self.hand_carries(f.i)) { continue; }
             if f.on { track_active_id(&mut active_tracks, f.id); }
             let (prop, rest) = (f.kind.prop(), f.kind.rest());
-            if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, f.target) {
+            if self.scene_ready_from_rest_at(f.i, f.id, prop, rest, f.target) {
                 if f.kind == FlipKind::Hover && unseen.get_or_insert_with(|| self.drew_nothing()).get(f.i).copied().unwrap_or(false) {
-                    self.scene.set(f.id, prop, f.target);
+                    self.scene_set_at(f.i, f.id, prop, f.target);
                 } else {
-                    self.scene.animate(f.id, prop, f.target, f.anim);
+                    self.scene_animate_at(f.i, f.id, prop, f.target, f.anim);
                 }
             }
             changed = true;
         }
-        active_tracks.retain(|&id| self.tree.node_index.get(&id).copied().is_some_and(|i| {
+        active_tracks.retain(|&id| self.tree.slot_of_id(id).is_some_and(|i| {
             let ex = self.subtree_exiting(i);
-            retain_active_track(&mut self.scene, &self.tree.nodes[i], ex, id, &mut changed)
+            { let geom = self.tree.geom(&self.commit.layout); let n = self.tree.node(i); retain_active_track(&mut self.scene, n, geom.target_of(n, geom.origin(i)), ex, id, &mut changed) }
         }));
         self.pointer.hover_hold.active_alone = if held {
             self.pointer.hover_hold.active_alone.filter(|&id| {
-                self.tree.node_index.get(&id).copied().is_some_and(|i| self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && (next_alone == Some(id) || !self.hand_carries(i)))
+                self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && (next_alone == Some(id) || !self.hand_carries(i)))
             })
         } else if !self.pointer.hovers() { None } else { next_alone };
         self.pointer.hover_hold.active_tracks = active_tracks;
@@ -358,7 +442,7 @@ impl RuntimeCore {
         // `hover_dirty` set so `finish_paint_frame` still runs `refresh_hover_for_build`
         // to emit hovered / hover_within / link transitions.
         self.pointer.hover_dirty = !from_build && was_held && !held;
-        self.pointer.last_interaction = Some(self.interaction_stamp());
+        self.pointer.last_interaction = Some(self.interaction_stamp_with_top(top_cached));
         changed
     }
 }
@@ -366,10 +450,10 @@ impl RuntimeCore {
 /// Snaps track `prop` of node `id` back to `rest` immediately when it is away from rest.
 fn snap_track_to_rest(scene: &mut Scene, id: NodeId, prop: Prop<f32>, rest: f32) -> bool {
     if !scene.store().has(id, prop)
-        || (scene.store().target(id, prop) == Some(rest) && scene.get(id, prop) == Some(rest))
+        || (scene.store().target(id, prop) == Some(rest) && scene_access::get_custom(scene, id, prop) == Some(rest))
     {
         return false;
     }
-    scene.set(id, prop, rest);
+    scene_access::set_mounted(scene, id, prop, rest);
     true
 }

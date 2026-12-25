@@ -2,7 +2,7 @@
 //! view without a `Cx`.
 
 use super::*;
-use crate::runtime::layout_read::{scoped_key, size, window_key};
+use crate::runtime::layout_read::{encode_user_key, scoped_key, size, window_key};
 
 /// Records a `Cx::window_size` read for the memo building, if any.
 #[doc(hidden)] pub fn read_window_size(size: (f32, f32)) {
@@ -24,6 +24,23 @@ use crate::runtime::layout_read::{scoped_key, size, window_key};
     record(|| Read::VisibleViewport(rect));
 }
 
+/// Records a `Cx::keyboard_inset` or `Cx::keyboard_inset_target` read for the memo building, if any.
+#[doc(hidden)] pub fn read_keyboard_inset() {
+    record(|| Read::KeyboardInset);
+}
+
+/// Records a `Cx::keyboard_shift` policy call on the active memo scope and innermost recording
+/// frame (if any) so reused memos replay it in last-call-wins order.
+#[doc(hidden)] pub fn record_keyboard_shift(policy: crate::KeyboardShift) {
+    SCOPES.with_borrow_mut(|scopes| {
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return };
+        s.replayed.keyboard_shift = Some(policy);
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::KeyboardShift(policy)], &[], &[], &[]);
+        }
+    });
+}
+
 /// Records a `Cx::unoccluded_viewport_size` read for the memo building, if any.
 #[doc(hidden)] pub fn read_unoccluded_viewport_size(size: (f32, f32)) {
     record(|| Read::UnoccludedViewportSize(size));
@@ -37,6 +54,16 @@ use crate::runtime::layout_read::{scoped_key, size, window_key};
 /// Records a `Cx::window_focused` read for the memo building, if any.
 #[doc(hidden)] pub fn read_window_focused(focused: bool) {
     record(|| Read::WindowFocused(focused));
+}
+
+/// Records a `Cx::a11y_active` read for the memo building, if any.
+#[doc(hidden)] pub fn read_a11y_active(active: bool) {
+    record(|| Read::A11yActive(active));
+}
+
+/// Records a `Cx::system_screen_reader` read for the memo building, if any.
+#[doc(hidden)] pub fn read_system_screen_reader(cell: &Rc<Cell<bool>>, active: bool) {
+    record(|| Read::SystemScreenReader(Rc::clone(cell), active));
 }
 
 /// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
@@ -95,6 +122,16 @@ use crate::runtime::layout_read::{scoped_key, size, window_key};
     record(|| Read::ShortcutsInhibitStatus(Rc::clone(cell), value));
 }
 
+/// Records a `Cx::blur_allowed` read for the memo building, if any.
+#[doc(hidden)] pub fn read_blur_allowed(cell: &Rc<Cell<bool>>, value: bool) {
+    record(|| Read::BlurAllowed(Rc::clone(cell), value));
+}
+
+/// Records a `Cx::current_url` read for the memo building, if any.
+#[doc(hidden)] pub fn read_current_url(cell: &Rc<Cell<u64>>, generation: u64) {
+    record(|| Read::CurrentUrl(Rc::clone(cell), generation));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 #[doc(hidden)] pub fn read_caret(key: &str, rect: Option<[f32; 4]>) {
     record(|| Read::Caret(Rc::from(key), rect));
@@ -133,12 +170,16 @@ use crate::runtime::layout_read::{scoped_key, size, window_key};
 /// [`Cx::layout`](crate::Cx::layout) for a component that builds inside a view without taking
 /// [`Cx`](crate::Cx); `None` outside a view build.
 pub fn layout(key: &str) -> Option<[f32; 4]> {
+    let key = encode_user_key(key);
+    let key = key.as_ref();
     read_outside_cx(key, |rect| Read::Layout(Rc::from(key), rect)).flatten()
 }
 
 /// [`Cx::layout_with`](crate::Cx::layout_with) for a component that builds inside a view
 /// without taking [`Cx`](crate::Cx); `None` outside a view build.
 pub fn layout_with<T: PartialEq + 'static>(key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+    let key = encode_user_key(key);
+    let key = key.as_ref();
     let mut value = None;
     let found = read_outside_cx(key, |rect| {
         value = rect.map(&f);

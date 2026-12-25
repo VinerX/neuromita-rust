@@ -128,7 +128,7 @@ fn simulate_gpu_upload(core: &mut RuntimeCore) {
 }
 
 fn shaped_paragraph_count(rt: &Runtime<NoteState>) -> usize {
-    let node = rt.core().tree.nodes.iter().find(|n| n.named("note")).expect("note input mounted");
+    let node = rt.core().tree.iter_nodes().find(|n| n.named("note")).expect("note input mounted");
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
         panic!("expected ParagraphLayout on multiline note");
     };
@@ -235,7 +235,6 @@ impl FrameHost for MockWebTextFillHost {
         let quiet = web_quiet_candidate(WebQuietGate {
             draw: WebDrawKind::Gpu,
             touch,
-            pose_only: false,
             has_valid_presented: Presented::is_valid(&self.last_presented),
             has_shown_presented: Presented::has_shown(&self.last_presented),
             text_fill_only_animating: rt.text_fill_only_animating(),
@@ -247,8 +246,6 @@ impl FrameHost for MockWebTextFillHost {
             in_canvas_visible: self.in_canvas_visible,
             has_pending_native_view_focus: self.has_pending_native_view_focus,
             srgb_matches: self.srgb_blend == rt.srgb_blend(),
-            has_busy_retained: rt.has_busy_retained_layers(),
-            wants_pending_pose_arm: rt.wants_pending_pose_arm(),
             has_pending_input: rt.has_pending_input(),
             keys_queued: rt.keys_queued(),
             drag_ends_pending: rt.drag_ends_pending(),
@@ -285,7 +282,6 @@ impl FrameHost for MockWebTextFillHost {
             &self.config,
             WebUnchangedInput {
                 looped: false,
-                pose_only: false,
                 touch,
                 animating: info.animating,
                 in_canvas_animating: self.in_canvas_animating,
@@ -316,7 +312,6 @@ impl FrameHost for MockWebTextFillHost {
         let active = info.animating
             || wants
             || urgent
-            || rt.retained_present_animating()
             || rt.has_pending_input()
             || !self.frame_touch.is_untouched();
         if active {
@@ -336,7 +331,6 @@ impl FrameHost for MockWebTextFillHost {
                 && !self.checking_gpu
                 && !rt.stale()
                 && rt.host.window_frame.is_none()
-                && !rt.has_busy_retained_layers()
                 && !self.compositor_draws_own
             {
                 Presented::mark_valid(&mut self.last_presented);
@@ -389,8 +383,6 @@ impl FrameHost for MockWebTextFillHost {
             stale: rt.stale(),
             has_window_frame: rt.host.window_frame.is_some(),
             has_window_opacity: rt.host.window_opacity.is_some(),
-            pose_only: false,
-            has_busy_retained: rt.has_busy_retained_layers(),
             has_pending_input: rt.has_pending_input(),
             keys_queued: rt.keys_queued(),
             drag_ends_pending: rt.drag_ends_pending(),
@@ -401,7 +393,6 @@ impl FrameHost for MockWebTextFillHost {
                 || rt.has_pending_subtree_captures(),
             has_pending_after_presented: rt.has_pending_after_presented(),
             has_pending_native_view_focus: self.has_pending_native_view_focus,
-            wants_pending_pose_arm: rt.wants_pending_pose_arm(),
         }) {
             WebPresentedRecord::RecordResting => Presented::record_core(
                 &mut self.last_presented, rt, &self.config, self.compositor_draws_own,
@@ -546,7 +537,6 @@ fn one_pixel_visual_change_and_stale_flags_fail_closed_during_text_fill() {
 
     let base = WebUnchangedInput {
         looped: false,
-        pose_only: false,
         touch: WebFrameTouch::Untouched,
         animating: true,
         in_canvas_animating: false,
@@ -581,7 +571,6 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
     let g = WebQuietGate {
         draw: WebDrawKind::Gpu,
         touch: WebFrameTouch::Untouched,
-        pose_only: false,
         has_valid_presented: false,
         has_shown_presented: true,
         text_fill_only_animating: true,
@@ -593,8 +582,6 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
         in_canvas_visible: false,
         has_pending_native_view_focus: false,
         srgb_matches: true,
-        has_busy_retained: false,
-        wants_pending_pose_arm: false,
         has_pending_input: false,
         keys_queued: false,
         drag_ends_pending: false,
@@ -613,7 +600,6 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
         ("non-gpu", WebQuietGate { draw: WebDrawKind::Cpu, ..g }),
         ("touch full", WebQuietGate { touch: WebFrameTouch::Full, ..g }),
         ("touch scroll", WebQuietGate { touch: WebFrameTouch::ScrollOnly, ..g }),
-        ("pose_only", WebQuietGate { pose_only: true, ..g }),
         ("no shown", WebQuietGate { has_shown_presented: false, ..g }),
         ("not text_fill_only", WebQuietGate { text_fill_only_animating: false, ..g }),
         ("frame_cap_urgent", WebQuietGate { frame_cap_urgent: true, ..g }),
@@ -624,8 +610,6 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
         ("in_canvas_visible", WebQuietGate { in_canvas_visible: true, ..g }),
         ("native_view_focus", WebQuietGate { has_pending_native_view_focus: true, ..g }),
         ("srgb mismatch", WebQuietGate { srgb_matches: false, ..g }),
-        ("busy_retained", WebQuietGate { has_busy_retained: true, ..g }),
-        ("wants_pose_arm", WebQuietGate { wants_pending_pose_arm: true, ..g }),
         ("pending_input", WebQuietGate { has_pending_input: true, ..g }),
         ("keys_queued", WebQuietGate { keys_queued: true, ..g }),
         ("drag_ends_pending", WebQuietGate { drag_ends_pending: true, ..g }),
@@ -655,8 +639,6 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
         stale: false,
         has_window_frame: false,
         has_window_opacity: false,
-        pose_only: false,
-        has_busy_retained: false,
         has_pending_input: false,
         keys_queued: false,
         drag_ends_pending: false,
@@ -666,7 +648,6 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
         has_pending_captures: false,
         has_pending_after_presented: false,
         has_pending_native_view_focus: false,
-        wants_pending_pose_arm: false,
     };
     assert_eq!(classify_web_presented_record(r), WebPresentedRecord::RecordTextFillShown);
     assert_eq!(
@@ -691,7 +672,8 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
     }
 
     let start = crate::time::now();
-    let mut host = MockWebTextFillHost::new(start, 10_000, false, FrameCap::default());
+    // 50_000 lines keeps lazy text fill active across all disqualifier ticks on Apple Silicon after #9446's lazy glyph masks and ASCII breaker speedup.
+    let mut host = MockWebTextFillHost::new(start, 50_000, false, FrameCap::default());
     assert_eq!(host.run_at(start), Outcome::Presented);
     let mut t = start + Duration::from_millis(16);
     assert_eq!(host.run_at(t), Outcome::Unchanged);
@@ -830,7 +812,8 @@ fn frame_cap_paces_skipped_text_fill_and_preserves_rest_past_two_point_five_seco
 
     // Unfocused host runs skipped active text fill > 2.5 s at 4 fps: Rest stays Drawing (0 give-backs).
     let mut host_cap = FrameCap::new(Some(ambient), Some(unfocused), false);
-    let mut host = MockWebTextFillHost::new(start, 10_000, false, host_cap);
+    // 50_000 lines keeps lazy text fill active past 11 1.5 ms budget frames on Apple Silicon after #9446's lazy glyph masks and ASCII breaker speedup.
+    let mut host = MockWebTextFillHost::new(start, 50_000, false, host_cap);
     assert_eq!(host.run_at(start), Outcome::Presented);
     assert_eq!(host.rest_give_backs, 0);
 

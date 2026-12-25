@@ -6,7 +6,7 @@ use super::*;
 const MAX_POOLED_RANGES: usize = 4;
 const MAX_POOLED_RANGE_CAP: usize = 4096;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static RANGE_POOL: std::cell::RefCell<Vec<Vec<(usize, usize, usize)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -118,11 +118,6 @@ impl PaintState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn scale_settling(&self) -> bool {
-        self.scale_frame.is_some() || self.pixel_snap.easing()
-    }
-
-    #[inline]
     #[doc(hidden)] pub fn seen(&self) -> &BitVec {
         &self.seen
     }
@@ -130,69 +125,6 @@ impl PaintState {
     #[inline]
     #[doc(hidden)] pub fn was_seen(&self, i: usize, default: bool) -> bool {
         self.seen.get(i).copied().unwrap_or(default)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn prune_static_scales(&mut self, scene: &Scene) {
-        if !self.static_scales.is_empty() {
-            self.static_scales.retain(|id, _| scene.contains(*id));
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn record_static_scale_target(&mut self, id: NodeId, target: f32) {
-        self.static_scales.insert(id, ScaleSettle::Still(target));
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[inline]
-    #[doc(hidden)] pub fn tracks_static_scale(&self, id: NodeId) -> bool {
-        self.static_scales.contains_key(&id)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn prune_caches(
-        &mut self,
-        has_cache: bool,
-        scene: &Scene,
-        resident_caches: &mut std::collections::HashMap<u64, u64>,
-    ) {
-        if !has_cache {
-            if !self.node_caches.is_empty() { self.node_caches.clear(); }
-            if !resident_caches.is_empty() { resident_caches.clear(); }
-        } else {
-            if !self.node_caches.is_empty() {
-                self.node_caches.retain(|id, _| scene.contains(*id));
-            }
-            if !resident_caches.is_empty() {
-                resident_caches.retain(|id, _| scene.contains(NodeId(*id)));
-            }
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn begin_frame(&mut self) {
-        self.keep.frame += 1;
-        self.drawn_rect_wrote = false;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) {
-        self.keep.moved.extend(ids);
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn note_cycle_other_deadline(&mut self) {
-        self.keep.cycles.other_deadline();
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_cycle_check_clock(&mut self) -> Option<f64> {
-        self.keep.cycles.check_clock.take()
-    }
-
-    #[doc(hidden)] pub fn take_cycle_check_t(&mut self) -> Option<f64> {
-        self.keep.cycles.check_t.take()
     }
 
     #[inline]
@@ -312,28 +244,29 @@ impl PaintState {
         self.quads_copied
     }
 
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[inline]
-    #[doc(hidden)] pub fn text_quad_count(&self) -> usize {
-        self.text_quads.len()
-    }
 }
-// When `retained-paint` is disabled, `paint/keep/stub.rs` (outside this file fence) still owns
-// its own `EPOCH` counter; callers stay on `paint_keep::{next_epoch, current_epoch}` until the
-// paint crate extraction unifies them.
-static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+// Per-thread monotonic commit epoch counter re-exported by both `paint::keep` and
+// `paint::keep/stub`. `Runtime`, `Node`, and `PaintKeep` are strictly `!Send`, so keeping
+// `EPOCH` thread-local avoids cross-thread contention and spurious invalidation in parallel runs.
+rune_core::tls::thread_local! {
+    static EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
 
 /// A new commit epoch for a node built from its element.
 #[inline]
 #[doc(hidden)]
 pub fn next_epoch() -> u32 {
-    EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    EPOCH.with(|e| {
+        let cur = e.get();
+        e.set(cur.wrapping_add(1));
+        cur
+    })
 }
 
 #[inline]
 #[doc(hidden)]
 pub fn current_epoch() -> u32 {
-    EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+    EPOCH.with(std::cell::Cell::get)
 }
 
 const LARGE_ALLOC_BYTES: usize = 128 * 1024;
@@ -377,6 +310,28 @@ fn headroom_for<T>(len: usize, floor: usize) -> usize {
         bucket.max(floor.min(max_cap))
     } else {
         tight
+    }
+}
+
+/// Ensures `now` has room for `was_len` plus refill slack (`1.125×` below `128 KiB`, `1.25×` quarter-octave above).
+#[inline]
+#[doc(hidden)]
+pub fn reserve_twin_headroom<T>(now: &mut Vec<T>, was_len: usize, floor: usize) {
+    if was_len == 0 { return; }
+    let low = was_len.saturating_add((was_len >> 5).max((floor >> 2).min(16)));
+    if now.capacity() < low {
+        let target = headroom_for::<T>(was_len, floor);
+        if target > now.capacity() { let _res = now.try_reserve_exact(target - now.len()); }
+    }
+}
+
+/// Clears `v` and shrinks its capacity to `floor` when oversized.
+#[inline]
+#[doc(hidden)]
+pub fn shrink_tight_clear<T>(v: &mut Vec<T>, floor: usize) {
+    v.clear();
+    if v.capacity() > floor {
+        v.shrink_to(floor);
     }
 }
 
@@ -513,4 +468,74 @@ pub fn caret_radius_px(
         return 0.0;
     }
     (radius_pt * s * scale).clamp(0.0, rect[2].min(rect[3]).max(0.0) * 0.5)
+}
+
+/// Expands horizontal bounds `r_px` (`[x0, y0, x1, y1]`, device px) for a text leaf whose
+/// per-line [`LineLayout`](crate::LineLayout) overflows horizontally (`nowrap: true`) or outdents
+/// past its content origin (negative `first_line_x` / `wrap_x`). Returns `r_px` unchanged for all
+/// other nodes.
+#[inline]
+#[doc(hidden)]
+pub fn expand_text_line_layout_x(
+    n: &crate::runtime::Node,
+    inset: [f32; 4],
+    r_px: [f32; 4],
+    sc: f32,
+    s: f32,
+) -> [f32; 4] {
+    let Some(spec) = n.text_spec() else {
+        return r_px;
+    };
+    if spec.cold.line_layouts.is_empty() {
+        return r_px;
+    }
+    let has_nowrap = spec.cold.has_nowrap_line_layout();
+    let has_neg = spec.cold.has_negative_line_layout();
+    if !has_nowrap && !has_neg {
+        return r_px;
+    }
+    let Some(laid) = n.text_layout() else {
+        return r_px;
+    };
+    let flow = laid.view();
+    let ins_l = inset[0] * sc * s;
+    let ins_r = inset[2] * sc * s;
+    let x0_base = r_px[0] + ins_l;
+    let mut out = r_px;
+    if has_nowrap {
+        let caret_pad = if n.input.is_some() { 2.0 * sc * s } else { 0.0 };
+        out[2] = out[2].max(x0_base + flow.full_width() * sc + ins_r.max(caret_pad));
+    }
+    if let Some((lo, hi)) = flow.extent() {
+        out[0] = out[0].min(x0_base + lo * sc);
+        out[2] = out[2].max(x0_base + hi * sc);
+    }
+    out
+}
+
+impl crate::runtime::RuntimeCore {
+    /// Runs `f` on `host` with its runtime's [`crate::el::PassiveShapeMode`] set to `mode`,
+    /// restoring the previous mode even if `f` unwinds.
+    #[inline]
+    #[doc(hidden)]
+    pub fn with_passive_shape_mode_in<H: ?Sized, R>(
+        host: &mut H,
+        rt_mut: fn(&mut H) -> &mut Self,
+        mode: crate::el::PassiveShapeMode,
+        f: impl FnOnce(&mut H) -> R,
+    ) -> R {
+        struct Guard<'a, H: ?Sized> {
+            host: &'a mut H,
+            rt_mut: fn(&mut H) -> &mut RuntimeCore,
+            prev: crate::el::PassiveShapeMode,
+        }
+        impl<H: ?Sized> Drop for Guard<'_, H> {
+            fn drop(&mut self) {
+                (self.rt_mut)(self.host).paint.passive_shape_mode = self.prev;
+            }
+        }
+        let prev = std::mem::replace(&mut rt_mut(host).paint.passive_shape_mode, mode);
+        let guard = Guard { host, rt_mut, prev };
+        f(guard.host)
+    }
 }

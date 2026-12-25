@@ -34,30 +34,27 @@ fn assert_not_inline_always(file_label: &str, src: &str, fn_needle: &str) {
 
 #[test]
 fn paint_build_and_stage_boundaries_stay_outlined() {
-    let build = include_str!("../../../../rune-runtime/src/runtime/paint/build.rs");
-    let frame = include_str!("../../../../rune-runtime/src/runtime/paint/build/finish/frame.rs");
-    let finish = include_str!("../../../../rune-runtime/src/runtime/paint/build/finish.rs");
-    let finish_cold = include_str!("../../../../rune-runtime/src/runtime/paint/build/finish/cold.rs");
-    let build_cold = include_str!("../../../../rune-runtime/src/runtime/paint/build/cold.rs");
-    let layers_cold = include_str!("../../../../rune-runtime/src/runtime/paint/build/layers/cold.rs");
-    let prim_cold = include_str!("../../../../rune-runtime/src/runtime/paint/build/primitives/cold.rs");
-    let scroll_pose = include_str!("../../../../rune-runtime/src/runtime/paint/build/scroll_pose.rs");
-    let snapshot = include_str!("../../../../rune-runtime/src/runtime/paint/build/snapshot.rs");
-    let snap_node = include_str!("../../../../rune-runtime/src/runtime/paint/build/snapshot/node.rs");
-    let snap_headless = include_str!("../../../../rune-runtime/src/runtime/paint/build/snapshot/headless_step.rs");
-    let snap_text = include_str!("../../../../rune-runtime/src/runtime/paint/build/snapshot/text.rs");
-    let keep_copy = include_str!("../../../../rune-runtime/src/runtime/paint/keep/copy.rs");
-    let offscreen = include_str!("../../../../rune-runtime/src/runtime/paint/keep/layout_shift/offscreen.rs");
+    let build = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build.rs");
+    let frame = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/finish/frame.rs");
+    let finish = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/finish.rs");
+    let finish_cold = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/finish/cold.rs");
+    let build_cold = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/cold.rs");
+    let layers_cold = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/layers/cold.rs");
+    let prim_cold = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/primitives/cold.rs");
+    let scroll_pose = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/scroll_pose.rs");
+    let snapshot = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/snapshot.rs");
+    let snap_node = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/snapshot/node.rs");
+    let snap_headless = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/snapshot/headless_step.rs");
+    let snap_text = include_str!("../../../../rune-runtime-paint/src/runtime/paint/build/snapshot/text.rs");
+    let keep_copy = include_str!("../../../../rune-runtime-paint/src/runtime/paint/keep/copy.rs");
+    let offscreen = include_str!("../../../../rune-runtime-paint/src/runtime/paint/keep/layout_shift/offscreen.rs");
     let growth_rows = include_str!("../../../../rune-runtime/src/runtime/motion/growth_rows.rs");
-    let cache_layer = include_str!("../../../../rune-runtime/src/runtime/paint/cache_layer.rs");
-    let retained_fb = include_str!("../../../../rune-runtime/src/runtime/paint/retained/fallback/fresh_paint.rs");
-    let retained_latch = include_str!("../../../../rune-runtime/src/runtime/paint/retained/latch.rs");
-    let retained_cov = include_str!("../../../../rune-runtime/src/runtime/paint/retained/coverage.rs");
-    let shadow = include_str!("../../../../rune-runtime/src/runtime/paint/shadow.rs");
-    let slots = include_str!("../../../../rune-runtime/src/runtime/paint/slots.rs");
-    let rotate_box = include_str!("../../../../rune-runtime/src/runtime/paint/shape/rotate_box.rs");
-    let content_shape = include_str!("../../../../rune-runtime/src/runtime/paint/content/shape.rs");
-    let text_fill = include_str!("../../../../rune-runtime/src/runtime/text_fill.rs");
+    let cache_layer = include_str!("../../../../rune-runtime-paint/src/runtime/paint/cache_layer.rs");
+    let shadow = include_str!("../../../../rune-runtime-paint/src/runtime/paint/shadow.rs");
+    let slots = include_str!("../../../../rune-runtime-paint/src/runtime/paint/slots.rs");
+    let rotate_box = include_str!("../../../../rune-runtime-paint/src/runtime/paint/shape/rotate_box.rs");
+    let content_shape = include_str!("../../../../rune-runtime-paint/src/runtime/paint/content/shape.rs");
+    let text_fill = include_str!("../../../../rune-runtime-paint/src/runtime/text_fill.rs");
     let hit_reg = include_str!("../../../../rune-runtime/src/runtime/input/hit/register.rs");
 
     assert!(
@@ -69,7 +66,6 @@ fn paint_build_and_stage_boundaries_stay_outlined() {
     assert_outlined_never("finish/frame.rs", frame, "fn finish_paint_frame(");
     assert_not_inline_always("finish.rs", finish, "fn finish_node_paint(");
     assert_not_inline_always("snapshot.rs", snapshot, "fn paint_or_snapshot_node_box(");
-    assert_not_inline_always("retained/latch.rs", retained_latch, "fn maybe_prepare_retained_fallback_paint(");
 
     for (label, src, fns) in [
         (
@@ -152,16 +148,6 @@ fn paint_build_and_stage_boundaries_stay_outlined() {
         ("motion/growth_rows.rs", growth_rows, &["fn place_growth_rows_cold("][..]),
         ("paint/cache_layer.rs", cache_layer, &["fn prepare_cache_layers_cold("][..]),
         (
-            "retained/fallback/fresh_paint.rs",
-            retained_fb,
-            &["fn maybe_prepare_retained_fallback_paint_impl("][..],
-        ),
-        (
-            "retained/coverage.rs",
-            retained_cov,
-            &["fn activate_retained_viewport_children_cold("][..],
-        ),
-        (
             "paint/shadow.rs",
             shadow,
             &["fn push_node_outer_shadows(", "fn push_node_inset_shadows("][..],
@@ -209,7 +195,7 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
     let rewind = include_str!("../../../../rune-runtime/src/runtime/motion/rewind.rs");
     let latch = include_str!("../../../../rune-runtime/src/runtime/motion/live_latch/latch.rs");
     let exit_mask = include_str!("../../../../rune-runtime/src/runtime/paint/exit_mask.rs");
-    let text_flights = include_str!("../../../../rune-runtime/src/runtime/paint/text_flights.rs");
+    let text_flights = include_str!("../../../../rune-runtime-paint/src/runtime/paint/text_flights.rs");
     let layout_reports = include_str!("../../../../rune-runtime/src/runtime/layout_read/reports.rs");
     let visible = include_str!("../../../../rune-runtime/src/runtime/visible.rs");
     let bottom_reports = include_str!("../../../../rune-runtime/src/runtime/scroll/bottom/reports.rs");
@@ -238,6 +224,8 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
                 "fn follow_keeps_repaint_loop_cold(",
                 "fn edge_scroll_repaint_cold(",
                 "fn finish_motion_wakes_cold(",
+                "fn recommit_after_scroll_reads_cold(",
+                "fn scroll_reads_changed_after_tell_cold(",
             ][..],
         ),
         (
@@ -247,6 +235,7 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
                 "fn fire_frame_input_timers_cold(",
                 "fn release_pointer_for_popup_cold(",
                 "fn deliver_end_of_frame_requests_cold(",
+                "fn flush_pending_unprompted_scroll_read_cold(",
             ][..],
         ),
         ("frame/drain.rs", drain, &["fn run_action_queue_active("][..]),
@@ -258,7 +247,7 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
             &["fn open_urls(", "fn apply_history_urls("][..],
         ),
         ("motion/tracks/growth.rs", growth, &["fn step_growth_cold("][..]),
-        ("motion/tracks/loops.rs", loops, &["fn step_loops_into_scene_cold("][..]),
+        ("motion/tracks/loops.rs", loops, &["fn step_loops_into_scene_tree_cold("][..]),
         (
             "motion/props.rs",
             props,

@@ -2,6 +2,23 @@ use super::*;
 use crate::runtime::motion::live_check::fold_retained;
 use crate::{PhysicalInput, PhysicalKeyCode};
 
+pub(crate) fn is_modifier_key(code: PhysicalKeyCode) -> bool {
+    matches!(
+        code,
+        PhysicalKeyCode::ShiftLeft
+            | PhysicalKeyCode::ShiftRight
+            | PhysicalKeyCode::ControlLeft
+            | PhysicalKeyCode::ControlRight
+            | PhysicalKeyCode::AltLeft
+            | PhysicalKeyCode::AltRight
+            | PhysicalKeyCode::SuperLeft
+            | PhysicalKeyCode::SuperRight
+            | PhysicalKeyCode::Hyper
+            | PhysicalKeyCode::CapsLock
+            | PhysicalKeyCode::Fn
+    )
+}
+
 /// Gives a key press the host queued without `text` its logical `Key::Text` (a script's or a
 /// headless host's key), leaving `consumed_mods` as the host set it.
 #[doc(hidden)] pub fn pair_text(event: &mut PhysicalInput, key: Option<&KeyEvent>) {
@@ -335,6 +352,9 @@ impl RuntimeCore {
         } else if consumed {
             if !retained_only {
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
+            } else {
+                self.commit.note_retained_state_mutated();
             }
             if !local_only {
                 app.notify_state_changed();
@@ -345,14 +365,13 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn dispatch_physical(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, fallback: Option<Fallback>, logical_modifier: Option<crate::Modifier>, tx: &mut Tx) -> bool {
         tx.by_keys = true;
         use crate::PhysicalKeyCode as Code;
-        let is_mod = |c: Code| logical_modifier.is_some() || matches!(c, Code::ShiftLeft | Code::ShiftRight | Code::ControlLeft
-            | Code::ControlRight | Code::AltLeft | Code::AltRight | Code::SuperLeft | Code::SuperRight
-            | Code::Hyper | Code::CapsLock | Code::Fn);
+        let is_mod = |c: Code| logical_modifier.is_some() || is_modifier_key(c);
         match event {
             PhysicalInput::Key { key, pressed: true, repeat, .. } => {
                 let logical_key = fallback.as_ref().and_then(|f| f.key.as_ref()).map(|k| &k.key);
                 if self.kbd.held_gate(Some(key), logical_key, repeat) {
                     self.kbd.note_key_consumed(false);
+                    self.kbd.modifier_keys.tick_pending_seeds();
                     return false;
                 }
                 if !is_mod(key) { self.note_key_down(app, Some(key), logical_key, repeat); }
@@ -519,7 +538,7 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     fn offer_physical(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, key_fallback: Option<crate::KeyFallback>, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
         let Some(i) = self.kbd.focus.path().and_then(|p| self.node_index(p)) else { return false };
-        let Some(handler) = self.tree.nodes[i].focus.physical.clone() else { return false };
+        let Some(handler) = self.tree.node(i).focus.physical.clone() else { return false };
         let node_local = self.is_node_local_only(i);
         let mut one = Tx {
             key_repeat: matches!(event, PhysicalInput::Key { repeat: true, .. }),
@@ -538,7 +557,7 @@ impl RuntimeCore {
     /// The focused element's `on_focus_lost`; true if it ran. It never takes the event.
     fn observe_focus_lost(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
         let Some(i) = self.kbd.focus.path().and_then(|p| self.node_index(p)) else { return false };
-        let Some(f) = self.tree.nodes[i].focus.focus_lost.clone() else { return false };
+        let Some(f) = self.tree.node(i).focus.focus_lost.clone() else { return false };
         let node_local = self.is_node_local_only(i);
         let mut one = self.transaction(app);
         f(app.states(), &mut one);

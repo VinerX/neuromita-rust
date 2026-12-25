@@ -1,8 +1,9 @@
 //! [`ImageAtlas`] frame lifecycle: end-of-frame and at-rest eviction, the periodic soft trim,
 //! animation-start bookkeeping and the slot/byte/page bounds.
 
-use std::collections::HashSet;
 use std::sync::Arc;
+
+use rune_core::FxHashSet;
 
 use super::{
     IMAGE_PAGE_START_ROWS, ImageAtlas, ImagePage, RelocatedSlot, UNSHOWN_GRACE_FRAMES,
@@ -13,6 +14,9 @@ use crate::slots::SlotExposure;
 impl ImageAtlas {
     #[inline(never)]
     pub(super) fn end_frame_impl(&mut self) {
+        self.shown_cached.clear();
+        std::mem::swap(&mut self.shown_cached, &mut self.touched_cached);
+        self.touched_cached_index.clear();
         if self.gpu_budget_active() {
             self.ensure_budget_indices();
             self.end_frame_budgeted();
@@ -91,12 +95,13 @@ impl ImageAtlas {
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
+        self.finish_gpu_pins();
         Self::notify_gpu_only_reloads(reloads);
     }
 
     #[inline(never)]
-    pub(super) fn active_gpu_slot_ptrs_impl(&self) -> HashSet<usize> {
-        let mut live = HashSet::new();
+    pub(super) fn active_gpu_slot_ptrs_impl(&self) -> rune_core::HashSet<usize> {
+        let mut live = rune_core::HashSet::default();
         for page in &self.pages {
             if !page.is_active() {
                 continue;
@@ -172,10 +177,13 @@ impl ImageAtlas {
         if self.gpu_budget_active() {
             return self.rest_budgeted_pinned(pinned);
         }
+        self.touched_cached.clear();
+        self.touched_cached_index.clear();
         for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
             if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
         }
         let mut reloads = Vec::new();
+        let mut dropped_standalone = false;
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
             let (keep, notify_reload) = match s.exposure {
@@ -192,6 +200,9 @@ impl ImageAtlas {
                 }
             };
             if !keep {
+                if pages[s.page].is_standalone_image() {
+                    dropped_standalone = true;
+                }
                 pages[s.page].free_rect(s.x, s.y, s.w);
                 if notify_reload {
                     Self::collect_gpu_only_reload(s, &mut reloads);
@@ -228,6 +239,9 @@ impl ImageAtlas {
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
+        if dropped_standalone || self.gpu_pins.has_deferred() {
+            self.retain_active_gpu_pins();
+        }
         Self::notify_gpu_only_reloads(reloads);
         moved
     }
@@ -589,7 +603,7 @@ impl ImageAtlas {
         });
         if !self.starts.is_empty() {
             let starts = &self.starts;
-            let held: HashSet<u64> = self.slots.iter()
+            let held: FxHashSet<u64> = self.slots.iter()
                 .map(|(&(id, _), _)| id)
                 .filter(|id| starts.contains_key(id))
                 .collect();
@@ -644,9 +658,9 @@ impl ImageAtlas {
     pub(super) fn retain_starts(&mut self) {
         if self.starts.is_empty() { return; }
         let starts = &self.starts;
-        let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
+        let held: FxHashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let live_streams: HashSet<u64> = self.starts.iter()
+        let live_streams: FxHashSet<u64> = self.starts.iter()
             .filter(|(id, _)| held.contains(id))
             .filter_map(|(_, t)| t.stream.as_ref().map(|(sid, _)| *sid))
             .collect();
@@ -754,6 +768,13 @@ impl ImageAtlas {
         if self.deferred_prev_frame.capacity() > prev_cap { self.deferred_prev_frame.shrink_to(prev_cap); }
         let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
         if self.deferred_this_frame.capacity() > this_cap { self.deferred_this_frame.shrink_to(this_cap); }
+        self.shown_cached.retain(|e| e.2.strong_count() > 0);
+        let sc_cap = (self.shown_cached.len().saturating_mul(2)).max(16);
+        if self.shown_cached.capacity() > sc_cap { self.shown_cached.shrink_to(sc_cap); }
+        let tc_cap = (self.touched_cached.len().saturating_mul(2)).max(16);
+        if self.touched_cached.capacity() > tc_cap { self.touched_cached.shrink_to(tc_cap); }
+        if self.touched_cached_index.capacity() > tc_cap { self.touched_cached_index.shrink_to(tc_cap); }
+        self.budget_scratch = Default::default();
     }
 }
 

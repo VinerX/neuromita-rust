@@ -43,30 +43,73 @@ fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSo
 /// Canonical spacer extent correction contributed by vertical virtual lists at or under `nodes[c]`
 /// belonging to scroll viewport `vp_path`.
 #[inline]
-#[doc(hidden)] pub fn virtual_omitted_under_in(
-    nodes: &[Node],
+#[doc(hidden)] pub fn virtual_omitted_under_path(
+    n_path: &str,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    c: usize,
     vp_path: &str,
 ) -> f64 {
     if !any_virtual_extent_correction(virtuals) {
         return 0.0;
     }
-    let n_path = &nodes[c].path;
     let mut extra = 0.0;
     for (path, v) in virtuals {
         if !v.horizontal
             && v.has_extent_correction()
             && v.scroll_path == vp_path
-            && (path == n_path
+            && (path.as_str() == n_path
                 || (path.len() > n_path.len()
-                    && path.starts_with(n_path.as_str())
+                    && path.starts_with(n_path)
                     && path.as_bytes()[n_path.len()] == b'/'))
         {
             extra += v.layout_extent_correction();
         }
     }
     extra
+}
+
+#[inline]
+#[doc(hidden)] pub fn virtual_omitted_under_in(
+    nodes: &[Node],
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    c: usize,
+    vp_path: &str,
+) -> f64 {
+    virtual_omitted_under_path(nodes[c].path.as_str(), virtuals, vp_path)
+}
+
+#[inline]
+#[doc(hidden)] pub fn virtual_omitted_under_tree(
+    tree: &types::TreeState,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    c: usize,
+    vp_path: &str,
+) -> f64 {
+    virtual_omitted_under_path(tree.node(c).path.as_str(), virtuals, vp_path)
+}
+
+#[inline]
+#[doc(hidden)] pub fn virtual_layout_origin_between_tree(
+    tree: &types::TreeState,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    node: usize,
+    stop_at: Option<usize>,
+) -> f64 {
+    if virtuals.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    let mut cur = unabove_parent(tree.node(node));
+    while let Some(p) = cur {
+        if Some(p) == stop_at {
+            break;
+        }
+        let pn = tree.node(p);
+        if let Some(origin) = virtual_layout_origin_at(pn, virtuals) {
+            total += origin;
+        }
+        cur = unabove_parent(pn);
+    }
+    total
 }
 
 /// Sum of omitted leading `layout_origin` spacers on rebased virtual lists strictly above `node`
@@ -96,6 +139,31 @@ fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSo
     total
 }
 
+/// Wide `f64` translation `[dx, dy]` mapping `tree.node(i)`'s target into scrolled window coordinates.
+#[inline]
+#[doc(hidden)] pub fn scrolled_delta_f64_tree(
+    tree: &types::TreeState,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    i: usize,
+) -> [f64; 2] {
+    let (mut dx, mut dy) = (0.0_f64, 0.0_f64);
+    let has_virtuals = !virtuals.is_empty();
+    let mut up = unabove_parent(tree.node(i));
+    while let Some(p) = up {
+        let pn = tree.node(p);
+        if has_virtuals && let Some(origin) = virtual_layout_origin_at(pn, virtuals) {
+            dy += origin;
+        }
+        if pn.scroll.is_some() && let Some(st) = scrolls.get(&pn.id) {
+            dx -= st.x.shift();
+            dy -= st.offset;
+        }
+        up = unabove_parent(pn);
+    }
+    [dx, dy]
+}
+
 /// Wide `f64` translation `[dx, dy]` mapping `nodes[i].target` into scrolled window coordinates,
 /// adding any omitted rebased `VirtualList::layout_origin` and subtracting ancestor scroll
 /// offsets in `f64` first so opposite-sign wide values cancel before casting to `f32`.
@@ -114,7 +182,7 @@ fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSo
         if has_virtuals && let Some(origin) = virtual_layout_origin_at(pn, virtuals) {
             dy += origin;
         }
-        if let Some(st) = scrolls.get(&pn.id) {
+        if pn.scroll.is_some() && let Some(st) = scrolls.get(&pn.id) {
             dx -= st.x.shift();
             dy -= st.offset;
         }
@@ -140,11 +208,27 @@ fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSo
     }
 }
 
+#[doc(hidden)] pub fn mark_ancestors_tree(tree: &types::TreeState, marked: &mut [bool]) {
+    for (i, n) in tree.walk_nodes() {
+        if !marked[i] {
+            continue;
+        }
+        let mut p = n.parent();
+        while let Some(j) = p {
+            if marked[j] {
+                break;
+            }
+            marked[j] = true;
+            p = tree.parent_of(j);
+        }
+    }
+}
+
 impl RuntimeCore {
     /// Canonical `f64` spacer correction for vertical virtual list node `c`.
     #[inline]
     #[doc(hidden)] pub fn virtual_omitted_extent(&self, c: usize) -> f64 {
-        let n = &self.tree.nodes[c];
+        let n = self.tree.node(c);
         if n.virtual_list() && !self.commit.virtuals.is_empty() {
             self.commit
                 .virtuals
@@ -167,8 +251,8 @@ impl RuntimeCore {
         node: usize,
         viewport: usize,
     ) -> f64 {
-        virtual_layout_origin_between_in(
-            &self.tree.nodes,
+        virtual_layout_origin_between_tree(
+            &self.tree,
             &self.commit.virtuals,
             node,
             Some(viewport),
@@ -180,38 +264,37 @@ impl RuntimeCore {
     /// virtual list is rebased or past `2^24` pt.
     #[inline]
     #[doc(hidden)] pub fn virtual_omitted_under(&self, c: usize, vp_path: &str) -> f64 {
-        virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
+        virtual_omitted_under_path(self.tree.node(c).path.as_str(), &self.commit.virtuals, vp_path)
     }
 
     /// Presented content extent of node `c` if it is a growth stack (points).
     #[inline]
     #[doc(hidden)] pub fn stack_extent(&self, c: usize) -> Option<f64> {
-        Some(self.motion.stack_extent(&self.tree.nodes, c)? + self.virtual_omitted_extent(c))
+        Some(self.motion.stack_extent_node(self.tree.node(c))? + self.virtual_omitted_extent(c))
     }
 
     /// Bottom padding + laid-out bottom border inset of scroll viewport `i` (points), clamped at 0.
     #[inline]
     #[doc(hidden)] pub fn scroll_end_inset_y(&self, i: usize) -> f32 {
-        self.tree.tables.node_inset(&self.tree.nodes[i])[3].max(0.0)
+        self.node_inset(self.tree.node(i))[3].max(0.0)
     }
 
     /// Layout overflow of scroll viewport `i` using Taffy `target` extents rather than presented
     /// `GrowTrack` heights (negative while content fits).
     #[doc(hidden)] pub fn scroll_layout_overflow(&self, i: usize) -> f64 {
-        let view = self.tree.nodes[i].target;
-        let vp_path = &self.tree.nodes[i].path;
+        let view = self.node_target(i);
+        let vp_path = &self.tree.node(i).path;
         let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
             .map(|c| {
-                let n = &self.tree.nodes[c];
                 let extra = if any_corr {
-                    virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
+                    virtual_omitted_under_path(self.tree.node(c).path.as_str(), &self.commit.virtuals, vp_path)
                 } else {
                     0.0
                 };
-                f64::from(n.target[3] - view[1]) + extra + end_pad
+                f64::from(self.node_target(c)[3] - view[1]) + extra + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -220,20 +303,18 @@ impl RuntimeCore {
 
     /// How far scroll viewport `i`'s content reaches past its bottom, negative while it fits.
     #[doc(hidden)] pub fn scroll_overflow(&self, i: usize) -> f64 {
-        let view = self.tree.nodes[i].target;
-        let vp_path = &self.tree.nodes[i].path;
+        let view = self.node_target(i);
+        let vp_path = &self.tree.node(i).path;
         let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
             .map(|c| {
-                let n = &self.tree.nodes[c];
                 let ext = self.stack_extent(c).unwrap_or_else(|| {
                     let extra = if any_corr {
-                        virtual_omitted_under_in(
-                            &self.tree.nodes,
+                        virtual_omitted_under_path(
+                            self.tree.node(c).path.as_str(),
                             &self.commit.virtuals,
-                            c,
                             vp_path,
                         )
                     } else {
@@ -242,10 +323,10 @@ impl RuntimeCore {
                     let nested_deficit = if self.motion.stacks.is_empty() {
                         0.0
                     } else {
-                        crate::runtime::commit::apply::compute_nested_growth_deficit(
-                            &self.tree.nodes,
-                            self.commit.memo.present_len,
-                            &self.commit.layout,
+                        crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
+                            &self.tree,
+                            self.tree.present_count(),
+                            self.geom(),
                             &self.commit.virtuals,
                             &self.motion,
                             |nid| self.is_exiting(nid),
@@ -253,9 +334,10 @@ impl RuntimeCore {
                         )
                         .0
                     };
-                    (f64::from(n.target[3] - n.target[1]) + extra - nested_deficit).max(0.0)
+                    let nt = self.node_target(c);
+                    (f64::from(nt[3] - nt[1]) + extra - nested_deficit).max(0.0)
                 });
-                f64::from(n.target[1] - view[1]) + ext + end_pad
+                f64::from(self.node_target(c)[1] - view[1]) + ext + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -279,14 +361,14 @@ impl RuntimeCore {
         let mut moving = false;
         let lists = self.node_lists();
         for &i in &lists.scrolls {
-            let Some(sp) = self.tree.nodes[i].scroll else {
+            let Some(sp) = self.tree.node(i).scroll else {
                 continue;
             };
-            if self.tree.nodes[i].hidden() || self.subtree_exiting(i) {
+            if self.tree.node(i).hidden() || self.subtree_exiting(i) {
                 continue;
             }
-            let id = self.tree.nodes[i].id;
-            let axes = self.tree.nodes[i].scroll_axes;
+            let id = self.tree.node(i).id;
+            let axes = self.tree.node(i).scroll_axes;
             let shared_t_stop = self
                 .scroll
                 .scrolls
@@ -323,7 +405,7 @@ impl RuntimeCore {
                 self.scroll.scroll_motion_frame = frame_id;
                 if !active {
                     if was_touch_coast && self.pointer.touch_scroll().is_none() {
-                        self.paint.pixel_snap.snap_rigid_y(id);
+                        crate::runtime::hooks::paint::snap_rigid_y(&mut self.paint, id);
                     }
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.user_scrolling = st.user_direct
@@ -353,7 +435,7 @@ impl RuntimeCore {
                 continue;
             }
             let owned = !self.scroll.requests.is_empty()
-                && self.scroll.requests.owns(&self.tree.nodes[i].path);
+                && self.scroll.requests.owns(&self.tree.node(i).path);
             let held = owned && self.viewport_growing(i);
             let laid = if axes.y() {
                 self.ease_to_shrunk_end(i, overflow)
@@ -361,7 +443,7 @@ impl RuntimeCore {
                 None
             };
             let has_stop =
-                sp.stick_bottom && axes.y() && self.tree.nodes[i].stick_bottom_stop.is_some();
+                sp.stick_bottom && axes.y() && self.tree.node(i).stick_bottom_stop.is_some();
             let mut scrolled_motion = false;
             let Some((was_pinned, was_direct, prev_max, handled_stop)) =
                 self.scroll.scrolls.get_mut(&id).map(|st| {
@@ -398,7 +480,7 @@ impl RuntimeCore {
                 .filter(|st| sp.stick_bottom && st.max > prev_max && st.mode.returning_to_end(st.max))
                 .and_then(|st| {
                     let c = self.scroll_stack(i)?;
-                    let stack = self.motion.stacks.get(&self.tree.nodes[c].id)?;
+                    let stack = self.motion.stacks.get(&self.tree.node(c).id)?;
                     Some((st.max - prev_max).min(f64::from(stack.grown)))
                 })
                 .unwrap_or_default();
@@ -593,13 +675,17 @@ impl RuntimeCore {
             if !st.coast_elastic[1] {
                 let clamped = st.offset.clamp(0.0, st.max);
                 if (clamped - st.offset).abs() > 1e-6 {
-                    // A reader who scrolled up and lands on the content's new end as it shrinks past
-                    // them stays detached: the shrink moved them, not their hand.
-                    if clamped < st.offset && !was_pinned && sp.stick_bottom {
-                        st.let_down = true;
+                    if clamped < st.offset {
+                        // A reader who scrolled up and lands on the content's new end as it shrinks past
+                        // them stays detached: the shrink moved them, not their hand.
+                        if !was_pinned && sp.stick_bottom {
+                            st.let_down = true;
+                        }
+                        // Only trailing max-shrink clamps request same-frame observer sync; negative
+                        // top-overscroll return stays on its existing next-frame cadence.
+                        clamped_offset = true;
                     }
                     st.offset = clamped;
-                    clamped_offset = true;
                     st.note_source(crate::ScrollSource::Programmatic);
                 } else if was_rest
                     && !was_pinned

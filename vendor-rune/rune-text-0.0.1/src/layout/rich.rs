@@ -152,8 +152,19 @@ use super::cache::PlainHitL0;
 
 impl TextSystem {
     /// A layout in device pixels, wrapped at `max_width` device px when given.
-    #[inline]
     pub fn layout_rich(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        style: TextStyle,
+        scale: f32,
+        max_width: Option<f32>,
+    ) -> Rc<BrokenParagraph> {
+        self.layout_rich_inner(text, spans, style, scale, max_width)
+    }
+
+    #[inline(never)]
+    fn layout_rich_inner(
         &mut self,
         text: &str,
         spans: &[Span],
@@ -390,27 +401,34 @@ impl TextSystem {
         if let Some(widths) = self.layouts.intrinsic_widths(key) {
             return widths;
         }
-        let mut l = self.layout_input_mode(
+        let l = self.layout_input_mode(
             &input,
             1.0,
-            Some(0.0),
+            None,
             options.align,
             Keep::Owned,
             false,
             false,
             true,
         );
-        let layout = Rc::get_mut(&mut l).expect("owned probe has no other references");
-        let min = layout.width();
-        let shaped = std::sync::Arc::clone(&layout.shaped);
-        let params = crate::engine::BreakParams {
-            max_width: None,
-            alignment: options.align,
-            alignment_options: crate::AlignmentOptions::default(),
-            ..crate::engine::BreakParams::default()
-        };
-        self.engine_scratch.rebreak_into(layout, shaped, &params);
-        let widths = (min, layout.width());
+        let max = l.width();
+        let min = super::shape::min_content::scan_min_content_width(&l.shaped, options.wrap_anywhere)
+            .map_or_else(
+                || {
+                    let params = crate::engine::BreakParams {
+                        max_width: Some(0.0),
+                        alignment: options.align,
+                        alignment_options: crate::AlignmentOptions::default(),
+                        wrap_anywhere: options.wrap_anywhere,
+                        ..crate::engine::BreakParams::default()
+                    };
+                    self.engine_scratch
+                        .break_paragraph(std::sync::Arc::clone(&l.shaped), &params)
+                        .width()
+                },
+                super::shape::min_content::MinTop2::max,
+            );
+        let widths = (min, max);
         self.layouts.remember_intrinsic(key, widths, l, text.len());
         widths
     }
@@ -528,6 +546,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<BrokenParagraph> {
+        let keep = if spec.redacted { Keep::Secret } else { Keep::Owned };
         self.layout_input(
             &TextInput {
                 shape_key: None,
@@ -536,7 +555,7 @@ impl TextSystem {
             scale,
             max_width,
             align,
-            Keep::Owned,
+            keep,
         )
     }
 
@@ -601,8 +620,12 @@ impl TextSystem {
 
 mod cut;
 mod tabs;
+mod widths;
 pub(super) use tabs::replace_tabs_with_spaces;
 pub(crate) use tabs::{mono_tab_stops, mono_tab_stops_with_styles};
+pub(crate) use widths::{
+    PaddedCodeParams, eval_padded_ascii_code, scan_padded_code_inner, scan_printable_ascii_mask,
+};
 
 #[cfg(test)]
 #[path = "rich_tests.rs"]

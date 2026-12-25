@@ -100,10 +100,10 @@ fn hot_struct_sizes_unchanged() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::types::Node>(), 136);
+        assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 104);
     }
     assert!(std::mem::size_of::<El>() <= 160);
-    assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 136);
+    assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 104);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 
@@ -456,8 +456,7 @@ fn span_boundary_inside_ligature_keeps_atom_color_and_single_run() {
         let layout = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .expect("ligature node by key")
             .text_layout()
@@ -504,4 +503,77 @@ fn span_boundary_inside_ligature_keeps_atom_color_and_single_run() {
     assert!(approx_color(ul[1].color, ACCENT, 1e-4));
     assert_eq!(ul[1].underline, Some(DecorationStyle::Solid));
     assert_disjoint_full_coverage(&ul, ARROW.len());
+}
+
+#[test]
+fn snapshot_paint_only_and_bold_underline_and_rtl_multi_span() {
+    const HEB: &str = "שלוםעולם";
+    let heb_mid = "שלום".len();
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        let mid = "שלום".len();
+        col().size(400.0, 200.0)
+            .child(
+                text("0123456789")
+                    .spans([Span::new(0, 10).bold(), Span::new(2, 6).underline(ACCENT)])
+                    .key("bold_ul")
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+            .child(
+                text("0123456789")
+                    .spans([Span::new(0, 10).underline(ACCENT), Span::new(2, 6).bold()])
+                    .key("ul_bold")
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+            .child(
+                text("alpha beta")
+                    .spans([Span::new(0, 5).bg(BG, 2.0), Span::new(6, 10).underline(ACCENT)])
+                    .key("paint_only")
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+            .child(
+                text(HEB)
+                    .spans([Span::new(0, mid).bg(BG, 2.0), Span::new(mid, HEB.len()).underline(ACCENT)])
+                    .key("rtl_multi")
+                    .dir(Direction::Rtl)
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    let out = rt.frame_snapshot(0.0);
+    let snap = &out.snapshot;
+    assert_balanced(snap);
+
+    let bu = runs_for(snap, "bold_ul");
+    assert_eq!(bu.iter().map(|r| (run_text(r), r.style.weight, r.underline)).collect::<Vec<_>>(), vec![
+        ("01", 600.0, None),
+        ("2345", 600.0, Some(DecorationStyle::Solid)),
+        ("6789", 600.0, None),
+    ]);
+
+    let ub = runs_for(snap, "ul_bold");
+    assert_eq!(ub.iter().map(|r| (run_text(r), r.style.weight, r.underline)).collect::<Vec<_>>(), vec![
+        ("01", 400.0, Some(DecorationStyle::Solid)),
+        ("2345", 600.0, Some(DecorationStyle::Solid)),
+        ("6789", 400.0, Some(DecorationStyle::Solid)),
+    ]);
+
+    let po = runs_for(snap, "paint_only");
+    assert_eq!(po.iter().map(|r| (run_text(r), r.underline)).collect::<Vec<_>>(), vec![
+        ("alpha ", None),
+        ("beta", Some(DecorationStyle::Solid)),
+    ]);
+
+    let rm = runs_for(snap, "rtl_multi");
+    assert_eq!(rm.len(), 2);
+    assert!(rm.iter().all(|r| r.rtl));
+    assert_disjoint_full_coverage(&rm, HEB.len());
+    assert!(rm.iter().any(|r| run_text(r) == &HEB[..heb_mid] && r.underline.is_none()));
+    assert!(rm.iter().any(|r| run_text(r) == &HEB[heb_mid..] && r.underline == Some(DecorationStyle::Solid)));
 }

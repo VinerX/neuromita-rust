@@ -44,7 +44,7 @@ struct ComboApp {
     disabled: bool,
     split: bool,
     external: bool,
-    has_popup: Option<HasPopup>,
+    has_popup: Option<Option<HasPopup>>,
     controls: bool,
     chooses: Vec<String>,
     queries: Vec<String>,
@@ -66,7 +66,7 @@ impl Default for ComboApp {
             disabled: false,
             split: false,
             external: false,
-            has_popup: Some(HasPopup::Listbox),
+            has_popup: None,
             controls: true,
             chooses: Vec::new(),
             queries: Vec::new(),
@@ -82,7 +82,6 @@ fn make_combo(s: &ComboApp) -> Combobox<ComboApp> {
         .current_label(s.current_label.as_deref())
         .external_filter(s.external)
         .disabled(s.disabled)
-        .has_popup(s.has_popup)
         .controls(s.controls)
         .page_size(2)
         .trigger(row().key("model-value-trigger").size(160.0, 28.0))
@@ -94,6 +93,9 @@ fn make_combo(s: &ComboApp) -> Combobox<ComboApp> {
             s.current = Some(id.to_owned());
             s.chooses.push(id.to_owned());
         });
+    if let Some(hp) = s.has_popup {
+        cb = cb.has_popup(hp);
+    }
     if let Some(sl) = &s.search_label {
         cb = cb.search_label(sl);
     }
@@ -225,7 +227,7 @@ fn combobox_wai_aria_attributes_and_split_trigger_overlay_parity() {
     assert_eq!(trigger["role"], "combo-box");
     assert_eq!(trigger["name"], "Model");
     assert_eq!(trigger["value"], "Fast");
-    assert_eq!(trigger["hasPopup"], "listbox");
+    assert_eq!(trigger["hasPopup"], "dialog");
     assert_eq!(trigger["controls"], rune::rune_json::json!(["model-content"]));
     assert!(has_state(trigger, "expanded"));
     assert!(trigger.get("autoComplete").is_none());
@@ -252,9 +254,16 @@ fn combobox_wai_aria_attributes_and_split_trigger_overlay_parity() {
     assert!(has_state(smart, "selected"));
     assert!(rt_combined.elements().iter().any(|e| e.key.as_deref() == Some("combo-footer")));
 
+    // Explicit has_popup override remains intact (e.g. HasPopup::Listbox).
+    rt_combined.update(|s, _| s.has_popup = Some(Some(HasPopup::Listbox)));
+    rt_combined.frame(0.0);
+    let o_tree = rt_combined.accessibility_json();
+    let ot = find_a11y(&o_tree, "model-value-trigger").unwrap();
+    assert_eq!(ot["hasPopup"], "listbox");
+
     // Optional has_popup(None) / controls(false) omits popup attrs on trigger (styled parity).
     rt_combined.update(|s, _| {
-        s.has_popup = None;
+        s.has_popup = Some(None);
         s.controls = false;
     });
     rt_combined.frame(0.0);
@@ -554,4 +563,138 @@ fn combobox_active_index_and_hover_ignore_out_of_bounds_indices() {
     assert_eq!(state.active(), Some("missing"));
     on_combobox_option_hover(&mut state, &opts, &[1, 99], 0);
     assert_eq!(state.active(), Some("ok"));
+    on_combobox_option_hover(&mut state, &opts, &[0, 1], 0);
+    assert_eq!(state.active(), Some("ok"));
+}
+
+#[test]
+fn combobox_chains_caller_trigger_search_and_option_handlers() {
+    struct App {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        current: Option<String>,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let search = rune::text_input(s.combo.search(), rune::TextStyle::new(14.0, 400.0))
+            .single_line()
+            .key("search")
+            .size(160.0, 24.0)
+            .on_input_change_handler(rune::TxHandler::new(|a: &mut App, _| {
+                a.log.push("caller-change");
+            }))
+            .on_input_key_handler(rune::KeyHandler::new(|a: &mut App, ev, _| {
+                if ev.key == Key::Down {
+                    a.log.push("caller-key");
+                }
+                false
+            }));
+        let cb = Combobox::new("cb", &s.combo, &s.options, |a: &mut App| &mut a.combo)
+            .label("Model")
+            .current(s.current.as_deref())
+            .trigger(
+                row()
+                    .key("cb-trigger")
+                    .size(160.0, 28.0)
+                    .on_press(|a: &mut App| a.log.push("caller-trigger")),
+            )
+            .search_input(search)
+            .render_option(|st| {
+                row()
+                    .size(160.0, 24.0)
+                    .on_press(|a: &mut App| a.log.push("caller-option"))
+                    .child(text(&st.option.label).a11y_hidden())
+            })
+            .on_search_change(|a: &mut App, _, _| a.log.push("builder-change"))
+            .on_choose(|a: &mut App, id, _| {
+                a.current = Some(id.to_owned());
+                a.log.push("builder-choose");
+            });
+        root(cb.build(&mut layer), layer)
+    }
+
+    let app = App {
+        combo: ComboboxState::default(),
+        options: vec![
+            ComboboxOption::new("fast", "Fast"),
+            ComboboxOption::new("smart", "Smart"),
+            ComboboxOption::new("mini", "Mini"),
+        ],
+        current: Some("fast".into()),
+        log: Vec::new(),
+    };
+    let mut rt = Runtime::new(app, view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    click_el(&mut rt, "cb-trigger");
+    assert!(rt.state.combo.is_open());
+    assert!(rt.state.combo.search().focused);
+    assert_eq!(rt.state.log, ["caller-trigger"]);
+
+    rt.state.log.clear();
+    press(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.combo.active(), Some("smart"));
+    assert_eq!(rt.state.log, ["caller-key"]);
+
+    rt.state.log.clear();
+    press(&mut rt, Key::Text("m".into()), Mods::default());
+    assert_eq!(rt.state.log, ["caller-change", "builder-change"]);
+
+    rt.state.log.clear();
+    click_el(&mut rt, "cb-option-mini");
+    assert_eq!(rt.state.current.as_deref(), Some("mini"));
+    assert_eq!(rt.state.log, ["caller-option", "builder-choose"]);
+}
+
+#[test]
+fn combobox_chains_caller_option_hover_with_active_highlight() {
+    struct App {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        log: Vec<(String, Option<String>)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let cb = Combobox::new("cb", &s.combo, &s.options, |a: &mut App| &mut a.combo)
+            .label("Model")
+            .current(Some("fast"))
+            .trigger(row().key("cb-trigger").size(160.0, 28.0))
+            .render_option(|st| {
+                let id = st.option.id.clone();
+                row()
+                    .size(160.0, 24.0)
+                    .on_hover(move |a: &mut App| {
+                        a.log
+                            .push((id.clone(), a.combo.active().map(str::to_owned)));
+                    })
+                    .child(text(&st.option.label).a11y_hidden())
+            });
+        root(cb.build(&mut layer), layer)
+    }
+
+    let app = App {
+        combo: ComboboxState::default(),
+        options: vec![
+            ComboboxOption::new("fast", "Fast"),
+            ComboboxOption::new("smart", "Smart"),
+            ComboboxOption::new("mini", "Mini"),
+        ],
+        log: Vec::new(),
+    };
+    let mut rt = Runtime::new(app, view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    click_el(&mut rt, "cb-trigger");
+    assert!(rt.state.combo.is_open());
+    assert_eq!(rt.state.combo.active(), Some("fast"));
+
+    rt.state.log.clear();
+    let mini_rect = find_el(&rt, "cb-option-mini").rect;
+    rt.pointer_move(mini_rect[0] + 10.0, mini_rect[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, [("mini".to_owned(), Some("fast".to_owned()))]);
+    assert_eq!(rt.state.combo.active(), Some("mini"));
 }

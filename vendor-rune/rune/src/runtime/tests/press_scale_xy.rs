@@ -1,5 +1,5 @@
 use super::*;
-use crate::render::{KIND_LAYER, LAYER_AFFINE_PARAM};
+use crate::render::LAYER_AFFINE_PARAM;
 use crate::runtime::motion::props::{P_PRESS_SCALE, P_PRESS_SCALE_Y};
 use crate::{Anim, Color, Curve, ScrollSpec, TouchPhase};
 
@@ -18,8 +18,7 @@ fn info<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 
 fn id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key}"))
         .id
@@ -27,9 +26,7 @@ fn id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
 
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node index {key}"))
 }
 
@@ -62,7 +59,7 @@ fn press_scale_xy_transforms_about_origin_and_keeps_resting_hit_bounds() {
     let id = id_of(&rt, "btn");
     let btn_idx = idx_of(&rt, "btn");
     assert!(
-        rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+        rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)),
         "resting press_scale_xy must not open a layer"
     );
     assert!(!rt.scene.store().has(id, P_PRESS_SCALE));
@@ -114,7 +111,7 @@ fn press_scale_xy_transforms_about_origin_and_keeps_resting_hit_bounds() {
     assert!(approx(rt.scene.get(id, P_PRESS_SCALE).unwrap(), 1.0, 1e-4));
     assert!(approx(rt.scene.get(id, P_PRESS_SCALE_Y).unwrap(), 1.0, 1e-4));
     assert!(
-        rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+        rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)),
         "released press_scale_xy returns to zero layers"
     );
 
@@ -173,7 +170,7 @@ fn uniform_press_scale_and_uniform_press_scale_xy_stay_zero_layer_crisp() {
         rt.frame(DT);
 
         assert!(
-            rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+            rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)),
             "use_xy={use_xy}: uniform press scale must stay zero-layer crisp"
         );
         assert!(approx(rt.scene.get(id, P_PRESS_SCALE).unwrap(), 0.96, 1e-4));
@@ -274,7 +271,7 @@ fn press_scale_xy_follows_press_motion_and_disables_under_reduced_motion() {
     rm.frame(0.25);
     assert!(approx(rm.scene.get(rm_id, P_PRESS_SCALE).unwrap_or(1.0), 1.0, 1e-4));
     assert!(approx(rm.scene.get(rm_id, P_PRESS_SCALE_Y).unwrap_or(1.0), 1.0, 1e-4));
-    assert!(rm.instances.iter().all(|q| q.params[1] != KIND_LAYER));
+    assert!(rm.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)));
 }
 
 #[test]
@@ -374,7 +371,7 @@ fn press_scale_xy_preserves_size_budgets_and_hot_handlers_storage() {
     {
         assert!(std::mem::size_of::<crate::el::Handlers>() <= 128);
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 136);
+        assert!(std::mem::size_of::<Node>() <= 104);
     }
     assert_eq!(P_PRESS_SCALE.id.0, 79);
     assert_eq!(P_PRESS_SCALE_Y.id.0, 114);
@@ -430,7 +427,7 @@ fn switching_held_press_scale_xy_to_uniform_restores_zero_layer_fast_path() {
     );
     assert!(approx(rt.scene.get(id, P_PRESS_SCALE).unwrap(), 0.96, 1e-4));
     assert!(
-        rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+        rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)),
         "held node switched to uniform must return to zero-layer crisp scale path"
     );
     let held_uniform = info(&rt, "btn");

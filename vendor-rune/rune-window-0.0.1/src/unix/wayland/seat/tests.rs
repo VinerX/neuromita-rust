@@ -6,7 +6,8 @@ use std::io::ErrorKind;
 use rune_wayland::protocol::wl_pointer::AxisSource;
 
 use crate::dpi::PhysicalPosition;
-use crate::event::{MouseScrollDelta, TouchPhase};
+use crate::event::{MouseButton, MouseScrollDelta, MouseScrollSource, TouchPhase};
+use crate::keyboard::ModifiersState;
 use crate::window::WindowId;
 
 use super::super::shm::checked_shm_layout;
@@ -16,8 +17,11 @@ use super::super::state::reset_pinch_for_window;
 use super::axis::{AxisFrame, PendingAxisFrame, translate_axis_frame};
 #[cfg(feature = "wayland-full")]
 use super::gestures::{PinchGestureData, PinchState};
-use super::keyboard::{evdev_to_xkb_keycode, should_clear_keyboard_focus};
-use super::pointer::should_clear_pointer_surface;
+use super::keyboard::{
+    enter_modifiers_update, evdev_to_xkb_keycode, keymap_modifiers_update,
+    should_clear_keyboard_focus,
+};
+use super::pointer::{should_clear_pointer_surface, wayland_button_to_mouse};
 
 #[test]
 fn checked_shm_layout_rejects_non_positive_overflow_and_short_buffers() {
@@ -128,11 +132,45 @@ fn axis_frame_saturates_drops_non_finite_and_sanitizes_scale_factor() {
     for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE / 2.0]
     {
         let mut s_phase = TouchPhase::Ended;
-        let (delta, out_phase) =
+        let (delta, out_phase, source) =
             translate_axis_frame(scale_overflow, bad_scale, true, &mut s_phase).unwrap();
         assert_eq!(delta, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -2.0)));
         assert_eq!(out_phase, TouchPhase::Started);
+        assert_eq!(source, MouseScrollSource::Unknown);
     }
+
+    let mut tilt_phase = TouchPhase::Ended;
+    let tilt = PendingAxisFrame {
+        horizontal: AxisFrame { value120: 15, ..AxisFrame::default() },
+        vertical: AxisFrame::default(),
+        source: Some(AxisSource::WheelTilt),
+    };
+    let (tilt_delta, _, tilt_src) =
+        translate_axis_frame(tilt, 1.0, true, &mut tilt_phase).unwrap();
+    assert_eq!(tilt_delta, MouseScrollDelta::LineDelta(-0.125, 0.0));
+    assert_eq!(tilt_src, MouseScrollSource::Wheel);
+
+    let mut cont_phase = TouchPhase::Ended;
+    let cont = PendingAxisFrame {
+        horizontal: AxisFrame::default(),
+        vertical: AxisFrame { absolute: 1.0, ..AxisFrame::default() },
+        source: Some(AxisSource::Continuous),
+    };
+    assert_eq!(
+        translate_axis_frame(cont, 1.0, true, &mut cont_phase).unwrap().2,
+        MouseScrollSource::Touchpad,
+    );
+
+    let mut finger_v120_phase = TouchPhase::Ended;
+    let finger_v120 = PendingAxisFrame {
+        horizontal: AxisFrame::default(),
+        vertical: AxisFrame { value120: 15, ..AxisFrame::default() },
+        source: Some(AxisSource::Finger),
+    };
+    assert_eq!(
+        translate_axis_frame(finger_v120, 1.0, true, &mut finger_v120_phase).unwrap().2,
+        MouseScrollSource::Touchpad,
+    );
 }
 
 #[test]
@@ -160,4 +198,44 @@ fn max_entered_output_scale_and_pinch_reset_for_closed_window() {
         reset_pinch_for_window(&pdata, w1);
         assert_eq!(*pdata.state.lock().unwrap(), PinchState::Idle);
     }
+}
+
+#[test]
+fn wayland_button_to_mouse_maps_side_extra_back_and_forward() {
+    assert_eq!(wayland_button_to_mouse(0x110), MouseButton::Left);
+    assert_eq!(wayland_button_to_mouse(0x111), MouseButton::Right);
+    assert_eq!(wayland_button_to_mouse(0x112), MouseButton::Middle);
+    assert_eq!(wayland_button_to_mouse(0x113), MouseButton::Back);
+    assert_eq!(wayland_button_to_mouse(0x114), MouseButton::Forward);
+    assert_eq!(wayland_button_to_mouse(0x115), MouseButton::Forward);
+    assert_eq!(wayland_button_to_mouse(0x116), MouseButton::Back);
+    assert_eq!(wayland_button_to_mouse(0x117), MouseButton::Other(0x117));
+}
+
+#[test]
+fn keyboard_modifier_sync_across_leave_enter_and_keymap_reload() {
+    let empty = ModifiersState::empty();
+    let ctrl = ModifiersState::CONTROL;
+
+    // Leave clears cached modifiers; re-entering while XKB still holds Ctrl re-emits Ctrl.
+    let mut cached = empty;
+    let mut pending = false;
+    assert_eq!(enter_modifiers_update(&mut cached, &mut pending, ctrl), Some(ctrl));
+    assert_eq!(cached, ctrl);
+    assert!(!pending);
+
+    // Re-entering with matching empty modifiers emits nothing.
+    cached = empty;
+    assert_eq!(enter_modifiers_update(&mut cached, &mut pending, empty), None);
+
+    // Keymap reload while focused emits only when effective modifiers actually change.
+    cached = ModifiersState::ALT_GRAPH;
+    assert_eq!(keymap_modifiers_update(&mut cached, &mut pending, empty, true), Some(empty));
+    assert_eq!(keymap_modifiers_update(&mut cached, &mut pending, empty, true), None);
+
+    // Keymap reload while unfocused marks pending; subsequent Enter delivers the updated state.
+    assert_eq!(keymap_modifiers_update(&mut cached, &mut pending, ctrl, false), None);
+    assert!(pending);
+    assert_eq!(enter_modifiers_update(&mut cached, &mut pending, ctrl), Some(ctrl));
+    assert!(!pending);
 }

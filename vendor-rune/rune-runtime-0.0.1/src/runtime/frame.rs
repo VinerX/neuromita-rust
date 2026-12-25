@@ -18,7 +18,9 @@ use super::*;
 #[doc(hidden)] pub struct EndOfFrameRequests {
     pub open_urls: Vec<crate::open_url::Link>,
     pub open_paths: Vec<crate::open_path::PathRequest>,
-    pub open_with_paths: Vec<crate::open_path::OpenWithRequest>,
+    pub open_with_paths: Vec<crate::open_path::OpenWithCall>,
+    pub trash_paths: Vec<crate::open_path::TrashCall>,
+    pub quick_look_paths: Vec<std::path::PathBuf>,
     pub look_ups: Vec<crate::look_up::PendingLookUp>,
     pub haptics: Vec<crate::Haptic>,
 }
@@ -29,6 +31,8 @@ impl EndOfFrameRequests {
         self.open_urls.is_empty()
             && self.open_paths.is_empty()
             && self.open_with_paths.is_empty()
+            && self.trash_paths.is_empty()
+            && self.quick_look_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
     }
@@ -42,6 +46,8 @@ impl EndOfFrameRequests {
             open_urls: std::mem::take(&mut cold.open_urls),
             open_paths: std::mem::take(&mut cold.open_paths),
             open_with_paths: std::mem::take(&mut cold.open_with_paths),
+            trash_paths: std::mem::take(&mut cold.trash_paths),
+            quick_look_paths: std::mem::take(&mut cold.quick_look_paths),
             look_ups: std::mem::take(&mut cold.look_ups),
             haptics: std::mem::take(&mut cold.haptics),
         }
@@ -55,6 +61,8 @@ impl EndOfFrameRequests {
         self.open_urls.extend(std::mem::take(&mut cold.open_urls));
         self.open_paths.extend(std::mem::take(&mut cold.open_paths));
         self.open_with_paths.extend(std::mem::take(&mut cold.open_with_paths));
+        self.trash_paths.extend(std::mem::take(&mut cold.trash_paths));
+        self.quick_look_paths.extend(std::mem::take(&mut cold.quick_look_paths));
         self.look_ups.extend(std::mem::take(&mut cold.look_ups));
         self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
@@ -63,6 +71,8 @@ impl EndOfFrameRequests {
         self.open_urls.extend(other.open_urls);
         self.open_paths.extend(other.open_paths);
         self.open_with_paths.extend(other.open_with_paths);
+        self.trash_paths.extend(other.trash_paths);
+        self.quick_look_paths.extend(other.quick_look_paths);
         self.look_ups.extend(other.look_ups);
         self.haptics.extend(other.haptics);
     }
@@ -71,6 +81,8 @@ impl EndOfFrameRequests {
         if self.open_urls.is_empty()
             && self.open_paths.is_empty()
             && self.open_with_paths.is_empty()
+            && self.trash_paths.is_empty()
+            && self.quick_look_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
         {
@@ -80,6 +92,8 @@ impl EndOfFrameRequests {
         cold.open_urls.extend(self.open_urls);
         cold.open_paths.extend(self.open_paths);
         cold.open_with_paths.extend(self.open_with_paths);
+        cold.trash_paths.extend(self.trash_paths);
+        cold.quick_look_paths.extend(self.quick_look_paths);
         cold.look_ups.extend(self.look_ups);
         cold.haptics.extend(self.haptics);
     }
@@ -90,107 +104,27 @@ impl RuntimeCore {
     /// one asked for a scroll or text flight that waits for the next frame.
     #[doc(hidden)] pub fn needs_commit(&self) -> bool {
         self.commit.dirty
+            || self.scroll_tell_pending()
             || self.frame.pending.frame_work()
             || self.patch_pending()
             || self.commit.retained.has_pending_live()
     }
 
-    /// Like [`Self::needs_commit`], excluding pending pure instant vertical `scroll_offsets` so
-    /// an armed `PoseOnly` scrollport can pre-verify and route in-certificate `Tx::scroll_to_y`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// Whether uncommitted app-state changes may make the retained `RowSource` stale.
     #[inline]
-    #[doc(hidden)] pub fn needs_commit_excluding_pose_scroll(&self) -> bool {
-        self.commit.dirty
-            || (self.frame.pending.frame_work()
-                && !self.frame.pending.is_only_instant_vertical_scroll_offsets())
-            || self.patch_pending()
-            || self.commit.retained.has_pending_live()
-    }
-
-    /// Attempts to route pending pure instant vertical `Tx::scroll_to_y` requests in
-    /// `self.frame.pending` directly into the armed `PoseOnly` `VirtualWindowCertificate` without
-    /// forcing a full rebuild. Leaves `self.frame.pending` untouched and returns `false`
-    /// (fail-closed) whenever any mutation, stale extent, or out-of-certificate offset is present.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn try_route_pending_pose_scroll(&mut self, app: &mut dyn AppDriver) -> bool {
-        if self.needs_commit_excluding_pose_scroll()
-            || self.commit.relayout
-            || self.has_pending_input()
-            || self.live_pending()
-            || !self.frame.pending.is_only_instant_vertical_scroll_offsets()
-        {
-            return false;
-        }
-        let Some(armed) = self
-            .paint
-            .present
-            .as_deref()
-            .and_then(crate::present::PresentBridge::armed_pose_layer)
-            .cloned()
-        else {
-            return false;
-        };
-        let Some(cert) = &armed.virtual_window else {
-            return false;
-        };
-        if cert.commit_gen != self.commit.commit_gen()
-            || self.commit.virtuals.values().any(|v| v.has_stale_extents())
-        {
-            return false;
-        }
-        let Some(st) = self.scroll.scrolls.get(&armed.root_node) else {
-            return false;
-        };
-        let (sx, mut sim_y, max_y) = (st.x.offset, st.offset, st.max.max(0.0));
-        let Some(cold) = self.frame.pending.cold() else {
-            return false;
-        };
-        for r in &cold.scroll_offsets {
-            let Some(vi) = self.scroll_viewport_on(&r.key, false, true) else {
-                return false;
-            };
-            if self.tree.nodes[vi].id != armed.root_node {
-                return false;
-            }
-            let Some(raw_y) = r.y else { return false };
-            if !raw_y.is_finite() {
-                return false;
-            }
-            sim_y = if r.relative {
-                let n = sim_y + raw_y;
-                if !n.is_finite() {
-                    return false;
-                }
-                n.clamp(0.0, max_y)
-            } else {
-                raw_y.clamp(0.0, max_y)
-            };
-        }
-        if hooks::paint::verify_armed_virtual_window_live_for_slide(self, &armed, Some((sx, sim_y))).is_err()
-            || self.commit.eager_scroll_cull.needs_materialize_at(armed.root_node, sim_y as f32)
-            || !hooks::paint::viewport_allows_pose_only_scroll(self, armed.root_node)
-            || !armed.painted_coverage.covers_scroll_offset(
-                rune_motion::Vec2::new(sx as f32, sim_y as f32),
-                armed.base_bounds.size(),
-            )
-        {
-            return false;
-        }
-        let reqs = self.frame.pending.take_cold(|cold| &mut cold.scroll_offsets);
-        self.scroll_to_offsets(app, reqs);
-        self.paint
-            .present
-            .as_deref()
-            .is_some_and(|b| b.armed_pose_layer().is_some() && b.has_pending_pose_wheel())
+    #[doc(hidden)] pub fn prefix_hydration_state_untrusted(&self) -> bool {
+        self.commit.state_dirty || self.commit.row_source_untrusted
+            || self.scroll_tell_pending() || self.commit.retained.has_pending_live()
     }
 
     /// The last frame no longer shows the window: state, its size or queued input changed since.
     #[doc(hidden)] pub fn stale(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
+            || self.paint.repaint_pending
             || self.mounts_pending()
             || !self.frame.queue.is_empty()
-            || self.paint.fast.image_resume_pending
+            || hooks::paint::image_resume_pending(&self.paint)
     }
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
@@ -278,7 +212,7 @@ impl RuntimeCore {
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
-        self.commit.dirty = true;
+        self.commit.dirty = true; self.commit.note_state_mutated();
     }
 
     /// Enables recording `Tracked` and `Selector` reads during each committing root `view()`
@@ -301,9 +235,7 @@ impl RuntimeCore {
     /// Invalidates retained text/paint caches alongside commit dirty state so a mid-frame or
     /// post-paint glyph atlas eviction rebuilds fresh glyph quads on the next frame.
     #[doc(hidden)] pub fn invalidate_rendered_text(&mut self) {
-        self.paint.keep.cycles.bump_paint();
-        self.paint.keep.invalidate();
-        self.paint.fast.invalidate_idle();
+        hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
         self.invalidate();
     }
 
@@ -368,6 +300,7 @@ impl RuntimeCore {
     /// Ends the outer frame scope started by [`Self::begin_outer_frame_scope`].
     #[inline]
     #[doc(hidden)] pub fn end_outer_frame_scope(&mut self) {
+        self.kbd.pending_nav_key = false;
         self.text.end_runtime_frame();
         self.frame.end_outer_frame();
     }
@@ -400,6 +333,8 @@ impl RuntimeCore {
         }
         self.motion.clear_handovers();
         let _ = self.take_share_answers();
+        let _ = self.take_open_with_results();
+        let _ = self.take_trash_answers();
         // A coarse headless step still polls at its timer deadlines, independent of FPS, as an
         // idle window wakes for them. Like a window's timer floor (`window::timer_deadline`),
         // a poll comes at most once a frame interval and takes every deadline due by then, so
@@ -481,9 +416,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), not(target_arch = "wasm32"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn fast_path_paint_keep_snapshot(&self) -> crate::frame::stage::PaintKeepFastPathSnapshot {
-        self.paint
-            .keep
-            .stats
+        hooks::paint::paint_keep_stats(&self.paint)
             .with_producer(self.host.companion.runtime_id())
     }
 
@@ -493,7 +426,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn fast_path_pose_snapshot(&self) -> crate::frame::stage::PoseFastPathSnapshot {
         crate::frame::stage::PoseFastPathSnapshot::new(
             self.host.companion.runtime_id(),
-            hooks::paint::present_pose_telemetry(self),
+            crate::present::PoseTelemetry::default(),
         )
     }
 
@@ -501,7 +434,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), not(target_arch = "wasm32"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn last_frame_exec_path(&self) -> crate::frame::stage::FrameExecPath {
-        self.paint.keep.frame_exec_path
+        hooks::paint::last_frame_exec_path(&self.paint)
     }
 
     /// Number of paint passes (`build()`) executed by the latest runtime frame step (`0` on idle
@@ -509,13 +442,13 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), not(target_arch = "wasm32"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn last_frame_paint_passes(&self) -> u8 {
-        self.paint.keep.frame_paint_passes
+        hooks::paint::last_frame_paint_passes(&self.paint)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn keep_track_reasons(&self) -> bool {
-        self.paint.keep.track_reasons
+        hooks::paint::keep_track_reasons(&self.paint)
     }
 
     /// Brackets `FrameStage::Poll` around the initial app `poll()` pass.
@@ -604,32 +537,14 @@ impl RuntimeCore {
         paint_hits: u32,
         paint_misses: u32,
     ) {
-        let passes = self.paint.keep.frame_paint_passes;
-        let hits = u64::from(paint_hits);
-        let misses = u64::from(paint_misses);
-        let unshifted = if passes == 0 {
-            hits
-        } else {
-            self.paint.keep.frame_unshifted_hits.min(hits)
-        };
-        let shifted = hits.saturating_sub(unshifted);
-        let k = &mut self.paint.keep;
-        k.stats.hits = k.stats.hits.saturating_add(hits);
-        k.stats.unshifted_hits = k.stats.unshifted_hits.saturating_add(unshifted);
-        k.stats.shifted_hits = k.stats.shifted_hits.saturating_add(shifted);
-        k.stats.misses = k.stats.misses.saturating_add(misses);
-        if passes > 0 {
-            k.stats.frames_built = k.stats.frames_built.saturating_add(1);
-            if k.frame_exec_path == crate::frame::stage::FrameExecPath::Unknown {
-                k.frame_exec_path = if retained_spliced && !view_committed {
-                    crate::frame::stage::FrameExecPath::RetainedSplice
-                } else if committed {
-                    crate::frame::stage::FrameExecPath::Commit
-                } else {
-                    crate::frame::stage::FrameExecPath::PaintKeep
-                };
-            }
-        }
+        hooks::paint::finish_frame_telemetry(
+            &mut self.paint,
+            committed,
+            retained_spliced,
+            view_committed,
+            paint_hits,
+            paint_misses,
+        );
     }
 
     /// Carries out a deferred `Tx::cancel_pointer` once its calling handler or poll has
@@ -733,17 +648,7 @@ impl RuntimeCore {
         let deferred = EndOfFrameRequests::take_from(tx);
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
-        let tracing = self.tracing();
-        self.motion.capture_flights(
-            &self.tree,
-            &mut self.paint,
-            &mut self.text,
-            self.env.scale,
-            self.viewport,
-            self.t,
-            tracing,
-            tx,
-        );
+        self.capture_flights_from_tx(tx);
         match self.commit.pending_settle() {
             commit::PendingSettle::PinBottom => tx.settle(),
             commit::PendingSettle::KeepScroll => {
@@ -773,7 +678,7 @@ impl RuntimeCore {
     /// A picture sizing a side from its image changed shape (decoded, or a stream resized).
     /// The next commit lays those pictures out at once, whatever else it animates.
     #[doc(hidden)] pub fn pixel_aspect_changed(&mut self) -> bool {
-        for n in &mut self.tree.nodes {
+        self.tree.for_each_node_with_aspect_snap(|n, aspect_snap| {
             if let Some(rare) = n
                 .cold
                 .get_mut_if_some()
@@ -782,11 +687,11 @@ impl RuntimeCore {
             {
                 let now = pixel_ratio(pixels);
                 if now != *ratio {
-                    self.tree.aspect_snap.push(n.id);
+                    aspect_snap.push(n.id);
                 }
                 *ratio = now;
             }
-        }
+        });
         !self.tree.aspect_snap.is_empty()
     }
 }

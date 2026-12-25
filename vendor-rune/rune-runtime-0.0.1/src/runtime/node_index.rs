@@ -1,82 +1,198 @@
-//! Flat node positions by id. Sequential ids go straight to a slot without hashing. Size the
-//! table from the tree being placed, not the largest id ever issued: a virtual list can mint
-//! millions of ids with only a few dozen mounted. Old live ids sharing a slot go in `overflow`.
-use super::memo_reuse::ReusedSpan;
+#![forbid(unsafe_code)]
+//! Flat node positions by id. Sequential ids resolve via a single slice load in `dense` without
+//! hashing (`u32::MAX` marks empty slots). The dense table is capped relative to the live count so
+//! a virtual list minting millions of ids with only a few dozen mounted spills high ids into
+//! `sparse` instead of growing `dense` to the largest id ever issued.
+//!
+//! Disjoint partition invariant:
+//! - Every key `k` with `usize::try_from(k) == Ok(idx)` and `idx < dense.len()` lives strictly in
+//!   `dense[idx]` (never in `sparse`).
+//! - Every other key (`k >= dense.len() as u64`) lives strictly in `sparse` (if present).
+//! - `len` equals the exact count of `dense` slots `!= EMPTY` plus `sparse.len()`.
+
+use super::types::reserve_quarter_octave;
 use super::{HashMap, Node, NodeId};
 
-/// Committed tree-wide layout scan bits cached alongside a synchronized [`NodeIndex`].
-#[doc(hidden)] pub const SCAN_VALID: u8 = 1 << 0;
-#[doc(hidden)] pub const SCAN_ASPECT_FIT: u8 = 1 << 1;
-#[doc(hidden)] pub const SCAN_TRAILING: u8 = 1 << 2;
-#[doc(hidden)] pub const SCAN_AUTO_LINE_WIDGETS: u8 = 1 << 3;
+#[doc(hidden)]
+pub use crate::runtime::types::solve_meta::{
+    SCAN_ASPECT_FIT, SCAN_AUTO_LINE_WIDGETS, SCAN_SECURE, SCAN_TRAILING, SCAN_VALID, ScanFlags,
+    SolveMeta,
+};
+
+const EMPTY: u32 = u32::MAX;
+const MIN_DENSE_CAP: usize = 256;
+const MAX_DENSE_CAP: usize = (isize::MAX as usize) / size_of::<u32>();
 
 #[derive(Default)]
 #[doc(hidden)] pub struct NodeIndex {
-    slots: Vec<(NodeId, usize)>,
-    overflow: HashMap<NodeId, usize>,
+    dense: Vec<u32>,
+    sparse: HashMap<u64, u32>,
     len: usize,
-    /// `Some(len)` only when `slots`/`overflow` hold the exact bijection for the committed
-    /// `TreeState::nodes[..len]`, cleared on any `rebuild` or `insert` outside `finalize_apply`.
+    /// `Some(len)` only when `dense`/`sparse` hold the exact bijection for the committed
+    /// `TreeState::nodes[..len]`, cleared on any `rebuild`, `insert`, or matching `remove` until
+    /// re-synchronized by `finalize_apply`, `prune_exited`, or `rest`.
     synced_len: Option<usize>,
-    /// Committed tree-wide presence bits (`SCAN_*`) for `TreeState::nodes`, valid when `synced_len`
-    /// matches and `SCAN_VALID` is set.
-    committed_scan_flags: u8,
-    /// Staged `SCAN_*` bits from the latest `solve_inner`, promoted by [`Self::mark_synced`].
-    pending_scan_flags: u8,
-    /// Taffy node visits recorded by the latest `solve_inner` (`None` before solve or after clear).
-    last_solve_taffy_visits: Option<usize>,
-    /// Whether the latest `solve_inner` bumped `epoch` on any node inside a `ReusedSpan`.
-    last_solve_bumped_reused_epoch: bool,
-    /// Single virtual grid container whose window stayed `w.same` with non-empty keys and `shown`
-    /// on this pass (cleared on multiple grids so multi-grid trees fall back conservatively).
-    same_grid_id: Option<NodeId>,
-    same_grid_multi: bool,
+    scan: ScanFlags,
+    solve: SolveMeta,
+    #[cfg(any(test, feature = "test-helpers"))]
+    rebuilds: u64,
 }
 
 impl NodeIndex {
+    #[inline]
+    fn dense_cap_for(live: usize) -> usize {
+        live.saturating_mul(2).clamp(MIN_DENSE_CAP, MAX_DENSE_CAP)
+    }
+
+    #[inline]
+    fn dense_cap(&self) -> usize {
+        Self::dense_cap_for(self.len)
+            .max(self.dense.capacity())
+            .min(MAX_DENSE_CAP)
+    }
+
     #[doc(hidden)] pub fn rebuild(&mut self, nodes: usize) {
-        self.slots.clear();
-        self.slots.resize(nodes.next_power_of_two(), (NodeId(0), usize::MAX));
-        self.overflow.clear();
+        self.dense.clear();
+        self.sparse.clear();
+        if nodes > 0 {
+            let need = nodes.saturating_add(1).min(MAX_DENSE_CAP);
+            reserve_quarter_octave(&mut self.dense, need);
+        }
         self.len = 0;
         self.synced_len = None;
-        self.committed_scan_flags = 0;
+        self.scan.clear_committed();
         self.clear_solve_meta();
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            self.rebuilds = self.rebuilds.wrapping_add(1);
+        }
     }
 
     #[doc(hidden)] pub fn insert(&mut self, id: NodeId, i: usize) {
+        let _ = self.insert_prev(id, i);
+    }
+
+    /// Inserts `(id, i)` and returns the previous slot bound to `id`, if any.
+    #[doc(hidden)] pub fn insert_prev(&mut self, id: NodeId, i: usize) -> Option<usize> {
+        assert!(i < EMPTY as usize, "node slot index {i} exceeds u32::MAX - 1");
+        let val = i as u32;
         self.synced_len = None;
-        if self.slots.is_empty() {
-            self.slots.resize(1, (NodeId(0), usize::MAX));
+        let k = id.0;
+        if let Ok(idx) = usize::try_from(k) {
+            let dense_len = self.dense.len();
+            if idx < dense_len {
+                let slot = &mut self.dense[idx];
+                let prev = *slot;
+                *slot = val;
+                if prev == EMPTY {
+                    self.len += 1;
+                    return None;
+                }
+                return Some(prev as usize);
+            }
+            let cap = self.dense_cap();
+            if idx < cap {
+                if self.sparse.is_empty() {
+                    if idx == dense_len {
+                        reserve_quarter_octave(&mut self.dense, 1);
+                        self.dense.push(val);
+                    } else {
+                        reserve_quarter_octave(&mut self.dense, (idx + 1) - dense_len);
+                        self.dense.resize(idx + 1, EMPTY);
+                        self.dense[idx] = val;
+                    }
+                    self.len += 1;
+                    return None;
+                }
+                if self.grow_dense_promoting_sparse(idx + 1, cap) {
+                    let slot = &mut self.dense[idx];
+                    let prev = *slot;
+                    *slot = val;
+                    if prev == EMPTY {
+                        self.len += 1;
+                        return None;
+                    }
+                    return Some(prev as usize);
+                }
+            }
         }
-        let at = id.0 as usize & (self.slots.len() - 1);
-        let slot = &mut self.slots[at];
-        if slot.1 == usize::MAX {
-            *slot = (id, i);
-            self.len += 1;
-        } else if slot.0 == id {
-            slot.1 = i;
-        } else if self.overflow.insert(id, i).is_none() {
+        let prev = self.sparse.insert(k, val);
+        if prev.is_none() {
             self.len += 1;
         }
+        prev.map(|slot| slot as usize)
+    }
+
+    /// Grows `dense` geometrically to cover at least `min_len` (within `cap`) and promotes every
+    /// covered `sparse` entry in one pass so `dense` and `sparse` remain strictly disjoint.
+    /// Returns `false` (leaving the key in `sparse`) when `cap` cannot cover a doubling step.
+    #[cold]
+    #[inline(never)]
+    fn grow_dense_promoting_sparse(&mut self, min_len: usize, cap: usize) -> bool {
+        let doubled = self.dense.len().saturating_mul(2).max(MIN_DENSE_CAP);
+        let target = min_len.max(doubled).min(cap);
+        if target < doubled {
+            return false;
+        }
+        let extra = target - self.dense.len();
+        reserve_quarter_octave(&mut self.dense, extra);
+        self.dense.resize(target, EMPTY);
+        let dense = &mut self.dense;
+        self.sparse.retain(|&sk, &mut sv| {
+            if let Ok(si) = usize::try_from(sk)
+                && si < target
+            {
+                debug_assert_eq!(dense[si], EMPTY);
+                dense[si] = sv;
+                false
+            } else {
+                true
+            }
+        });
+        true
+    }
+
+    /// Removes `id` from `dense` or `sparse`, returning its previous index if present.
+    /// Leaves `synced_len` intact when `id` is absent.
+    #[doc(hidden)] pub fn remove(&mut self, id: &NodeId) -> Option<usize> {
+        let k = id.0;
+        if let Ok(idx) = usize::try_from(k)
+            && let Some(slot) = self.dense.get_mut(idx)
+        {
+            let prev = *slot;
+            if prev == EMPTY {
+                return None;
+            }
+            *slot = EMPTY;
+            self.len -= 1;
+            self.synced_len = None;
+            return Some(prev as usize);
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        let prev = self.sparse.remove(&k)?;
+        self.len -= 1;
+        self.synced_len = None;
+        Some(prev as usize)
     }
 
     /// Marks this index as synchronized with the newly committed `TreeState::nodes` of length
     /// `len`, promoting any staged `solve_inner` scan summary flags.
     #[inline]
     #[doc(hidden)] pub fn mark_synced(&mut self, len: usize) {
-        if self.len == len {
-            self.synced_len = Some(len);
-            self.committed_scan_flags = if (self.pending_scan_flags & SCAN_VALID) != 0 {
-                self.pending_scan_flags
-            } else {
-                0
-            };
-        } else {
-            self.synced_len = None;
-            self.committed_scan_flags = 0;
-        }
-        self.pending_scan_flags = 0;
+        let synced = self.len == len;
+        self.synced_len = synced.then_some(len);
+        self.scan.promote_pending(synced);
+    }
+
+    /// Marks this index as synchronized with `TreeState::nodes` of length `len` without promoting
+    /// staged `solve_inner` scan summary flags, clearing `committed_scan_flags` so the next solve
+    /// rescans.
+    #[inline]
+    #[doc(hidden)] pub fn mark_synced_unscanned(&mut self, len: usize) {
+        self.scan.clear_pending();
+        self.mark_synced(len);
     }
 
     #[inline(always)]
@@ -86,13 +202,21 @@ impl NodeIndex {
 
     #[inline(always)]
     #[doc(hidden)] pub fn committed_scan_flags_if_synced(&self, len: usize) -> Option<u8> {
-        (self.is_synced_len(len) && (self.committed_scan_flags & SCAN_VALID) != 0)
-            .then_some(self.committed_scan_flags)
+        if self.is_synced_len(len) {
+            self.scan.committed_if_valid()
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn set_pending_scan_flags(&mut self, flags: u8) {
-        self.pending_scan_flags = flags | SCAN_VALID;
+        self.scan.set_pending(flags);
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn mark_committed_secure(&mut self) {
+        self.scan.mark_committed_secure();
     }
 
     #[inline(always)]
@@ -101,168 +225,386 @@ impl NodeIndex {
         taffy_visits: usize,
         bumped_reused_epoch: bool,
     ) {
-        self.last_solve_taffy_visits = Some(taffy_visits);
-        self.last_solve_bumped_reused_epoch = bumped_reused_epoch;
+        self.solve.set_last_solve(taffy_visits, bumped_reused_epoch);
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn last_solve_taffy_visits(&self) -> Option<usize> {
-        self.last_solve_taffy_visits
+        self.solve.last_taffy_visits()
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn last_solve_bumped_reused_epoch(&self) -> bool {
-        self.last_solve_bumped_reused_epoch
+        self.solve.last_bumped_reused_epoch()
     }
 
     /// Invalidates per-solve Taffy visit and virtual-grid identity tokens so post-commit
     /// solves (such as `live_size`) never reuse a prior commit's `measure_grid_children` skip.
     #[inline(always)]
     #[doc(hidden)] pub fn clear_solve_meta(&mut self) {
-        self.last_solve_taffy_visits = None;
-        self.same_grid_id = None;
-        self.same_grid_multi = false;
+        self.solve.clear();
     }
 
     #[inline(always)]
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn clear_same_grid(&mut self) {
-        self.same_grid_id = None;
-        self.same_grid_multi = false;
+        self.solve.clear_same_grid();
     }
 
     #[inline(always)]
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn record_same_grid(&mut self, id: Option<NodeId>) {
-        if self.same_grid_multi {
-            return;
-        }
-        match (self.same_grid_id, id) {
-            (None, Some(gid)) => self.same_grid_id = Some(gid),
-            _ => {
-                self.same_grid_id = None;
-                self.same_grid_multi = true;
-            }
-        }
+        self.solve.record_same_grid(id);
     }
 
     #[inline(always)]
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn is_same_grid(&self, id: NodeId) -> bool {
-        !self.same_grid_multi && self.same_grid_id == Some(id)
+        self.solve.is_same_grid(id)
     }
 
-    /// Returns `true` when this index is already synchronized with `old_nodes` and every node in
-    /// `nodes` maps to the exact same `(id, index)` pair, avoiding `rebuild` + `N` inserts.
-    /// Skips interior slots of in-place `same_path` [`ReusedSpan`]s whose ids were carried intact
-    /// from `old_nodes` at identical indices.
-    #[doc(hidden)] pub fn reuse_if_same_ids(
-        &self,
-        old_nodes: &[Node],
-        nodes: &mut [Node],
-        reused: &[ReusedSpan],
-        mut resolve_id: impl FnMut(&str) -> NodeId,
-    ) -> bool {
-        let n = nodes.len();
-        if reused.is_empty() || !self.is_synced_len(n) || old_nodes.len() != n {
-            return false;
+    /// Remaps stored slot indices simultaneously using a dense lookup table
+    /// (`remap[old_slot] = new_slot`, with `u32::MAX` marking dead/removed slots).
+    ///
+    /// Entries mapping to `u32::MAX` or falling past `remap.len()` are evicted, and `synced_len`
+    /// is cleared when `remap` is non-empty. Performs zero heap allocations.
+    #[doc(hidden)] pub fn remap_slots_table(&mut self, remap: &[u32]) {
+        if remap.is_empty() {
+            return;
         }
-        let mut cur = 0usize;
-        for span in reused {
-            if !span.same_path
-                || span.len == 0
-                || span.new_start != span.old_start
-                || span.new_start < cur
-                || span.new_start.checked_add(span.len).is_none_or(|e| e > n)
-            {
-                continue;
-            }
-            for j in cur..span.new_start {
-                let id = if nodes[j].id != NodeId(0) {
-                    nodes[j].id
+        self.synced_len = None;
+        if self.len == 0 {
+            return;
+        }
+        if self.len > self.sparse.len() {
+            for entry in &mut self.dense {
+                let old = *entry;
+                if old == EMPTY {
+                    continue;
+                }
+                if let Some(&new_s) = remap.get(old as usize)
+                    && new_s != EMPTY
+                {
+                    *entry = new_s;
                 } else {
-                    resolve_id(nodes[j].path.as_str())
-                };
-                nodes[j].id = id;
-                if id != old_nodes[j].id || self.get(&id).copied() != Some(j) {
-                    return false;
+                    *entry = EMPTY;
+                    self.len -= 1;
                 }
             }
-            let r = span.new_start;
-            let rid = nodes[r].id;
-            if rid == NodeId(0) || rid != old_nodes[r].id || self.get(&rid).copied() != Some(r) {
-                return false;
-            }
-            cur = r + span.len;
         }
-        for j in cur..n {
-            let id = if nodes[j].id != NodeId(0) {
-                nodes[j].id
-            } else {
-                resolve_id(nodes[j].path.as_str())
-            };
-            nodes[j].id = id;
-            if id != old_nodes[j].id || self.get(&id).copied() != Some(j) {
-                return false;
-            }
+        if !self.sparse.is_empty() {
+            let mut removed = 0usize;
+            self.sparse.retain(|_, idx| {
+                if let Some(&new_s) = remap.get(*idx as usize)
+                    && new_s != EMPTY
+                {
+                    *idx = new_s;
+                    true
+                } else {
+                    removed += 1;
+                    false
+                }
+            });
+            self.len -= removed;
         }
-        #[cfg(debug_assertions)]
-        for (j, (new_n, old_n)) in nodes.iter().zip(old_nodes).enumerate() {
-            debug_assert!(
-                new_n.id != NodeId(0)
-                    && new_n.id == old_n.id
-                    && self.get(&new_n.id).copied() == Some(j),
-                "reuse_if_same_ids mismatch at node {j}"
-            );
-        }
-        true
     }
 
     #[inline]
-    #[doc(hidden)] pub fn get(&self, id: &NodeId) -> Option<&usize> {
-        let (stored, i) = self.slots.get(id.0 as usize & self.slots.len().wrapping_sub(1))?;
-        if *stored == *id && *i != usize::MAX { Some(i) }
-        else if self.overflow.is_empty() { None }
-        else { self.overflow.get(id) }
+    #[doc(hidden)] pub fn get(&self, id: &NodeId) -> Option<usize> {
+        let k = id.0;
+        if let Ok(idx) = usize::try_from(k)
+            && let Some(&slot) = self.dense.get(idx)
+        {
+            return (slot != EMPTY).then_some(slot as usize);
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        self.sparse.get(&k).map(|&slot| slot as usize)
     }
 
+    #[inline]
     #[doc(hidden)] pub fn contains_key(&self, id: &NodeId) -> bool { self.get(id).is_some() }
+    #[inline]
     #[doc(hidden)] pub fn len(&self) -> usize { self.len }
+    #[inline]
+    #[doc(hidden)] pub fn is_empty(&self) -> bool { self.len == 0 }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn rebuilds(&self) -> u64 { self.rebuilds }
 
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<(NodeId, usize)>()
-            + self.overflow.capacity() * size_of::<(NodeId, usize)>()
+        self.dense
+            .capacity()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(
+                self.sparse
+                    .capacity()
+                    .saturating_mul(size_of::<(u64, u32)>().saturating_add(1)),
+            )
     }
 
-    #[doc(hidden)] pub fn rest(&mut self, nodes: &[Node]) {
-        let target_slots = nodes.len().max(1).next_power_of_two();
-        let slot_floor = (target_slots.saturating_mul(2)).max(64);
-        let overflow_floor = (self.overflow.len().saturating_mul(2)).max(32);
-        if self.slots.capacity() > slot_floor || self.overflow.capacity() > overflow_floor {
-            let was_synced = self.is_synced_len(nodes.len());
-            let saved_flags = self.committed_scan_flags;
-            self.rebuild(nodes.len());
-            for (i, n) in nodes.iter().enumerate() {
-                self.insert(n.id, i);
+    #[doc(hidden)] pub fn rest_alive(&mut self, _slots: &[Node], _alive: &[u64], live_count: usize) {
+        if self.len == self.sparse.len() {
+            self.dense.clear();
+        } else {
+            let dense_cap = Self::dense_cap_for(live_count);
+            if self.dense.len() > dense_cap {
+                for (offset, &slot) in self.dense[dense_cap..].iter().enumerate() {
+                    if slot != EMPTY {
+                        let prev = self.sparse.insert((dense_cap + offset) as u64, slot);
+                        debug_assert!(prev.is_none());
+                    }
+                }
+                self.dense.truncate(dense_cap);
             }
-            if was_synced && self.len == nodes.len() {
-                self.synced_len = Some(nodes.len());
-                self.committed_scan_flags = saved_flags;
-            }
-            self.slots.shrink_to(target_slots.max(64));
-            let ov_cap = (self.overflow.len().saturating_mul(2)).max(16);
-            if self.overflow.capacity() > crate::runtime::hash_usable_cap(ov_cap) {
-                self.overflow.shrink_to(ov_cap);
-            }
+            let new_len = self.dense.iter().rposition(|&s| s != EMPTY).map_or(0, |last| last + 1);
+            self.dense.truncate(new_len);
+        }
+        let dense_floor = self.dense.len().saturating_mul(2).max(64);
+        if self.dense.capacity() > dense_floor {
+            self.dense.shrink_to(self.dense.len().max(64));
+        }
+        let sparse_target = self.sparse.len().saturating_mul(2).max(16);
+        if self.sparse.capacity() > crate::runtime::hash_usable_cap(sparse_target) {
+            self.sparse.shrink_to(sparse_target);
         }
     }
 }
 
-impl std::ops::Index<&NodeId> for NodeIndex {
-    type Output = usize;
-    #[track_caller]
-    fn index(&self, id: &NodeId) -> &usize {
-        self.get(id).expect("node not indexed")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_invariants(idx: &NodeIndex) {
+        let dense_live = idx.dense.iter().filter(|&&s| s != EMPTY).count();
+        assert_eq!(idx.len(), dense_live + idx.sparse.len());
+        assert_eq!(idx.is_empty(), idx.len() == 0);
+        for &k in idx.sparse.keys() {
+            if let Ok(i) = usize::try_from(k) {
+                assert!(i >= idx.dense.len(), "sparse key {k} overlaps dense.len() {}", idx.dense.len());
+            }
+        }
+    }
+
+    #[test]
+    fn inline_size_matches_previous_slot_map_layout() {
+        assert_eq!(size_of::<Vec<u32>>(), size_of::<Vec<(NodeId, usize)>>());
+        assert_eq!(size_of::<HashMap<u64, u32>>(), size_of::<HashMap<NodeId, usize>>());
+    }
+
+    #[test]
+    fn sequential_dense_and_zero_id_keep_sparse_unallocated() {
+        let mut idx = NodeIndex::default();
+        assert!(idx.is_empty());
+        assert_eq!(idx.retained_bytes(), 0);
+        assert_eq!(idx.remove(&NodeId(0)), None);
+        assert_eq!(idx.remove(&NodeId(1)), None);
+        assert_eq!(idx.get(&NodeId(0)), None);
+
+        assert_eq!(idx.insert_prev(NodeId(0), 7), None);
+        assert_eq!(idx.get(&NodeId(0)), Some(7));
+        assert_eq!(idx.insert_prev(NodeId(0), 9), Some(7));
+        assert_eq!(idx.get(&NodeId(0)), Some(9));
+        assert_eq!(idx.remove(&NodeId(0)), Some(9));
+        assert_eq!(idx.get(&NodeId(0)), None);
+        assert!(idx.is_empty());
+
+        for i in 0..1024usize {
+            assert_eq!(idx.insert_prev(NodeId((i + 1) as u64), i), None);
+        }
+        assert_eq!(idx.len(), 1024);
+        assert_eq!(idx.sparse.capacity(), 0);
+        assert!(idx.dense.capacity() >= 1025);
+        assert_eq!(idx.retained_bytes(), idx.dense.capacity() * size_of::<u32>());
+        for i in 0..1024usize {
+            assert_eq!(idx.get(&NodeId((i + 1) as u64)), Some(i));
+        }
+        assert_invariants(&idx);
+    }
+
+    #[test]
+    fn high_ids_spill_to_sparse_without_expanding_dense() {
+        let mut idx = NodeIndex::default();
+        let huge = u64::MAX - 1;
+        let high = 1_000_000_000u64;
+        assert_eq!(idx.insert_prev(NodeId(huge), 11), None);
+        assert_eq!(idx.insert_prev(NodeId(high), 22), None);
+        assert_eq!(idx.insert_prev(NodeId(300), 33), None);
+        assert_eq!(idx.dense.capacity(), 0);
+        assert_eq!(idx.sparse.len(), 3);
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.get(&NodeId(huge)), Some(11));
+        assert_eq!(idx.get(&NodeId(high)), Some(22));
+        assert_eq!(idx.get(&NodeId(300)), Some(33));
+        assert_eq!(idx.insert_prev(NodeId(high), 44), Some(22));
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.get(&NodeId(high)), Some(44));
+        assert_eq!(idx.retained_bytes(), idx.sparse.capacity() * (size_of::<(u64, u32)>() + 1));
+
+        // Removing absent keys preserves synced_len; removing a present sparse key clears it.
+        idx.set_pending_scan_flags(SCAN_TRAILING);
+        idx.mark_synced(3);
+        assert_eq!(idx.remove(&NodeId(1)), None);
+        assert_eq!(idx.remove(&NodeId(999_999)), None);
+        assert!(idx.is_synced_len(3));
+        assert_eq!(idx.committed_scan_flags_if_synced(3), Some(SCAN_VALID | SCAN_TRAILING));
+        assert_eq!(idx.remove(&NodeId(high)), Some(44));
+        assert!(!idx.is_synced_len(3));
+        assert_eq!(idx.len(), 2);
+        assert_invariants(&idx);
+    }
+
+    #[test]
+    fn growing_dense_promotes_sparse_and_preserves_disjointness() {
+        let mut idx = NodeIndex::default();
+        // Seed `sparse` with an id just above `MIN_DENSE_CAP` and a permanent outlier.
+        assert_eq!(idx.insert_prev(NodeId(300), 77), None);
+        assert_eq!(idx.insert_prev(NodeId(10_000_000), 88), None);
+        assert_eq!(idx.sparse.len(), 2);
+
+        // Insert `1..=255`: triggers geometric dense growth to 256, leaving 300 in sparse.
+        for i in 1..=255usize {
+            assert_eq!(idx.insert_prev(NodeId(i as u64), i), None);
+        }
+        assert_eq!(idx.len(), 257);
+        assert!(idx.sparse.contains_key(&300));
+        assert_invariants(&idx);
+
+        // Now `len = 257`, so `dense_cap >= 514`: updating `300` promotes it from `sparse`
+        // into `dense[300]` without duplicating `len`, and removing it does not resurrect `77`.
+        assert_eq!(idx.insert_prev(NodeId(300), 99), Some(77));
+        assert_eq!(idx.len(), 257);
+        assert!(!idx.sparse.contains_key(&300));
+        assert_eq!(idx.sparse.len(), 1);
+        assert_eq!(idx.get(&NodeId(300)), Some(99));
+        assert_invariants(&idx);
+
+        assert_eq!(idx.remove(&NodeId(300)), Some(99));
+        assert_eq!(idx.get(&NodeId(300)), None);
+        assert_eq!(idx.len(), 256);
+        assert_invariants(&idx);
+
+        // Seed another sparse entry at `600`, then trigger growth past `600` via a sibling key.
+        assert_eq!(idx.insert_prev(NodeId(600), 55), None);
+        assert!(idx.sparse.contains_key(&600));
+        for i in 256..=512usize {
+            if i != 300 {
+                idx.insert(NodeId(i as u64), i);
+            }
+        }
+        assert_eq!(idx.insert_prev(NodeId(513), 513), None);
+        assert!(!idx.sparse.contains_key(&600));
+        assert_eq!(idx.get(&NodeId(600)), Some(55));
+        assert_eq!(idx.get(&NodeId(10_000_000)), Some(88));
+        assert_invariants(&idx);
+    }
+
+    #[test]
+    fn rebuild_retains_capacity_and_tracks_rebuilds() {
+        let mut idx = NodeIndex::default();
+        assert_eq!(idx.rebuilds(), 0);
+        idx.rebuild(500);
+        assert_eq!(idx.rebuilds(), 1);
+        let cap = idx.dense.capacity();
+        assert!(cap >= 501);
+        // Reverse insertion stays in `dense` because `rebuild` reserved `dense` capacity.
+        for i in (0..500usize).rev() {
+            idx.insert(NodeId((i + 1) as u64), i);
+        }
+        assert_eq!(idx.sparse.capacity(), 0);
+        assert_eq!(idx.dense.capacity(), cap);
+
+        idx.set_pending_scan_flags(SCAN_TRAILING);
+        idx.mark_synced(500);
+        idx.rebuild(0);
+        assert_eq!(idx.rebuilds(), 2);
+        assert!(idx.is_empty());
+        assert!(!idx.is_synced_len(0));
+        assert_eq!(idx.committed_scan_flags_if_synced(0), None);
+        assert_eq!(idx.dense.capacity(), cap);
+        assert_invariants(&idx);
+    }
+
+    #[test]
+    fn mark_synced_unscanned_sets_len_and_drops_scan_flags() {
+        let mut idx = NodeIndex::default();
+        idx.rebuild(2);
+        idx.insert(NodeId(1), 0);
+        idx.insert(NodeId(2), 1);
+        idx.set_pending_scan_flags(SCAN_TRAILING);
+        idx.mark_synced_unscanned(2);
+        assert!(idx.is_synced_len(2));
+        assert_eq!(idx.committed_scan_flags_if_synced(2), None);
+
+        // Staged flags must be cleared so a later `mark_synced` cannot promote them.
+        idx.mark_synced(2);
+        assert_eq!(idx.committed_scan_flags_if_synced(2), None);
+
+        // Mismatched length clears synchronization instead of claiming parity.
+        idx.mark_synced_unscanned(3);
+        assert!(!idx.is_synced_len(3));
+        assert!(!idx.is_synced_len(2));
+    }
+
+    #[test]
+    fn remap_slots_table_updates_dense_and_sparse_and_evicts_dead() {
+        let mut idx = NodeIndex::default();
+        idx.rebuild(4);
+        idx.insert(NodeId(1), 0);
+        idx.insert(NodeId(2), 5);
+        idx.insert(NodeId(500), 1);
+        idx.insert(NodeId(900), 2);
+        idx.mark_synced(4);
+        assert_eq!(idx.sparse.len(), 2);
+
+        // Empty table is a no-op and preserves `synced_len`.
+        idx.remap_slots_table(&[]);
+        assert!(idx.is_synced_len(4));
+        assert_eq!(idx.len(), 4);
+
+        // Swap 0 <-> 2, evict 1 via `u32::MAX`, and evict 5 via out-of-bounds.
+        idx.remap_slots_table(&[2, u32::MAX, 0]);
+        assert!(!idx.is_synced_len(4));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.get(&NodeId(1)), Some(2));
+        assert_eq!(idx.get(&NodeId(500)), None);
+        assert_eq!(idx.get(&NodeId(900)), Some(0));
+        assert_eq!(idx.get(&NodeId(2)), None);
+        assert_invariants(&idx);
+    }
+
+    #[test]
+    fn rest_alive_demotes_tail_shrinks_and_is_idempotent() {
+        let mut idx = NodeIndex::default();
+        for i in 1..=2000usize {
+            idx.insert(NodeId(i as u64), i - 1);
+        }
+        assert_eq!(idx.sparse.capacity(), 0);
+        let peak_bytes = idx.retained_bytes();
+        // Remove 1..=1999, leaving only id 2000 in the dense tail.
+        for i in 1..2000usize {
+            assert_eq!(idx.remove(&NodeId(i as u64)), Some(i - 1));
+        }
+        idx.mark_synced(1);
+        idx.rest_alive(&[], &[], 1);
+        assert_eq!(idx.len(), 1);
+        assert!(idx.is_synced_len(1));
+        assert_eq!(idx.get(&NodeId(2000)), Some(1999));
+        assert!(idx.dense.is_empty());
+        assert!(idx.dense.capacity() <= 64);
+        assert!(idx.sparse.contains_key(&2000));
+        assert!(idx.retained_bytes() < peak_bytes);
+        assert_invariants(&idx);
+
+        // Repeated rest does not change backing pointers or capacities.
+        let dense_ptr = idx.dense.as_ptr();
+        let dense_cap = idx.dense.capacity();
+        let sparse_cap = idx.sparse.capacity();
+        idx.rest_alive(&[], &[], 1);
+        assert_eq!(idx.dense.as_ptr(), dense_ptr);
+        assert_eq!(idx.dense.capacity(), dense_cap);
+        assert_eq!(idx.sparse.capacity(), sparse_cap);
     }
 }

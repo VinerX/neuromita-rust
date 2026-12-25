@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::length::{
-    AutoRepeatMode, GridTemplateComponent, GridTemplateRepetition, GridTrack, MAX_GRID_TRACKS,
-    RepetitionCount, TrackDef, TrackTag,
+    AutoRepeatMode, GridStyle, GridTemplateComponent, GridTemplateRepetition, GridTrack,
+    MAX_GRID_TRACKS, RepetitionCount, TrackDef, TrackTag,
 };
 use crate::types::{Display, Style};
 
@@ -58,7 +58,28 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
             }
         }
     }
-    let mut flat = Vec::new();
+    let repeat_count = |count| match count {
+        RepetitionCount::Count(n) => usize::from(n),
+        RepetitionCount::AutoFit | RepetitionCount::AutoFill => 1,
+    };
+    let mut exact_len = 0usize;
+    for c in comps {
+        match c {
+            GridTemplateComponent::Single(_) => exact_len = exact_len.saturating_add(1),
+            GridTemplateComponent::Repeat(rep) => {
+                exact_len = exact_len
+                    .saturating_add(rep.tracks.len().saturating_mul(repeat_count(rep.count)));
+            }
+        }
+        if exact_len >= MAX_GRID_TRACKS {
+            exact_len = MAX_GRID_TRACKS;
+            break;
+        }
+    }
+    if exact_len == 0 {
+        return None;
+    }
+    let mut flat = Vec::with_capacity(exact_len);
     for c in comps {
         if flat.len() == MAX_GRID_TRACKS {
             break;
@@ -69,11 +90,7 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
                 if rep.tracks.is_empty() {
                     continue;
                 }
-                let reps = match rep.count {
-                    RepetitionCount::Count(n) => usize::from(n),
-                    RepetitionCount::AutoFit | RepetitionCount::AutoFill => 1,
-                };
-                for _ in 0..reps {
+                for _ in 0..repeat_count(rep.count) {
                     let rem = MAX_GRID_TRACKS - flat.len();
                     if rem == 0 {
                         break;
@@ -84,7 +101,8 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
             }
         }
     }
-    if flat.is_empty() { None } else { Some(TrackDef::Explicit(flat.into_boxed_slice())) }
+    debug_assert_eq!(flat.len(), exact_len);
+    Some(TrackDef::Explicit(flat.into_boxed_slice()))
 }
 
 #[inline(always)]
@@ -114,22 +132,41 @@ fn mark_style_mode_delta(prev_disp: Display, prev_has_grid: bool, next: &Style) 
     }
 }
 
+enum AutoTracksInput<'a> {
+    Owned(Vec<GridTrack>, Vec<GridTrack>),
+    Slices(&'a [GridTrack], &'a [GridTrack]),
+}
+
+impl AutoTracksInput<'_> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Owned(cols, rows) => cols.is_empty() && rows.is_empty(),
+            Self::Slices(cols, rows) => cols.is_empty() && rows.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn apply(self, gs: &mut GridStyle) {
+        match self {
+            Self::Owned(cols, rows) => ColdStyle::set_auto_tracks(gs, cols, rows),
+            Self::Slices(cols, rows) => ColdStyle::set_auto_tracks_from_slices(gs, cols, rows),
+        }
+    }
+}
+
 impl LayoutStyle {
     pub(super) fn from_style_unhooked(mut s: Style) -> Self {
         let auto_cols = core::mem::take(&mut s.grid_auto_columns);
         let auto_rows = core::mem::take(&mut s.grid_auto_rows);
-        Self::from_style_parts(&s, auto_cols, auto_rows)
+        Self::from_style_parts(&s, AutoTracksInput::Owned(auto_cols, auto_rows))
     }
 
     fn from_style_ref_unhooked(s: &Style) -> Self {
-        let auto_cols =
-            s.grid_auto_columns[..s.grid_auto_columns.len().min(MAX_GRID_TRACKS)].to_vec();
-        let auto_rows =
-            s.grid_auto_rows[..s.grid_auto_rows.len().min(MAX_GRID_TRACKS)].to_vec();
-        Self::from_style_parts(s, auto_cols, auto_rows)
+        Self::from_style_parts(s, AutoTracksInput::Slices(&s.grid_auto_columns, &s.grid_auto_rows))
     }
 
-    fn from_style_parts(s: &Style, auto_cols: Vec<GridTrack>, auto_rows: Vec<GridTrack>) -> Self {
+    fn from_style_parts(s: &Style, auto_tracks: AutoTracksInput<'_>) -> Self {
         let mut out = Self {
             box_flags: pack_box_flags(s.flex_direction, s.flex_wrap, s.overflow.x, s.overflow.y),
             align_items_u8: pack_align_items(s.align_items),
@@ -176,11 +213,11 @@ impl LayoutStyle {
         }
         let cols = components_to_track_def(&s.grid_template_columns);
         let rows = components_to_track_def(&s.grid_template_rows);
-        if cols.is_some() || rows.is_some() || !auto_cols.is_empty() || !auto_rows.is_empty() {
+        if cols.is_some() || rows.is_some() || !auto_tracks.is_empty() {
             out.modify_grid(|g| {
                 g.cols = cols;
                 g.rows = rows;
-                ColdStyle::set_auto_tracks(g, auto_cols, auto_rows);
+                auto_tracks.apply(g);
             });
         }
         let disp_code = match s.display {
@@ -229,29 +266,25 @@ impl LayoutStyle {
     pub fn from_style_preserving_display(&self, s: Style) -> Self {
         mark_style_modes(&s);
         let mut out = Self::from_style_unhooked(s);
-        if self.whole_rows() {
-            out.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-        }
+        out.justify_content_u8 |= self.justify_content_u8 & JUSTIFY_ROW_FLAGS;
         out
     }
 
     #[inline(always)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
-        let whole = self.whole_rows();
+        let row_flags = self.justify_content_u8 & JUSTIFY_ROW_FLAGS;
         let mut s = self.to_style();
         let prev_disp = s.display;
         let prev_has_grid = style_has_grid_tracks(&s);
         f(&mut s);
         mark_style_mode_delta(prev_disp, prev_has_grid, &s);
         *self = Self::from_style_unhooked(s);
-        if whole {
-            self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-        }
+        self.justify_content_u8 |= row_flags;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub fn modify_cold_preserve_display(&mut self, f: impl FnOnce(&mut Style)) {
-        let whole = self.whole_rows();
+        let row_flags = self.justify_content_u8 & JUSTIFY_ROW_FLAGS;
         let prev_disp_bits = self.mode_flags & MODE_DISPLAY_MASK;
         let mut s = self.to_style();
         let prev_disp = s.display;
@@ -263,9 +296,7 @@ impl LayoutStyle {
         if next_disp == prev_disp && prev_disp == Display::None {
             self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | prev_disp_bits;
         }
-        if whole {
-            self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-        }
+        self.justify_content_u8 |= row_flags;
     }
 
     pub fn to_style(&self) -> Style {
@@ -378,6 +409,60 @@ impl LayoutStyle {
         self.to_style() == other.to_style()
     }
 
+    /// Bit-exact equality for inline-only styles (`extra` is `None` on both sides).
+    ///
+    /// Returns `false` whenever either style carries cold storage (`extra.is_some()`), so callers
+    /// fail closed without inspecting `ColdStyle` or normalizing `±0.0` / `NaN`.
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn bits_eq(&self, other: &Self) -> bool {
+        let Self {
+            size_vals,
+            f16_vals,
+            gap_w_f16,
+            gap_h_f16,
+            flex_grow_f16,
+            flex_shrink_f16,
+            len_tags,
+            box_flags,
+            mode_flags,
+            align_items_u8,
+            align_self_u8,
+            justify_content_u8,
+            align_content_u8,
+            extra,
+        } = self;
+        let Self {
+            size_vals: o_size_vals,
+            f16_vals: o_f16_vals,
+            gap_w_f16: o_gap_w_f16,
+            gap_h_f16: o_gap_h_f16,
+            flex_grow_f16: o_flex_grow_f16,
+            flex_shrink_f16: o_flex_shrink_f16,
+            len_tags: o_len_tags,
+            box_flags: o_box_flags,
+            mode_flags: o_mode_flags,
+            align_items_u8: o_align_items_u8,
+            align_self_u8: o_align_self_u8,
+            justify_content_u8: o_justify_content_u8,
+            align_content_u8: o_align_content_u8,
+            extra: o_extra,
+        } = other;
+        extra.is_none()
+            && o_extra.is_none()
+            && size_vals == o_size_vals
+            && f16_vals == o_f16_vals
+            && gap_w_f16 == o_gap_w_f16
+            && gap_h_f16 == o_gap_h_f16
+            && flex_grow_f16 == o_flex_grow_f16
+            && flex_shrink_f16 == o_flex_shrink_f16
+            && len_tags == o_len_tags
+            && box_flags == o_box_flags
+            && mode_flags == o_mode_flags
+            && align_items_u8 == o_align_items_u8
+            && align_self_u8 == o_align_self_u8
+            && justify_content_u8 == o_justify_content_u8
+            && align_content_u8 == o_align_content_u8
+    }
 }
 
 impl From<Style> for LayoutStyle {
@@ -414,5 +499,76 @@ impl PartialEq<Style> for LayoutStyle {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn eq(&self, other: &Style) -> bool {
         self.eq_style(other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LayoutStyle;
+    use crate::length::length;
+    use crate::types::{AlignSelf, Display, FlexDirection, Overflow};
+
+    #[test]
+    fn bits_eq_checks_raw_inline_bits_and_rejects_cold_extra() {
+        let mut base = LayoutStyle::rune_base(FlexDirection::Row);
+        base.set_height(length(34.0));
+        base.set_pad_left(12.0);
+        base.set_gap(10.0, 0.0);
+        assert!(base.extra.is_none());
+        assert!(base.bits_eq(&base.clone()));
+
+        // `-0.0` vs `+0.0` differ in raw bits for both `size_vals` (`f32`) and `f16_vals`.
+        let mut pos_zero = base.clone();
+        pos_zero.set_width(length(0.0));
+        let mut neg_zero = base.clone();
+        neg_zero.set_width(length(-0.0));
+        assert!(pos_zero.extra.is_none() && neg_zero.extra.is_none());
+        assert!(!pos_zero.bits_eq(&neg_zero));
+        assert!(neg_zero.bits_eq(&neg_zero.clone()));
+
+        let mut pos_zero_min = base.clone();
+        pos_zero_min.set_min_width(length(0.0));
+        let mut neg_zero_min = base.clone();
+        neg_zero_min.set_min_width(length(-0.0));
+        assert!(!pos_zero_min.bits_eq(&neg_zero_min));
+
+        // Differing `f16` fields (`f16_vals`, `gap_w_f16`, `flex_grow_f16`, `flex_shrink_f16`).
+        let mut diff_pad = base.clone();
+        diff_pad.set_pad_left(8.0);
+        assert!(!base.bits_eq(&diff_pad));
+
+        let mut diff_gap = base.clone();
+        diff_gap.set_gap(12.0, 0.0);
+        assert!(!base.bits_eq(&diff_gap));
+
+        let mut diff_grow = base.clone();
+        diff_grow.set_flex_grow(1.0);
+        assert!(!base.bits_eq(&diff_grow));
+
+        let mut diff_shrink = base.clone();
+        diff_shrink.set_flex_shrink(1.0);
+        assert!(!base.bits_eq(&diff_shrink));
+
+        // Differing `u8` fields (`box_flags`, `mode_flags`, `align_self_u8`).
+        let mut diff_overflow = base.clone();
+        diff_overflow.set_overflow(Overflow::Hidden, Overflow::Visible);
+        assert!(!base.bits_eq(&diff_overflow));
+
+        let mut diff_display = base.clone();
+        diff_display.set_display(Display::None);
+        assert!(!base.bits_eq(&diff_display));
+
+        let mut diff_align = base.clone();
+        diff_align.set_align_self(Some(AlignSelf::CENTER));
+        assert!(!base.bits_eq(&diff_align));
+
+        // Any style with cold `extra` returns `false` (even against itself or a cloned `Rc`).
+        let mut cold = base.clone();
+        cold.set_margin_left(4.0);
+        assert!(cold.extra.is_some());
+        assert!(!cold.bits_eq(&cold));
+        assert!(!cold.bits_eq(&cold.clone()));
+        assert!(!cold.bits_eq(&base));
+        assert!(!base.bits_eq(&cold));
     }
 }

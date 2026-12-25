@@ -22,7 +22,8 @@ use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{
-    a11y, document, incoming_share, links, logcat, presence_jni, selection_jni, spell_jni,
+    a11y, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, share,
+    spell_jni,
 };
 use crate::Key;
 
@@ -56,7 +57,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)Z", native_surface_created as *const () as *mut c_void),
             jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
-            jni_method(c"nativeFrame", c"(J)V", native_frame as *const () as *mut c_void),
+            jni_method(c"nativeFrame", c"(JJ)V", native_frame as *const () as *mut c_void),
             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
@@ -65,17 +66,13 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
             jni_method(c"nativeSetLocales", c"(Ljava/lang/String;)V", native_set_locales as *const () as *mut c_void),
             jni_method(c"nativeNetworkStatus", c"(ZZZI)V", super::emit::native_network_status as *const () as *mut c_void),
+            jni_method(c"nativeNetworkPathChanged", c"()V", super::emit::native_network_path_changed as *const () as *mut c_void),
             jni_method(c"nativeSetHourCycle", c"(Z)V", native_set_hour_cycle as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
             jni_method(c"nativeStop", c"()V", native_stop as *const () as *mut c_void),
             jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
-            jni_method(c"nativeTouch", c"(IIIIIFFFFFFFJ)V", native_touch as *const () as *mut c_void),
-            jni_method(c"nativeScroll", c"(FFFFFFI)V", native_scroll as *const () as *mut c_void),
-            jni_method(c"nativeMouseButton", c"(ZIIFF)V", native_mouse_button as *const () as *mut c_void),
-            jni_method(c"nativeTouchControls", c"(Z)V", native_touch_controls as *const () as *mut c_void),
-            jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
             jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
             jni_method(c"nativeDetachForConfigChange", c"()J", native_detach_for_config_change as *const () as *mut c_void),
             jni_method(c"nativeReattach", c"(J)Z", native_reattach as *const () as *mut c_void),
@@ -83,13 +80,14 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeTrimMemory", c"(I)V", native_trim_memory as *const () as *mut c_void),
             jni_method(c"nativeClockChanged", c"(I)V", super::native_clock_changed as *const () as *mut c_void),
             jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
-            jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
+            jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[J)V", document::native_file_pick_result as *const () as *mut c_void),
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
             jni_method(c"nativeFilePickError", c"(JLjava/lang/String;)V", document::native_file_pick_error as *const () as *mut c_void),
             jni_method(c"nativeUserPresenceResult", c"(JILjava/lang/String;)V", presence_jni::native_user_presence_result as *const () as *mut c_void),
             jni_method(c"nativeOpenUrl", c"(Ljava/lang/String;)Z", native_open_url as *const () as *mut c_void),
             jni_method(c"nativeReceiveShare", c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[J)Z", incoming_share::native_receive_share as *const () as *mut c_void),
         ];
+        methods.extend(super::touch::native_methods());
         methods.extend(input::jni::native_methods());
         methods.extend(a11y::native_methods());
         methods.extend(selection_jni::native_methods());
@@ -98,6 +96,8 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(super::saved_state::native_methods());
         methods.extend(spell_jni::native_methods());
         methods.extend(super::inspect::native_methods());
+        methods.extend(notify::native_methods());
+        methods.extend(share::jni::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
@@ -112,13 +112,24 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
     })
 }
 
-pub(crate) fn deliver_file_pick_from_jni(env: *mut JNIEnv, id: u64, answer: PickAnswer) {
-    HOST.with(|slot| {
+pub(crate) fn deliver_file_pick_from_jni(
+    env: *mut JNIEnv,
+    view_obj: jobject,
+    id: u64,
+    answer: PickAnswer,
+) {
+    let delivered = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
-        let Some(host) = borrow.as_mut() else { return };
+        let Some(host) = borrow.as_mut() else { return false };
+        if host.state.is_inactive() || !host.matches_view(env, view_obj) {
+            return false;
+        }
         host.stack.deliver_file_pick(id, answer, &host.bridge);
+        true
     });
-    let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+    if delivered {
+        let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+    }
 }
 
 pub(crate) fn deliver_user_presence_from_jni(
@@ -132,6 +143,26 @@ pub(crate) fn deliver_user_presence_from_jni(
         host.stack.deliver_user_presence(id, result);
     });
     dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+}
+
+pub(crate) fn deliver_share_result_from_jni(
+    env: *mut JNIEnv,
+    view_obj: jobject,
+    id: u64,
+    result: crate::ShareResult,
+) {
+    let reply = HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let host = borrow.as_mut()?;
+        if host.state.is_inactive() || !host.matches_view(env, view_obj) {
+            return None;
+        }
+        host.stack.take_active_share(id)
+    });
+    if let Some(reply) = reply {
+        reply.send(result);
+        dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+    }
 }
 
 pub(crate) fn deliver_text_input(env: *mut JNIEnv, action: TextInputAction) -> bool {
@@ -226,14 +257,14 @@ unsafe extern "system" fn native_init(
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
         crate::app::saved_state::clear_pending();
-        let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, should_settle) = HOST.with(|slot| {
+        let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, pending_color_scheme, should_settle) = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
-                return (None, None, None, false);
+                return (None, None, None, None, false);
             };
             host.stack.pump();
             super::inspect::maybe_bind_host(host);
-            (host.take_exclude_from_capture_sync(env), host.take_surface_translucent_sync(env), host.take_back_gesture_intercept_sync(env), host.has_initial)
+            (host.take_exclude_from_capture_sync(env), host.take_surface_translucent_sync(env), host.take_back_gesture_intercept_sync(env), host.take_color_scheme_sync(env), host.has_initial)
         });
         if should_settle {
             crate::open_url::incoming::settle();
@@ -246,6 +277,7 @@ unsafe extern "system" fn native_init(
         unsafe {
             super::apply_bool_sync(env, pending_translucent);
             super::apply_bool_sync(env, pending_back_intercept);
+            super::apply_int_sync(env, pending_color_scheme);
         }
     })
 }
@@ -308,11 +340,18 @@ unsafe extern "system" fn native_surface_destroyed(env: *mut JNIEnv, this: jobje
     jni_guard((), || { let _ = dispatch(env, this, Event::SurfaceDestroyed, ptr::null_mut()); })
 }
 
-unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject, lag_nanos: jlong) {
+unsafe extern "system" fn native_frame(
+    env: *mut JNIEnv,
+    this: jobject,
+    frame_time_ns: jlong,
+    expected_present_ns: jlong,
+) {
     jni_guard((), || {
-        let target = crate::platform::android::surface::frame_target_from_lag_nanos(
+        let target = crate::platform::android::surface::choreographer_target_from_mono_ns(
             crate::time::now(),
-            lag_nanos,
+            crate::frame::host_clock::now_ns(),
+            frame_time_ns,
+            expected_present_ns,
         );
         dispatch_with_target(env, this, Event::Frame, ptr::null_mut(), target);
     })
@@ -483,88 +522,6 @@ unsafe extern "system" fn native_back(env: *mut JNIEnv, this: jobject) -> jboole
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe extern "system" fn native_touch(
-    env: *mut JNIEnv,
-    this: jobject,
-    action: jint,
-    flags: jint,
-    pointer_id: jint,
-    tool_type: jint,
-    button_state: jint,
-    x_px: jfloat,
-    y_px: jfloat,
-    pressure: jfloat,
-    tilt_rad: jfloat,
-    orientation_rad: jfloat,
-    touch_major_px: jfloat,
-    touch_minor_px: jfloat,
-    time_ms: jlong,
-) {
-    jni_guard((), || {
-        let telemetry = crate::platform::android::touch::RawAndroidTouchTelemetry {
-            tool_type,
-            button_state,
-            pressure,
-            tilt_rad,
-            orientation_rad,
-            touch_major_px,
-            touch_minor_px,
-        };
-        let _ = dispatch(
-            env,
-            this,
-            Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms, telemetry },
-            ptr::null_mut(),
-        );
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe extern "system" fn native_scroll(
-    env: *mut JNIEnv,
-    this: jobject,
-    x_px: jfloat,
-    y_px: jfloat,
-    h_scroll: jfloat,
-    v_scroll: jfloat,
-    h_factor_px: jfloat,
-    v_factor_px: jfloat,
-    meta_state: jint,
-) {
-    jni_guard((), || {
-        let raw = crate::platform::android::touch::RawAndroidScroll {
-            x_px, y_px, h_scroll, v_scroll, h_factor_px, v_factor_px, meta_state,
-        };
-        dispatch(env, this, Event::Scroll(raw), ptr::null_mut());
-    })
-}
-
-unsafe extern "system" fn native_mouse_button(
-    env: *mut JNIEnv,
-    this: jobject,
-    pressed: jboolean,
-    pointer_id: jint,
-    button_bit: jint,
-    x_px: jfloat,
-    y_px: jfloat,
-) {
-    jni_guard((), || {
-        let raw = crate::platform::android::touch::RawAndroidMouseButton {
-            pressed: pressed != JNI_FALSE, pointer_id, button_bit, x_px, y_px,
-        };
-        dispatch(env, this, Event::MouseButton(raw), ptr::null_mut());
-    })
-}
-
-unsafe extern "system" fn native_touch_controls(env: *mut JNIEnv, this: jobject, touch: jboolean) {
-    jni_guard((), || { let _ = dispatch(env, this, Event::TouchControlsChanged(touch != JNI_FALSE), ptr::null_mut()); })
-}
-
-unsafe extern "system" fn native_long_press_timeout(env: *mut JNIEnv, this: jobject, timeout_ms: jint) {
-    jni_guard((), || { let _ = dispatch(env, this, Event::LongPressTimeoutChanged(timeout_ms), ptr::null_mut()); })
-}
-
 unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
@@ -657,6 +614,7 @@ unsafe extern "system" fn native_reattach(
         let mut pending_exclude_from_capture = None;
         let mut pending_translucent = None;
         let mut pending_back_intercept = None;
+        let mut pending_color_scheme = None;
         let reattached = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
@@ -687,6 +645,7 @@ unsafe extern "system" fn native_reattach(
             pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
+            pending_color_scheme = host.take_color_scheme_sync(env);
             true
         });
         if let Some(unused) = incoming {
@@ -709,6 +668,7 @@ unsafe extern "system" fn native_reattach(
         unsafe {
             super::apply_bool_sync(env, pending_translucent);
             super::apply_bool_sync(env, pending_back_intercept);
+            super::apply_int_sync(env, pending_color_scheme);
         }
         if reattached { JNI_TRUE } else { JNI_FALSE }
     })

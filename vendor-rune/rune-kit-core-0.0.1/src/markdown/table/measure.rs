@@ -2,6 +2,10 @@
 
 use super::*;
 
+mod batch;
+pub(in crate::markdown) use batch::CodeCellTplCache;
+use batch::RowReq;
+
 /// Estimated bytes of column widths kept beyond the tables on screen.
 const WIDTHS_BYTES: usize = 512 << 10;
 const ROW_WIDTHS_BYTES: usize = 256 << 10;
@@ -25,9 +29,24 @@ pub(super) fn last_sampled_body_rows() -> usize {
     LAST_SAMPLED_BODY_ROWS.with(std::cell::Cell::get)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn reset_last_sampled_body_rows() {
+    LAST_SAMPLED_BODY_ROWS.with(|c| c.set(usize::MAX));
+}
+
 #[cfg(test)]
 pub(super) fn last_tail_scanned() -> bool {
     LAST_TAIL_SCANNED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn row_widths_count() -> usize {
+    table_caches_slot().borrow().row_widths.keys().count()
+}
+
+#[cfg(test)]
+pub(super) fn reset_table_caches() {
+    *table_caches_slot().borrow_mut() = TableMetricCaches::new();
 }
 
 /// Picks deduplicated, ascending body row indices for large settled tables: the first
@@ -39,15 +58,20 @@ pub(super) fn sampled_body_indices(rows: &[Vec<Inline>], n: usize) -> Vec<usize>
     if head_end >= rows.len() || n == 0 {
         return indices;
     }
-    let mut top: Vec<(usize, usize)> = Vec::with_capacity(SAMPLE_TOP_WIDE_PER_COL);
-    for col in 0..n {
-        top.clear();
-        for (i, cells) in rows.iter().enumerate().skip(head_end) {
-            let len = cells.get(col).map_or(0, |inl| inl.text.len());
+    // Iterate present cells per row so sparse wide tables stay `O(actual_cells)` instead of
+    // scanning `rows * cols` absent trailing slots.
+    let mut tops: Vec<Vec<(usize, usize)>> = (0..n).map(|_| Vec::new()).collect();
+    for (i, cells) in rows.iter().enumerate().skip(head_end) {
+        for (col, inl) in cells.iter().take(n).enumerate() {
+            let len = inl.text.len();
             if len == 0 {
                 continue;
             }
+            let top = &mut tops[col];
             if top.len() < SAMPLE_TOP_WIDE_PER_COL {
+                if top.is_empty() {
+                    top.reserve(SAMPLE_TOP_WIDE_PER_COL);
+                }
                 top.push((len, i));
                 if top.len() == SAMPLE_TOP_WIDE_PER_COL {
                     top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -60,7 +84,9 @@ pub(super) fn sampled_body_indices(rows: &[Vec<Inline>], n: usize) -> Vec<usize>
                 top.insert(pos, (len, i));
             }
         }
-        indices.extend(top.iter().map(|&(_, i)| i));
+    }
+    for top in tops {
+        indices.extend(top.into_iter().map(|(_, i)| i));
     }
     indices.sort_unstable();
     indices.dedup();
@@ -238,10 +264,19 @@ impl Renderer<'_> {
         let sampled = !self.streaming && rows.len() > SAMPLE_ROW_THRESHOLD;
         let cap = self.s.table_min_column;
         let head_pad = self.head_pad();
+        if !self.streaming && !self.allow_inner_memo && !sampled && self.s.text_width.is_none() {
+            #[cfg(test)]
+            {
+                LAST_TAIL_SCANNED.with(|c| c.set(false));
+                LAST_SAMPLED_BODY_ROWS.with(|c| c.set(rows.len()));
+            }
+            return self.measure_columns_direct(&t.head, head_maps, rows, row_maps, n, head, body, cap, head_pad[0]);
+        }
         let can_cache = self.can_memo_inline_text();
         let caches = table_caches_slot();
-        let (epoch, inline_code_key, fast_key) = if can_cache {
-            let epoch = rune::text::font_epoch();
+        let pre_epoch = rune::text::font_epoch();
+        let pre_metrics = can_cache.then(crate::metrics_key).flatten();
+        let (inline_code_key, fast_key) = if let Some(mk) = pre_metrics {
             let inline_code_key = (
                 self.s.inline_code_scale.to_bits(),
                 self.s.inline_code_weight.to_bits(),
@@ -266,7 +301,7 @@ impl Renderer<'_> {
                         head,
                         body,
                         inline_code_key,
-                        epoch,
+                        mk,
                         cap,
                         head_pad,
                     )
@@ -286,102 +321,23 @@ impl Renderer<'_> {
                 }
                 return hit;
             }
-            (epoch, inline_code_key, fast_key)
+            (inline_code_key, fast_key)
         } else {
-            (0, (0, 0, 0, 0, false, self.s.body.family, ""), None)
+            ((0, 0, 0, 0, false, self.s.body.family, ""), None)
         };
-        // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
-        // the cached widths of every unchanged row.
-        let measure_row = |cells: &[Inline],
-                           maps: &[SpanMap],
-                           rkey: (u64, u64),
-                           font: TextStyle,
-                           kind: InlineBlockKind,
-                           color: Color|
-         -> Rc<RowWidths> {
-            let hit = if can_cache {
-                caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n)
-            } else {
-                None
-            };
-            if let Some(hit) = hit {
-                return hit;
-            }
-            let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for (j, inl) in cells.iter().take(n).enumerate() {
-                if inl.text.is_empty() && self.inline_text.is_none() {
-                    continue;
-                }
-                let (resolved, code_ranges) = self.resolve_links_with_code(inl);
-                let shortcuts = self.shortcut_hits(&resolved);
-                let link_pills = self.resolve_link_pills(&resolved);
-                let (mut spans, span_styles) =
-                    self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
-                let images = maps.get(j).map_or(&[][..], |m| &*m.1);
-                let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
-                if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
-                    continue;
-                }
-                if let Some(d) = &mut decor {
-                    spans.append(&mut d.spans);
-                }
-                // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
-                // its column's natural width never wraps its last word.
-                let raw_widths = if inl.text.is_empty() {
-                    (0.0, 0.0)
-                } else if span_styles.is_empty() {
-                    rune::text::content_widths(&inl.text, &spans, font)
-                } else {
-                    rune::text::content_widths_styled(
-                        &inl.text,
-                        &spans,
-                        &span_styles,
-                        font,
-                        rune::text::RichLayoutOptions::default(),
-                    )
-                };
-                let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
-                let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
-                let (min, max) =
-                    self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
-                let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
-                // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
-                // `content_widths` already counts it; only a streaming open code span whose
-                // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
-                let in_outer_or_code_link = |a: usize, b: usize| {
-                    code_ranges.binary_search(&(a, b)).is_ok() || {
-                        let idx = resolved.links.partition_point(|l| l.0 <= a);
-                        idx > 0 && {
-                            let l = &resolved.links[idx - 1];
-                            b <= l.1 && (l.0 < a || b < l.1)
-                        }
-                    }
-                };
-                let open_end = resolved.spans.iter().any(|c| {
-                    let (a, b) = (c.0 as usize, c.1 as usize);
-                    c.2 == Style::Code
-                        && b >= resolved.text.len()
-                        && !in_outer_or_code_link(a, b)
-                        && !shortcuts.iter().any(|h| h.code_range == (a..b))
-                });
-                let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
-                natural[j] = max + pad + 0.01;
-                fit[j] = min + pad + 0.01;
-            }
-            let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
-            if can_cache && (!open_first || kind == InlineBlockKind::TableHeader) {
-                caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
-            }
-            rw
+        let mut settled_cache: Option<bool> = None;
+        let mut is_settled = || -> bool {
+            *settled_cache.get_or_insert_with(|| pre_metrics.is_some() && crate::settled_metrics_key(pre_epoch) == pre_metrics)
         };
+        let has_metrics = pre_metrics.is_some();
         #[cfg(test)]
         LAST_TAIL_SCANNED.with(|c| c.set(sampled));
         // Streaming incremental prefix fast path: when rows append (`800 -> 801`), start from the
         // cached prefix maxima and measure only the new rows (`O(delta)`).
         if self.streaming
-            && can_cache
             && !sampled
             && !rows.is_empty()
+            && let Some(mk) = pre_metrics
             && let (Some(pb), Some(pt)) = (pre_block, pre.filter(|pt| pt.rows.len() >= rows.len()))
             && self.can_use_pre(pb.flags, pb.links())
             && (pb.links().is_empty()
@@ -394,14 +350,14 @@ impl Renderer<'_> {
                 (n, true, self.s.table_head_text),
                 head,
                 inline_code_key,
-                epoch,
+                mk,
             );
             let mut kh = super::memo::PairHasher::new();
             (2u8, self.doc_id.or(self.fence_doc), self.current_top_block.get(), n, head_rkey, body, self.s.text)
                 .hash(&mut kh);
             (
                 inline_code_key,
-                epoch,
+                mk,
                 self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
                 cap.to_bits(),
                 self.s.table_pad.map(f32::to_bits),
@@ -426,6 +382,8 @@ impl Renderer<'_> {
             };
             #[cfg(test)]
             LAST_SAMPLED_BODY_ROWS.with(|c| c.set(rows.len() - start_idx));
+            let delta = rows.len() - start_idx;
+            let mut reqs = Vec::with_capacity(delta + 1);
             for i in start_idx..rows.len() {
                 let rkey = self.table_row_width_key(
                     &rows[i],
@@ -433,16 +391,29 @@ impl Renderer<'_> {
                     (n, false, self.s.text),
                     body,
                     inline_code_key,
-                    epoch,
+                    mk,
                 );
-                let rw = measure_row(
-                    &rows[i],
-                    row_maps.get(i).map_or(&[][..], Vec::as_slice),
+                reqs.push(RowReq {
                     rkey,
-                    body,
-                    InlineBlockKind::TableCell,
-                    self.s.text,
-                );
+                    cells: &rows[i],
+                    maps: row_maps.get(i).map_or(&[][..], Vec::as_slice),
+                    font: body,
+                    kind: InlineBlockKind::TableCell,
+                    color: self.s.text,
+                    store: !open_first,
+                });
+            }
+            reqs.push(RowReq {
+                rkey: head_rkey,
+                cells: &t.head,
+                maps: head_maps,
+                font: head,
+                kind: InlineBlockKind::TableHeader,
+                color: self.s.table_head_text,
+                store: true,
+            });
+            let measured = self.measure_rows_batched(&reqs, n, head, body, true, &caches, &mut is_settled);
+            for rw in &measured[..delta] {
                 if rw.natural.len() == n && rw.fit.len() == n {
                     for j in 0..n {
                         body_natural[j] = body_natural[j].max(rw.natural[j]);
@@ -450,17 +421,7 @@ impl Renderer<'_> {
                     }
                 }
             }
-            if let Some(prefix_hash) = pt.prefix_hash(rows.len()) {
-                let entry = PrefixWidths {
-                    measured: rows.len(),
-                    prefix_hash,
-                    natural: body_natural.clone().into_boxed_slice(),
-                    fit: body_fit.clone().into_boxed_slice(),
-                };
-                caches.borrow_mut().prefix_widths.insert(prefix_key, entry, 8 * n + 64);
-            }
-            let head_rw =
-                measure_row(&t.head, head_maps, head_rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text);
+            let head_rw = &measured[delta];
             let head_min: Vec<f32> = head_rw.fit.iter().map(|w| w.min(cap)).collect();
             let body_min: Vec<f32> = body_fit.iter().map(|w| w.min(cap)).collect();
             let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
@@ -474,21 +435,34 @@ impl Renderer<'_> {
                 min: padded(&head_min, &body_min),
                 fit: padded(&head_rw.fit, &body_fit),
             });
-            if let Some(fk) = fast_key {
-                caches.borrow_mut().widths.insert(fk, cols.clone(), 12 * n + 64);
+            let prefix_hash = pt.prefix_hash(rows.len());
+            if (prefix_hash.is_some() || fast_key.is_some()) && is_settled() {
+                let mut guard = caches.borrow_mut();
+                if let Some(prefix_hash) = prefix_hash {
+                    let entry = PrefixWidths {
+                        measured: rows.len(),
+                        prefix_hash,
+                        natural: body_natural.into_boxed_slice(),
+                        fit: body_fit.into_boxed_slice(),
+                    };
+                    guard.prefix_widths.insert(prefix_key, entry, 8 * n + 64);
+                }
+                if let Some(fk) = fast_key {
+                    guard.widths.insert(fk, cols.clone(), 12 * n + 64);
+                }
             }
             return cols;
         }
         let sample_indices: Option<Vec<usize>> = sampled.then(|| sampled_body_indices(rows, n));
         let measured_body_len = sample_indices.as_ref().map_or(rows.len(), Vec::len);
-        let (key, head_rkey, body_rkeys) = if can_cache {
+        let (key, head_rkey, body_rkeys) = if let Some(mk) = pre_metrics {
             let head_rkey = self.table_row_width_key(
                 &t.head,
                 pre.map(|p| &p.head),
                 (n, true, self.s.table_head_text),
                 head,
                 inline_code_key,
-                epoch,
+                mk,
             );
             let row_key = |i: usize| {
                 self.table_row_width_key(
@@ -497,7 +471,7 @@ impl Renderer<'_> {
                     (n, false, self.s.text),
                     body,
                     inline_code_key,
-                    epoch,
+                    mk,
                 )
             };
             let body_rkeys: Vec<(u64, u64)> = match &sample_indices {
@@ -540,40 +514,48 @@ impl Renderer<'_> {
         } else {
             ((0, 0), (0, 0), vec![(0, 0); measured_body_len])
         };
-        fn fold_rows<'a, 'b>(
-            n: usize,
-            cap: f32,
-            lines: impl IntoIterator<Item = ((u64, u64), &'a [Inline], &'b [SpanMap])>,
-            mut measure: impl FnMut((u64, u64), &'a [Inline], &'b [SpanMap]) -> Rc<RowWidths>,
-        ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-            let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for (rkey, cells, maps) in lines {
-                let rw = measure(rkey, cells, maps);
-                if rw.natural.len() == n && rw.fit.len() == n {
-                    for j in 0..n {
-                        natural[j] = natural[j].max(rw.natural[j]);
-                        fit[j] = fit[j].max(rw.fit[j]);
-                    }
-                }
-            }
-            let min = fit.iter().map(|w| w.min(cap)).collect::<Vec<_>>();
-            (natural, min, fit)
-        }
-        let (head_natural, head_min, head_fit) =
-            fold_rows(n, cap, std::iter::once((head_rkey, t.head.as_slice(), head_maps)), |rkey, cells, maps| {
-                measure_row(cells, maps, rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text)
-            });
         #[cfg(test)]
         LAST_SAMPLED_BODY_ROWS.with(|c| c.set(measured_body_len));
-        let (body_natural, body_min, body_fit) = fold_rows(
-            n,
-            cap,
-            body_rkeys.into_iter().enumerate().map(|(pos, rkey)| {
-                let i = sample_indices.as_ref().map_or(pos, |indices| indices[pos]);
-                (rkey, rows[i].as_slice(), row_maps.get(i).map_or(&[][..], Vec::as_slice))
-            }),
-            |rkey, cells, maps| measure_row(cells, maps, rkey, body, InlineBlockKind::TableCell, self.s.text),
-        );
+        let mut reqs = Vec::with_capacity(1 + body_rkeys.len());
+        reqs.push(RowReq {
+            rkey: head_rkey,
+            cells: &t.head,
+            maps: head_maps,
+            font: head,
+            kind: InlineBlockKind::TableHeader,
+            color: self.s.table_head_text,
+            store: true,
+        });
+        for (pos, rkey) in body_rkeys.into_iter().enumerate() {
+            let i = sample_indices.as_ref().map_or(pos, |indices| indices[pos]);
+            reqs.push(RowReq {
+                rkey,
+                cells: &rows[i],
+                maps: row_maps.get(i).map_or(&[][..], Vec::as_slice),
+                font: body,
+                kind: InlineBlockKind::TableCell,
+                color: self.s.text,
+                store: !open_first,
+            });
+        }
+        let measured = self.measure_rows_batched(&reqs, n, head, body, has_metrics, &caches, &mut is_settled);
+        let head_rw = &measured[0];
+        let (mut head_natural, mut head_fit) = (vec![0.0f32; n], vec![0.0f32; n]);
+        if head_rw.natural.len() == n && head_rw.fit.len() == n {
+            head_natural.copy_from_slice(&head_rw.natural);
+            head_fit.copy_from_slice(&head_rw.fit);
+        }
+        let head_min: Vec<f32> = head_fit.iter().map(|w| w.min(cap)).collect();
+        let (mut body_natural, mut body_fit) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for rw in &measured[1..] {
+            if rw.natural.len() == n && rw.fit.len() == n {
+                for j in 0..n {
+                    body_natural[j] = body_natural[j].max(rw.natural[j]);
+                    body_fit[j] = body_fit[j].max(rw.fit[j]);
+                }
+            }
+        }
+        let body_min: Vec<f32> = body_fit.iter().map(|w| w.min(cap)).collect();
         let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
         let has_body = !rows.is_empty();
         let padded = |h: &[f32], b: &[f32]| -> Vec<f32> {
@@ -589,7 +571,7 @@ impl Renderer<'_> {
             min: padded(&head_min, &body_min),
             fit: padded(&head_fit, &body_fit),
         });
-        if can_cache && !open_first {
+        if !open_first && is_settled() {
             caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
         }
         cols
@@ -600,6 +582,10 @@ pub(super) struct Geometry {
     pub(super) cols: Rc<Columns>,
     pub(super) total: f32,
     pub(super) center: bool,
+    /// How far a centred table moves off the column's middle, in points (positive toward the
+    /// right), so a table narrower than the prose measure starts at its edge; see
+    /// [`start_at_measure`].
+    pub(super) nudge: f32,
     pub(super) ring: Option<Color>,
     pub(super) fill: Option<Color>,
     pub(super) inset: f32,
@@ -635,11 +621,12 @@ impl Renderer<'_> {
         // as a web page's `overflow-x: auto` wrapper keeps its fill and ring while the table
         // inside it scrolls.
         let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
-            let col_w = if top_level { w } else { s.prose_width.map_or(w, |pw| pw.min(w)) };
+            let col_w = if top_level { w } else { s.prose_cap().map_or(w, |pw| pw.min(w)) };
             let text = (col_w - self.flow.get().inset).max(0.0);
-            // Centred in a wider column, a table that fits the prose measure keeps that measure so
-            // it lines up with the text above and below; one wider than it widens toward the
-            // column and breaks out evenly on both sides before it has to scroll.
+            // In a wider column, a table that fits the prose measure keeps that measure (or hugs
+            // its content at the measure's start edge, see `start_at_measure`) so it lines up with
+            // the text above and below; one wider than it widens toward the column and breaks out
+            // evenly on both sides before it has to scroll.
             let target = match s.prose_width.filter(|_| center) {
                 Some(pw) => (total + 2.0 * inset).clamp(pw.min(text), text),
                 None => text,
@@ -647,9 +634,31 @@ impl Renderer<'_> {
             let avail = (target - 2.0 * inset).max(0.0);
             let widths = auto_layout(&cols.natural, &cols.fit, avail, s.table_full_width, s.table_shrink);
             let over = widths.iter().sum::<f32>() > avail + 0.5;
-            (widths, over)
+            let card = widths.iter().sum::<f32>() + 2.0 * inset;
+            (widths, over, text, card)
         });
+        let dir = pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir);
+        let nudge = match (fixed.as_ref(), s.prose_width.filter(|_| center)) {
+            (Some(&(_, _, text, card)), Some(pw)) => {
+                let hang = if s.table_hang_text { inset + self.pad_left(0, s.table_pad[0]) } else { 0.0 };
+                let off = start_at_measure(text, pw, card, hang);
+                if dir == Some(rune::Direction::Rtl) { -off } else { off }
+            }
+            _ => 0.0,
+        };
+        let fixed = fixed.map(|(widths, over, _, _)| (widths, over));
 
-        Geometry { cols, total, center, ring, fill, inset, fixed, dir: bidi::table_dir(t) }
+        Geometry { cols, total, center, nudge, ring, fill, inset, fixed, dir }
     }
+}
+
+/// How far a `card`-wide table moves from the middle of a `text`-wide column toward its end (a
+/// negative value moves it toward the start) so that, while it fits a centred `measure`, its start
+/// edge lines up with the measure's, less `hang` points it reaches into the start gutter (as far as
+/// the gutter allows). A table wider than the measure stays centred, breaking out evenly on both
+/// sides.
+pub(in crate::markdown) fn start_at_measure(text: f32, measure: f32, card: f32, hang: f32) -> f32 {
+    let measure = measure.min(text);
+    let hang = hang.clamp(0.0, (text - measure) * 0.5);
+    if card < measure { (card - measure) * 0.5 - hang } else { 0.0 }
 }

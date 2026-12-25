@@ -9,8 +9,7 @@ const DT: f64 = 1.0 / 60.0;
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key}"))
         .id;
@@ -133,10 +132,11 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
     assert!(input.notch && !input.precise && input.ticks.is_none() && input.ticks_x.is_none());
     assert_eq!(web_wheel(rt.core_mut(), input, false, false), (true, Some(true)));
     assert!(rt.frame(DT), "first frame after Chrome mouse-wheel notch must start WheelEase");
-    assert_eq!(scroll_offset(&rt, "board").0, 0.0, "ease starts from rest on its first frame");
+    let first = scroll_offset(&rt, "board").0;
+    assert!(first > 0.0 && first < 100.0, "ease must advance on its first frame, got {first}");
     assert!(rt.frame(DT), "second frame must still be easing");
     let mid = scroll_offset(&rt, "board").0;
-    assert!(mid > 0.0 && mid < 100.0, "expected intermediate eased offset in (0, 100), got {mid}");
+    assert!(mid > first && mid < 100.0, "expected intermediate eased offset in ({first}, 100), got {mid}");
 
     // Stacking a second notch mid-ease smoothly retargets to 180.0 (125% browser zoom 80 px notch).
     let second = web_px_input(0.0, 80.0, Some(0.0), Some(-96.0), 1.25, plain, false);
@@ -159,12 +159,13 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
     assert!(first_140.notch && !first_140.precise && first_140.ticks == Some(-1.0) && first_140.ticks_x == Some(0.0));
     assert_eq!(web_wheel(rt_140.core_mut(), first_140, false, false), (true, Some(true)));
     assert!(rt_140.frame(DT), "first frame at 140% zoom must start WheelEase");
-    assert_eq!(scroll_offset(&rt_140, "board").0, 0.0, "ease starts from rest on its first frame");
+    let first_140 = scroll_offset(&rt_140, "board").0;
+    assert!(first_140 > 0.0 && first_140 < f64::from(step1), "ease must advance on its first frame, got {first_140}");
     assert!(rt_140.frame(DT), "second frame at 140% zoom must still be easing");
     let mid_140 = scroll_offset(&rt_140, "board").0;
     assert!(
-        mid_140 > 0.0 && mid_140 < f64::from(step1),
-        "expected intermediate eased offset in (0, {step1}), got {mid_140}",
+        mid_140 > first_140 && mid_140 < f64::from(step1),
+        "expected intermediate eased offset in ({first_140}, {step1}), got {mid_140}",
     );
 
     let step2 = 200.0_f32 / 1.4_f32;
@@ -597,17 +598,29 @@ fn web_zoom_matrix_and_compound_hidpi_notches_recover_unambiguous_ticks() {
     tie_rt.pointer_move(100.0, 100.0);
     assert_eq!(web_wheel(tie_rt.core_mut(), dom_tie_win, false, false), (true, Some(true)));
     assert!(tie_rt.frame(DT), "isolated 200% zoom / DOM-tie event starts WheelEase");
+    let before_high_res = scroll_offset(&tie_rt, "board").0;
+    assert!(before_high_res > 0.0 && before_high_res < 50.0, "got {before_high_res}");
     let high_res = web_px_input(0.0, 25.0, Some(0.0), Some(-30.0), 2.0, plain, false);
     assert!(high_res.precise && !high_res.notch && high_res.ticks.is_none());
     assert_eq!(web_wheel(tie_rt.core_mut(), high_res, false, false), (true, Some(true)));
-    assert!(!tie_rt.frame(DT), "non-matching high-res delta cancels ease and latches Precise");
+    // Cancelling after a fractional first-frame ease step may still request a brief RigidGlide
+    // sub-pixel settle frame, so assert the WheelEase itself is cleared and offset does not drift.
+    let _ = tie_rt.frame(DT);
+    assert!(!tie_rt.core().scroll.has_active_wheel_ease(), "non-matching high-res delta cancels ease");
     let after_high_res = scroll_offset(&tie_rt, "board").0;
-    assert_eq!(web_wheel(tie_rt.core_mut(), dom_tie_win, false, false), (true, Some(true)));
     assert!(
-        (scroll_offset(&tie_rt, "board").0 - (after_high_res + 50.0)).abs() < 1e-2,
+        (after_high_res - (before_high_res + 25.0)).abs() < 1e-2,
+        "non-matching high-res delta must scroll 1:1: before={before_high_res}, after={after_high_res}",
+    );
+    assert_eq!(web_wheel(tie_rt.core_mut(), dom_tie_win, false, false), (true, Some(true)));
+    let after_dom = scroll_offset(&tie_rt, "board").0;
+    assert!(
+        (after_dom - (after_high_res + 50.0)).abs() < 1e-2,
         "latched Precise run must scroll subsequent (50, -60) 1:1 immediately",
     );
-    assert!(!tie_rt.frame(DT), "latched Precise run must schedule zero WheelEase frames");
+    let _ = tie_rt.frame(DT);
+    assert!(!tie_rt.core().scroll.has_active_wheel_ease(), "latched Precise run must not start WheelEase");
+    assert_eq!(scroll_offset(&tie_rt, "board").0, after_dom);
 
     // Horizontal Shift+wheel at 140% zoom (`wdx = -85`) classifies as a horizontal notch
     // (`ticks = Some(0.0)`) and eases horizontally.
@@ -830,4 +843,81 @@ fn web_horizontal_wheel_delta_x_populates_ticks_x_and_clears_on_ambiguous_or_pre
     // DOM_DELTA_PAGE horizontal page count populates ticks_x with page = true.
     let page_h = wheel_page_input(rt.core(), -2.0, 0.0, plain, false);
     assert!(page_h.page && page_h.notch && page_h.ticks == Some(0.0) && page_h.ticks_x == Some(-2.0));
+}
+
+#[test]
+fn web_dom_delta_line_scales_by_browser_line_height_and_preserves_pixel_page_and_native() {
+    use crate::platform::web_math::{
+        WEB_WHEEL_LINE_DEFAULT, WEB_WHEEL_LINE_MAX, WEB_WHEEL_LINE_MIN, resolve_web_wheel_line,
+        sanitize_web_wheel_line,
+    };
+
+    assert_eq!(sanitize_web_wheel_line(19.2), 19.2);
+    assert_eq!(sanitize_web_wheel_line(24.0), 24.0);
+    assert_eq!(sanitize_web_wheel_line(2.0), WEB_WHEEL_LINE_MIN);
+    assert_eq!(sanitize_web_wheel_line(500.0), WEB_WHEEL_LINE_MAX);
+    for bad in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(sanitize_web_wheel_line(bad), WEB_WHEEL_LINE_DEFAULT);
+    }
+
+    // Lazy measurement: PixelDelta and explicit App::wheel_line never invoke the DOM probe;
+    // LineDelta caches until invalidated (e.g. on text_scale).
+    let mut cache = None;
+    let mut calls = 0_u32;
+    assert_eq!(resolve_web_wheel_line(None, false, &mut cache, || { calls += 1; 19.0 }), WEB_WHEEL_LINE_DEFAULT);
+    assert_eq!(resolve_web_wheel_line(Some(45.0), true, &mut cache, || { calls += 1; 19.0 }), 45.0);
+    assert_eq!((calls, cache), (0, None));
+    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 19.0 }), 19.0);
+    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 28.0 }), 19.0);
+    assert_eq!((calls, cache), (1, Some(19.0)));
+    cache = None;
+    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 28.0 }), 28.0);
+    assert_eq!((calls, cache), (2, Some(28.0)));
+
+    // Firefox DOM_DELTA_LINE (deltaY = 3 -> LineDelta(0, -3)) scales to 3 * line_height (~60 px),
+    // invariant across devicePixelRatio, and still glides as a discrete notch.
+    let plain = Mods::default();
+    let shift = Mods { shift: true, ..Mods::default() };
+    let pts = WEB_WHEEL_LINE_DEFAULT;
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        let inp = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, scale, plain, false, pts);
+        assert!(inp.notch && !inp.precise && inp.ticks == Some(-3.0) && inp.ticks_x == Some(0.0));
+        assert_eq!((inp.dx, inp.dy), (0.0, -60.0), "scale={scale}");
+    }
+    let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.25));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+    let notch = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, 1.25, plain, false, pts);
+    assert_eq!(web_wheel(rt.core_mut(), notch, false, false), (true, Some(true)));
+    assert!(rt.frame(DT), "Firefox DOM_DELTA_LINE must still ease on WheelCurve");
+    assert!(rt.frame(DT));
+    let mid = scroll_offset(&rt, "board").0;
+    assert!(mid > 0.0 && mid < 60.0, "expected mid-glide in (0, 60), got {mid}");
+    assert!(settle_frames(&mut rt, 60));
+    assert!((scroll_offset(&rt, "board").0 - 60.0).abs() < 1e-2);
+
+    // Horizontal deltaX, Shift+wheel (non-macOS vs macOS), and explicit App::wheel_line override.
+    let horiz = web_mouse_wheel_input(MouseScrollDelta::LineDelta(-3.0, 0.0), GesturePhase::Moved, 1.0, plain, false, pts);
+    assert_eq!((horiz.dx, horiz.dy, horiz.ticks.get(), horiz.ticks_x.get()), (-60.0, 0.0, Some(0.0), Some(-3.0)));
+    let sh_lin = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, 1.0, shift, false, pts);
+    assert_eq!((sh_lin.dx, sh_lin.dy, sh_lin.unrouted_dy), (-60.0, 0.0, Some(-60.0)));
+    let sh_mac = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, 1.0, shift, true, pts);
+    assert_eq!((sh_mac.dx, sh_mac.dy, sh_mac.unrouted_dy), (0.0, -60.0, None));
+    let custom = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, 1.0, plain, false, 45.0);
+    assert_eq!(custom.dy, -135.0);
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    let ctrl_line = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, 3.0), GesturePhase::Moved, 1.0, ctrl, false, pts);
+    assert_eq!(ctrl_line.ticks.get(), Some(3.0));
+
+    // DOM_DELTA_PIXEL and DOM_DELTA_PAGE are unaffected by web line-height scaling.
+    let px = web_mouse_wheel_input(MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -200.0)), GesturePhase::Moved, 2.0, plain, false, pts);
+    assert_eq!((px.dx, px.dy, px.precise), (0.0, -100.0, true));
+    let pg = wheel_page_input(rt.core(), 0.0, -1.0, plain, false);
+    assert_eq!((pg.dx, pg.dy, pg.page), (0.0, -175.0, true));
+
+    // Native desktop LINE_POINTS defaults remain unchanged.
+    #[cfg(target_os = "linux")]
+    assert_eq!(crate::runtime::LINE_POINTS, 120.0);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert_eq!(crate::runtime::LINE_POINTS, 40.0);
 }

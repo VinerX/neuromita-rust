@@ -118,52 +118,13 @@ pub struct TabReorder {
     pub to: usize,
 }
 
-/// A drop that landed tab `id` onto another tab `target_id`
-/// ([`TabStrip::on_drop_onto`](super::TabStrip::on_drop_onto)).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct TabDropOnto {
-    pub id: String,
-    pub index: usize,
-    pub target_id: String,
-    pub target_index: usize,
-}
-
-/// A tab dragged off the strip and released: the app opens it in a window of its own.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TabTearOut {
-    pub id: String,
-    pub index: usize,
-    /// Pointer travel since the press, in points.
-    pub offset: [f32; 2],
-    /// Where it was released, in window points.
-    pub window_point: Option<[f32; 2]>,
-    /// The same point on the desktop in physical pixels (`Drag::screen_point`), for placing the
-    /// new window under the pointer. `None` headless.
-    pub screen_point: Option<(i32, i32)>,
-}
-
-/// The pointer moving a torn-out tab, or bringing it back to the strip (`torn` false), while
-/// the button is still down: the app can open the tab's window now and move it with the
-/// pointer, so the drag carries on in the new window ([`TabDragState::hand_off`](super::TabDragState::hand_off)).
-#[derive(Clone, Debug, PartialEq)]
-pub struct TabTearMove {
-    pub id: String,
-    pub index: usize,
-    /// Off the strip; false once the tab came back within the reattach distance.
-    pub torn: bool,
-    /// Where the press landed in the tab, in points from its top-left: where the pointer sits
-    /// in the tab the new window shows.
-    pub grab: [f32; 2],
-    /// The pointer in window points.
-    pub window_point: [f32; 2],
-    /// The pointer on the desktop in physical pixels. `None` headless.
-    pub screen_point: Option<(i32, i32)>,
-}
+pub use rune_headless::{TabDropOnto, TabTearMove, TabTearOut};
 
 /// What a strip knows of a tab it may not build ([`TabStrip::lazy_tabs`](super::TabStrip::lazy_tabs)):
-/// its id, and what sets its length along the strip and keeps it built.
-#[derive(Clone, Debug)]
+/// its id, and what sets its length along the strip and keeps it built. Construct via
+/// [`TabSlot::new`] and chainable builder methods; fields remain `pub` for reads and mutation.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct TabSlot<'a> {
     pub id: Cow<'a, str>,
     pub pinned: bool,
@@ -171,6 +132,34 @@ pub struct TabSlot<'a> {
     pub two_line: bool,
     /// Built wherever the strip has scrolled: its menu is open, or it's being renamed.
     pub keep: bool,
+    /// Explicit unshrunk horizontal width in points in place of measuring the tab's title in
+    /// content-width modes ([`TabOverflow::Scroll`] and [`TabOverflow::ShrinkThenScroll`] with
+    /// [`TabStrip::intrinsic_widths`](super::TabStrip::intrinsic_widths)), clamped to the strip's
+    /// min and max bounds. Negative and non-finite values clamp to `0.0` before bound clamping.
+    /// Ignored on pinned tabs, vertical strips, and equal-width `ShrinkThenScroll`. When `Some`,
+    /// overrides any cached natural width for unbuilt tabs past [`BAND_PAST`](super::BAND_PAST).
+    pub width: Option<f32>,
+}
+
+impl<'a> TabSlot<'a> {
+    /// Creates a slot descriptor for `id` (`pinned`, `two_line`, and `keep` default to `false`;
+    /// `width` defaults to `None`).
+    pub fn new(id: impl Into<Cow<'a, str>>) -> Self {
+        Self { id: id.into(), pinned: false, two_line: false, keep: false, width: None }
+    }
+    /// Marks the tab as pinned at the start of the strip.
+    pub fn pinned(mut self, pinned: bool) -> Self { self.pinned = pinned; self }
+    /// Marks the tab as having a subtitle (45-point vertical row).
+    pub fn two_line(mut self, two_line: bool) -> Self { self.two_line = two_line; self }
+    /// Keeps the tab built regardless of scroll position (e.g. open menu or inline rename).
+    pub fn keep(mut self, keep: bool) -> Self { self.keep = keep; self }
+    /// Sets the tab's explicit unshrunk horizontal width in points so unbuilt tabs in lazy strips
+    /// reserve matching space. Negative and non-finite values clamp to `0.0` before clamping to
+    /// the strip's min and max bounds.
+    pub fn width(mut self, points: f32) -> Self {
+        self.width = Some(crate::tokens::metrics::non_neg(points));
+        self
+    }
 }
 
 /// A tab strip's words for assistive technology ([`TabStrip::words`](super::TabStrip::words)):

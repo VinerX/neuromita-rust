@@ -3,7 +3,7 @@
 use super::byte;
 
 /// sRGB transfer tables, so mip generation runs no `powf` per pixel.
-pub(super) struct Srgb {
+pub(crate) struct Srgb {
     /// Linear light of each sRGB byte in `[0.0, 1.0]`.
     pub(super) decode: [f32; 256],
     /// `up[k]`: the linear value at and above which the sRGB encoding rounds past byte `k`.
@@ -49,10 +49,43 @@ pub(super) static SRGB: std::sync::LazyLock<Srgb> = std::sync::LazyLock::new(|| 
 impl Srgb {
     /// The sRGB byte of premultiplied linear `v`, capped by its quantized alpha `a` so a pixel
     /// whose alpha rounded to zero emits no light.
+    #[inline(always)]
     pub(super) fn encode(&self, v: f32, a: u8) -> u8 {
-        let v = v.clamp(0.0, a as f32 / 255.0);
+        self.encode_clamped(v, a as f32 * (1.0 / 255.0))
+    }
+
+    /// The sRGB byte of opaque linear `v` (`a == 255`), skipping the alpha scaling multiply.
+    #[inline(always)]
+    pub(super) fn encode_opaque(&self, v: f32) -> u8 {
+        self.encode_clamped(v, 1.0)
+    }
+
+    #[inline(always)]
+    fn encode_clamped(&self, v: f32, max: f32) -> u8 {
+        let v = v.clamp(0.0, max);
         let b = self.coarse[(v * STEPS as f32) as usize];
         b + u8::from(v >= self.up[b as usize])
+    }
+
+    /// The sRGB byte of linear `v`, mapping `NaN`, `-Inf`, and `<= 0.0` to `0`, and `>= 1.0`
+    /// (including `+Inf`) to `255`.
+    #[cfg(any(
+        test,
+        feature = "icc",
+        all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))
+    ))]
+    #[inline(always)]
+    pub(crate) fn encode_linear_clamped(&self, v: f32) -> u8 {
+        if v > 0.0 {
+            if v >= 1.0 {
+                255
+            } else {
+                let b = self.coarse[(v * STEPS as f32) as usize];
+                b + u8::from(v >= self.up[b as usize])
+            }
+        } else {
+            0
+        }
     }
 
     /// The sRGB byte of opaque linear `v` (`0..=65535`), using pure integer bit-shift + LUT.

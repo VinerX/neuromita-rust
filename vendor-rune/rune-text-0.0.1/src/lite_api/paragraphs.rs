@@ -28,6 +28,24 @@ impl AsciiLine {
     pub fn exact_char_advance(&self, b: u8, _next: Option<u8>) -> f32 {
         if (32..=126).contains(&b) { self.advance[(b - 32) as usize] } else { 0.0 }
     }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn box_bounds(&self) -> [f32; 2] { [0.0, self.height] }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_ltr_advances(&self, _words: &str) -> Option<(Rc<[f32]>, f32)> { None }
+
+    #[doc(hidden)]
+    pub fn for_each_waiting_char_advance(
+        &self,
+        _words: &str,
+        _after: Option<&str>,
+        _f: impl FnMut(usize, usize, f32) -> bool,
+    ) -> bool {
+        false
+    }
 }
 
 #[doc(hidden)]
@@ -135,7 +153,6 @@ impl<'a> Iterator for ResolvedParagraphs<'a> {
 impl ExactSizeIterator for ResolvedParagraphs<'_> {}
 
 #[doc(hidden)]
-#[derive(Clone)]
 pub struct ParagraphLayout {
     pub paragraphs: Rc<Vec<Paragraph>>,
     pub line_widgets: Vec<PlacedLineWidget>,
@@ -143,6 +160,21 @@ pub struct ParagraphLayout {
     max_width: Option<f32>,
     align: Alignment,
     span_proof: SpanProof,
+}
+
+impl Clone for ParagraphLayout {
+    fn clone(&self) -> Self {
+        let raw = NEXT_PARA_LAYOUT_ID.fetch_add(1, Ordering::Relaxed).max(1);
+        let id = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN);
+        Self {
+            paragraphs: Rc::clone(&self.paragraphs),
+            line_widgets: self.line_widgets.clone(),
+            id,
+            max_width: self.max_width,
+            align: self.align,
+            span_proof: self.span_proof,
+        }
+    }
 }
 
 impl ParagraphLayout {
@@ -178,6 +210,16 @@ impl ParagraphLayout {
         );
     }
 
+    pub fn note_prev_edit_hint(
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        prev_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        rune_text_types::edit::hints::note_prev_edit_hint(ptr, len, model_id, rev, prev_edit);
+    }
+
     pub fn certify_edit_hint_shape(ptr: usize, len: usize, content_hash: u64, shape_key: u64) {
         rune_text_types::edit::hints::certify_edit_hint_shape(ptr, len, content_hash, shape_key);
     }
@@ -188,6 +230,7 @@ impl ParagraphLayout {
         rune_text_types::edit::hints::evict_model_edit_hints(model_id);
     }
     #[inline] pub const fn id(&self) -> NonZeroU64 { self.id }
+    #[inline] #[doc(hidden)] pub fn unredacted_geometry_stamp(&self) -> Option<(NonZeroU64, u64, u64, u32, u32, (u64, u64))> { None }
     #[inline] pub fn waiting(&self) -> bool { false }
     #[inline] pub const fn span_proof(&self) -> SpanProof { self.span_proof }
     #[inline] pub fn waiting_ascii(&self) -> Option<&AsciiLine> { None }
@@ -277,7 +320,38 @@ impl ParagraphLayout {
         false
     }
 
+    #[doc(hidden)]
+    pub fn for_each_waiting_a11y_line_with_advances(
+        &self,
+        _p: &Piece<'_>,
+        _f: impl FnMut(usize, usize, [f32; 2], bool, u32, u8, bool, f32, Option<&[f32]>) -> bool,
+    ) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_piece_fixed_wrap(&self, _index: usize) -> bool { false }
+
+    #[doc(hidden)]
+    pub fn has_at_least_visual_lines(&self, min: usize) -> bool {
+        let mut total = 0usize;
+        for para in self.paragraphs.iter() {
+            total = total.saturating_add(if para.shaped { para.layout.len().max(1) } else { (para.lines as usize).max(1) });
+            if total >= min { return true; }
+        }
+        total >= min
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_piece_base_y(&self, p: &Piece<'_>) -> f64 { f64::from(p.y) }
+
     pub fn waiting_line_x_offset(&self, _p: &Piece<'_>, _words: &str) -> f32 { 0.0 }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_line_x_offset_with(&self, _p: &Piece<'_>, _words: &str, _shaped_line_adv: Option<f32>) -> f32 { 0.0 }
 }
 
 #[doc(hidden)]

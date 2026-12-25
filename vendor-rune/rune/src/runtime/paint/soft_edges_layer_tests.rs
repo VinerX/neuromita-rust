@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::el::{El, ScrollSpec, col, el};
-use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END, KIND_RECT, NO_CLIP, STOP_FADE_BIAS, unpack_fade};
+use crate::render::{Instance, NO_CLIP, STOP_FADE_BIAS, unpack_fade};
 use crate::runtime::{Env, Runtime};
 use crate::{Color, Cx, RendererKind, ScrollFade};
 
@@ -46,11 +46,11 @@ fn eval_clip_alpha_2d(px: f32, py: f32, clip: [f32; 4], packed: [u32; 4]) -> f32
 fn eval_white_rect_stack(instances: &[Instance], px: f32, py: f32) -> StackSample {
     let mut stack: Vec<&Instance> = Vec::new();
     for inst in instances {
-        if inst.params[1] == KIND_LAYER {
+        if inst.kind() == Some(crate::render::Kind::Layer) {
             stack.push(inst);
-        } else if inst.params[1] == KIND_LAYER_END {
+        } else if inst.kind() == Some(crate::render::Kind::LayerEnd) {
             stack.pop();
-        } else if inst.params[1] == KIND_RECT && inst.fill[3] > 0.99 {
+        } else if inst.kind() == Some(crate::render::Kind::Rect) && inst.fill[3] > 0.99 {
             let mut alpha = eval_clip_alpha_2d(px, py, inst.clip, inst.fade);
             for layer in &stack {
                 alpha *= eval_clip_alpha_2d(px, py, layer.clip, layer.fade);
@@ -231,6 +231,7 @@ fn scroll_mixed_fade_overlap_mask_skips_co_located_edges_and_keeps_inset_edges()
 
 #[test]
 fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fade_clip() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR8: eval_white_rect_stack inspects raw Instance::fade instead of SpatialNode::fade
     use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 
     #[derive(Clone, Copy)]
@@ -273,13 +274,13 @@ fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fad
                 rt.set_renderer_kind(kind);
                 rt.frame(0.0);
 
-                let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+                let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
                 rt.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = scroll_offset;
                 rt.frame(1.0 / 60.0);
 
                 // Co-located mixed bottom fade must keep the scrollport at `depth = 0` (zero KIND_LAYER).
                 assert!(
-                    rt.instances.iter().all(|i| i.params[1] != KIND_LAYER),
+                    rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)),
                     "{kind:?} outer={outer_edge} off={scroll_offset}: co-located scroll fade must not isolate scrollport"
                 );
 
@@ -309,7 +310,7 @@ fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fad
                     let mut painter = CpuPainter::new(1);
                     let mut buf = vec![0u8; (w * h * 4) as usize];
                     let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4])
-                        .fade_stops(rt.fade_stops());
+                        .fade_stops(rt.fade_stops()).spatial_nodes(rt.spatial_nodes());
                     assert_eq!(scene.needs_gpu(), None);
                     painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU co-located scroll fade");
                     let alpha_at = |x: u32, y: u32| buf[((y * w + x) * 4 + 3) as usize];
@@ -339,7 +340,7 @@ fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fad
         Env::new(true, scale),
     );
     rt_inset.frame(0.0);
-    let scroll_id = rt_inset.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+    let scroll_id = rt_inset.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
     rt_inset.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 80.0;
     rt_inset.frame(1.0 / 60.0);
     let sample = eval_white_rect_stack(&rt_inset.instances, 150.0, 125.0);

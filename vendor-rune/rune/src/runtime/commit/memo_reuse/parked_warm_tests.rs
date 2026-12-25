@@ -1,5 +1,5 @@
 //! Unit tests for W25 warm parked subtrees: `NodeId` retention, Taffy `CompactCache` hit/reflow
-//! parity, `Arc<ParkedFlatCore>` reuse, same-path `scroll_chrome` + `scroll_x` child parking,
+//! parity, `Arc<ParkedHeader>` reuse, same-path `scroll_chrome` + `scroll_x` child parking,
 //! fail-closed `virtual_rows` window parking, and `rest()` cleanup of parked bytes and `path_ids`.
 
 #![forbid(unsafe_code)]
@@ -33,7 +33,7 @@ fn maybe_memo(
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
     for _ in 0..80 {
-        if !rt.frame(1.0 / 60.0) {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -42,29 +42,32 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
-        memo_rt.commit.memo.present_len,
-        "{step}: live_count must equal present_len"
+        memo_rt.tree.present_count(),
+        "{step}: live_count must equal present_count"
     );
     assert_eq!(
-        memo_rt.tree.nodes.len(),
-        fresh_rt.tree.nodes.len(),
+        memo_rt.tree.live_len(),
+        fresh_rt.tree.live_len(),
         "{step}: node count"
     );
-    for (idx, (a, b)) in memo_rt
+    for (idx, ((sa, a), (sb, b))) in memo_rt
         .tree
-        .nodes
-        .iter()
-        .zip(&fresh_rt.tree.nodes)
+        .walk_nodes()
+        .zip(fresh_rt.tree.walk_nodes())
         .enumerate()
     {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
-        assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
-        assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(
-            memo_rt.tree.tables.node_inset(a),
-            fresh_rt.tree.tables.node_inset(b),
+            a.parent().and_then(|p| memo_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            b.parent().and_then(|p| fresh_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            "{step}: node[{idx}] parent",
+        );
+        assert_eq!(memo_rt.node_local(sa), fresh_rt.node_local(sb), "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_target(sa), fresh_rt.node_target(sb), "{step}: node[{idx}] target ({})", a.path);
+        assert_eq!(
+            memo_rt.node_inset(a),
+            fresh_rt.node_inset(b),
             "{step}: node[{idx}] inset ({})",
             a.path
         );
@@ -90,8 +93,7 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
 
 fn snapshot_ids<S: 'static>(rt: &Runtime<S>, needle: &str) -> HashMap<String, u64> {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.path.as_str().contains(needle))
         .map(|n| (n.path.as_str().to_owned(), n.id.0))
         .collect()
@@ -165,7 +167,7 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
     }
     assert_parity(&rt_m, &rt_f, "switch-to-tab-1");
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
-    assert_eq!(rt_m.commit.memo_reuse.parked.retained_text_layout_count(), 0);
+    assert_eq!(rt_m.commit.memo_reuse.parked.retained_text_layout_count(&rt_m.tree), 0);
     for (path, id) in &tab0_ids {
         assert_eq!(
             rt_m.tree.path_ids.get(path.as_str()).map(|n| n.0),
@@ -197,7 +199,7 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
         rt_f.stats.layout_solver_visits
     );
 
-    // Clean re-departure Tab 0 -> Tab 1 reuses Arc<ParkedFlatCore> in O(1).
+    // Clean re-departure Tab 0 -> Tab 1 reuses Arc<ParkedHeader> in O(1).
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| {
             tx.instant();
@@ -208,7 +210,7 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
     assert_parity(&rt_m, &rt_f, "re-depart-tab-0");
     assert!(
         rt_m.commit.memo_reuse.parked.core_reuse_count() >= 1,
-        "clean re-departure must reuse Arc<ParkedFlatCore>"
+        "clean re-departure must reuse Arc<ParkedHeader>"
     );
 
     // Resize viewport width while Tab 0 is parked, then switch back: Taffy misses CacheKey and
@@ -254,18 +256,6 @@ fn scroll_chrome_and_scroll_x_children_park_and_splice_cleanly() {
     struct NoopChrome;
     impl ScrollChromeDriver for NoopChrome {
         fn on_normal_scroll(&self, _at: ScrollPos, _scrolled: bool, _instant: bool, _now: f64) {}
-        fn snapshot_vertical_native(&self, _now: f64) -> Option<crate::present::VerticalNativeBarSnapshot> {
-            None
-        }
-        fn commit_pose_scroll(
-            &self,
-            _at: ScrollPos,
-            _slot_local_rect: [f32; 4],
-            _thumb_local_rect: [f32; 4],
-            _overlay: bool,
-            _now: f64,
-        ) {
-        }
     }
 
     struct State {
@@ -355,6 +345,7 @@ fn scroll_chrome_and_scroll_x_children_park_and_splice_cleanly() {
 
 #[test]
 fn virtual_window_region_parks_splices_with_zero_row_builds_and_fails_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         use_region: bool,
         tab: usize,
@@ -525,8 +516,7 @@ fn rest_flushes_parked_bytes_live_cores_and_parked_path_ids() {
     rt.frame(0.0);
     let tab0_paths: Vec<String> = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.path.as_str().contains("rest-tab-0"))
         .map(|n| n.path.as_str().to_owned())
         .collect();
@@ -565,6 +555,7 @@ fn rest_flushes_parked_bytes_live_cores_and_parked_path_ids() {
 }
 #[test]
 fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         use_region: bool,
         tab: usize,
@@ -663,8 +654,7 @@ fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
     assert_parity(&rt_m, &rt_f, "same-size-edit-remount-after-unmount");
     assert!(
         rt_m.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter_map(|n| n.text())
             .any(|t| t.content.contains("note=22")),
         "remounted tab must show edited note=22"
@@ -672,8 +662,7 @@ fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
     assert!(
         !rt_m
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter_map(|n| n.text())
             .any(|t| t.content.contains("note=11")),
         "remounted tab must never resurrect stale note=11"
@@ -776,8 +765,7 @@ fn different_virtual_list_same_path_and_geometry_fails_closed_on_row_key_mismatc
     );
     assert!(
         rt_m.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter_map(|n| n.text())
             .any(|t| t.content.contains("beta item")),
         "remounted list must show beta rows"

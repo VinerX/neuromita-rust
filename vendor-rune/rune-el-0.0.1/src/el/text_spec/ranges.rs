@@ -1,8 +1,30 @@
 //! String wiping, byte-range extraction, concealment, and text-case remapping on [`TextSpec`].
 
+use rune_core::SmallVec;
+
 use crate::text::{Link, Span};
 
 use super::{SharedSpans, TextCold, TextSpec, TextStr};
+
+type Cut<'a> = (u32, u32, Option<&'a str>);
+
+/// Returns the longest valid UTF-8 prefix of `s` with byte length `<= max_bytes`, and whether
+/// at least one byte was omitted.
+fn slice_utf8_capped(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        (s, false)
+    } else {
+        (&s[..s.floor_char_boundary(max_bytes)], true)
+    }
+}
+
+/// Appends the longest valid UTF-8 prefix of `s` that fits within `max_bytes` total bytes in
+/// `out`, returning `true` when at least one byte of `s` was omitted.
+pub(super) fn push_str_capped(out: &mut String, s: &str, max_bytes: usize) -> bool {
+    let (head, truncated) = slice_utf8_capped(s, max_bytes.saturating_sub(out.len()));
+    out.push_str(head);
+    truncated
+}
 
 /// What [`TextSpec::extract_slice`] reads from a text's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,14 +125,16 @@ fn wipe_text_helps(helps: &mut Vec<crate::el::TextHelp>) {
     list.truncate(write);
 }
 
-/// Emits the sub-ranges of `a..b` outside sorted disjoint `reps` into `cuts`.
+/// Emits the sub-ranges of `a..b` outside the sorted disjoint prefix `cuts[..rep_count]` into
+/// `cuts`.
 fn push_uncopied_outside_reps<'a>(
     mut a: u32,
     b: u32,
-    reps: &[(u32, u32, Option<&'a str>)],
-    cuts: &mut Vec<(u32, u32, Option<&'a str>)>,
+    rep_count: usize,
+    cuts: &mut SmallVec<Cut<'a>, 8>,
 ) {
-    for &(ra, rb, _) in reps {
+    for i in 0..rep_count {
+        let (ra, rb, _) = cuts[i];
         if rb <= a { continue; }
         if ra >= b { break; }
         if ra > a {
@@ -125,28 +149,71 @@ fn push_uncopied_outside_reps<'a>(
 }
 
 /// Wipes every replacement string held for static text and clears the list.
-fn wipe_replacements(replacements: &mut Vec<(u32, u32, String)>) {
+pub(super) fn wipe_replacements(replacements: &mut Vec<(u32, u32, String)>) {
     for (_, _, rep) in replacements.iter_mut() {
         wipe_string(rep);
     }
     replacements.clear();
 }
 
+/// First index in strictly increasing `cuts` with `cuts[idx] > start` (cursor while sorted, else binary search).
+fn first_cut_after(cuts: &[u32], start: u32, prev: &mut u32, cursor: &mut usize, sorted: &mut bool) -> usize {
+    if *sorted && start >= *prev {
+        let mut lo = *cursor;
+        while lo < cuts.len() && cuts[lo] <= start { lo += 1; }
+        (*prev, *cursor) = (start, lo);
+        return lo;
+    }
+    *sorted = false;
+    cuts.partition_point(|&p| p <= start)
+}
+
+/// Splits `spans` at ring endpoints (and drops/normalizes empty/inverted spans to match) while
+/// leaving `spans` untouched so `ColorShared` and shared slices stay zero-copy when no cut splits a span.
+fn split_spans_at_rings(spans: &mut SharedSpans, rings: &[(u32, u32, crate::Color, f32)]) {
+    if spans.is_empty() || rings.is_empty() { return; }
+    let mut buf: SmallVec<u32, 16> = SmallVec::with_capacity(rings.len().saturating_mul(2));
+    for &(a, b, _, _) in rings { buf.push(a); buf.push(b); }
+    let slice = buf.as_mut_slice();
+    rune_core::sort::sort_u32(slice);
+    let mut write = 1usize;
+    for read in 1..slice.len() {
+        let p = slice[read];
+        if p != slice[write - 1] { slice[write] = p; write += 1; }
+    }
+    let cuts = &slice[..write];
+    let (full, colors) = match spans.as_color_spans() {
+        Some(c) => (&[][..], c),
+        None => (spans.as_slice(), &[][..]),
+    };
+    let (mut prev, mut cursor, mut sorted) = (0u32, 0usize, true);
+    if !full.iter().map(|s| (s.start, s.end)).chain(colors.iter().map(|s| (s.start, s.end))).any(|(s, e)| {
+        s >= e || cuts.get(first_cut_after(cuts, s, &mut prev, &mut cursor, &mut sorted)).is_some_and(|&p| p < e)
+    }) { return; }
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    (prev, cursor, sorted) = (0, 0, true);
+    for span in spans.iter_spans() {
+        let (start, end, mut base) = (span.start, span.end, span.into_owned());
+        if start >= end {
+            if start > end { (base.start, base.end) = (end, start); out.push(base); }
+            continue;
+        }
+        let mut cur = start;
+        for &p in &cuts[first_cut_after(cuts, start, &mut prev, &mut cursor, &mut sorted)..] {
+            if p >= end { break; }
+            out.push(Span { start: cur, end: p, ..base.clone() });
+            cur = p;
+        }
+        base.start = cur; out.push(base);
+    }
+    *spans = SharedSpans::from_vec(out);
+}
+
 impl Drop for TextSpec {
+    #[inline]
     fn drop(&mut self) {
         if self.redacted {
-            self.content.wipe();
-            if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-                if let Some(src) = &mut rare.source {
-                    wipe_string(&mut src.text);
-                }
-                wipe_replacements(&mut rare.replacements);
-                wipe_replacements(&mut rare.a11y_replacements);
-                wipe_replacements(&mut rare.source_a11y_replacements);
-                if let Some(mut copy_edit) = rare.copy_edit.take() {
-                    super::wipe_rich_copy_spec(&mut copy_edit);
-                }
-            }
+            self.wipe_redacted();
         }
     }
 }
@@ -160,9 +227,11 @@ impl TextSpec {
         }
         self.content = content;
         self.set_input_plain_content(false);
+        self.flags.set_sealed_isolates(false);
         if let Some(cold) = self.cold.get_mut_if_some() {
             cold.secure_concealed = false;
         }
+        if let Some(mut src) = self.take_source() && self.redacted { wipe_string(&mut src.text); }
         self.clear_shape();
     }
 
@@ -175,7 +244,7 @@ impl TextSpec {
             return;
         }
         let len = self.content.len();
-        let cold = &mut *self.cold.rare;
+        let cold = &mut *self.cold.rare.extra;
         for (b, a) in cold.inline_boxes.iter_mut().zip(&cold.inline_anchors) {
             let at = if a.trailing {
                 len
@@ -232,18 +301,25 @@ impl TextSpec {
     /// The authored text of `content[start..end]` as copying takes it, without its
     /// [`El::uncopied`](crate::El::uncopied) bytes.
     #[doc(hidden)] pub fn copy_slice(&self, start: u32, end: u32) -> Option<String> {
+        self.copy_slice_capped(start, end, usize::MAX).map(|(s, _)| s)
+    }
+
+    /// Like [`Self::copy_slice`], stopping at `max_bytes` UTF-8 bytes on a character boundary
+    /// without materializing the full slice first. Returns `(text, truncated)`.
+    #[doc(hidden)] pub fn copy_slice_capped(&self, start: u32, end: u32, max_bytes: usize) -> Option<(String, bool)> {
         if self.redacted {
             return None;
         }
         // An empty range copies nothing, even inside a cased character whose authored form
         // `source_slice` would widen it to.
         if end <= start {
-            return Some(String::new());
+            return Some((String::new(), false));
         }
         if self.cold.copy_edit.is_some() {
-            return self.copy_edit_plain(start as usize, end as usize);
+            return self.copy_edit_plain_capped(start as usize, end as usize, max_bytes);
         }
-        self.extract_slice(start, end, Extract::COPY).map(std::borrow::Cow::into_owned)
+        let (cow, truncated) = self.extract_slice_capped_for(self.content_str(), start, end, Extract::COPY, max_bytes)?;
+        Some((cow.into_owned(), truncated))
     }
 
     /// The replaced inline images (`InlineImage::label`) that say a label in place of their
@@ -265,17 +341,27 @@ impl TextSpec {
 
     /// Like [`Self::extract_slice`], operating on an already-resolved `content` slice.
     #[doc(hidden)] pub fn extract_slice_for<'a>(&'a self, content: &'a str, start: u32, end: u32, how: Extract) -> Option<std::borrow::Cow<'a, str>> {
+        self.extract_slice_capped_for(content, start, end, how, usize::MAX).map(|(s, _)| s)
+    }
+
+    fn extract_slice_capped_for<'a>(
+        &'a self,
+        content: &'a str,
+        start: u32,
+        end: u32,
+        how: Extract,
+        max_bytes: usize,
+    ) -> Option<(std::borrow::Cow<'a, str>, bool)> {
         let use_source_cuts = how.authored
             && self.cold.source.is_some()
             && ((how.drop_uncopied && !self.cold.source_uncopied.is_empty())
                 || (how.a11y_ranges && !self.cold.source_a11y_replacements.is_empty()));
         if use_source_cuts && let Some(src) = &self.cold.source {
             let (sa, sb) = src.source_range(start, end)?;
-            let within = |&(a, b, _): &(u32, u32, Option<&str>)| b > sa && a < sb;
-            let mut a11y_reps: Vec<(u32, u32, Option<&str>)> = Vec::new();
+            let mut cuts: SmallVec<Cut<'a>, 8> = SmallVec::new();
             if how.a11y_ranges {
                 if !self.cold.source_a11y_replacements.is_empty() {
-                    a11y_reps.extend(
+                    cuts.extend(
                         self.cold
                             .source_a11y_replacements
                             .iter()
@@ -283,7 +369,7 @@ impl TextSpec {
                             .map(|(a, b, l)| (*a, *b, (*a >= sa && !l.is_empty()).then_some(l.as_str()))),
                     );
                 } else {
-                    a11y_reps.extend(
+                    cuts.extend(
                         self.cold
                             .a11y_replacements
                             .iter()
@@ -295,62 +381,68 @@ impl TextSpec {
                     );
                 }
             }
-            let mut cuts = if how.labels || how.drop_uncopied {
-                let mut cuts = a11y_reps.clone();
-                if how.labels {
-                    cuts.extend(
-                        self.labelled_images()
-                            .filter_map(|(a, b, l)| {
-                                let (la, lb) = src.source_range(a, b)?;
-                                let hit = a11y_reps.iter().any(|&(ra, rb, _)| ra < lb && la < rb);
-                                (la < lb && !hit).then_some((la, lb, Some(l)))
-                            })
-                            .filter(within),
-                    );
-                }
-                if how.drop_uncopied {
-                    if !self.cold.source_uncopied.is_empty() {
-                        for &(a, b) in &self.cold.source_uncopied {
-                            if b > sa && a < sb {
-                                push_uncopied_outside_reps(a, b, &a11y_reps, &mut cuts);
-                            }
-                        }
-                    } else {
-                        for &(a, b) in &self.cold.uncopied {
-                            if let Some((ua, ub)) = src.source_range(a, b) && ua < ub && ub > sa && ua < sb {
-                                push_uncopied_outside_reps(ua, ub, &a11y_reps, &mut cuts);
-                            }
+            let rep_count = cuts.len();
+            if how.labels {
+                for (a, b, l) in self.labelled_images() {
+                    if let Some((la, lb)) = src.source_range(a, b)
+                        && la < lb
+                        && lb > sa
+                        && la < sb
+                    {
+                        let hit = cuts[..rep_count]
+                            .iter()
+                            .any(|&(ra, rb, _)| ra < lb && la < rb);
+                        if !hit {
+                            cuts.push((la, lb, Some(l)));
                         }
                     }
                 }
-                cuts
-            } else {
-                a11y_reps
-            };
+            }
+            if how.drop_uncopied {
+                if !self.cold.source_uncopied.is_empty() {
+                    for &(a, b) in &self.cold.source_uncopied {
+                        if b > sa && a < sb {
+                            push_uncopied_outside_reps(a, b, rep_count, &mut cuts);
+                        }
+                    }
+                } else {
+                    for &(a, b) in &self.cold.uncopied {
+                        if let Some((ua, ub)) = src.source_range(a, b) && ua < ub && ub > sa && ua < sb {
+                            push_uncopied_outside_reps(ua, ub, rep_count, &mut cuts);
+                        }
+                    }
+                }
+            }
             if cuts.is_empty() {
-                return src.text.get(sa as usize..sb as usize).map(std::borrow::Cow::Borrowed);
+                return src.text.get(sa as usize..sb as usize).map(|s| {
+                    let (head, truncated) = slice_utf8_capped(s, max_bytes);
+                    (std::borrow::Cow::Borrowed(head), truncated)
+                });
             }
             rune_core::sort::sort_by_u64_key_stable(&mut cuts, |c| u64::from(c.0));
-            let mut out = String::with_capacity(sb.saturating_sub(sa) as usize);
+            let mut out = String::with_capacity((sb.saturating_sub(sa) as usize).min(max_bytes));
             let mut at = sa;
             for (a, b, label) in cuts {
                 if b <= at { continue; }
-                if a > at { out.push_str(src.text.get(at as usize..a.min(sb) as usize)?); }
-                if let Some(label) = label { out.push_str(label); }
+                if a > at && push_str_capped(&mut out, src.text.get(at as usize..a.min(sb) as usize)?, max_bytes) {
+                    return Some((std::borrow::Cow::Owned(out), true));
+                }
+                if let Some(label) = label && push_str_capped(&mut out, label, max_bytes) {
+                    return Some((std::borrow::Cow::Owned(out), true));
+                }
                 at = b;
             }
-            if at < sb { out.push_str(src.text.get(at as usize..sb as usize)?); }
-            return Some(std::borrow::Cow::Owned(out));
+            let truncated = at < sb && push_str_capped(&mut out, src.text.get(at as usize..sb as usize)?, max_bytes);
+            return Some((std::borrow::Cow::Owned(out), truncated));
         }
         let slice = |a: u32, b: u32| if how.authored {
             self.source_slice_for(content, a, b)
         } else {
             content.get(a as usize..b as usize)
         };
-        let within = |&(a, b, _): &(u32, u32, Option<&str>)| b > start && a < end;
-        let mut a11y_reps: Vec<(u32, u32, Option<&str>)> = Vec::new();
+        let mut cuts: SmallVec<Cut<'a>, 8> = SmallVec::new();
         if how.a11y_ranges && !self.cold.a11y_replacements.is_empty() {
-            a11y_reps.extend(
+            cuts.extend(
                 self.cold
                     .a11y_replacements
                     .iter()
@@ -358,42 +450,48 @@ impl TextSpec {
                     .map(|(a, b, l)| (*a, *b, (*a >= start && !l.is_empty()).then_some(l.as_str()))),
             );
         }
-        let mut cuts = if how.labels || how.drop_uncopied {
-            let mut cuts = a11y_reps.clone();
-            if how.labels {
-                cuts.extend(
-                    self.labelled_images()
-                        .filter(|&(a, b, _)| !a11y_reps.iter().any(|&(ra, rb, _)| ra < b && a < rb))
-                        .map(|(a, b, l)| (a, b, Some(l)))
-                        .filter(within),
-                );
-            }
-            if how.drop_uncopied {
-                for &(a, b) in &self.cold.uncopied {
-                    if b > start && a < end {
-                        push_uncopied_outside_reps(a, b, &a11y_reps, &mut cuts);
+        let rep_count = cuts.len();
+        if how.labels {
+            for (a, b, l) in self.labelled_images() {
+                if b > start && a < end {
+                    let hit = cuts[..rep_count]
+                        .iter()
+                        .any(|&(ra, rb, _)| ra < b && a < rb);
+                    if !hit {
+                        cuts.push((a, b, Some(l)));
                     }
                 }
             }
-            cuts
-        } else {
-            a11y_reps
-        };
+        }
+        if how.drop_uncopied {
+            for &(a, b) in &self.cold.uncopied {
+                if b > start && a < end {
+                    push_uncopied_outside_reps(a, b, rep_count, &mut cuts);
+                }
+            }
+        }
         if cuts.is_empty() {
-            return slice(start, end).map(std::borrow::Cow::Borrowed);
+            return slice(start, end).map(|s| {
+                let (head, truncated) = slice_utf8_capped(s, max_bytes);
+                (std::borrow::Cow::Borrowed(head), truncated)
+            });
         }
         rune_core::sort::sort_by_u64_key_stable(&mut cuts, |c| u64::from(c.0));
-        let mut out = String::with_capacity(end.saturating_sub(start) as usize);
+        let mut out = String::with_capacity((end.saturating_sub(start) as usize).min(max_bytes));
         let mut at = start;
         for (a, b, label) in cuts {
             // Wholly inside what an earlier cut took.
             if b <= at { continue; }
-            if a > at { out.push_str(slice(at, a.min(end))?); }
-            if let Some(label) = label { out.push_str(label); }
+            if a > at && push_str_capped(&mut out, slice(at, a.min(end))?, max_bytes) {
+                return Some((std::borrow::Cow::Owned(out), true));
+            }
+            if let Some(label) = label && push_str_capped(&mut out, label, max_bytes) {
+                return Some((std::borrow::Cow::Owned(out), true));
+            }
             at = b;
         }
-        if at < end { out.push_str(slice(at, end)?); }
-        Some(std::borrow::Cow::Owned(out))
+        let truncated = at < end && push_str_capped(&mut out, slice(at, end)?, max_bytes);
+        Some((std::borrow::Cow::Owned(out), truncated))
     }
 
     /// Where inline link `link` goes, checked by [`crate::open_url::check_href`]: its
@@ -415,46 +513,50 @@ impl TextCold {
     /// Clears every byte-, line-, or paragraph-indexed vector tied to [`TextSpec::content`]
     /// (`wipe_links` when `wipe_sensitive`, else `links.clear()`).
     #[doc(hidden)] pub fn clear_content_ranges(&mut self, wipe_sensitive: bool) {
+        self.isolates = None;
         let Some(r) = self.rare.get_mut_if_some() else { return };
         if wipe_sensitive {
             crate::el::wipe_links(&mut r.links);
-            wipe_text_helps(&mut r.helps);
         } else {
             r.links.clear();
-            r.helps.clear();
         }
         r.uncopied.clear();
-        r.rings.clear();
-        r.strikes.clear();
-        r.double_strikes.clear();
-        r.double_underlines.clear();
-        r.overlines.clear();
-        r.text_decorations.clear();
-        r.span_boxes.clear();
         r.no_wrap_ranges.clear();
-        r.case_ranges.clear();
-        r.concealed.clear();
-        if wipe_sensitive {
-            wipe_replacements(&mut r.replacements);
-            wipe_replacements(&mut r.a11y_replacements);
-            wipe_replacements(&mut r.source_a11y_replacements);
-        } else {
-            r.replacements.clear();
-            r.a11y_replacements.clear();
-            r.source_a11y_replacements.clear();
-        }
-        r.source_uncopied.clear();
         r.span_styles.clear();
         r.highlights.clear();
-        r.line_fills.clear();
-        r.isolates.clear();
-        r.inline_boxes.clear();
-        r.inline_anchors.clear();
-        r.line_widgets.clear();
-        r.pills.clear();
-        r.blocks.clear();
-        r.soft_breaks.clear();
-        if let Some(mut copy_edit) = r.copy_edit.take() && wipe_sensitive {
+        let Some(e) = r.extra.get_mut_if_some() else { return };
+        if wipe_sensitive {
+            wipe_text_helps(&mut e.helps);
+        } else {
+            e.helps.clear();
+        }
+        e.rings.clear();
+        e.strikes.clear();
+        e.double_strikes.clear();
+        e.double_underlines.clear();
+        e.overlines.clear();
+        e.text_decorations.clear();
+        e.span_boxes.clear();
+        e.case_ranges.clear();
+        e.concealed.clear();
+        if wipe_sensitive {
+            wipe_replacements(&mut e.replacements);
+            wipe_replacements(&mut e.a11y_replacements);
+            wipe_replacements(&mut e.source_a11y_replacements);
+        } else {
+            e.replacements.clear();
+            e.a11y_replacements.clear();
+            e.source_a11y_replacements.clear();
+        }
+        e.source_uncopied.clear();
+        e.line_fills.clear();
+        e.inline_boxes.clear();
+        e.inline_anchors.clear();
+        e.line_widgets.clear();
+        e.pills.clear();
+        e.blocks.clear();
+        e.soft_breaks.clear();
+        if let Some(mut copy_edit) = e.copy_edit.take() && wipe_sensitive {
             super::wipe_rich_copy_spec(&mut copy_edit);
         }
     }
@@ -470,63 +572,27 @@ impl TextSpec {
         mut map_point: impl FnMut(u32) -> u32,
     ) {
         self.spans.remap_byte_ranges(&mut map_range);
-        if let Some(cold) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-            for link in &mut cold.links {
+        let Some(cold) = self.cold.get_mut_if_some() else { return };
+        if let Some(isolates) = cold.isolates.as_deref_mut() {
+            for r in isolates {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+        }
+        if let Some(rare) = cold.rare.get_mut_if_some() {
+            for link in &mut rare.links {
                 (link.start, link.end) = map_range(link.start, link.end);
             }
-            for help in &mut cold.helps {
-                (help.start, help.end) = map_range(help.start, help.end);
-            }
-            for r in &mut cold.uncopied {
+            for r in &mut rare.uncopied {
                 *r = map_range(r.0, r.1);
             }
-            for r in &mut cold.rings {
-                (r.0, r.1) = map_range(r.0, r.1);
-            }
-            for r in &mut cold.strikes {
-                (r.0, r.1) = map_range(r.0, r.1);
-            }
-            for r in &mut cold.double_strikes {
-                (r.0, r.1) = map_range(r.0, r.1);
-            }
-            for r in &mut cold.double_underlines {
-                (r.0, r.1) = map_range(r.0, r.1);
-            }
-            for r in &mut cold.overlines {
-                (r.0, r.1) = map_range(r.0, r.1);
-            }
-            for d in &mut cold.text_decorations {
-                (d.start, d.end) = map_range(d.start, d.end);
-            }
-            for b in &mut cold.span_boxes {
-                (b.start, b.end) = map_range(b.start, b.end);
-            }
-            for r in &mut cold.no_wrap_ranges {
+            for r in &mut rare.no_wrap_ranges {
                 *r = map_range(r.0, r.1);
             }
-            for r in &mut cold.case_ranges {
-                (r.0, r.1) = map_range(r.0, r.1);
-            }
-            for r in &mut cold.concealed {
-                *r = map_range(r.0, r.1);
-            }
-            for r in &mut cold.replacements {
-                (r.0, r.1) = map_range(r.0, r.1);
-            }
-            for r in &mut cold.a11y_replacements {
-                (r.0, r.1) = map_range(r.0, r.1);
-            }
-            for s in &mut cold.span_styles {
+            for s in &mut rare.span_styles {
                 let (a, b) = map_range(s.start(), s.end());
                 *s = s.with_range(a, b);
             }
-            for b in &mut cold.inline_boxes {
-                b.at = map_point(b.at);
-            }
-            for w in &mut cold.line_widgets {
-                w.at = map_point(w.at);
-            }
-            for h in &mut cold.highlights {
+            for h in &mut rare.highlights {
                 if h.is_caret() {
                     let at = map_point(h.start);
                     (h.start, h.end) = (at, at);
@@ -534,14 +600,54 @@ impl TextSpec {
                     (h.start, h.end) = map_range(h.start, h.end);
                 }
             }
-            for f in &mut cold.line_fills {
-                (f.start, f.end) = map_range(f.start, f.end);
+            let Some(extra) = rare.extra.get_mut_if_some() else { return };
+            for help in &mut extra.helps {
+                (help.start, help.end) = map_range(help.start, help.end);
             }
-            for r in &mut cold.isolates {
+            for r in &mut extra.rings {
                 (r.0, r.1) = map_range(r.0, r.1);
             }
+            for r in &mut extra.strikes {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for r in &mut extra.double_strikes {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for r in &mut extra.double_underlines {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for r in &mut extra.overlines {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for d in &mut extra.text_decorations {
+                (d.start, d.end) = map_range(d.start, d.end);
+            }
+            for b in &mut extra.span_boxes {
+                (b.start, b.end) = map_range(b.start, b.end);
+            }
+            for r in &mut extra.case_ranges {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for r in &mut extra.concealed {
+                *r = map_range(r.0, r.1);
+            }
+            for r in &mut extra.replacements {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for r in &mut extra.a11y_replacements {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for b in &mut extra.inline_boxes {
+                b.at = map_point(b.at);
+            }
+            for w in &mut extra.line_widgets {
+                w.at = map_point(w.at);
+            }
+            for f in &mut extra.line_fills {
+                (f.start, f.end) = map_range(f.start, f.end);
+            }
             // Flatten moves pills onto their marked content before case changes byte lengths.
-            for p in &mut cold.pills {
+            for p in &mut extra.pills {
                 (p.start, p.end) = map_range(p.start, p.end);
             }
         }
@@ -555,6 +661,7 @@ impl TextSpec {
         }
 
         self.clear_shape();
+        self.flags.set_sealed_isolates(false);
         let mask = if self.content.is_empty() {
             TextStr::EMPTY
         } else {
@@ -572,10 +679,10 @@ impl TextSpec {
             cold.clear_content_ranges(true);
             cold.text_indent = 0.0;
             cold.mono_tab_columns = crate::text::DEFAULT_MONO_TAB_COLUMNS;
-            if let Some(rare) = cold.rare.get_mut_if_some() {
-                rare.hanging_indent = crate::text::HangingIndent::None;
-                rare.line_layouts.clear();
-                rare.line_height_mode = crate::text::LineHeightMode::Relative;
+            if let Some(extra) = cold.rare.get_mut_if_some().and_then(|r| r.extra.get_mut_if_some()) {
+                extra.hanging_indent = crate::text::HangingIndent::None;
+                extra.line_layouts.clear();
+                extra.line_height_mode = crate::text::LineHeightMode::Relative;
             }
         }
         self.cold.secure_concealed = true;
@@ -591,85 +698,71 @@ impl TextSpec {
         self.clear_shape();
         if self.redacted {
             self.set_case(None);
-            if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-                rare.case_ranges.clear();
-                rare.concealed.clear();
-                wipe_replacements(&mut rare.replacements);
-                wipe_replacements(&mut rare.a11y_replacements);
-                wipe_replacements(&mut rare.source_a11y_replacements);
-                rare.source_uncopied.clear();
+            if let Some(mut src) = self.take_source() { wipe_string(&mut src.text); }
+            if let Some(extra) = self.cold.get_mut_if_some()
+                .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
+            {
+                extra.case_ranges.clear();
+                extra.concealed.clear();
+                wipe_replacements(&mut extra.replacements);
+                wipe_replacements(&mut extra.a11y_replacements);
+                wipe_replacements(&mut extra.source_a11y_replacements);
+                extra.source_uncopied.clear();
+            }
+            if self.collapses_hard_breaks()
+                && self.cold.get().is_some_and(|c| c.secure_revealed)
+                && crate::text::CaseSource::contains_hard_line_break(self.content.as_str())
+            {
+                self.content.materialize_owned();
+                let (mut shown, mut src) = crate::text::CaseSource::project_with(
+                    std::mem::take(&mut self.content).into_string(), None, &[], &[], &[], true,
+                );
+                self.remap_byte_ranges(|s, e| (src.shown(s, false), src.shown(e, true)), |a| src.shown(a, false));
+                self.content = TextStr::owned_from_str(&shown);
+                wipe_string(&mut shown);
+                wipe_string(&mut src.text);
             }
             return;
         }
+        if self.cold.get().is_some_and(|c| c.source.is_some()) { return; }
         // Ring boundaries need distinct brushes even when the surrounding styles match.
         // Do this once before shaping, not once per glyph run at paint time.
-        if !self.cold.rings.is_empty() {
-            if self.spans.is_color_shared() {
-                let _ = self.spans.as_mut_slice();
-            }
-            let mut spans = Vec::new();
-            for span in &self.spans {
-                let mut bounds = vec![span.start, span.end];
-                for &(a, b, _, _) in &self.cold.rings {
-                    bounds.extend([a, b].into_iter().filter(|&p| span.start < p && p < span.end));
-                }
-                rune_core::sort::sort_u32(&mut bounds);
-                bounds.dedup();
-                spans.extend(bounds.windows(2).map(|w| Span { start: w[0], end: w[1], ..span.clone() }));
-            }
-            self.spans = SharedSpans::from_vec(spans);
-        }
-        if !self.has_display_projection() {
-            return;
-        }
+        if !self.spans.is_empty() && !self.cold.rings.is_empty() { split_spans_at_rings(&mut self.spans, &self.cold.rings); }
+        if !self.has_display_projection() { return; }
+        let collapse_hb = self.collapses_hard_breaks()
+            && crate::text::CaseSource::contains_hard_line_break(self.content.as_str());
         let (concealed, replacements, prev_uncopied, prev_a11y) = if let Some(cold) = self.cold.get_mut_if_some() {
-            let may_conceal = !cold.concealed.is_empty()
+            let may_conceal = collapse_hb
+                || !cold.concealed.is_empty()
                 || cold.replacements.iter().any(|(_, _, rep)| rep.is_empty());
-            let prev_uncopied = if may_conceal && !cold.uncopied.is_empty() {
-                cold.uncopied.clone()
-            } else {
-                Vec::new()
-            };
-            let prev_a11y = if may_conceal && !cold.a11y_replacements.is_empty() {
-                cold.a11y_replacements.clone()
-            } else {
-                Vec::new()
-            };
-            (
-                std::mem::take(&mut cold.concealed),
-                std::mem::take(&mut cold.replacements),
-                prev_uncopied,
-                prev_a11y,
-            )
+            let prev_uncopied = if may_conceal && !cold.uncopied.is_empty() { cold.uncopied.clone() } else { Vec::new() };
+            let prev_a11y = if may_conceal && !cold.a11y_replacements.is_empty() { cold.a11y_replacements.clone() } else { Vec::new() };
+            (std::mem::take(&mut cold.concealed), std::mem::take(&mut cold.replacements), prev_uncopied, prev_a11y)
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
-        let (shown, source) = crate::text::CaseSource::project(
+        let (shown, source) = crate::text::CaseSource::project_with(
             std::mem::take(&mut self.content).into_string(),
             self.case(),
             &self.cold.case_ranges,
             &concealed,
             &replacements,
+            collapse_hb,
         );
-        self.remap_byte_ranges(
-            |start, end| (source.shown(start, false), source.shown(end, true)),
-            |at| source.shown(at, false),
-        );
+        self.remap_byte_ranges(|s, e| (source.shown(s, false), source.shown(e, true)), |a| source.shown(a, false));
         if let Some(cold) = self.cold.get_mut_if_some() {
-            if !cold.case_ranges.is_empty() {
-                cold.case_ranges.retain(|&(s, e, _)| s < e);
-            }
-            if !cold.a11y_replacements.is_empty() {
-                sort_dedup_a11y_replacements(&mut cold.a11y_replacements);
-            }
-            if source.has_concealed() && !prev_uncopied.is_empty() {
+            if !cold.case_ranges.is_empty() { cold.case_ranges.retain(|&(s, e, _)| s < e); }
+            if !cold.a11y_replacements.is_empty() { sort_dedup_a11y_replacements(&mut cold.a11y_replacements); }
+            let keep_cuts = source.has_concealed() || collapse_hb;
+            if keep_cuts && !prev_uncopied.is_empty() {
                 cold.source_uncopied = prev_uncopied;
-            } else {
+            } else if !cold.source_uncopied.is_empty() {
                 cold.source_uncopied.clear();
             }
-            if source.has_concealed() && !prev_a11y.is_empty() {
+            if keep_cuts && !prev_a11y.is_empty() {
                 cold.source_a11y_replacements = prev_a11y;
-            } else {
+            } else if !cold.source_a11y_replacements.is_empty() {
                 cold.source_a11y_replacements.clear();
             }
         }
@@ -677,3 +770,7 @@ impl TextSpec {
         self.cold.source = Some(Box::new(source));
     }
 }
+
+#[cfg(test)]
+#[path = "ranges_scratch_tests.rs"]
+mod ranges_scratch_tests;

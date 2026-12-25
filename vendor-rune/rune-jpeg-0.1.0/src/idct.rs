@@ -3,7 +3,7 @@
 //! DC-only fast path, `+128` level shift, and clamping to `0..=255`.
 
 /// Zigzag scan order mapping scan position `0..64` to natural row-major `row * 8 + col`.
-pub(crate) const ZIGZAG: [usize; 64] = [
+pub(crate) static ZIGZAG: [usize; 64] = [
      0,  1,  8, 16,  9,  2,  3, 10,
     17, 24, 32, 25, 18, 11,  4,  5,
     12, 19, 26, 33, 40, 48, 41, 34,
@@ -130,7 +130,7 @@ pub(crate) fn idct_8x8(coeffs: &[i16; 64], quant: &[u16; 64], out: &mut [u8], st
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn idct_1d(d: [i32; 8]) -> [i32; 8] {
     // Even part.
     let z2 = d[2];

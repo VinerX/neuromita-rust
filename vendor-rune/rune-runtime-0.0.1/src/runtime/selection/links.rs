@@ -1,6 +1,10 @@
 //! Pressable spans in text (`El::link`). Each link's line boxes come from the shaped layout,
 //! so only its glyphs take the pointer. The text element holds focus for its links and
 //! `LinkState::focus` says which one; links are reported to tools as their own elements.
+mod elements;
+#[cfg(test)]
+pub(crate) use elements::{ElementPathIndex, PathMatch, fold_link_boxes_into};
+
 use super::*;
 use crate::text::LinkPaint;
 
@@ -70,11 +74,11 @@ fn link_hit_candidates<'a>(
     s: f32,
     pt: [f32; 2],
     include_pill_chips: bool,
-) -> Vec<LinkHitCandidate<'a>> {
+) -> rune_core::SmallBuf<LinkHitCandidate<'a>, 8> {
     let ([ox, oy], [x, y]) = (origin, pt);
     if let TextFlow::Custom(custom) = flow {
         let cs = custom.scale;
-        let mut out = Vec::new();
+        let mut out = rune_core::SmallBuf::new();
         for line in &custom.measured.lines {
             let top = if line.top.is_finite() { line.top } else { 0.0 };
             let height = if line.height.is_finite() { line.height.max(0.0) } else { 0.0 };
@@ -102,7 +106,7 @@ fn link_hit_candidates<'a>(
     };
     let py = (y - oy) * px;
     let margin = (spec.style.line_px() * s * 4.0).max(128.0);
-    let mut out = Vec::new();
+    let mut out = rune_core::SmallBuf::new();
     for piece in flow.pieces_in(py - margin, py + margin) {
         let x_off = piece.x as f64;
         let y_off = piece.y as f64;
@@ -251,52 +255,28 @@ impl caret::TextInputState {
 impl RuntimeCore {
     /// Node `i`'s border box as drawn this frame (points, x0 y0 x1 y1).
     #[doc(hidden)] pub fn drawn_box(&self, i: usize) -> [f32; 4] {
-        let r = self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0)
-            .map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]);
-        self.offset_rect_for_presented(i, r)
+        if let Some(d) = self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0) { return self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]); }
+        self.target_box_in_window(i)
     }
 
     /// Inline font-metric boxes `(x0, y0, x1, y1)` in window points for each `(start, end)` byte
     /// span in `spans` of node `n`, matching Blink's `Range::getBoundingClientRect()`.
-    #[doc(hidden)] pub fn span_inline_boxes(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (u32, u32)>) -> Vec<(usize, [f32; 4])> {
-        let mut spans = spans.into_iter().peekable();
-        if spans.peek().is_none() { return Vec::new(); }
-        let Some(spec) = &n.text() else { return Vec::new() };
-        let ins = self.tree.tables.node_inset(n);
-        if let Some(pt) = spec.positioned() {
-            let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
-            let mut out = Vec::with_capacity(spans.size_hint().0);
-            for (k, (start, end)) in spans.enumerate() {
-                pt.for_each_range_box(start as usize, end as usize, |r| out.push((k, tf.rect_x0y0x1y1(r))));
-            }
-            return out;
-        }
-        let Some(laid) = &n.text_layout() else { return Vec::new() };
-        let flow = laid.view();
-        let s = self.env.scale;
-        let [ox, oy] = origin(ins, spec, flow, rect, s, z);
-        let px = s / z.max(1e-4);
-        let len = layout_len(n, spec);
-        let mut out = Vec::with_capacity(spans.size_hint().0);
-        for (k, (start, end)) in spans.enumerate() {
-            let (a, b) = drawn(n, start, end);
-            #[cfg(any(test, feature = "test-helpers"))]
-            SPAN_BOX_QUERIES.with(|c| c.set(c.get() + 1));
-            for bb in flow.inline_range_boxes((a as usize).min(len), (b as usize).min(len)) {
-                out.push((k, [ox + bb.x0 / px, oy + bb.y0 / px, ox + bb.x1 / px, oy + bb.y1 / px]));
-            }
-            super::highlights::push_replaced_inline_boxes(n, spec, flow, (a as usize).min(len), (b as usize).min(len), ox, oy, px, k, &mut out);
-        }
-        out
+    #[inline] #[doc(hidden)] pub fn span_inline_boxes(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (u32, u32)>) -> Vec<(usize, [f32; 4])> {
+        self.span_boxes_indexed_dyn(n, rect, z, true, &mut spans.into_iter().enumerate().map(|(k, (a, b))| (k, a, b)))
     }
 
     /// Line boxes in window points `(x0, y0, x1, y1)` for each `(index, start, end)` byte span in
     /// `spans` of node `n`, inside border box `rect` drawn at scale `z`.
-    #[doc(hidden)] pub fn span_boxes_indexed(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (usize, u32, u32)>) -> Vec<(usize, [f32; 4])> {
-        let mut spans = spans.into_iter().peekable();
+    #[inline] #[doc(hidden)] pub fn span_boxes_indexed(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (usize, u32, u32)>) -> Vec<(usize, [f32; 4])> {
+        self.span_boxes_indexed_dyn(n, rect, z, false, &mut spans.into_iter())
+    }
+
+    #[inline(never)]
+    pub(super) fn span_boxes_indexed_dyn(&self, n: &Node, rect: [f32; 4], z: f32, inline: bool, spans: &mut dyn Iterator<Item = (usize, u32, u32)>) -> Vec<(usize, [f32; 4])> {
+        let mut spans = spans.peekable();
         if spans.peek().is_none() { return Vec::new(); }
         let Some(spec) = &n.text() else { return Vec::new() };
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
             let mut out = Vec::with_capacity(spans.size_hint().0);
@@ -314,62 +294,70 @@ impl RuntimeCore {
         let mut out = Vec::with_capacity(spans.size_hint().0);
         for (k, start, end) in spans {
             let (a, b) = drawn(n, start, end);
+            let (a, b) = ((a as usize).min(len), (b as usize).min(len));
             #[cfg(any(test, feature = "test-helpers"))]
             SPAN_BOX_QUERIES.with(|c| c.set(c.get() + 1));
-            for (bb, _) in flow.range_boxes((a as usize).min(len), (b as usize).min(len), false) {
-                out.push((k, [ox + bb.x0 / px, oy + bb.y0 / px, ox + bb.x1 / px, oy + bb.y1 / px]));
+            if inline {
+                for bb in flow.inline_range_boxes(a, b) {
+                    out.push((k, [ox + bb.x0 / px, oy + bb.y0 / px, ox + bb.x1 / px, oy + bb.y1 / px]));
+                }
+            } else {
+                for (bb, _) in flow.range_boxes(a, b, false) {
+                    out.push((k, [ox + bb.x0 / px, oy + bb.y0 / px, ox + bb.x1 / px, oy + bb.y1 / px]));
+                }
             }
-            super::highlights::push_replaced_inline_boxes(n, spec, flow, (a as usize).min(len), (b as usize).min(len), ox, oy, px, k, &mut out);
+            super::highlights::push_replaced_inline_boxes(n, spec, flow, a, b, ox, oy, px, k, &mut out);
         }
         out
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn span_boxes(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (u32, u32)>) -> Vec<(usize, [f32; 4])> {
-        self.span_boxes_indexed(n, rect, z, spans.into_iter().enumerate().map(|(k, (a, b))| (k, a, b)))
+    #[inline] #[doc(hidden)] pub fn span_boxes(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (u32, u32)>) -> Vec<(usize, [f32; 4])> {
+        self.span_boxes_indexed_dyn(n, rect, z, false, &mut spans.into_iter().enumerate().map(|(k, (a, b))| (k, a, b)))
     }
 
-    fn link_boxes_indexed(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (usize, u32, u32)>) -> Vec<(usize, [f32; 4])> {
+    fn link_boxes_indexed(&self, n: &Node, rect: [f32; 4], z: f32, spans: &mut dyn Iterator<Item = (usize, u32, u32)>) -> Vec<(usize, [f32; 4])> {
         if n.text_spec().is_some_and(|spec| spec.cold.pills.iter().any(|p| p.bare.is_none())) {
-            self.link_boxes_with_pills(n, rect, z, spans)
+            self.link_boxes_with_pills_dyn(n, rect, z, spans)
         } else {
-            self.span_boxes_indexed(n, rect, z, spans)
+            self.span_boxes_indexed_dyn(n, rect, z, false, spans)
         }
     }
 
     /// Node `i`'s link line boxes in window points (x0, y0, x1, y1) for border box `rect`.
     #[doc(hidden)] pub fn link_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
-        self.link_boxes_in(&self.tree.nodes, i, rect, self.paint.drawn_scale.get(i).copied().unwrap_or(1.0))
+        self.link_boxes_in(i, rect, self.paint.drawn_scale.get(i).copied().unwrap_or(1.0))
     }
 
-    fn link_boxes_in(&self, nodes: &[Node], i: usize, rect: [f32; 4], z: f32) -> Vec<(usize, [f32; 4])> {
-        let n = &nodes[i];
+    fn link_boxes_in(&self, i: usize, rect: [f32; 4], z: f32) -> Vec<(usize, [f32; 4])> {
+        let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.links.is_empty() { return Vec::new(); }
-        self.link_boxes_indexed(n, rect, z, spec.cold.links.iter().enumerate().map(|(k, l)| (k, l.start, l.end)))
+        self.link_boxes_indexed(n, rect, z, &mut spec.cold.links.iter().enumerate().map(|(k, l)| (k, l.start, l.end)))
     }
 
     /// Like [`Self::link_boxes`], laying out only link `k` of node `i`.
     #[doc(hidden)] pub fn link_boxes_for(&self, i: usize, k: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(l) = n.text_spec().and_then(|spec| spec.cold.links.get(k)) else { return Vec::new() };
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        self.link_boxes_indexed(n, rect, z, std::iter::once((k, l.start, l.end)))
+        self.link_boxes_indexed(n, rect, z, &mut std::iter::once((k, l.start, l.end)))
     }
 
     /// Like [`Self::link_boxes`], laying out only links of node `i` that match `pred`.
     #[doc(hidden)] pub fn link_boxes_matching(&self, i: usize, rect: [f32; 4], mut pred: impl FnMut(&crate::Link) -> bool) -> Vec<(usize, [f32; 4])> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else { return Vec::new() };
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let spans = spec.cold.links.iter().enumerate()
+        let mut spans = spec.cold.links.iter().enumerate()
             .filter(|(_, l)| pred(l))
             .map(|(k, l)| (k, l.start, l.end));
-        self.link_boxes_indexed(n, rect, z, spans)
+        self.link_boxes_indexed(n, rect, z, &mut spans)
     }
 
     /// Index of the first `(start, end)` byte span on node `i` whose line box (or pill chip box
     /// when `include_pill_chips`, shifted left by `scroll_x` window points) contains `(x, y)`.
+    #[inline(never)]
     fn span_at(
         &self,
         i: usize,
@@ -377,16 +365,16 @@ impl RuntimeCore {
         y: f32,
         scroll_x: f32,
         include_pill_chips: bool,
-        spans: impl IntoIterator<Item = (u32, u32)>,
+        spans: &mut dyn Iterator<Item = (u32, u32)>,
     ) -> Option<usize> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let spec = n.text_spec()?;
         let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
         if !ux.is_finite() || !uy.is_finite() { return None; }
         if let Some(pt) = spec.positioned() {
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-            let tf = super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
-            for (k, (start, end)) in spans.into_iter().enumerate() {
+            let tf = super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, rect, z);
+            for (k, (start, end)) in spans.enumerate() {
                 let mut matched = false;
                 pt.for_each_range_box(start as usize, end as usize, |r| {
                     let b = tf.rect_x0y0x1y1(r);
@@ -402,24 +390,24 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let orig = origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let orig = origin(self.node_inset(n), spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let hit = |k: usize, start: u32, end: u32| {
             let boxes = if include_pill_chips {
-                self.link_boxes_indexed(n, rect, z, std::iter::once((k, start, end)))
+                self.link_boxes_indexed(n, rect, z, &mut std::iter::once((k, start, end)))
             } else {
-                self.span_boxes_indexed(n, rect, z, std::iter::once((k, start, end)))
+                self.span_boxes_indexed_dyn(n, rect, z, false, &mut std::iter::once((k, start, end)))
             };
             boxes.into_iter().any(|(_, r)| contains([r[0] - scroll_x, r[1], r[2] - scroll_x, r[3]], ux, uy))
         };
         let cx = ux + scroll_x;
         if !(px > 0.0 && px.is_finite() && orig[0].is_finite() && orig[1].is_finite() && cx.is_finite()) {
-            return spans.into_iter().enumerate().find_map(|(k, (start, end))| hit(k, start, end).then_some(k));
+            return spans.enumerate().find_map(|(k, (start, end))| hit(k, start, end).then_some(k));
         }
         let candidates = link_hit_candidates(flow, spec, orig, px, s, [cx, uy], include_pill_chips);
         if candidates.is_empty() { return None; }
         let len = layout_len(n, spec);
-        for (k, (start, end)) in spans.into_iter().enumerate() {
+        for (k, (start, end)) in spans.enumerate() {
             let (a, b) = drawn(n, start, end);
             let (a, b) = ((a as usize).min(len), (b as usize).min(len));
             if a >= b || !candidates.iter().any(|c| c.matches(a, b)) {
@@ -435,15 +423,15 @@ impl RuntimeCore {
     /// The link of node `i` under window point (x, y).
     #[doc(hidden)] pub fn link_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
         if self.node_disabled(i) { return None; }
-        let spec = self.tree.nodes[i].text_spec()?;
+        let spec = self.tree.node(i).text_spec()?;
         if spec.cold.links.is_empty() { return None; }
         let pills = spec.cold.pills.iter().any(|p| p.bare.is_none());
-        self.span_at(i, x, y, 0.0, pills, spec.cold.links.iter().map(|l| (l.start, l.end)))
+        self.span_at(i, x, y, 0.0, pills, &mut spec.cold.links.iter().map(|l| (l.start, l.end)))
     }
 
     /// The id of the `Mark::Pill` in text field `i` under window point `(x, y)`, if any.
     #[doc(hidden)] pub fn input_pill_at(&self, i: usize, x: f32, y: f32) -> Option<String> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let input = n.input.as_deref()?;
         if input.edit.is_secure() || input.edit.preedit().is_some() { return None; }
         let pills = input.edit.display_pills();
@@ -455,19 +443,19 @@ impl RuntimeCore {
         {
             return Some(id.to_owned());
         }
-        self.span_at(i, x, y, scroll_x, false, pills.iter().map(|&(s, e, _)| (s, e)))
+        self.span_at(i, x, y, scroll_x, false, &mut pills.iter().map(|&(s, e, _)| (s, e)))
             .map(|k| pills[k].2.to_owned())
     }
 
     /// Hit rects for node `i`: only its links' boxes, clipped like `clipped`. False when it
     /// is a text field, has no links, or is selectable (it takes its whole box).
     #[doc(hidden)] pub fn push_link_hits(&mut self, i: usize, rect: [f32; 4], clipped: [f32; 4]) -> bool {
-        if self.tree.nodes[i].input.is_some()
-            || self.tree.nodes[i].text().is_none_or(|t| t.cold.links.is_empty() || t.selectable)
+        if self.tree.node(i).input.is_some()
+            || self.tree.node(i).text().is_none_or(|t| t.cold.links.is_empty() || t.selectable)
         {
             return false;
         }
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         for (_, r) in self.link_boxes(i, rect) {
             let c = [r[0].max(clipped[0]), r[1].max(clipped[1]), r[2].min(clipped[2]), r[3].min(clipped[3])];
             if c[2] > c[0] && c[3] > c[1] { self.hit.push_hit(id, c); }
@@ -480,19 +468,19 @@ impl RuntimeCore {
         let (x, y) = self.pointer.pos?;
         let path = self.pointer.hovered.as_deref()?;
         let i = self.live_index(path)?;
-        if self.tree.nodes[i].text().is_none_or(|t| t.cold.links.is_empty()) { return None; }
-        Some((self.tree.nodes[i].id, self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k))?))
+        if self.tree.node(i).text().is_none_or(|t| t.cold.links.is_empty()) { return None; }
+        Some((self.tree.node(i).id, self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k))?))
     }
 
     /// Link index of node `i` actively pressed by a pending touch contact still over that link.
     fn touch_pressed_link_on(&self, i: usize) -> Option<usize> {
-        let path = &self.tree.nodes[i].path;
+        let path = &self.tree.node(i).path;
         let k = self.pointer.press_held()
             .filter(|h| h.touch && h.path == *path && h.inside() && !h.moved)
             .and_then(|h| h.link)?;
         let (fx, fy) = self.pointer.touch_pending_pos()?;
         if !self.allowed(i) || self.subtree_exiting(i) { return None; }
-        let inside_hit = match self.has_node_hit_at(self.tree.nodes[i].id, fx, fy) {
+        let inside_hit = match self.has_node_hit_at(self.tree.node(i).id, fx, fy) {
             Some(hit) => hit,
             None if self.host.native_overlay => false,
             None => true,
@@ -502,7 +490,7 @@ impl RuntimeCore {
 
     /// Which of node `i`'s links are hovered, pressed and keyboard-focused.
     #[doc(hidden)] pub fn link_states(&self, i: usize) -> (Option<usize>, Option<usize>, Option<usize>) {
-        let path = &self.tree.nodes[i].path;
+        let path = &self.tree.node(i).path;
         let hovered = self.pointer.pos.filter(|_| self.pointer.hovered.as_deref() == Some(path))
             .and_then(|(x, y)| self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k)));
         let pressed = self.pointer.press_held()
@@ -521,7 +509,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn active_link_nodes(&self) -> [Option<NodeId>; 2] {
         let link_id = |path: &str| {
             let i = self.tree.index_of_path(path)?;
-            self.tree.nodes[i].text().is_some_and(|t| !t.cold.links.is_empty()).then_some(self.tree.nodes[i].id)
+            self.tree.node(i).text().is_some_and(|t| !t.cold.links.is_empty()).then_some(self.tree.node(i).id)
         };
         let hovered = self.pointer.pos.and(self.pointer.hovered.as_deref()).and_then(link_id);
         let pointer = hovered.or_else(|| {
@@ -538,7 +526,7 @@ impl RuntimeCore {
 
     /// The paints node `i`'s links show this frame.
     #[doc(hidden)] pub fn link_fx(&self, i: usize) -> LinkFx {
-        let Some(spec) = self.tree.nodes[i].text().filter(|t| !t.cold.links.is_empty()) else { return LinkFx(Vec::new()) };
+        let Some(spec) = self.tree.node(i).text().filter(|t| !t.cold.links.is_empty()) else { return LinkFx(Vec::new()) };
         let (hovered, pressed, focused) = self.link_states(i);
         let mut fx = Vec::new();
         for (k, l) in spec.cold.links.iter().enumerate() {
@@ -553,7 +541,7 @@ impl RuntimeCore {
                     LinkPaint::new().underline(ink.unwrap_or(spec.color))
                 } else { p }
             } else { continue };
-            let (a, b) = drawn(&self.tree.nodes[i], l.start, l.end);
+            let (a, b) = drawn(self.tree.node(i), l.start, l.end);
             let is_pill = spec.cold.pills.iter().any(|p| p.bare.is_none() && p.start == l.start && p.end == l.end);
             let pad = if is_pill {
                 -1.0
@@ -581,11 +569,11 @@ impl RuntimeCore {
     /// drawn line box); when `at` is `None`, the first drawn line box. Returns `None` when node
     /// `i` was not drawn this frame or the link has no drawn line box.
     #[doc(hidden)] pub fn link_drawn_rect(&self, i: usize, k: usize, at: Option<(f32, f32)>) -> Option<[f32; 4]> {
-        if self.paint.drawn.len() != self.tree.nodes.len() { return None; }
+        if self.paint.drawn.len() != self.tree.slot_cap() { return None; }
         let d = self.paint.drawn.get(i).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0)?;
-        let scroll_x = self.tree.nodes[i].input.as_deref().filter(|inp| inp.single_line).map_or(0.0, |_| {
+        let scroll_x = self.tree.node(i).input.as_deref().filter(|inp| inp.single_line).map_or(0.0, |_| {
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-            self.edit.input_scroll.get(self.tree.nodes[i].path.as_str()).copied().unwrap_or(0.0) * z
+            self.edit.input_scroll.get(self.tree.node(i).path.as_str()).copied().unwrap_or(0.0) * z
         });
         let (rect, hit_at) = match at {
             Some((x, y)) if !self.paint.turn_scratch.is_empty() && self.turn_of(i).is_some() => {
@@ -618,9 +606,9 @@ impl RuntimeCore {
 
     /// First line box `[left, top, width, height]` in window points for link `k` of node `i` inside `rect` at scale `z`.
     #[doc(hidden)] pub fn link_first_rect_in_box(&self, i: usize, k: usize, rect: [f32; 4], z: f32, turn_idx: Option<usize>) -> Option<[f32; 4]> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let l = n.text_spec().and_then(|spec| spec.cold.links.get(k))?;
-        let (_, r) = self.link_boxes_indexed(n, rect, z, std::iter::once((k, l.start, l.end))).into_iter().next()?;
+        let (_, r) = self.link_boxes_indexed(n, rect, z, &mut std::iter::once((k, l.start, l.end))).into_iter().next()?;
         let r = if let Some(ti) = turn_idx && !self.paint.turn_scratch.is_empty() && let Some(t) = self.turn_of(ti) {
             let s = self.env.scale; t.bbox(r.map(|v| v * s)).map(|v| v / s)
         } else { r };
@@ -630,7 +618,7 @@ impl RuntimeCore {
     /// Runs the `on_link` handler of node `path` for link `k`.
     #[doc(hidden)] pub fn press_link(&mut self, app: &mut dyn AppDriver, path: &str, k: usize, tx: &mut Tx) -> bool {
         let Some((i, f, id)) = self.node_index(path).and_then(|i| {
-            let t = self.tree.nodes[i].text()?;
+            let t = self.tree.node(i).text()?;
             Some((i, t.cold.on_link.clone()?, t.cold.links.get(k)?.id.clone()))
         }) else { return false };
         let prev = tx.replace_link_rect(self.link_first_rect(i, k));
@@ -642,7 +630,7 @@ impl RuntimeCore {
 
     /// Node `i`'s link under (x, y), if its text takes secondary presses on links.
     #[doc(hidden)] pub fn secondary_link_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
-        self.tree.nodes[i].text()?.cold.on_link_secondary.as_ref()?;
+        self.tree.node(i).text()?.cold.on_link_secondary.as_ref()?;
         self.link_at(i, x, y)
     }
 
@@ -672,12 +660,12 @@ impl RuntimeCore {
         let gone = if url.is_none() { self.pointer.take_link_hover_gone(path) } else { None };
         let live = self.node_index(path).and_then(|i| {
             if url.is_some() && (self.node_disabled(i) || !self.allowed(i)) { return None; }
-            self.tree.nodes[i].text_spec()?.cold.on_link_hover.clone()
+            self.tree.node(i).text_spec()?.cold.on_link_hover.clone()
         });
         let exiting = || {
             url.is_none().then(|| {
                 self.tree.find_path(path, |_| true)
-                    .and_then(|i| self.tree.nodes[i].text_spec()?.cold.on_link_hover.clone())
+                    .and_then(|i| self.tree.node(i).text_spec()?.cold.on_link_hover.clone())
             }).flatten()
         };
         let Some(f) = live.or(gone).or_else(exiting) else { return false };
@@ -687,8 +675,8 @@ impl RuntimeCore {
 
     /// Centre of the first drawn line box of the link whose id is `id`, in points.
     #[doc(hidden)] pub fn find_link(&self, id: &str) -> Option<(f32, f32)> {
-        (0..self.tree.nodes.len()).filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
-            let k = self.tree.nodes[i].text()?.cold.links.iter().position(|l| l.id == id)?;
+        self.tree.walk_present().filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
+            let k = self.tree.node(i).text()?.cold.links.iter().position(|l| l.id == id)?;
             let (_, r) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next()?;
             Some(((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5))
         })
@@ -702,103 +690,26 @@ impl RuntimeCore {
     /// bottom-left of its first line box.
     #[doc(hidden)] pub fn focused_link_menu(&mut self, app: &mut dyn AppDriver, i: usize, tx: &mut Tx) -> bool {
         if self.node_disabled(i) { return false; }
-        let Some(k) = self.edit.link_focus().filter(|&k| k < link_count(&self.tree.nodes[i])) else { return false };
-        if self.tree.nodes[i].text().is_none_or(|t| t.cold.on_link_secondary.is_none()) { return false; }
+        let Some(k) = self.edit.link_focus().filter(|&k| k < link_count(self.tree.node(i))) else { return false };
+        if self.tree.node(i).text().is_none_or(|t| t.cold.on_link_secondary.is_none()) { return false; }
+        self.ensure_text_layout(i);
         let Some((_, r)) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next() else { return false };
-        let path = self.tree.nodes[i].path.clone();
-        let point = self.pointer_event(i, r[0], r[3]).with_mouse();
-        self.secondary_press_link(app, &path, k, point, tx)
+        let path = self.tree.node(i).path.clone();
+        self.secondary_press_link(app, &path, k, self.pointer_event(i, r[0], r[3]).with_mouse(), tx)
     }
 
     /// Enter or Space on a focused link presses it.
     #[doc(hidden)] pub fn link_key(&mut self, app: &mut dyn AppDriver, i: usize, tx: &mut Tx) -> bool {
-        let Some(k) = self.edit.link_focus().filter(|&k| k < link_count(&self.tree.nodes[i])) else { return false };
+        let Some(k) = self.edit.link_focus().filter(|&k| k < link_count(self.tree.node(i))) else { return false };
         if self.node_disabled(i) { return true; }
-        let path = self.tree.nodes[i].path.clone();
+        let path = self.tree.node(i).path.clone();
         self.press_link(app, &path, k, tx);
         true
-    }
-
-    /// Reports each link as its own element after its text, which hands it its focus.
-    #[doc(hidden)] pub fn link_elements(&self, elements: &mut Vec<ElementInfo>) {
-        for i in 0..self.tree.nodes.len() {
-            if self.tree.node_is_secure(i) { continue; }
-            let n = &self.tree.nodes[i];
-            let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) else { continue };
-            let Some(at) = elements.iter().position(|e| e.path == n.path) else { continue };
-            let text = elements[at].clone();
-            let (hovered, pressed, _) = self.link_states(i);
-            let focused = self.edit.link_focus().filter(|_| self.kbd.focus.path() == Some(&n.path));
-            let boxes = self.link_boxes(i, self.drawn_box(i));
-            let targets = self.link_boxes_in(&self.tree.nodes, i, n.target, 1.0);
-            let union = |k: usize, bs: &[(usize, [f32; 4])]| bs.iter().filter(|(j, _)| *j == k).fold(None, |u: Option<[f32; 4]>, (_, r)| {
-                Some(u.map_or(*r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]))
-            });
-            let link_holds_focus = focused
-                .filter(|&k| k < spec.cold.links.len())
-                .is_some_and(|k| union(k, &boxes).is_some());
-            if n.input.is_none() { elements[at].focusable = false; }
-            if n.input.is_none() || link_holds_focus {
-                elements[at].focused = false;
-                elements[at].focus_visible = false;
-            }
-            for (k, l) in spec.cold.links.iter().enumerate() {
-                let Some(r) = union(k, &boxes) else { continue };
-                let t = union(k, &targets).unwrap_or(r);
-                let v = text.visible;
-                let (x0, y0) = (r[0].max(v[0]), r[1].max(v[1]));
-                let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
-                let words = (!spec.redacted).then(|| spec.inner_source_slice_with(n.input.as_deref(), l.start, l.end).map(str::to_owned)).flatten();
-                let accessible_name = crate::runtime::semantic::hooks::inline_link_accessible_name(spec, n.input.as_deref(), l);
-                elements.push(ElementInfo {
-                    backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
-                    material_fallback: false,
-                    effective_fill: None,
-                    border_color: None,
-                    description: None,
-                    inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None,
-                    text_size: None,
-                    wrap: false,
-                    truncate: false,
-                    text_cut: false,
-                    clips: false,
-                    scroll_axes: [false, false],
-                    raised: false,
-                    path: format!("{}#link-{k}", n.path),
-                    key: Some(l.id.clone()),
-                    test_id: None,
-                    role: l.role,
-                    label: l.label.clone().or_else(|| words.clone()),
-                    accessible_name,
-                    text: words,
-                    rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
-                    target: [t[0], t[1], t[2] - t[0], t[3] - t[1]],
-                    visible: [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)],
-                    focusable: text.focusable,
-                    focused: focused == Some(k),
-                    focus_visible: self.kbd.focus.keyboard() && focused == Some(k),
-                    hover: if hovered == Some(k) { 1.0 } else { 0.0 },
-                    press: if pressed == Some(k) { 1.0 } else { 0.0 },
-                    parent: Some(i),
-                    caret: None,
-                    edit_range: None,
-                    preedit_range: None,
-                    single_line_scroll: 0.0,
-                    selected: None,
-                    level: None,
-                    expanded: None,
-                    item_selected: false,
-                    busy: false,
-                    help: l.help.clone(),
-                    ..text.clone()
-                });
-            }
-        }
     }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SPAN_BOX_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

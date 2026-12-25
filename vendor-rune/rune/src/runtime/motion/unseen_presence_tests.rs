@@ -65,7 +65,7 @@ fn motion_frame_inspects_no_unseen_nodes_when_nothing_is_exiting() {
         tx.animated();
     });
     rt.frame(1.0 / 120.0);
-    let badge_id = rt.tree.nodes.iter().find(|n| n.named("badge")).expect("badge is exiting").id;
+    let badge_id = rt.tree.iter_nodes().find(|n| n.named("badge")).expect("badge is exiting").id;
     assert!(rt.is_exiting(badge_id));
 
     let before_exit_frame = rt.motion.unseen_exit_checks;
@@ -84,7 +84,7 @@ fn motion_frame_inspects_no_unseen_nodes_when_nothing_is_exiting() {
         rt.frame(1.0 / 120.0);
     }
     assert!(!rt.scene.contains(badge_id), "visible exit still finishes");
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == badge_id), "finished exit is pruned from the tree");
+    assert!(rt.tree.find_slot(|n| n.id == badge_id).is_none(), "finished exit is pruned from the tree");
 
     let after_done = rt.motion.unseen_exit_checks;
     for _ in 0..5 {
@@ -142,9 +142,9 @@ fn unseen_exit_under_hidden_group_ends_at_once_while_visible_exit_plays_on() {
     });
     rt.frame(1.0 / 120.0);
 
-    let hidden_id = rt.tree.nodes.iter().find(|n| n.named("hidden_row")).expect("hidden_row exiting").id;
-    let leaf_id = rt.tree.nodes.iter().find(|n| n.named("hidden_leaf")).expect("hidden_leaf still mounted").id;
-    let visible_id = rt.tree.nodes.iter().find(|n| n.named("visible_row")).expect("visible_row exiting").id;
+    let hidden_id = rt.tree.iter_nodes().find(|n| n.named("hidden_row")).expect("hidden_row exiting").id;
+    let leaf_id = rt.tree.iter_nodes().find(|n| n.named("hidden_leaf")).expect("hidden_leaf still mounted").id;
+    let visible_id = rt.tree.iter_nodes().find(|n| n.named("visible_row")).expect("visible_row exiting").id;
     assert!(rt.is_exiting(hidden_id));
     assert!(rt.is_exiting(visible_id));
 
@@ -156,7 +156,7 @@ fn unseen_exit_under_hidden_group_ends_at_once_while_visible_exit_plays_on() {
 
     assert!(!rt.scene.contains(hidden_id), "unseen exit unmounts from the scene");
     assert!(!rt.scene.contains(leaf_id), "unseen exit's child unmounts with it");
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == hidden_id || n.id == leaf_id), "unseen exit is pruned from the tree");
+    assert!(rt.tree.find_slot(|n| n.id == hidden_id || n.id == leaf_id).is_none(), "unseen exit is pruned from the tree");
     assert!(rt.is_exiting(visible_id), "the visible exit keeps playing");
 
     // The visible exit still finishes on its own schedule.
@@ -167,7 +167,7 @@ fn unseen_exit_under_hidden_group_ends_at_once_while_visible_exit_plays_on() {
         rt.frame(1.0 / 120.0);
     }
     assert!(!rt.scene.contains(visible_id), "visible exit finishes cleanly");
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == visible_id));
+    assert!(rt.tree.find_slot(|n| n.id == visible_id).is_none());
 }
 
 #[test]
@@ -214,19 +214,19 @@ fn exit_scrolled_out_of_clip_ends_at_once_and_unmounts() {
     });
     rt.frame(1.0 / 120.0);
 
-    let leaving_id = rt.tree.nodes.iter().find(|n| n.named("leaving")).expect("leaving row is exiting").id;
-    let child_id = rt.tree.nodes.iter().find(|n| n.named("leaving_child")).expect("child stays mounted").id;
+    let leaving_id = rt.tree.iter_nodes().find(|n| n.named("leaving")).expect("leaving row is exiting").id;
+    let child_id = rt.tree.iter_nodes().find(|n| n.named("leaving_child")).expect("child stays mounted").id;
     assert!(rt.is_exiting(leaving_id));
 
     // Scroll the exiting row well above the 100 pt viewport clip.
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+    let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
     rt.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 300.0;
     rt.frame(1.0 / 120.0);
     rt.frame(1.0 / 120.0);
 
     assert!(!rt.scene.contains(leaving_id), "clipped-out exit ends and unmounts from the scene");
     assert!(!rt.scene.contains(child_id), "clipped-out exit's child unmounts with it");
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == leaving_id || n.id == child_id), "clipped-out exit is pruned from the tree");
+    assert!(rt.tree.find_slot(|n| n.id == leaving_id || n.id == child_id).is_none(), "clipped-out exit is pruned from the tree");
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn virtual_growth_row_under_zero_scale_ancestor_is_not_trapped_in_entering() {
         "virtual growth row under zero-scale ancestor must not stay trapped in v.entering"
     );
     rt.frame(0.0);
-    let Some(cmd_node) = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cmd")) else { panic!("cmd mounted") };
+    let Some(cmd_node) = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cmd")) else { panic!("cmd mounted") };
     let Some(pres) = rt.scene.presented(cmd_node.id) else { panic!("cmd presented") };
     let op = pres.opacity;
     assert!((op - 1.0).abs() < 1e-3, "unseen zero-scale entrance lands immediately once g.h advances, got {op}");
@@ -321,7 +321,7 @@ fn hover_revealed_group_opacity_action_rides_widening_row_spring_while_invisible
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect("element present")
     };
     let node_id = |rt: &Runtime<State>, key: &str| {
-        rt.tree.nodes.iter().find(|n| n.named(key)).expect("node present").id
+        rt.tree.iter_nodes().find(|n| n.named(key)).expect("node present").id
     };
 
     let mut rt = Runtime::new(State { wide: false }, view, (500.0, 200.0), Env::new(true, 1.0));
@@ -439,7 +439,7 @@ fn hover_revealed_group_opacity_off_viewport_or_zero_clipped_still_lands_unseen(
     });
     rt.frame(1.0 / 120.0);
 
-    let id_of = |key: &str| rt.tree.nodes.iter().find(|n| n.named(key)).expect("node present").id;
+    let id_of = |key: &str| rt.tree.iter_nodes().find(|n| n.named(key)).expect("node present").id;
 
     let in_view_id = id_of("a0");
     assert!(
@@ -643,10 +643,10 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
         sweeps_before_swap,
         "instant tab swap with no instant-animated nodes must short-circuit unseen_before_and_after",
     );
-    let t1_r0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t1-r0")).unwrap().id;
-    let t1_r39 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t1-r39")).unwrap().id;
-    assert_eq!(rt.scene.phase(t1_r0), Some(PresencePhase::Present));
-    assert_eq!(rt.scene.phase(t1_r39), Some(PresencePhase::Present));
+    let t1_r0 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t1-r0")).unwrap().id;
+    let t1_r39 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t1-r39")).unwrap().id;
+    assert_eq!(rt.core().scene_phase(t1_r0), Some(PresencePhase::Present));
+    assert_eq!(rt.core().scene_phase(t1_r39), Some(PresencePhase::Present));
 
     // Settle swap back also skips the unseen clip sweep in O(1).
     rt.update(|s, tx| {
@@ -670,8 +670,8 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
         rt.commit.unseen_sweep_runs() > sweeps_before_swap,
         "animated commit with newly mounting nodes must run unseen_before_and_after",
     );
-    let on_anim = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-animated")).unwrap().id;
-    let off_anim = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("off-animated")).unwrap().id;
+    let on_anim = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("on-animated")).unwrap().id;
+    let off_anim = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("off-animated")).unwrap().id;
     assert_eq!(rt.scene.phase(on_anim), Some(PresencePhase::Entering));
     assert_eq!(rt.scene.phase(off_anim), Some(PresencePhase::Present));
 
@@ -687,8 +687,8 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
         rt.commit.unseen_sweep_runs() > sweeps_before_inst_enter,
         "instant commit with enter_in_instant must run unseen_before_and_after",
     );
-    let on_ie = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-instant-enter")).unwrap().id;
-    let off_ie = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("off-instant-enter")).unwrap().id;
+    let on_ie = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("on-instant-enter")).unwrap().id;
+    let off_ie = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("off-instant-enter")).unwrap().id;
     assert_eq!(rt.scene.phase(on_ie), Some(PresencePhase::Entering));
     assert_eq!(rt.scene.phase(off_ie), Some(PresencePhase::Present));
 }
@@ -728,8 +728,8 @@ fn fold_limit_is_unbounded_for_pinned_stick_bottom_and_tolerates_one_pixel_snap_
         Env::new(true, 1.98),
     );
     rt_pinned.frame(0.0);
-    let fold_idx = rt_pinned.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fold")).unwrap();
-    let fold_id = rt_pinned.tree.nodes[fold_idx].id;
+    let fold_idx = rt_pinned.tree.find_slot(|n| n.key.as_deref() == Some("fold")).unwrap();
+    let fold_id = rt_pinned.tree.node(fold_idx).id;
     let mut finder = paint_tracks::Finder::default();
     let lim_pinned = rt_pinned.core().fold_limit(fold_id, fold_idx, false, &mut finder);
     assert!(
@@ -746,9 +746,9 @@ fn fold_limit_is_unbounded_for_pinned_stick_bottom_and_tolerates_one_pixel_snap_
         Env::new(true, 2.0),
     );
     rt_plain.frame(0.0);
-    let idx = rt_plain.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fold")).unwrap();
-    let id = rt_plain.tree.nodes[idx].id;
-    let vp_clip_bottom = rt_plain.core().screen_clip_of_parent(rt_plain.tree.nodes[idx].parent())[3]
+    let idx = rt_plain.tree.find_slot(|n| n.key.as_deref() == Some("fold")).unwrap();
+    let id = rt_plain.tree.node(idx).id;
+    let vp_clip_bottom = rt_plain.core().screen_clip_of_parent(rt_plain.tree.node(idx).parent())[3]
         / rt_plain.core().env.scale;
     // Place row flush + 0.25 pt (0.5 device px at 2x) past clip bottom: tolerated -> limit == h.
     rt_plain.core_mut().paint.drawn[idx] = [0.0, vp_clip_bottom - 79.75, 200.0, 80.0];
@@ -827,7 +827,7 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
     );
     rt.frame(0.0);
     rt.frame(1.0 / 120.0);
-    assert!(rt.tree.nodes.len() >= 4_000, "expected >= 4000 resting nodes, got {}", rt.tree.nodes.len());
+    assert!(rt.tree.live_len() >= 4_000, "expected >= 4000 resting nodes, got {}", rt.tree.live_len());
 
     let sweeps_before = rt.commit.unseen_sweep_runs();
     let visited_before = rt.commit.unseen_visited_nodes();
@@ -847,21 +847,20 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
     let visited_delta = rt.commit.unseen_visited_nodes() - visited_before;
     assert!(
         visited_delta <= 64,
-        "4,000 resting CleanApplySpan nodes must be skipped in O(1), visited {visited_delta}"
+        "4,000 resting unchanged nodes must be skipped in O(1), visited {visited_delta}"
     );
     assert!(
         rt.commit.old_finder_map_builds() - finder_builds_before <= 1,
-        "at most one shared partial Finder::map build per commit across unseen + apply"
+        "at most one shared partial old-slot lookup build per commit across unseen + apply"
     );
     let finder_indexed_delta = rt.commit.old_finder_indexed_nodes() - finder_indexed_before;
     assert!(
         finder_indexed_delta <= 16,
-        "Finder::find_skipping must skip all 4,000 resting CleanApplySpan nodes, indexed {finder_indexed_delta}"
+        "old-slot lookup must skip all 4,000 resting unchanged nodes, indexed {finder_indexed_delta}"
     );
     let new_id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("new-offscreen"))
         .unwrap()
         .id;
@@ -872,14 +871,14 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
     );
 
     // A subsequent in-place animated commit (!mounts) must also stay O(dirty_spine) across all
-    // passes without scanning the 4,000 resting CleanApplySpan nodes.
+    // passes without scanning the 4,000 resting unchanged nodes.
     let visited_before_tick = rt.commit.unseen_visited_nodes();
     rt.update(|s, _| s.tick += 1);
     rt.frame(1.0 / 120.0);
     let tick_delta = rt.commit.unseen_visited_nodes() - visited_before_tick;
     assert!(
         tick_delta <= 64,
-        "in-place commit over 4,000 resting CleanApplySpan nodes must stay O(1), visited {tick_delta}"
+        "in-place commit over 4,000 resting unchanged nodes must stay O(1), visited {tick_delta}"
     );
 }
 #[test]
@@ -891,15 +890,17 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut root = col().w_full().h_full();
-        // Mount a brand-new sibling BEFORE the unskipped CleanApplySpan so `Finder::find_skipping`
-        // builds its partial map (omitting `CleanApplySpan` old ranges) before the sweep enters the
-        // unskipped span under the previously unseen parent.
+        // Mount a brand-new sibling BEFORE the unchanged memo subtree so the unseen sweep enters
+        // the memo under the previously unseen parent while verifying old-slot resolution.
         if s.mount_extra {
             root = root.child(el().key("new-before").size(10.0, 10.0).fill(Color::WHITE));
         }
+        // Place `hidden-parent` offscreen and unclipped so `after[hidden-parent]` stays false and
+        // its inherited clip stays non-empty, keeping `clean-inner` unskipped once revealed.
         root.child(
             col()
                 .key("hidden-parent")
+                .absolute(0.0, 300.0)
                 .w(120.0)
                 .h(80.0)
                 .opacity(if s.reveal_parent { 1.0 } else { 0.0 })
@@ -923,14 +924,13 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
     rt.frame(1.0 / 120.0);
 
     // Record `inner-leaf`'s old index while `hidden-parent` had opacity 0 (unseen before).
-    let leaf_old_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("inner-leaf")).unwrap();
-    let leaf_id = rt.tree.nodes[leaf_old_idx].id;
+    let leaf_old_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("inner-leaf")).unwrap();
+    let leaf_id = rt.tree.node(leaf_old_idx).id;
 
     // Reveal `hidden-parent` AND mount `new-before` on the same commit:
-    // - `clean-inner` is a `CleanApplySpan`, but `hidden-parent` was unseen (`anc_seen_before == false`)
-    //   so `unseen_before_and_after` must walk inside `clean-inner` (not jump it).
-    // - `new-before` triggers `Finder::find_skipping`'s partial map (skipping `clean-inner`).
-    // - Walking `inner-leaf` must resolve `olds[i] == Some(leaf_old_idx)` via span arithmetic,
+    // - `clean-inner` is unchanged, and `hidden-parent` is unseen before and after,
+    //   opaque, and unclipped, so `unseen_before_and_after` must inspect `clean-inner`.
+    // - Walking `inner-leaf` must resolve `olds[i] == Some(leaf_old_idx)`,
     //   NOT misclassify `inner-leaf` as newly mounted (`None`).
     rt.update(|s, _| {
         s.reveal_parent = true;
@@ -938,15 +938,349 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
     });
     rt.frame(1.0 / 120.0);
 
-    let leaf_new_idx = rt.tree.nodes.iter().position(|n| n.id == leaf_id).expect("inner-leaf stayed mounted");
+    let leaf_new_idx = rt.tree.find_slot(|n| n.id == leaf_id).expect("inner-leaf stayed mounted");
     assert_eq!(
-        rt.scene.phase(leaf_id),
+        rt.core().scene_phase(leaf_id),
         Some(PresencePhase::Present),
-        "existing inner-leaf inside unskipped CleanApplySpan must remain Present"
+        "existing inner-leaf inside unskipped memo subtree must remain Present"
     );
     assert_eq!(
         rt.core().commit.unseen_last_old_at(leaf_new_idx),
         Some(leaf_old_idx),
-        "unskipped CleanApplySpan interior node must resolve its exact old index even after partial Finder build"
+        "unskipped memo subtree interior node must resolve its exact old slot"
     );
+}
+
+#[test]
+fn clean_apply_span_skips_under_hidden_empty_clip_and_visible_parent() {
+    fn bulk(tag: &'static str) -> El {
+        crate::memo(tag, 0u32, move || {
+            col().key(tag).absolute(0.0, 0.0).children(
+                (0..200).map(|i| el().key(format!("r{i}")).size(10.0, 10.0).fill(Color::WHITE)),
+            )
+        })
+    }
+    struct S { reveal: bool, tick: u32, with_above: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let flip = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
+        let mut root = col().w_full().h_full()
+            .child(el().key("anchor").size(20.0, 20.0).fill(Color::WHITE))
+            .child(col().key("zc").absolute(0.0, 300.0).w(100.0).h(40.0).clip_soft(0.0).child(bulk("zc-b")))
+            .child(el().key("pad").size(1.0, 1.0).fill(Color::WHITE))
+            .child(col().key("hid").w(100.0).h(40.0).opacity(0.0).fill(flip).child(bulk("hid-b")))
+            .child(col().key("rev").w(100.0).h(40.0).opacity(if s.reveal { 1.0 } else { 0.0 }).child(bulk("rev-b")));
+        if s.with_above {
+            root = root.child(el().key("tip").size(20.0, 20.0).fill(Color::WHITE).above("anchor", 4.0));
+        }
+        root
+    }
+    let mut rt = Runtime::new(S { reveal: false, tick: 0, with_above: false }, view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 120.0);
+    let (s0, v0) = (rt.commit.unseen_sweep_runs(), rt.commit.unseen_visited_nodes());
+    rt.update(|s, _| { s.reveal = true; s.tick += 1; });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.unseen_sweep_runs(), s0 + 1, "sweep must run on animated commit");
+    let skipped = rt.commit.unseen_visited_nodes() - v0;
+    assert!(skipped <= 128, "empty-clip, hidden, and newly-visible spans must skip: visited {skipped}");
+
+    rt.update(|s, _| { s.with_above = true; s.tick += 1; });
+    rt.frame(1.0 / 120.0);
+    let (s1, v1) = (rt.commit.unseen_sweep_runs(), rt.commit.unseen_visited_nodes());
+    rt.update(|s, _| { s.tick += 1; });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.unseen_sweep_runs(), s1 + 1, "sweep must run with above overlay");
+    let walked = rt.commit.unseen_visited_nodes() - v1;
+    assert!(walked >= 200, "empty-clip span must be walked when tree has above overlay: visited {walked}");
+}
+#[test]
+fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
+    struct State {
+        show_extra: bool,
+        hits: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut inner = col()
+            .key("inner-content")
+            .w_full()
+            .on_press(|st: &mut State| st.hits = st.hits.wrapping_add(1));
+        for i in 0..24usize {
+            let tag = i + 10;
+            inner = inner.child(
+                col()
+                    .key(format!("ir{i}"))
+                    .w_full()
+                    .h(30.0)
+                    .on_press(move |st: &mut State| st.hits = st.hits.wrapping_add(tag))
+                    .child(
+                        el().key(format!("id{i}"))
+                            .size(12.0, 12.0)
+                            .fill(Color::WHITE)
+                            .on_press(move |st: &mut State| st.hits = st.hits.wrapping_add(tag + 100)),
+                    ),
+            );
+        }
+        if s.show_extra {
+            inner = inner.child(
+                el().key("off-new")
+                    .w_full()
+                    .h(30.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity()),
+            );
+        }
+        let mut outer = col()
+            .key("outer-content")
+            .w_full()
+            .child(
+                col()
+                    .key("inner-scroll")
+                    .w_full()
+                    .h(80.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(inner),
+            )
+            .child(
+                el().key("hover-group")
+                    .size(20.0, 20.0)
+                    .fill(Color::WHITE)
+                    .group_opacity(0.0, 1.0),
+            )
+            .child(
+                el().key("dead-group")
+                    .size(20.0, 20.0)
+                    .fill(Color::WHITE)
+                    .group_opacity(0.0, 0.0),
+            )
+            .child(
+                col()
+                    .key("hidden-box")
+                    .size(20.0, 20.0)
+                    .opacity(0.0)
+                    .child(el().key("hidden-leaf").size(10.0, 10.0).fill(Color::WHITE)),
+            )
+            .child(
+                col()
+                    .key("zero-clip")
+                    .absolute(0.0, 400.0)
+                    .w(40.0)
+                    .h(40.0)
+                    .clip_soft(0.0)
+                    .child(el().key("zero-clip-leaf").size(10.0, 10.0).fill(Color::WHITE)),
+            );
+        for i in 0..16usize {
+            let tag = i + 500;
+            outer = outer.child(
+                el().key(format!("or{i}"))
+                    .w_full()
+                    .h(35.0)
+                    .fill(Color::WHITE)
+                    .on_press(move |st: &mut State| st.hits = st.hits.wrapping_add(tag)),
+            );
+        }
+        let mut root = col().w_full().h_full().child(
+            col()
+                .key("outer-scroll")
+                .w_full()
+                .h(140.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(outer),
+        );
+        if s.show_extra {
+            root = root.child(
+                el().key("on-new")
+                    .size(20.0, 20.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity()),
+            );
+        }
+        root
+    }
+
+    // 1. `stack-same`-style 0-query commit (skip.is_empty(), all nodes resting) and pure Relayout.
+    let mut idle = Runtime::new(
+        State { show_extra: false, hits: 0 },
+        |_, _| {
+            let tap = |k: usize| move |st: &mut State| st.hits = st.hits.wrapping_add(k);
+            let mut content = col().key("content").w_full().on_press(tap(2));
+            for i in 0..32usize {
+                content = content.child(
+                    el().key(format!("r{i}"))
+                        .w_full()
+                        .h(30.0)
+                        .fill(Color::WHITE)
+                        .on_press(tap(i + 10)),
+                );
+            }
+            col().w_full().h_full().on_press(tap(1)).child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .h(100.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .on_press(tap(3))
+                    .child(content),
+            )
+        },
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    idle.frame(0.0);
+    idle.frame(1.0 / 60.0);
+    let (c0, s0, v0) = (
+        idle.stats.commits,
+        idle.commit.unseen_sweep_runs(),
+        idle.commit.unseen_visited_nodes(),
+    );
+    idle.update(|_, tx| tx.animated());
+    idle.frame(1.0 / 60.0);
+    assert_eq!(idle.stats.commits, c0 + 1);
+    assert_eq!(
+        (idle.commit.unseen_sweep_runs(), idle.commit.unseen_visited_nodes()),
+        (s0, v0),
+        "all-resting animated commit must do zero lazy unseen work",
+    );
+
+    let r0 = idle.stats.relayouts;
+    idle.set_viewport((320.0, 200.0), 1.0);
+    idle.frame(1.0 / 60.0);
+    assert_eq!(idle.stats.relayouts, r0 + 1);
+    assert_eq!(
+        (idle.commit.unseen_sweep_runs(), idle.commit.unseen_visited_nodes()),
+        (s0, v0),
+        "pure static Relayout must skip unseen evaluation entirely",
+    );
+
+    // 2. Direct Lazy vs Eager bit-identical parity at offset 0 and after scrolling.
+    let assert_parity = |rt: &Runtime<State>| {
+        let core = rt.core();
+        let tree = &core.tree;
+        let geom = tree.geom(&core.commit.layout);
+        let scratch = types::OldTreeScratch::default();
+        let undo = types::CommitUndo::default();
+        let delta = types::CommitDelta::default();
+        let old = tree.old_tree_view(&scratch, &undo);
+        let mut eager_sc = UnseenScratch::default();
+        let eager = core.unseen_before_and_after(
+            old, geom, geom, &delta, true, false, false, true, &mut eager_sc,
+        );
+        assert_eq!(eager.len(), tree.slot_cap());
+        let zero = core.unseen_state(
+            old, geom, geom, &delta, true, false, false, true, false, true, false,
+            UnseenScratch::default(),
+        );
+        assert!(zero.is_lazy());
+        let zsc = zero.into_scratch();
+        assert_eq!((zsc.sweep_runs, zsc.visited_nodes), (0, 0));
+        for (i, node) in tree.iter_slot_nodes() {
+            let mut st = core.unseen_state(
+                old, geom, geom, &delta, true, false, false, true, false, true, false,
+                UnseenScratch::default(),
+            );
+            let got = core.is_unseen_at(&mut st, old, geom, geom, &delta, i, Some(i));
+            assert!(st.is_lazy(), "single query at {i} must stay lazy");
+            assert_eq!(got, eager[i], "lazy/eager mismatch at {i} ({:?})", node.key);
+        }
+        let mut shared = core.unseen_state(
+            old, geom, geom, &delta, true, false, false, true, false, true, false,
+            UnseenScratch::default(),
+        );
+        for (i, _) in tree.iter_slot_nodes() {
+            let got = core.is_unseen_at(&mut shared, old, geom, geom, &delta, i, Some(i));
+            assert_eq!(got, eager[i], "shared lazy/eager mismatch at {i}");
+        }
+        assert!(!shared.is_lazy(), "full-tree lazy queries must promote to Eager");
+        assert_eq!(shared.into_scratch().sweep_runs, 1);
+    };
+
+    let mut rt = Runtime::new(
+        State { show_extra: false, hits: 0 },
+        view,
+        (300.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_parity(&rt);
+
+    rt.wheel(40.0, 40.0, -60.0);
+    rt.frame(1.0 / 60.0);
+    assert_parity(&rt);
+
+    // 3. End-to-end animated mount: visible enters, offscreen inside nested scroll lands Present.
+    let sweeps_before = rt.commit.unseen_sweep_runs();
+    rt.update(|s, tx| {
+        s.show_extra = true;
+        tx.animated();
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.unseen_sweep_runs(), sweeps_before + 1);
+    let on_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("on-new")).unwrap().id;
+    let off_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("off-new")).unwrap().id;
+    assert_eq!(rt.scene.phase(on_id), Some(PresencePhase::Entering));
+    assert_eq!(rt.scene.phase(off_id), Some(PresencePhase::Present));
+
+    // 4. Sparse `CommitDelta` lazy queries skip clean sibling subtrees in O(depth) and match eager.
+    let mut coal = Runtime::new(
+        (),
+        |_, _| {
+            let bulk = |tag: &'static str| {
+                col().key(tag).children(
+                    (0..200).map(|i| el().key(format!("k{i}")).size(4.0, 4.0).fill(Color::WHITE)),
+                )
+            };
+            col()
+                .w_full()
+                .h_full()
+                .child(bulk("s1"))
+                .child(bulk("s2"))
+                .child(
+                    col()
+                        .key("s3")
+                        .absolute(0.0, 0.0)
+                        .child(el().key("s3p").size(4.0, 4.0).fill(Color::WHITE))
+                        .child(el().key("dirty").size(4.0, 4.0).fill(Color::WHITE)),
+                )
+                .child(el().key("off").absolute(0.0, 400.0).size(10.0, 10.0).fill(Color::WHITE))
+        },
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    coal.frame(0.0);
+    coal.frame(1.0 / 60.0);
+    let ccore = coal.core();
+    let ctree = &ccore.tree;
+    let cgeom = ctree.geom(&ccore.commit.layout);
+    let dirty_idx = ctree.find_slot(|n| n.key.as_deref() == Some("dirty")).unwrap();
+    let off_idx = ctree.find_slot(|n| n.key.as_deref() == Some("off")).unwrap();
+    let cscratch = types::OldTreeScratch::default();
+    let cundo = types::CommitUndo::default();
+    let cold = ctree.old_tree_view(&cscratch, &cundo);
+    let cdelta = types::CommitDelta { updated: vec![dirty_idx], ..Default::default() };
+    let empty_delta = types::CommitDelta::default();
+    let mut csc = UnseenScratch::default();
+    let with_delta = ccore.unseen_before_and_after(
+        cold, cgeom, cgeom, &cdelta, true, false, false, true, &mut csc,
+    );
+    let mut esc = UnseenScratch::default();
+    let full = ccore.unseen_before_and_after(
+        cold, cgeom, cgeom, &empty_delta, true, false, false, true, &mut esc,
+    );
+    assert_eq!(csc.sweep_runs, 1);
+    assert_eq!(with_delta[dirty_idx], full[dirty_idx]);
+    assert_eq!(with_delta[off_idx], full[off_idx]);
+    assert!(!with_delta[dirty_idx] && with_delta[off_idx]);
+    // Lazy mode stays lazy on sparse queries, matches Eager, and stays O(depth).
+    let mut lst = ccore.unseen_state(
+        cold, cgeom, cgeom, &cdelta, true, false, false, true, false, true, false,
+        UnseenScratch::default(),
+    );
+    assert!(lst.is_lazy());
+    assert_eq!(ccore.is_unseen_at(&mut lst, cold, cgeom, cgeom, &cdelta, dirty_idx, Some(dirty_idx)), full[dirty_idx]);
+    assert_eq!(ccore.is_unseen_at(&mut lst, cold, cgeom, cgeom, &cdelta, off_idx, Some(off_idx)), full[off_idx]);
+    assert!(lst.is_lazy());
+    let lsc = lst.into_scratch();
+    assert_eq!(lsc.sweep_runs, 1);
+    assert!(lsc.visited_nodes <= 64, "lazy queries with sparse delta must stay O(depth): {}", lsc.visited_nodes);
 }

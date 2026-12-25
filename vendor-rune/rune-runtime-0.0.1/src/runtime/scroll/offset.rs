@@ -25,7 +25,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn stop_scrolls(&mut self, keys: Vec<String>) {
         for key in keys {
             let Some(i) = self.scroll_viewport_on(&key, true, true) else { continue };
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             self.interrupt_scroll_coast(Some((id, false)));
             self.interrupt_scroll_coast(Some((id, true)));
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
@@ -33,8 +33,8 @@ impl RuntimeCore {
                 st.spring = None;
                 st.x.motion = XMotion::Rest;
             }
-            self.paint.pixel_snap.snap_rigid(id);
-            let viewport = self.tree.nodes[i].path.as_str();
+            crate::runtime::hooks::paint::snap_rigid(&mut self.paint, id);
+            let viewport = self.tree.node(i).path.as_str();
             self.scroll.requests.step(requests::Event::Stop { viewport });
         }
     }
@@ -47,10 +47,10 @@ impl RuntimeCore {
         let mut released = Vec::new();
         for key in keys {
             let Some(i) = self.scroll_viewport_on(key, false, true) else { continue };
-            if !self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom) { continue; }
-            let id = self.tree.nodes[i].id;
+            if !self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom) { continue; }
+            let id = self.tree.node(i).id;
             if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.release_pin(); }
-            self.scroll.requests.step(requests::Event::ReleasePin { viewport: self.tree.nodes[i].path.as_str() });
+            self.scroll.requests.step(requests::Event::ReleasePin { viewport: self.tree.node(i).path.as_str() });
             if !released.contains(&id) { released.push(id); }
         }
         released
@@ -60,7 +60,6 @@ impl RuntimeCore {
     /// it that scrolls an axis it asks for, clamped to its content. Axes the viewport doesn't
     /// scroll are left alone.
     #[doc(hidden)] pub fn scroll_to_offsets(&mut self, app: &mut dyn AppDriver, requests: Vec<ScrollRequest>) {
-        let commits_before = self.commit.commits;
         self.hydrate_virtual_prefixes_for_offsets(app, &requests);
         self.resolve_stale_virtuals_for_offsets(app, &requests);
         self.step_scroll(0.0);
@@ -69,13 +68,13 @@ impl RuntimeCore {
         let mut jumps = Vec::new();
         // Anchored jumps, placed again from the new layout once virtual rows land.
         let mut anchors = Vec::new();
-        let (mut any_hand, mut any_glide, mut hand_moved): (bool, bool, Vec<NodeId>) = (false, false, Vec::new());
+        let (mut any_hand, mut hand_moved): (bool, Vec<NodeId>) = (false, Vec::new());
         for r in requests {
             any_hand |= r.hand;
             if r.anchor != ScrollKeyAnchor::None {
                 self.materialize_deferred_for_reveal(None, &r.key, None);
                 let Some((i, horiz, raw_to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
-                let id = self.tree.nodes[i].id;
+                let id = self.tree.node(i).id;
                 let max = self.scroll.scrolls.get(&id).map_or(0.0, |st| if horiz { st.x.max } else { st.max });
                 let to = self.snap_offset_target(i, horiz, raw_to, max);
                 jumps.push((id, horiz, to, r.source, r.hand));
@@ -95,13 +94,14 @@ impl RuntimeCore {
             }
             let (rx, ry) = (r.x.filter(|v| !v.is_nan()), r.y.filter(|v| !v.is_nan()));
             let Some(i) = self.scroll_viewport_on(&r.key, rx.is_some(), ry.is_some()) else { continue };
-            let (id, axes) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll_axes);
+            let (id, axes) = (self.tree.node(i).id, self.tree.node(i).scroll_axes);
             if rx.is_some() && axes.x() { self.interrupt_scroll_coast(Some((id, true))); }
             if ry.is_some() && axes.y() {
                 self.cancel_glide_reveal_for(id);
                 self.interrupt_scroll_coast(Some((id, false)));
             }
-            let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
+            let (vw, vh) = self.node_size(self.tree.node(i));
+            let (view_w, view_h) = (f64::from(vw), f64::from(vh));
             let Some((base_x, max_x, base_y, max_y)) = self.scroll.scrolls.get_mut(&id).map(|st| {
                 if r.relative && ry.is_some_and(f64::is_finite) && axes.y() { st.fold_slack(); }
                 let bx = match st.x.motion {
@@ -145,7 +145,6 @@ impl RuntimeCore {
                 && let ScrollMode::Glide { to: GlideTo::Offset(y), direct: false, .. } = st.mode
                 && Some(y) == snap_y && y >= st.max
             {
-                any_glide = true;
                 continue;
             }
             let glide = r.glide.map(sanitize_glide_spring).filter(|_| animate);
@@ -192,16 +191,13 @@ impl RuntimeCore {
                     jumps.push((id, false, to, r.source, r.hand));
                 }
             }
-            any_glide |= started_glide;
             if r.hand && started_glide {
                 st.moved();
                 if !hand_moved.contains(&id) { hand_moved.push(id); }
             }
         }
-        let pose_vp = jumps.first().map(|j| j.0).filter(|&vp| anchors.is_empty() && !any_glide && jumps.iter().all(|&(id, h, ..)| !h && id == vp));
-        let prev_pose_y = pose_vp.and_then(|id| self.scroll.scrolls.get(&id).map(|st| st.offset));
         let jump_now = self.now_clock();
-        self.scroll.apply_jumps(&self.tree.nodes, &self.tree.node_index, jump_now, &jumps, &mut hand_moved);
+        self.scroll.apply_jumps(&self.tree, jump_now, &jumps, &mut hand_moved);
         // Landing mounts the virtual rows there, which measure and can move the end it clamped to.
         // Pass 0 shifts the window if needed; follow-up passes run only when the measured jump left
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
@@ -228,25 +224,18 @@ impl RuntimeCore {
             self.step_scroll(0.0);
             for (j, key, at, mode) in &anchors {
                 if let Some((vi, horiz, raw_to)) = self.anchor_offset(key, *at, *mode) {
-                    let max = self.scroll.scrolls.get(&self.tree.nodes[vi].id).map_or(0.0, |st| if horiz { st.x.max } else { st.max });
+                    let max = self.scroll.scrolls.get(&self.tree.node(vi).id).map_or(0.0, |st| if horiz { st.x.max } else { st.max });
                     jumps[*j].1 = horiz;
                     jumps[*j].2 = self.snap_offset_target(vi, horiz, raw_to, max);
                 }
             }
-            self.scroll.apply_jumps(&self.tree.nodes, &self.tree.node_index, jump_now, &jumps, &mut hand_moved);
+            self.scroll.apply_jumps(&self.tree, jump_now, &jumps, &mut hand_moved);
         }
         self.materialize_eager_scroll_culls();
-        for &(id, _, _, _, _) in &jumps {
-            self.paint.pixel_snap.snap_rigid(id);
-        }
-        if let Some((id, moved, new_off)) = pose_vp.and_then(|id| {
-            let st = self.scroll.scrolls.get(&id)?;
-            Some((id, prev_pose_y.is_some_and(|y0| (st.offset - y0).abs() > 1e-6), rune_motion::Vec2::new(st.x.offset as f32, st.offset as f32)))
-        }) {
-            let clean = self.commit.commits == commits_before && !self.needs_commit() && !self.commit.relayout;
-            self.route_programmatic_scroll_to_retained_pose(id, new_off, moved, clean);
-        } else if any_glide || !jumps.is_empty() {
-            self.invalidate_pose_for_programmatic_scroll();
+        if self.paint.pixel_snap.as_slot().is_some() {
+            for &(id, _, _, _, _) in &jumps {
+                crate::runtime::hooks::paint::snap_rigid(&mut self.paint, id);
+            }
         }
         // Run after entering ScrollMode::Glide / XMotion::Glide so release_hover_hold sees
         // layout_moving() == true and releases hover through the glide, matching wheel_notch.
@@ -267,21 +256,24 @@ impl RuntimeCore {
     fn scroll_to_top_target(&self) -> Option<usize> {
         let can_scroll_up = |i: usize| -> bool {
             self.is_scroll_viewport(i, false)
-                && self.scroll.scrolls.get(&self.tree.nodes[i].id)
+                && self.scroll.scrolls.get(&self.tree.node(i).id)
                     .is_some_and(|st| st.max > 0.5 && st.offset > 0.5)
         };
         if let Some(focused) = self.focused_index()
-            && let Some(i) = std::iter::successors(Some(focused), |&p| self.tree.nodes[p].parent())
+            && let Some(i) = std::iter::successors(Some(focused), |&p| self.tree.node(p).parent())
                 .find(|&p| can_scroll_up(p))
         {
             return Some(i);
         }
-        (0..self.tree.nodes.len())
+        self.tree
+            .walk_present()
             .filter(|&i| can_scroll_up(i))
-            .max_by(|&a, &b| {
-                let area = |i: usize| self.tree.nodes[i].local.w.max(0.0) * self.tree.nodes[i].local.h.max(0.0);
-                area(a).total_cmp(&area(b)).then_with(|| b.cmp(&a))
+            .enumerate()
+            .max_by(|&(oa, a), &(ob, b)| {
+                let area = |i: usize| { let (w, h) = self.node_size(self.tree.node(i)); w.max(0.0) * h.max(0.0) };
+                area(a).total_cmp(&area(b)).then_with(|| ob.cmp(&oa))
             })
+            .map(|(_, i)| i)
     }
 
     /// Scrolls the focused or primary vertical scroll container to the top (`y = 0.0`), gliding on
@@ -290,7 +282,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn scroll_to_top(&mut self, app: &mut dyn AppDriver) -> bool {
         self.step_scroll(0.0);
         let Some(i) = self.scroll_to_top_target() else { return false };
-        let req = ScrollRequest::to(self.tree.nodes[i].path.clone(), None, Some(0.0))
+        let req = ScrollRequest::to(self.tree.node(i).path.clone(), None, Some(0.0))
             .glide(crate::tok::motion::GLIDE)
             .source(crate::ScrollSource::Direct)
             .by_hand();
@@ -301,12 +293,12 @@ impl RuntimeCore {
     /// First node matching `Node::named(key)` and `pred(i)`: `O(1)` via `KeyIndex` + `find_path`
     /// when `KeyIndex` describes the current tree, else a linear scan.
     #[doc(hidden)] pub fn find_named_node(&self, key: &str, pred: impl Fn(usize) -> bool) -> Option<usize> {
-        let found = if let Some(ix) = self.key_index_for(&self.tree.nodes) {
+        let found = if let Some(ix) = self.key_index() {
             let by_path = self.tree.find_path(key, &pred);
             let by_key = crate::runtime::key_index::tails(key)
                 .filter_map(|tail| {
-                    ix.keyed(&self.tree.nodes, tail).find(|&i| {
-                        let n = &self.tree.nodes[i];
+                    ix.keyed_tree(&self.tree, tail).find(|&i| {
+                        let n = self.tree.node(i);
                         crate::flight::selects(key, &n.path, n.key.as_deref()) && pred(i)
                     })
                 })
@@ -316,12 +308,12 @@ impl RuntimeCore {
                 (a, b) => a.or(b),
             }
         } else {
-            self.tree.nodes.iter().enumerate().position(|(i, n)| n.named(key) && pred(i))
+            self.tree.walk_nodes().find_map(|(i, n)| (n.named(key) && pred(i)).then_some(i))
         };
         #[cfg(any(test, feature = "test-helpers"))]
         debug_assert_eq!(
             found,
-            self.tree.nodes.iter().enumerate().position(|(i, n)| n.named(key) && pred(i)),
+            self.tree.walk_nodes().find_map(|(i, n)| (n.named(key) && pred(i)).then_some(i)),
             "find_named_node({key:?}) diverged from linear scan"
         );
         found
@@ -332,9 +324,9 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn scroll_viewport_on(&self, key: &str, x: bool, y: bool) -> Option<usize> {
         let live = |i: usize| !self.subtree_exiting(i) && !self.subtree_unmounted(i);
         let i = self.find_named_node(key, live)
-            .or_else(|| self.highlight_target_in(&self.tree.nodes, None, key).map(|(i, _)| i).filter(|&i| live(i)))?;
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).find(|&p| {
-            let n = &self.tree.nodes[p];
+            .or_else(|| self.highlight_target_in_tree(None, key).map(|(i, _)| i).filter(|&i| live(i)))?;
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).find(|&p| {
+            let n = self.tree.node(p);
             n.scroll.is_some() && ((x && n.scroll_axes.x()) || (y && n.scroll_axes.y()))
         })
     }
@@ -352,18 +344,18 @@ impl RuntimeCore {
     /// doesn't lift it back up.
     #[doc(hidden)] pub fn ease_to_shrunk_end(&mut self, i: usize, overflow: f64) -> Option<f64> {
         let c = self.scroll_stack(i)?;
-        let stack = self.motion.stacks.get(&self.tree.nodes[c].id)?;
+        let stack = self.motion.stacks.get(&self.tree.node(c).id)?;
         let moving = stack.moving || !stack.closing.is_empty();
-        let path = &self.tree.nodes[i].path;
+        let path = &self.tree.node(i).path;
         let owned = self.scroll.requests.owns(path);
-        let (view_bottom, end_pad) = (self.tree.nodes[i].target[3], f64::from(self.scroll_end_inset_y(i)));
+        let (view_bottom, end_pad) = (self.node_target(i)[3], f64::from(self.scroll_end_inset_y(i)));
         let end = self.scroll_children(i)
-            .map(|k| f64::from(self.tree.nodes[k].target[3] - view_bottom) + self.virtual_omitted_under(k, path) + end_pad)
+            .map(|k| f64::from(self.node_target(k)[3] - view_bottom) + self.virtual_omitted_under(k, path) + end_pad)
             .reduce(f64::max)
-            .unwrap_or_else(|| f64::from(self.tree.nodes[c].target[3] - view_bottom) + self.virtual_omitted_under(c, path) + end_pad)
+            .unwrap_or_else(|| f64::from(self.node_target(c)[3] - view_bottom) + self.virtual_omitted_under(c, path) + end_pad)
             .max(0.0);
         let held = self.reduced_motion || owned;
-        let st = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id)?;
+        let st = self.scroll.scrolls.get_mut(&self.tree.node(i).id)?;
         let _ = mode::step(&mut st.mode, ModeEvent::Growth { moving });
         match st.mode {
             ScrollMode::Glide { to: GlideTo::ShrunkEnd(_), .. } if held || st.shrink_cut() || end >= st.offset => st.mode = st.mode.to_rest(),
@@ -650,9 +642,9 @@ fn shift_axis_offset(before: f64, max: &mut f64, delta: f64, touch: scroll_touch
 
 impl requests::ScrollTables {
     /// Lands each jump, adding the viewports a hand-driven one moved to `hand_moved` (once each).
-    #[doc(hidden)] pub fn apply_jumps(&mut self, nodes: &[Node], node_index: &NodeIndex, now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource, bool)], hand_moved: &mut Vec<NodeId>) {
+    #[doc(hidden)] pub fn apply_jumps(&mut self, tree: &types::TreeState, now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource, bool)], hand_moved: &mut Vec<NodeId>) {
         for &(id, horizontal, to, source, hand) in jumps {
-            let stick = node_index.get(&id).and_then(|&i| nodes.get(i)).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
+            let stick = tree.slot_of_id(id).and_then(|i| tree.get_node(i)).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let Some(st) = self.scrolls.get_mut(&id) else { continue };
             st.moved();
             let was = if horizontal { st.x.offset } else { st.offset };
@@ -705,14 +697,14 @@ impl RuntimeCore {
     /// Wide `f64` `(x, y)` scroll offset for viewport `key` (or nearest enclosing viewport).
     pub fn scroll_offset_f64(&self, key: &str) -> Option<(f64, f64)> {
         let i = self.scroll_viewport_on(key, true, true)?;
-        let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
+        let st = self.scroll.scrolls.get(&self.tree.node(i).id)?;
         Some((st.x.offset, st.offset))
     }
 
     /// Wide `f64` `(max_x, max_y)` scroll range for viewport `key` (or nearest enclosing viewport).
     pub fn scroll_max_f64(&self, key: &str) -> Option<(f64, f64)> {
         let i = self.scroll_viewport_on(key, true, true)?;
-        let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
+        let st = self.scroll.scrolls.get(&self.tree.node(i).id)?;
         Some((st.x.max, st.max))
     }
 }

@@ -16,7 +16,7 @@ use map::{code_span_content_range, map_code_span};
 use table::pending_table;
 use text::{push_html_text, push_inline_html, push_plain_inline_text, should_break_before_code};
 
-pub(super) use builder::{MAX_TABLE_COLUMNS, build_deep_tail, line_indent_cols};
+pub(super) use builder::{MAX_TABLE_COLUMNS, MAX_TABLE_PARSED_CELLS, build_deep_tail, line_indent_cols};
 pub(super) use map::{BlockMap, SpanMap};
 #[cfg(test)]
 pub(super) use map::SpanMapEntry;
@@ -31,7 +31,50 @@ const PARSER_MAX_BLOCK_DEPTH: usize = 1024;
 
 #[inline]
 pub(super) fn parser_ext(src: &str, opts: Options) -> Parser<'_> {
-    Parser::new_ext_with_max_block_depth(src, opts, PARSER_MAX_BLOCK_DEPTH)
+    // `Table` tracks column count via `align`/`head` and omits absent trailing cells, so skipping
+    // synthetic trailing `TableCell` padding avoids `O(rows * cols)` event amplification on sparse
+    // wide tables while preserving interior empty cells.
+    Parser::new_ext_with_max_block_depth(
+        src,
+        opts | Options::NO_TABLE_CELL_PADDING | Options::TABLES_INTERRUPT_PARAGRAPH,
+        PARSER_MAX_BLOCK_DEPTH,
+    )
+}
+
+/// True when a top-level table starting at `at` directly follows a non-blank line and its
+/// delimiter row has not yet ended with `\n` or `\r`. While the delimiter line is still open at
+/// EOF, appending text (for example `x` or an extra `|---`) can turn the table back into lines of
+/// the preceding paragraph, so the incremental cache must hold its cut at the preceding block.
+fn unclosed_interrupting_table(src: &str, at: usize) -> bool {
+    if at == 0 {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let prev_end = if bytes[at - 1] == b'\n' && at >= 2 && bytes[at - 2] == b'\r' {
+        at - 2
+    } else {
+        at - 1
+    };
+    let prev_start = bytes[..prev_end]
+        .iter()
+        .rposition(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(0, |i| i + 1);
+    if bytes[prev_start..prev_end]
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t'))
+    {
+        return false;
+    }
+    let Some(rel_hdr_eol) = bytes[at..].iter().position(|&b| matches!(b, b'\n' | b'\r')) else {
+        return true;
+    };
+    let mut delim_start = at + rel_hdr_eol + 1;
+    if bytes[at + rel_hdr_eol] == b'\r' && bytes.get(delim_start) == Some(&b'\n') {
+        delim_start += 1;
+    }
+    !bytes[delim_start..]
+        .iter()
+        .any(|&b| matches!(b, b'\n' | b'\r'))
 }
 
 /// What the source ends inside, from the last block-level start the walk met.
@@ -88,6 +131,9 @@ pub(super) struct Source {
     pub(super) coloured: usize,
     /// The fence's closing line hasn't arrived.
     pub(super) open: bool,
+    /// Whether every text chunk appended to this block matched `&src[range]` byte-for-byte
+    /// (no tab expansion, CRLF/CR normalization, or NUL replacement).
+    pub(super) verbatim: bool,
 }
 
 pub(super) const PAD: &str = "\u{202f}\u{202f}";
@@ -106,7 +152,7 @@ pub(super) const LINK_CLOSE: &str = "\u{2069}";
 
 /// `text` without inline code's padding, isolates, and outer break opportunities, borrowing
 /// directly when no inline-code isolate markers are present.
-pub(super) fn unpadded_cow(text: &str) -> std::borrow::Cow<'_, str> {
+pub(in crate::markdown) fn unpadded_cow(text: &str) -> std::borrow::Cow<'_, str> {
     if text.is_ascii() || (!text.contains('\u{2066}') && !text.contains('\u{2069}')) {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -253,9 +299,11 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         if starts_block && b.stack.len() == 1 && b.code.is_none() {
             b.past_bound_items = 0;
             b.flush_inline();
-            let at = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let at = src[..range.start].rfind(['\n', '\r']).map_or(0, |i| i + 1);
             b.root_start = at;
-            let hold_cut = math.holds_cut(at);
+            let hold_cut = math.holds_cut(at)
+                || (matches!(ev, Event::Start(Tag::Table(_)))
+                    && unclosed_interrupting_table(src, at));
             top_list_cut = None;
             top_list_loose = false;
             if !events.made() && !hold_cut {
@@ -344,7 +392,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             Event::Start(Tag::Table(_)) | Event::Rule => Tail::None,
             _ => b.tail,
         };
-        if b.code.is_none() && math.claim(&mut b, src, &ev, &range) {
+        if b.code.is_none() && math.claim(&mut b, src, parse_src, &ev, &range) {
             continue;
         }
         match ev {
@@ -357,8 +405,13 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                     Some(0) => (range, &*t),
                     Some(cut) => (range.start + cut..range.end, &t[cut..]),
                 };
-                if let Some((code, _, map)) = &mut b.code {
+                if let Some((code, _, map, verbatim)) = &mut b.code {
                     let start = code.len();
+                    if *verbatim {
+                        *verbatim = src.get(range.clone()).is_some_and(|s| {
+                            s.len() == t.len() && (std::ptr::eq(s.as_ptr(), t.as_ptr()) || s == t)
+                        });
+                    }
                     code.push_str(t);
                     map.push_checked(range, start..code.len(), src.as_bytes(), code.as_bytes());
                 } else {
@@ -436,8 +489,8 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         b.emit_deep_tail(src, start..src.len());
     }
     b.flush_inline();
-    if let Some((text, fence, map)) = b.code.take() {
-        b.push_code(text, fence, map, true);
+    if let Some((text, fence, map, verbatim)) = b.code.take() {
+        b.push_code(text, fence, map, true, verbatim);
     }
     // Unwind containers left open by a partial stream.
     while b.stack.len() > 1 {

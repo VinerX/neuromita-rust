@@ -237,6 +237,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
         on_frame_drawn,
         on_close_request: None,
         on_quit_request: None,
+        on_quit_key: None,
         on_open_failed: None,
         on_close: None,
         on_rest: None,
@@ -248,6 +249,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
         on_reopen: None,
         on_power: None,
         on_clipboard_change: None,
+        on_active_space: None,
         on_open_args: None,
         on_spotlight_open: None, on_share: None, on_services: Default::default(),
         on_window_event: None,
@@ -258,6 +260,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
         turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
+        remote_notifications: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
     };
@@ -608,6 +611,18 @@ fn shared_window_present_mode_inherits_primary_app_and_respects_vsync_last_call_
         .present_mode(AutoNoVsync);
     let c6 = take_shared_frame_config(&mut s6, &defaults_mailbox, "s6");
     assert_eq!((c6.vsync, c6.present_mode), (false, Some(AutoNoVsync)));
+
+    // retain_large_damage defaults false, inherits from primary App, and can be overridden per window.
+    assert!(!defaults_mailbox.retain_large_damage);
+    let app_large = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view)).retain_large_damage(true);
+    let defaults_large = SharedWindowDefaults::from_app(&app_large);
+    assert!(defaults_large.retain_large_damage);
+    let mut s7 = SharedWindowSpec::new("s7", "S7", (100.0, 80.0), unit_view);
+    assert!(take_shared_frame_config(&mut s7, &defaults_large, "s7").retain_large_damage);
+    let mut s8 = SharedWindowSpec::new("s8", "S8", (100.0, 80.0), unit_view).retain_large_damage(false);
+    assert!(!take_shared_frame_config(&mut s8, &defaults_large, "s8").retain_large_damage);
+    let mut s9 = SharedWindowSpec::new("s9", "S9", (100.0, 80.0), unit_view).retain_large_damage(true);
+    assert!(take_shared_frame_config(&mut s9, &defaults_mailbox, "s9").retain_large_damage);
 
     let mut s7 = SharedWindowSpec::new("s7", "S7", (100.0, 80.0), unit_view)
         .present_mode(Mailbox)

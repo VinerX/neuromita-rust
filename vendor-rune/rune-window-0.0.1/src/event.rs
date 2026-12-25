@@ -65,6 +65,19 @@ pub enum MouseScrollDelta {
     PixelDelta(PhysicalPosition<f64>),
 }
 
+/// Physical input-device kind behind a [`WindowEvent::MouseWheel`] delta, separate from its
+/// units ([`MouseScrollDelta::LineDelta`] vs [`MouseScrollDelta::PixelDelta`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseScrollSource {
+    /// Backend did not identify the device kind; host uses its unit/integrality fallback.
+    #[default]
+    Unknown,
+    /// Physical mouse wheel (including high-resolution sub-detent wheels and wheel tilt).
+    Wheel,
+    /// Touchpad or continuous finger-surface scroll (always kept direct 1:1).
+    Touchpad,
+}
+
 /// Phase of a touch or trackpad gesture.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum TouchPhase {
@@ -234,7 +247,12 @@ pub enum WindowEvent {
     /// synthesizing a button release.
     CaptureLost,
     /// Mouse wheel or trackpad scroll delta.
-    MouseWheel { device_id: DeviceId, delta: MouseScrollDelta, phase: TouchPhase },
+    MouseWheel {
+        device_id: DeviceId,
+        delta: MouseScrollDelta,
+        phase: TouchPhase,
+        source: MouseScrollSource,
+    },
     /// Mouse button pressed or released.
     MouseInput { device_id: DeviceId, state: ElementState, button: MouseButton },
     /// Two-finger pinch-to-zoom gesture.
@@ -253,6 +271,8 @@ pub enum WindowEvent {
     Touch(Touch),
     /// Display scale factor changed; caller may synchronously adjust the inner size.
     ScaleFactorChanged { scale_factor: f64, inner_size_writer: InnerSizeWriter },
+    /// Window moved to a different display or its backing properties changed.
+    ScreenChanged,
     /// System light/dark theme changed for this window.
     ThemeChanged(Theme),
     /// Window became completely occluded (`true`) or visible again (`false`).

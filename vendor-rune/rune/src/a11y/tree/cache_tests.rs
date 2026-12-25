@@ -12,6 +12,8 @@
 //!    all invalidate accurately and produce identical AccessKit `TreeUpdate` nodes and focus to a
 //!    fresh full walk.
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use rune_a11y::{Live, Node, NodeId, Role, Toggled, TreeUpdate};
 use rune_core::fx::{FxHashMap, FxHashSet};
 
@@ -112,8 +114,7 @@ fn focus_no_commit<S: 'static>(rt: &mut Runtime<S>, key: &str, keyboard: bool) {
     let path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .path
@@ -173,7 +174,7 @@ fn editing_one_leaf_skips_unchanged_memoized_sibling_subtrees() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let total_nodes = rt.core().tree.nodes.len();
+    let total_nodes = rt.core().tree.live_len();
     assert!(total_nodes > 200, "expected a large tree, got {total_nodes}");
 
     let (mut link, mut mirror) = activate_mirror(&mut rt);
@@ -371,8 +372,12 @@ fn live_text_and_live_range_value_skip_unchanged_siblings() {
     mirror.apply(u2);
     mirror.assert_matches_full(&rt, "live_range_value tick");
     let s2 = rt.core().a11y_last_walk_stats();
+    assert!(
+        crate::a11y::tree::update::last_range_value_only(),
+        "isolated live_range_value tick must take the range_value_only fast path: {s2:?}",
+    );
     assert_eq!(s2.content_hashed, 0, "range change hashes zero text: {s2:?}");
-    assert!(s2.subtrees_skipped >= 12, "all 12 memo cards must skip: {s2:?}");
+    assert_eq!(s2.nodes_visited, 0, "range-only fast path skips walking siblings: {s2:?}");
     assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(0.75));
 }
 
@@ -896,7 +901,78 @@ fn same_topology_and_zero_delta_copy_subtree_preserve_full_parity() {
     );
 }
 
+#[test]
+fn same_topology_skips_clean_interiors_and_invalidates_dirty_subtrees() {
+    struct S {
+        off: LiveValue<[f32; 2]>,
+        clip_off: LiveValue<[f32; 2]>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().key("root").size(320.0, 900.0);
+        for i in 0..16 {
+            root = root.child(make_card(i, &format!("Body {i}")));
+        }
+        root.child(make_card(16, "Mover").live_offset(&s.off))
+            .child(
+                col().key("clip-vp").size(100.0, 40.0).a11y_clip().child(
+                    el().key("clip-btn").role("button").label("Clip").size(40.0, 20.0).live_offset(&s.clip_off),
+                ),
+            )
+            .child(
+                col().key("sc").size(160.0, 60.0).scroll(ScrollSpec::default())
+                    .child(el().key("sc-row").role("button").label("Row").size(140.0, 200.0)),
+            )
+    }
+
+    let (off, clip_off) = (LiveValue::new([0.0f32, 0.0]), LiveValue::new([0.0f32, 0.0]));
+    let mut rt = Runtime::new(S { off: off.clone(), clip_off: clip_off.clone() }, view, (320.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    let commits_before = rt.core().semantic_view().commits();
+
+    // 1. Live-offset move on card-16 (`drawn_gen_same == false`, `same_topology == true`) skips
+    //    all 16 clean card interiors (128 nodes) while updating card-16.
+    off.set([12.0, 4.0]);
+    rt.frame(0.0);
+    let _ = rt.update_if(|_, tx| { tx.announce("move", LiveRegion::Polite); false });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "same_topology live_offset");
+    assert_eq!(rt.core().semantic_view().commits(), commits_before);
+    let st = rt.core().a11y_last_walk_stats();
+    assert_eq!(st.content_hashed, 0);
+    assert!(st.geom_hashed <= 40 && st.subtrees_skipped >= 16, "expected clean interiors skipped: {st:?}");
+    let moved_tx = mirror.by_key("card-16").unwrap().1.transform().unwrap().as_coeffs()[4];
+    assert!((moved_tx - 12.0).abs() < 1e-4, "card-16 moved_tx={moved_tx}");
+
+    // 2. Quiet announcement (`drawn_gen_same == true`, `same_topology == true`) still skips interiors.
+    let _ = rt.update_if(|_, tx| { tx.announce("quiet", LiveRegion::Polite); false });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "same_topology quiet announce");
+    assert!(rt.core().a11y_last_walk_stats().geom_hashed <= 40);
+
+    // 3. Moving a clipped child out of and back into `a11y_clip` updates bounds with full parity.
+    clip_off.set([-200.0, 0.0]);
+    rt.frame(0.0);
+    let _ = rt.update_if(|_, tx| { tx.announce("clip-out", LiveRegion::Polite); false });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "same_topology clip out");
+    assert!(mirror.by_key("clip-btn").unwrap().1.bounds().is_none());
+    clip_off.set([0.0, 0.0]);
+    rt.frame(0.0);
+    let _ = rt.update_if(|_, tx| { tx.announce("clip-in", LiveRegion::Polite); false });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "same_topology clip in");
+    assert!(mirror.by_key("clip-btn").unwrap().1.bounds().is_some());
+
+    // 4. Scrolling alongside a `same_topology` walk updates the scroller while skipping clean cards.
+    let _ = rt.update_if(|_, tx| { tx.scroll_to_instant("sc", 0.0, 40.0); tx.announce("scroll", LiveRegion::Polite); false });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "same_topology scroll");
+    assert!(rt.core().a11y_last_walk_stats().geom_hashed <= 40);
+}
+
 #[path = "cache_context_tests.rs"]
 mod context_tests;
 #[path = "cache_skip_tests.rs"]
 mod skip_tests;
+#[path = "cache_retain_tests.rs"]
+mod retain_tests;
+#[path = "update_fast_tests.rs"]
+mod update_fast_tests;
+#[path = "geom_patch_tests.rs"]
+mod geom_patch_tests;

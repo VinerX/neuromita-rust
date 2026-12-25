@@ -10,6 +10,7 @@ use crate::Tx;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum FocusAsk {
     Focus,
+    FocusPath,
     WhenShown,
     Return,
     NextIn,
@@ -45,8 +46,11 @@ impl Tx {
     /// Focus the element keyed `key` once this handler's change is on screen, as a web page's
     /// `element.focus()`: a menu's trigger as the menu closes, say. The first shown, focusable
     /// element with that key takes it (or its first focusable child), drawing its focus ring when
-    /// `ring` (`:focus-visible`). A text field focused through its model (`TextEdit::focused`)
-    /// in the same change wins over it. Nothing happens when no such element shows.
+    /// `ring` (`:focus-visible`). In handlers reachable from both pointer and keyboard, pass
+    /// [`Self::by_keys`] (such as `tx.focus(key, tx.by_keys())` or
+    /// `tx.return_focus(key, tx.by_keys())`) so pointer clicks do not show a focus ring. A text
+    /// field focused through its model (`TextEdit::focused`) in the same change wins over it.
+    /// Nothing happens when no such element shows.
     pub fn focus(&mut self, key: impl Into<String>, ring: bool) {
         rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Focus));
     }
@@ -56,6 +60,24 @@ impl Tx {
     /// handle keyed `"grip"` inside each row of a list) never collide across rows.
     pub fn focus_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
         rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::Focus));
+    }
+
+    /// [`Tx::focus_in`] scoped strictly to elements inside an ancestor whose canonical element
+    /// path equals or starts with `scope_path` (never falling back to literal ancestor keys).
+    #[doc(hidden)]
+    pub fn focus_in_path(
+        &mut self,
+        scope_path: impl Into<String>,
+        key: impl Into<String>,
+        ring: bool,
+    ) {
+        rune_core::render_used::mark_layer_isolation();
+        self.cold_mut().focus_to = Some((
+            Some(scope_path.into()),
+            key.into(),
+            ring,
+            FocusAsk::FocusPath,
+        ));
     }
 
     /// [`Tx::focus`] for an element that may not be shown yet: content still loading, a card that

@@ -8,6 +8,10 @@ use std::sync::Arc;
 
 use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::UI::Input::Ime::{
+    ATTR_INPUT, ATTR_TARGET_CONVERTED, CS_NOMOVECARET, GCS_COMPATTR, GCS_COMPSTR, GCS_CURSORPOS,
+    IMN_OPENCANDIDATE,
+};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
     TranslateMessage, WM_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
@@ -26,6 +30,10 @@ use super::super::hooks::with_live_window;
 use super::super::ignore;
 use super::super::state::ImeState;
 use super::super::window::Win32Window;
+use super::{
+    CANDIDATE_STATES, ImeContext, is_korean_hkl, normalize_composition_cursor,
+    resolve_composition_cursor, should_query_composition_cursor,
+};
 
 struct ImeTestLoop {
     active: Win32ActiveLoop,
@@ -191,4 +199,150 @@ fn set_ime_allowed_false_from_enabled_and_preedit_resets_state_and_allows_bare_c
     );
     assert!(all_unlocked.get(), "WindowState lock must not be held during Ime event emission");
     assert!(lp.active.runner_shared.take_panic_error().is_ok());
+}
+
+#[test]
+fn candidate_states_fxhashmap_isolates_windows_and_cleans_up_on_remove() {
+    let mut lp = ImeTestLoop::new();
+    let w1 = lp.create_window();
+    let w2 = lp.create_window();
+    let h1 = w1.hwnd();
+    let h2 = w2.hwnd();
+    assert_ne!(h1, h2);
+
+    ImeContext::remove_window_state(h1);
+    ImeContext::remove_window_state(h2);
+    CANDIDATE_STATES.with(|states| {
+        let mut map = states.borrow_mut();
+        assert_eq!(
+            map.entry(h1 as isize).or_default().on_ime_notify(IMN_OPENCANDIDATE, 0b0011),
+            None
+        );
+        assert_eq!(
+            map.entry(h2 as isize).or_default().on_ime_notify(IMN_OPENCANDIDATE, 0b1000),
+            None
+        );
+        assert_eq!(map.get(&(h1 as isize)).map(|s| s.open_mask()), Some(0b0011));
+        assert_eq!(map.get(&(h2 as isize)).map(|s| s.open_mask()), Some(0b1000));
+    });
+
+    ImeContext::on_end_composition(h1);
+    CANDIDATE_STATES.with(|states| {
+        let map = states.borrow();
+        assert_eq!(map.get(&(h1 as isize)).map(|s| s.open_mask()), Some(0));
+        assert_eq!(map.get(&(h2 as isize)).map(|s| s.open_mask()), Some(0b1000));
+    });
+
+    ImeContext::on_end_composition(ptr::null_mut());
+    ImeContext::remove_window_state(ptr::null_mut());
+    ImeContext::remove_window_state(h1);
+    CANDIDATE_STATES.with(|states| {
+        let map = states.borrow();
+        assert!(!map.contains_key(&(h1 as isize)));
+        assert_eq!(map.get(&(h2 as isize)).map(|s| s.open_mask()), Some(0b1000));
+    });
+
+    ImeContext::remove_window_state(h2);
+    CANDIDATE_STATES.with(|states| {
+        assert!(!states.borrow().contains_key(&(h2 as isize)));
+    });
+}
+
+#[test]
+fn korean_ime_places_fallback_cursor_at_preedit_end() {
+    for hkl in [0x0412_0412usize, 0xE020_0412, 0xE001_0412, 0x0409_0412] {
+        assert!(is_korean_hkl(hkl), "expected Korean HKL for {hkl:#x}");
+    }
+    for hkl in [0x0usize, 0x0409_0409, 0x0411_0411, 0xE001_0411, 0x0804_0804, 0x0404_0404, 0x0412_0409] {
+        assert!(!is_korean_hkl(hkl), "expected non-Korean HKL for {hkl:#x}");
+    }
+
+    let syllable = "네";
+    let no_move_only = (GCS_COMPSTR | GCS_COMPATTR | CS_NOMOVECARET) as isize;
+    let no_move_with_pos = (GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS | CS_NOMOVECARET) as isize;
+    let with_pos = (GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS) as isize;
+    let str_and_attr = (GCS_COMPSTR | GCS_COMPATTR) as isize;
+
+    // Korean HKL skips GCS_CURSORPOS only when CS_NOMOVECARET arrives without GCS_CURSORPOS.
+    assert!(!should_query_composition_cursor(syllable, no_move_only, true));
+    assert!(should_query_composition_cursor(syllable, no_move_with_pos, true));
+    assert!(should_query_composition_cursor(syllable, with_pos, true));
+    assert!(should_query_composition_cursor(syllable, str_and_attr, true));
+    assert!(should_query_composition_cursor("", no_move_only, true));
+
+    // Non-Korean HKL always keeps querying GCS_CURSORPOS, even with CS_NOMOVECARET.
+    assert!(should_query_composition_cursor(syllable, no_move_only, false));
+    assert!(should_query_composition_cursor(syllable, no_move_with_pos, false));
+    assert!(should_query_composition_cursor(syllable, with_pos, false));
+    assert!(should_query_composition_cursor(syllable, str_and_attr, false));
+
+    let resolve_fallback = |text: &str, lparam: isize, is_korean: bool, queried: Option<usize>| {
+        let cursor = if should_query_composition_cursor(text, lparam, is_korean) {
+            queried
+        } else {
+            None
+        };
+        normalize_composition_cursor(text, is_korean, cursor)
+    };
+
+    // Korean IME updates with CS_NOMOVECARET, omitted GCS_CURSORPOS, or cursor 0 trail the text.
+    assert_eq!(resolve_fallback(syllable, no_move_only, true, None), Some(3));
+    assert_eq!(resolve_fallback("가나", no_move_only, true, Some(3)), Some(6));
+    assert_eq!(resolve_fallback(syllable, no_move_with_pos, true, Some(0)), Some(3));
+    assert_eq!(resolve_fallback(syllable, with_pos, true, Some(0)), Some(3));
+    assert_eq!(resolve_fallback(syllable, str_and_attr, true, Some(0)), Some(3));
+    assert_eq!(resolve_fallback(syllable, str_and_attr, true, None), Some(3));
+    assert_eq!(resolve_fallback(syllable, with_pos, true, Some(3)), Some(3));
+
+    // Multi-scalar Korean preedit (combining Jamo) trails at 0; explicit mid-preedit offset stays.
+    assert_eq!(normalize_composition_cursor("\u{1100}\u{1161}", true, Some(0)), Some(6));
+    assert_eq!(normalize_composition_cursor("가나", true, Some(3)), Some(3));
+
+    // Non-Korean HKLs preserve explicit 0, absent, and mid-preedit cursors across both
+    // CS_NOMOVECARET flag combinations (with and without GCS_CURSORPOS).
+    for flags in [no_move_only, no_move_with_pos] {
+        assert_eq!(resolve_fallback(syllable, flags, false, Some(0)), Some(0));
+        assert_eq!(resolve_fallback(syllable, flags, false, None), None);
+        assert_eq!(resolve_fallback("가나", flags, false, Some(3)), Some(3));
+    }
+
+    // Empty preedit preserves its cursor unchanged.
+    assert_eq!(normalize_composition_cursor("", true, Some(0)), Some(0));
+    assert_eq!(normalize_composition_cursor("", true, None), None);
+
+    // Non-targeted ATTR_INPUT uses the fallback; targeted Hanja clause still returns (0, len).
+    let input_attrs = [ATTR_INPUT as u8];
+    assert_eq!(
+        resolve_composition_cursor(syllable, &input_attrs, || {
+            normalize_composition_cursor(syllable, true, Some(0))
+        }),
+        (Some(3), Some(3))
+    );
+    let target_attrs = [ATTR_TARGET_CONVERTED as u8];
+    assert_eq!(
+        resolve_composition_cursor("한", &target_attrs, || panic!("target clause should bypass cursor")),
+        (Some(0), Some(3))
+    );
+}
+
+#[test]
+fn non_korean_ime_preserves_explicit_zero_cursor_on_left_arrow() {
+    let cursor_only = GCS_CURSORPOS as isize;
+    let with_pos = (GCS_COMPSTR | GCS_CURSORPOS) as isize;
+    let attr_only = GCS_COMPATTR as isize;
+    let no_move_only = (GCS_COMPSTR | CS_NOMOVECARET) as isize;
+    let no_move_with_pos = (GCS_COMPSTR | GCS_CURSORPOS | CS_NOMOVECARET) as isize;
+
+    // Japanese and Chinese IMEs keep querying GCS_CURSORPOS and moving to index 0 stays at 0.
+    for flags in [cursor_only, with_pos, attr_only, no_move_only, no_move_with_pos] {
+        assert!(should_query_composition_cursor("にほん", flags, false));
+        assert_eq!(normalize_composition_cursor("にほん", false, Some(0)), Some(0));
+    }
+    assert_eq!(normalize_composition_cursor("あ", false, Some(0)), Some(0));
+    assert_eq!(normalize_composition_cursor("ni'hao", false, Some(0)), Some(0));
+
+    // Mid-preedit, trailing, and unavailable (None) cursors remain unchanged.
+    assert_eq!(normalize_composition_cursor("にほん", false, Some(3)), Some(3));
+    assert_eq!(normalize_composition_cursor("にほん", false, Some(9)), Some(9));
+    assert_eq!(normalize_composition_cursor("にほん", false, None), None);
 }

@@ -9,14 +9,18 @@ use super::paint::{
     LanesPaintInput, OverlayPaintInput, RulerPaintInput, TimelineTheme, build_lanes_shape,
     build_overlay_shape, build_ruler_shape,
 };
-use super::state::{DragValidator, TimelineState};
+use super::state::index::{IDX_MARKERS, IDX_SNAPS, IDX_SPANS};
+use super::state::{
+    DragValidator, SHAPE_ALL, SHAPE_LANES, SHAPE_OVERLAY, SHAPE_RULER, TimelineState,
+};
 use super::transaction::{
-    PreviewInput, apply_diffs, build_diffs_and_validate, compute_drag_preview,
+    PreviewInput, SnapScan, build_diffs_and_validate, compute_drag_preview, drag_snap_edges,
+    pick_best_snap,
 };
 use super::types::{
-    ClipId, ClipSnapshot, Frame, RippleScope, SnapSource, TimelineDragKind, TimelineDragPreview,
-    TimelineDragTransaction, TimelineHit, TimelineRejectReason, TimelineTrack, TrackId,
-    sanitize_track_height,
+    ClipId, ClipSnapshot, Frame, FrameDelta, RippleScope, SnapMatch, SnapSource, TimelineClip,
+    TimelineDragKind, TimelineDragPreview, TimelineDragTransaction, TimelineHit,
+    TimelineRejectReason, TimelineTrack, TrackId, sanitize_track_height,
 };
 use crate::Kit;
 
@@ -25,109 +29,80 @@ impl TimelineState {
     // Whole-frame hit testing and hover
     // -------------------------------------------------------------------------
 
-    /// Returns the track containing lane-local vertical coordinate `lane_y`, if any.
-    pub fn track_at_y(&self, lane_y: f32) -> Option<&TimelineTrack> {
-        if !lane_y.is_finite() {
-            return None;
-        }
+    fn track_index_at_y(&self, lane_y: f32) -> Option<usize> {
+        if !lane_y.is_finite() { return None; }
         let sy = if self.scroll_y.is_finite() { self.scroll_y.max(0.0) } else { 0.0 };
         let content_y = lane_y + sy;
-        if !content_y.is_finite() || content_y < 0.0 {
-            return None;
-        }
+        if !content_y.is_finite() || content_y < 0.0 { return None; }
         let mut cursor_y = 0.0_f32;
-        for track in &self.tracks {
+        for (idx, track) in self.tracks.iter().enumerate() {
             let h = sanitize_track_height(track.height);
-            if content_y >= cursor_y && content_y < cursor_y + h {
-                return Some(track);
-            }
+            if content_y >= cursor_y && content_y < cursor_y + h { return Some(idx); }
             cursor_y += h;
         }
         None
     }
 
+    /// Returns the track containing lane-local vertical coordinate `lane_y`, if any.
+    pub fn track_at_y(&self, lane_y: f32) -> Option<&TimelineTrack> {
+        self.track_index_at_y(lane_y).map(|idx| &self.tracks[idx])
+    }
+
     /// Performs whole-frame hit testing in lane-local coordinates `[lane_x, lane_y]`.
     pub fn hit_test(&self, lane_x: f32, lane_y: f32) -> TimelineHit {
         let frame = self.x_to_frame(lane_x);
-        let Some(track) = self.track_at_y(lane_y) else {
+        let Some(track_idx) = self.track_index_at_y(lane_y) else {
             return TimelineHit::Empty { frame };
         };
-        let track_id = track.id.clone();
-
-        let mut exterior_hit = None;
-        for clip in self.clips.iter().rev() {
-            if clip.track_id != track_id {
-                continue;
-            }
-            let x0 = self.frame_to_x(clip.start as f64);
+        let track_id = self.tracks[track_idx].id.clone();
+        let indices = self.borrow_indices_with(IDX_SPANS);
+        let bucket = indices.bucket_for_track(&self.tracks, track_idx);
+        let Some((ci, interior)) = indices.find_hit_in_track(&self.clips, bucket, lane_x, self.scroll_frame, self.px_per_frame) else {
+            return TimelineHit::TrackEmpty { track_id, frame };
+        };
+        let clip = &self.clips[ci];
+        let x0 = self.frame_to_x(clip.start as f64);
+        let clip_id = clip.id.clone();
+        if interior {
             let x1 = self.frame_to_x(clip.end() as f64);
-            if lane_x < x0 - 2.0 || lane_x > x1 + 2.0 {
-                continue;
-            }
             let width_px = (x1 - x0).max(0.0);
             let handle = self.trim_handle_px.min(width_px / 3.0);
-            if lane_x >= x0 && lane_x <= x1 {
-                if width_px >= 6.0 && lane_x - x0 <= handle {
-                    return TimelineHit::ClipTrimStart { track_id, clip_id: clip.id.clone(), frame };
-                }
-                if width_px >= 6.0 && x1 - lane_x <= handle {
-                    return TimelineHit::ClipTrimEnd { track_id, clip_id: clip.id.clone(), frame };
-                }
-                return TimelineHit::ClipBody { track_id, clip_id: clip.id.clone(), frame };
+            if width_px >= 6.0 && lane_x - x0 <= handle {
+                return TimelineHit::ClipTrimStart { track_id, clip_id, frame };
             }
-            if exterior_hit.is_none() && width_px >= 6.0 {
-                exterior_hit = Some(if lane_x < x0 {
-                    TimelineHit::ClipTrimStart { track_id: track_id.clone(), clip_id: clip.id.clone(), frame }
-                } else {
-                    TimelineHit::ClipTrimEnd { track_id: track_id.clone(), clip_id: clip.id.clone(), frame }
-                });
+            if width_px >= 6.0 && x1 - lane_x <= handle {
+                return TimelineHit::ClipTrimEnd { track_id, clip_id, frame };
             }
+            TimelineHit::ClipBody { track_id, clip_id, frame }
+        } else if lane_x < x0 {
+            TimelineHit::ClipTrimStart { track_id, clip_id, frame }
+        } else {
+            TimelineHit::ClipTrimEnd { track_id, clip_id, frame }
         }
-        if let Some(hit) = exterior_hit {
-            return hit;
-        }
-
-        TimelineHit::TrackEmpty { track_id, frame }
     }
 
     fn hit_clip_id(&self, lane_x: f32, lane_y: f32) -> Option<&ClipId> {
-        let track = self.track_at_y(lane_y)?;
-        let mut exterior = None;
-        for clip in self.clips.iter().rev() {
-            if clip.track_id != track.id {
-                continue;
-            }
-            let x0 = self.frame_to_x(clip.start as f64);
-            let x1 = self.frame_to_x(clip.end() as f64);
-            if lane_x < x0 - 2.0 || lane_x > x1 + 2.0 {
-                continue;
-            }
-            if lane_x >= x0 && lane_x <= x1 {
-                return Some(&clip.id);
-            }
-            if exterior.is_none() && (x1 - x0).max(0.0) >= 6.0 {
-                exterior = Some(&clip.id);
-            }
-        }
-        exterior
+        let track_idx = self.track_index_at_y(lane_y)?;
+        let indices = self.borrow_indices_with(IDX_SPANS);
+        let bucket = indices.bucket_for_track(&self.tracks, track_idx);
+        let (ci, _) = indices.find_hit_in_track(&self.clips, bucket, lane_x, self.scroll_frame, self.px_per_frame)?;
+        Some(&self.clips[ci].id)
     }
 
     /// Updates hovered clip state from a lane-local pointer position. Returns `true` if changed.
     pub fn update_hover(&mut self, lane_x: f32, lane_y: f32) -> bool {
         let next = self.hit_clip_id(lane_x, lane_y);
-        if next == self.hovered_clip.as_ref() {
-            return false;
-        }
+        if next == self.hovered_clip.as_ref() { return false; }
         let next = next.cloned();
         self.hovered_clip = next;
-        self.sync_lanes_shape();
+        self.mark_shapes_dirty(SHAPE_LANES, false);
         true
     }
 
     /// Clears any active clip hover state. Returns `true` if a clip was hovered.
     pub fn clear_hover(&mut self) -> bool {
         if self.hovered_clip.take().is_some() {
-            self.sync_lanes_shape();
+            self.mark_shapes_dirty(SHAPE_LANES, false);
             true
         } else {
             false
@@ -180,6 +155,76 @@ impl TimelineState {
         out
     }
 
+    pub(super) fn find_best_snap_for_edges(
+        &self,
+        edges: &[(f64, Frame)],
+        exclude_clip: &ClipId,
+        alt_bypass: bool,
+    ) -> Option<(FrameDelta, SnapMatch)> {
+        if !self.snap.enabled
+            || alt_bypass
+            || !self.snap.threshold_px.is_finite()
+            || self.snap.threshold_px <= 0.0
+            || !self.px_per_frame.is_finite()
+            || self.px_per_frame <= 0.0
+            || !edges.iter().any(|&(raw, _)| raw.is_finite())
+        {
+            return None;
+        }
+        let grid_ticks = if self.snap.snap_to_grid { self.visible_ruler_ticks() } else { Vec::new() };
+        let mask = if self.snap.snap_to_clips { IDX_SNAPS } else { 0 }
+            | if self.snap.snap_to_markers { IDX_MARKERS } else { 0 };
+        let indices = self.borrow_indices_with(mask);
+        pick_best_snap(&SnapScan {
+            edges,
+            playhead: self.playhead,
+            markers: &self.markers,
+            markers_by_frame: if self.snap.snap_to_markers { &indices.markers_by_frame } else { &[] },
+            clips: &self.clips,
+            snap_points: if self.snap.snap_to_clips { &indices.snap_points } else { &[] },
+            exclude_clip,
+            grid_ticks: &grid_ticks,
+            snap: self.snap,
+            px_per_frame: self.px_per_frame,
+        })
+    }
+
+    fn evaluate_drag_preview(
+        &self,
+        kind: &TimelineDragKind,
+        raw_delta_f64: f64,
+        alt_bypass: bool,
+        validator: Option<DragValidator<'_>>,
+    ) -> Result<TimelineDragPreview, TimelineRejectReason> {
+        let clip_id = kind.clip_id();
+        let clip = self
+            .clip(clip_id)
+            .ok_or_else(|| TimelineRejectReason::ClipMissing { clip_id: clip_id.clone() })?;
+        let (edges, edge_count) = drag_snap_edges(clip, kind, raw_delta_f64);
+        let snap_match = self.find_best_snap_for_edges(&edges[..edge_count], clip_id, alt_bypass);
+        let mut preview = {
+            let indices = self.borrow_indices_with(IDX_SPANS);
+            compute_drag_preview(PreviewInput {
+                tracks: &self.tracks,
+                clips: &self.clips,
+                indices: &indices,
+                clip,
+                kind,
+                raw_delta_f64,
+                snap_match,
+                alt_bypass,
+                ripple_scope: self.ripple_scope,
+            })
+        };
+        if preview.rejection.is_none()
+            && let Some(validate) = validator
+            && let Err(msg) = validate(&preview)
+        {
+            preview.rejection = Some(TimelineRejectReason::Custom(msg));
+        }
+        Ok(preview)
+    }
+
     /// Current explicit interaction phase.
     pub fn phase(&self) -> &TimelinePhase {
         &self.phase
@@ -209,20 +254,44 @@ impl TimelineState {
         let mut snaps = vec![primary.snapshot()];
         if kind.is_ripple() {
             let pivot = primary.end();
-            for c in &self.clips {
-                if c.id == primary.id || c.start < pivot {
-                    continue;
+            let indices = self.borrow_indices_with(IDX_SPANS);
+            let unique_clips = indices.clip_index.len() == self.clips.len();
+            let active_ti = indices.track_index.get(&primary.track_id).copied();
+            if !unique_clips || (self.ripple_scope == RippleScope::ActiveTrack && active_ti.is_none()) {
+                for c in &self.clips {
+                    if c.id == primary.id || c.start < pivot { continue; }
+                    let in_scope = match self.ripple_scope {
+                        RippleScope::ActiveTrack => c.track_id == primary.track_id,
+                        RippleScope::AllUnlockedTracks => {
+                            indices.track_index.get(&c.track_id).is_some_and(|&ti| !self.tracks[ti].locked)
+                        }
+                    };
+                    if in_scope { snaps.push(c.snapshot()); }
                 }
-                let in_scope = match self.ripple_scope {
-                    RippleScope::ActiveTrack => c.track_id == primary.track_id,
-                    RippleScope::AllUnlockedTracks => {
-                        self.track(&c.track_id).is_some_and(|t| !t.locked)
+                return snaps;
+            }
+            let mut cis = Vec::new();
+            match self.ripple_scope {
+                RippleScope::ActiveTrack => {
+                    if let Some(ti) = active_ti {
+                        for span in indices.spans_from(ti, pivot) {
+                            if self.clips[span.clip_idx].id != primary.id { cis.push(span.clip_idx); }
+                        }
                     }
-                };
-                if in_scope {
-                    snaps.push(c.snapshot());
+                }
+                RippleScope::AllUnlockedTracks => {
+                    let unique = indices.track_index.len() == self.tracks.len();
+                    for (ti, track) in self.tracks.iter().enumerate() {
+                        if track.locked || (!unique && indices.track_index.get(&track.id) != Some(&ti)) { continue; }
+                        for span in indices.spans_from(ti, pivot) {
+                            if self.clips[span.clip_idx].id != primary.id { cis.push(span.clip_idx); }
+                        }
+                    }
                 }
             }
+            if cis.len() > 1 { rune_core::sort::sort_usize(&mut cis); }
+            snaps.reserve(cis.len());
+            for ci in cis { snaps.push(self.clips[ci].snapshot()); }
         }
         snaps
     }
@@ -271,19 +340,7 @@ impl TimelineState {
         {
             *dst = next_track;
         }
-        let candidates = self.collect_snap_candidates(kind.clip_id());
-        let input = PreviewInput {
-            tracks: &self.tracks,
-            clips: &self.clips,
-            kind: &kind,
-            raw_delta_f64,
-            px_per_frame: self.px_per_frame,
-            snap: self.snap,
-            snap_candidates: &candidates,
-            alt_bypass,
-            ripple_scope: self.ripple_scope,
-        };
-        let preview = match compute_drag_preview(&input, validator) {
+        let preview = match self.evaluate_drag_preview(&kind, raw_delta_f64, alt_bypass, validator) {
             Ok(p) => p,
             Err(reason) => return self.reject_drag(reason),
         };
@@ -296,8 +353,7 @@ impl TimelineState {
             *slot = Some(preview.clone());
             *moved = true;
         }
-        self.sync_lanes_shape();
-        self.sync_overlay_shape();
+        self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, false);
         Some(TimelineDragTransaction::Preview { id: tx_id, preview })
     }
 
@@ -321,8 +377,7 @@ impl TimelineState {
         };
         self.preview_validated_by_custom = false;
         self.readout_text.set("");
-        self.sync_lanes_shape();
-        self.sync_overlay_shape();
+        self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, false);
         Some(TimelineDragTransaction::Reject { id: tx_id, kind, reason, restored: snapshot })
     }
 
@@ -342,8 +397,7 @@ impl TimelineState {
         self.readout_text.set("");
         let preview_validated_by_custom = std::mem::take(&mut self.preview_validated_by_custom);
         let Some(p) = preview else {
-            self.sync_lanes_shape();
-            self.sync_overlay_shape();
+            self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, false);
             return TimelineDragTransaction::Reject {
                 id: tx_id,
                 kind,
@@ -352,8 +406,7 @@ impl TimelineState {
             };
         };
         if let Some(reason) = p.rejection {
-            self.sync_lanes_shape();
-            self.sync_overlay_shape();
+            self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, false);
             return TimelineDragTransaction::Reject {
                 id: tx_id,
                 kind,
@@ -363,8 +416,7 @@ impl TimelineState {
         }
         let clip_id = kind.clip_id().clone();
         let Some(primary) = self.clip(&clip_id) else {
-            self.sync_lanes_shape();
-            self.sync_overlay_shape();
+            self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, false);
             return TimelineDragTransaction::Reject {
                 id: tx_id,
                 kind,
@@ -372,14 +424,18 @@ impl TimelineState {
                 restored: snapshot,
             };
         };
-        let (primary_diff, ripple_diffs, mut rejection) = build_diffs_and_validate(
-            &self.tracks,
-            &self.clips,
-            primary,
-            &kind,
-            p.delta,
-            self.ripple_scope,
-        );
+        let (primary_diff, ripple_diffs, mut rejection) = {
+            let indices = self.borrow_indices_with(IDX_SPANS);
+            build_diffs_and_validate(
+                &self.tracks,
+                &self.clips,
+                &indices,
+                primary,
+                &kind,
+                p.delta,
+                self.ripple_scope,
+            )
+        };
         let validated = TimelineDragPreview {
             kind: kind.clone(),
             raw_delta: p.raw_delta,
@@ -405,8 +461,7 @@ impl TimelineState {
             }
         }
         if let Some(reason) = rejection {
-            self.sync_lanes_shape();
-            self.sync_overlay_shape();
+            self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, false);
             return TimelineDragTransaction::Reject {
                 id: tx_id,
                 kind,
@@ -416,8 +471,8 @@ impl TimelineState {
         }
         let mut diffs = validated.all_diffs();
         diffs.retain(|d| !d.is_noop());
-        apply_diffs(&mut self.clips, &diffs);
-        self.sync_live_shapes();
+        self.apply_committed_diffs(&diffs);
+        self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, true);
         TimelineDragTransaction::Commit { id: tx_id, kind, delta: validated.delta, diffs }
     }
 
@@ -455,7 +510,7 @@ impl TimelineState {
                         .clamp(0.0, self.max_scroll_y());
                     self.scroll_frame = next_scroll;
                     self.scroll_y = next_y;
-                    self.sync_live_shapes();
+                    self.mark_shapes_dirty(SHAPE_ALL, true);
                     tx.instant();
                 }
                 TimelineEffect::RestoreViewport { scroll_frame, scroll_y } => {
@@ -463,14 +518,13 @@ impl TimelineState {
                         if scroll_frame.is_finite() { scroll_frame.max(0.0) } else { 0.0 };
                     let next_y = if scroll_y.is_finite() { scroll_y } else { 0.0 };
                     self.scroll_y = next_y.clamp(0.0, self.max_scroll_y());
-                    self.sync_live_shapes();
+                    self.mark_shapes_dirty(SHAPE_ALL, true);
                     tx.instant();
                 }
                 TimelineEffect::DragBegin { tx_id, kind, anchor_frame, snapshot } => {
                     self.preview_validated_by_custom = false;
                     self.readout_text.set("Δ 0f");
-                    self.sync_lanes_shape();
-                    self.sync_overlay_shape();
+                    self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, false);
                     tx.instant();
                     emitted.push(TimelineDragTransaction::Begin {
                         id: tx_id,
@@ -495,19 +549,7 @@ impl TimelineState {
                     {
                         *dst = next_track;
                     }
-                    let candidates = self.collect_snap_candidates(eff_kind.clip_id());
-                    let input = PreviewInput {
-                        tracks: &self.tracks,
-                        clips: &self.clips,
-                        kind: &eff_kind,
-                        raw_delta_f64,
-                        px_per_frame: self.px_per_frame,
-                        snap: self.snap,
-                        snap_candidates: &candidates,
-                        alt_bypass,
-                        ripple_scope: self.ripple_scope,
-                    };
-                    match compute_drag_preview(&input, validator) {
+                    match self.evaluate_drag_preview(&eff_kind, raw_delta_f64, alt_bypass, validator) {
                         Ok(preview) => {
                             self.readout_text.set(preview.delta_readout());
                             self.preview_validated_by_custom =
@@ -521,8 +563,7 @@ impl TimelineState {
                                 *phase_kind = eff_kind;
                                 *slot = Some(preview.clone());
                             }
-                            self.sync_lanes_shape();
-                            self.sync_overlay_shape();
+                            self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, false);
                             tx.live_only();
                             emitted.push(TimelineDragTransaction::Preview { id: tx_id, preview });
                         }
@@ -542,8 +583,7 @@ impl TimelineState {
                 TimelineEffect::DragReject { tx_id, kind, reason, snapshot } => {
                     self.preview_validated_by_custom = false;
                     self.readout_text.set("");
-                    self.sync_lanes_shape();
-                    self.sync_overlay_shape();
+                    self.mark_shapes_dirty(SHAPE_LANES | SHAPE_OVERLAY, false);
                     tx.instant();
                     emitted.push(TimelineDragTransaction::Reject {
                         id: tx_id,
@@ -566,17 +606,94 @@ impl TimelineState {
 
     /// GPU-bound live vector shape for the time ruler.
     pub fn ruler_shape(&self) -> &LiveShape {
+        self.observe_shape(SHAPE_RULER);
         &self.ruler_shape
     }
 
     /// GPU-bound live vector shape for the virtualized track lanes and clips.
     pub fn lanes_shape(&self) -> &LiveShape {
+        self.observe_shape(SHAPE_LANES);
         &self.lanes_shape
     }
 
     /// GPU-bound live vector shape for marker hairlines, playhead line, and snap guide.
     pub fn overlay_shape(&self) -> &LiveShape {
+        self.observe_shape(SHAPE_OVERLAY);
         &self.overlay_shape
+    }
+
+    fn observe_shape(&self, bit: u8) {
+        self.shared_shapes.set(self.shared_shapes.get() | bit);
+        let flush = self.dirty_shapes.get() & bit;
+        if flush != 0 { self.flush_shapes(flush); }
+    }
+
+    fn flush_shapes(&self, mask: u8) {
+        if mask & SHAPE_RULER != 0 { self.sync_ruler_shape(); }
+        if mask & SHAPE_LANES != 0 { self.sync_lanes_shape(); }
+        if mask & SHAPE_OVERLAY != 0 { self.sync_overlay_shape(); }
+    }
+
+    pub(super) fn mark_shapes_dirty(&self, mask: u8, init_all: bool) {
+        let mut need = mask;
+        if self.mutated_since_lanes_sync.get() { need |= SHAPE_LANES; }
+        if init_all {
+            need |= SHAPE_ALL & !self.synced_shapes.get();
+            let vp = self.cached_viewport.get();
+            let last = self.last_shape_viewports.get();
+            if last[0][0] != vp[0] { need |= SHAPE_RULER; }
+            if last[1] != vp { need |= SHAPE_LANES; }
+            if last[2] != vp { need |= SHAPE_OVERLAY; }
+        }
+        let shared = self.shared_shapes.get();
+        let deferred = need & !shared;
+        if deferred != 0 { self.dirty_shapes.set(self.dirty_shapes.get() | deferred); }
+        let immediate = need & shared;
+        if immediate != 0 { self.flush_shapes(immediate); }
+    }
+
+    fn record_shape_synced(&self, bit: u8, slot: usize, viewport: [f32; 2]) {
+        self.dirty_shapes.set(self.dirty_shapes.get() & !bit);
+        self.synced_shapes.set(self.synced_shapes.get() | bit);
+        let mut last = self.last_shape_viewports.get();
+        last[slot] = viewport;
+        self.last_shape_viewports.set(last);
+    }
+
+    pub(super) fn lanes_mask_for_clip_change(
+        &self,
+        old: Option<&TimelineClip>,
+        new: Option<&TimelineClip>,
+    ) -> u8 {
+        if (self.shared_shapes.get() & SHAPE_LANES) == 0
+            || (self.synced_shapes.get() & SHAPE_LANES) == 0
+            || self.mutated_since_lanes_sync.get()
+            || self.phase.is_dragging_clip()
+            || self.last_shape_viewports.get()[1] != self.cached_viewport.get()
+            || old.is_some_and(|c| self.clip_visible_in_lanes(c))
+            || new.is_some_and(|c| self.clip_visible_in_lanes(c))
+        {
+            SHAPE_LANES
+        } else {
+            0
+        }
+    }
+
+    fn clip_visible_in_lanes(&self, clip: &TimelineClip) -> bool {
+        let [vw, vh] = self.cached_viewport.get();
+        if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 { return false; }
+        let (vis_start, vis_end) = self.visible_frame_range(8.0);
+        if clip.start.saturating_add(clip.duration.max(0)) < vis_start || clip.start > vis_end {
+            return false;
+        }
+        let mut cursor_y = -(if self.scroll_y.is_finite() { self.scroll_y.max(0.0) } else { 0.0 });
+        for track in &self.tracks {
+            let bottom = cursor_y + sanitize_track_height(track.height);
+            if bottom >= 0.0 && cursor_y <= vh && track.id == clip.track_id { return true; }
+            cursor_y = bottom;
+            if cursor_y > vh { break; }
+        }
+        false
     }
 
     /// Live text binding for the active drag `Δ frames` readout.
@@ -606,12 +723,16 @@ impl TimelineState {
     }
 
     pub(super) fn sync_ruler_shape(&self) {
-        let [vw, _] = self.cached_viewport.get();
+        let viewport = self.cached_viewport.get();
+        self.record_shape_synced(SHAPE_RULER, 0, viewport);
+        let [vw, _] = viewport;
         let rh = self.cached_ruler_height.get();
         let ticks = self.visible_ruler_ticks();
+        let indices = self.borrow_indices_with(IDX_MARKERS);
         let input = RulerPaintInput {
             ticks: &ticks,
             markers: &self.markers,
+            markers_by_frame: &indices.markers_by_frame,
             scroll_frame: self.scroll_frame,
             px_per_frame: self.px_per_frame,
             width: vw,
@@ -624,10 +745,14 @@ impl TimelineState {
 
     pub(super) fn sync_lanes_shape(&self) {
         let viewport = self.cached_viewport.get();
+        self.record_shape_synced(SHAPE_LANES, 1, viewport);
+        self.mutated_since_lanes_sync.set(false);
         let ticks = self.visible_ruler_ticks();
+        let indices = self.borrow_indices_with(IDX_SPANS);
         let input = LanesPaintInput {
             tracks: &self.tracks,
             clips: &self.clips,
+            indices: &indices,
             ticks: &ticks,
             selected_clips: &self.selected_clips,
             hovered_clip: self.hovered_clip.as_ref(),
@@ -643,8 +768,11 @@ impl TimelineState {
 
     pub(super) fn sync_overlay_shape(&self) {
         let viewport = self.cached_viewport.get();
+        self.record_shape_synced(SHAPE_OVERLAY, 2, viewport);
+        let indices = self.borrow_indices_with(IDX_MARKERS);
         let input = OverlayPaintInput {
             markers: &self.markers,
+            markers_by_frame: &indices.markers_by_frame,
             playhead: self.playhead,
             preview: self.phase.active_preview(),
             scroll_frame: self.scroll_frame,

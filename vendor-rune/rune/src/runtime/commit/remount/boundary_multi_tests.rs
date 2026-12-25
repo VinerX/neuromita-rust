@@ -198,13 +198,8 @@ fn empty_remount_updates_anchored_overlay_after_scroll_with_exact_parity() {
     while rt_cand.frame(DT) | rt_ref.frame(DT) {}
 
     let tip_y = |rt: &Runtime<App>| {
-        rt.core()
-            .tree
-            .nodes
-            .iter()
-            .find(|n| n.key.as_deref() == Some("tip"))
-            .unwrap()
-            .target[1]
+        let i = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("tip")).unwrap();
+        rt.core().node_target(i)[1]
     };
     let y0 = tip_y(&rt_cand);
 
@@ -258,25 +253,26 @@ fn wrapped_horizontal_grow_scroll_x_preserves_intrinsic_height_in_non_stretching
 
     let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let nodes = &rt.core().tree.nodes;
-    let outer = nodes
-        .iter()
+    let tree = &rt.core().tree;
+    let outer = tree
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("hstrip-outer"))
         .expect("outer wrapper");
-    let inner = nodes
-        .iter()
+    let inner = tree
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("hstrip"))
         .expect("inner horizontal scrollport");
+    let (outer_h, (inner_w, inner_h)) = (rt.geom().h(outer), rt.node_size(inner));
     assert!(
-        (outer.local.h - 44.0).abs() <= 1e-3 && (inner.local.h - 44.0).abs() <= 1e-3,
+        (outer_h - 44.0).abs() <= 1e-3 && (inner_h - 44.0).abs() <= 1e-3,
         "wrapped .grow(1.0).scroll_x() must keep 44pt intrinsic height, got outer={} inner={}",
-        outer.local.h,
-        inner.local.h
+        outer_h,
+        inner_h
     );
     assert!(
-        (inner.local.w - 340.0).abs() <= 1e-3,
+        (inner_w - 340.0).abs() <= 1e-3,
         "wrapped .grow(1.0).scroll_x() must fill remaining 340pt row width, got {}",
-        inner.local.w
+        inner_w
     );
 }
 
@@ -690,7 +686,7 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
         rt_ref.set_remount_layout_boundary(false);
         rt_cand.frame(0.0);
         rt_ref.frame(0.0);
-        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        while rt_cand.frame(DT) | rt_ref.frame(DT) | rt_cand.wake_deadline().is_some() | rt_ref.wake_deadline().is_some() {}
 
         let remounts0 = rt_cand.stats.remounts;
         rt_cand.stats.bounded_remounts = 0;
@@ -765,7 +761,7 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
         rt_ref.set_remount_layout_boundary(false);
         rt_cand.frame(0.0);
         rt_ref.frame(0.0);
-        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        while rt_cand.frame(DT) | rt_ref.frame(DT) | rt_cand.wake_deadline().is_some() | rt_ref.wake_deadline().is_some() {}
 
         rt_cand.state.sidebar_w.set(196.0);
         rt_ref.state.sidebar_w.set(196.0);
@@ -813,7 +809,7 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
             );
         }
 
-        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        while rt_cand.frame(DT) | rt_ref.frame(DT) | rt_cand.wake_deadline().is_some() | rt_ref.wake_deadline().is_some() {}
         assert!(
             !rt_cand.core().frame.live_size_springs,
             "smoothed live_width spring must settle"

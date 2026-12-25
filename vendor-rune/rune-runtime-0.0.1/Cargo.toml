@@ -59,11 +59,13 @@ devtools = [
     "rune-el/devtools",
 ]
 frame-profile = [
-    "tooling",
     "rune-el/frame-profile",
-    "rune-render/frame-profile",
+    "rune-render-core/frame-profile",
 ]
-headless = ["rune-el/headless"]
+headless = [
+    "static-html-snapshot",
+    "rune-el/headless",
+]
 hot = [
     "dep:subsecond",
     "dep:rune-preview",
@@ -82,8 +84,8 @@ json = [
     "rune-el/json",
 ]
 media = [
-    "dep:rune-media",
-    "rune-render/media",
+    "dep:rune-media-surface",
+    "rune-render-core/media",
     "rune-el/media",
 ]
 retained-paint = []
@@ -91,6 +93,7 @@ spellcheck = [
     "dep:rune-spell",
     "rune-el/spellcheck",
 ]
+static-html-snapshot = ["rune-el/static-html-snapshot"]
 test-helpers = [
     "a11y-tree",
     "devtools",
@@ -100,6 +103,7 @@ test-helpers = [
     "text-selection",
     "virtual-list",
     "rune-el/test-helpers",
+    "rune-layout/test-helpers",
 ]
 test-support = ["rune-el/test-support"]
 text-edit = [
@@ -117,7 +121,7 @@ tooling = [
 virtual-list = []
 web-video = [
     "media",
-    "rune-media?/web-video",
+    "rune-media-surface?/web-video",
 ]
 windows-system-material = ["desktop-shell"]
 
@@ -161,9 +165,11 @@ optional = true
 
 [dependencies.rune-layout]
 path = '..\rune-layout'
+features = ["block-layout"]
+default-features = false
 
-[dependencies.rune-media]
-path = '..\rune-media'
+[dependencies.rune-media-surface]
+path = '..\rune-media-surface'
 optional = true
 default-features = false
 
@@ -181,8 +187,8 @@ default-features = false
 path = '..\rune-preview'
 optional = true
 
-[dependencies.rune-render]
-path = '..\rune-render'
+[dependencies.rune-render-core]
+path = '..\rune-render-core'
 default-features = false
 
 [dependencies.rune-spell]
@@ -219,8 +225,17 @@ default-features = false
 [dev-dependencies.rune-json]
 path = '..\rune-json'
 
-[dev-dependencies.rune-render]
-path = '..\rune-render'
+[dev-dependencies.rune-layout]
+path = '..\rune-layout'
+features = [
+    "block-layout",
+    "css-grid",
+    "test-helpers",
+]
+default-features = false
+
+[dev-dependencies.rune-render-core]
+path = '..\rune-render-core'
 features = ["test-hooks"]
 default-features = false
 

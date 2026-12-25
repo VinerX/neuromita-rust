@@ -15,11 +15,11 @@ pub(in crate::paragraphs) const RESIZE_PROTECT_MAX_PARAS: usize = 1_024;
 #[cfg(test)]
 pub(in crate::paragraphs) use rune_text_types::edit::hints::clear_edit_hints;
 pub(crate) use rune_text_types::edit::hints::{
-    DisplaySplice, EditHint, fx_hash_bytes, lookup_edit_hint,
+    DisplaySplice, EditHint, EditSplice, fx_hash_bytes, lookup_edit_hint,
 };
 pub(in crate::paragraphs) use rune_text_types::edit::hints::{
     certify_edit_hint_shape, evict_model_edit_hints, hint_content_hash, note_edit_hint,
-    note_preedit_hint,
+    note_preedit_hint, note_prev_edit_hint,
 };
 
 /// A text's key inputs that aren't per paragraph, so an edit keys only the paragraphs it touched
@@ -71,6 +71,7 @@ pub(in crate::paragraphs) struct LazyMeta {
     pub(in crate::paragraphs) byte_order: bool,
     pub(in crate::paragraphs) by_line: bool,
     pub(in crate::paragraphs) allow_fixed_wrap: bool,
+    pub(in crate::paragraphs) redacted: bool,
 }
 
 impl Keyed {
@@ -168,6 +169,7 @@ impl Keyed {
                     && m.wrap_anywhere == spec.wrap_anywhere
                     && m.mono_tab_columns == spec.mono_tab_columns
                     && m.byte_order == spec.is_byte_order()
+                    && m.redacted == spec.redacted
                     && &*m.element_features == spec.element_features
             })
             .cloned()
@@ -181,6 +183,7 @@ impl Keyed {
                     byte_order: spec.is_byte_order(),
                     by_line: spec.by_line,
                     allow_fixed_wrap,
+                    redacted: spec.redacted,
                 }))
             });
     }

@@ -3,33 +3,69 @@
 
 use std::borrow::Cow;
 use std::fmt::{self, Write};
+use std::str::Split;
 
 use super::model::{FileDiff, FileStatus, Hunk, Line, LineKind, Side};
 use super::pairs;
 
-/// Strips 7-bit ANSI CSI (`ESC [ ...`), OSC (`ESC ] ...`, terminated by `BEL` or `ST` `ESC \`),
-/// and two-byte Fe (`ESC 0x40..=0x5f`) escape sequences from `patch`, returning [`Cow::Borrowed`]
-/// without allocating when no `ESC` (`0x1b`) byte is present.
+const ESC: u8 = 0x1b;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_ONE: u64 = 0x0101_0101_0101_0101;
+const MAX_HUNK_PREALLOC: u32 = 4096;
+
+/// Returns the byte offset of the first `ESC` (`0x1b`) in `bytes`, scanning 8-byte little-endian
+/// words with a carry-free zero-byte mask.
+fn find_esc(bytes: &[u8]) -> Option<usize> {
+    let needle = SWAR_ONE * u64::from(ESC);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let x = w ^ needle;
+        let m = !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI;
+        if m != 0 {
+            return Some(idx * 8 + (m.trailing_zeros() >> 3) as usize);
+        }
+    }
+    let base = chunks.len() * 8;
+    rem.iter().position(|&b| b == ESC).map(|off| base + off)
+}
+
+fn skip_string_terminated(bytes: &[u8], start: usize, allow_bel: bool) -> usize {
+    let mut j = start;
+    while j < bytes.len() {
+        if allow_bel && bytes[j] == 0x07 {
+            return j + 1;
+        }
+        if bytes[j] == 0x1b {
+            return if bytes.get(j + 1) == Some(&b'\\') { j + 2 } else { j };
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Strips 7-bit ANSI/ECMA-48 escape sequences from `patch`, returning [`Cow::Borrowed`] without
+/// allocating when no `ESC` (`0x1b`) byte is present: CSI (`ESC [ ...`), OSC (`ESC ] ...`,
+/// terminated by `BEL` or `ST` `ESC \`), `DCS`/`SOS`/`PM`/`APC` (`ESC P`/`X`/`^`/`_`, terminated
+/// by `ST` `ESC \`), `nF` intermediate sequences (`ESC 0x20..=0x2f ... 0x30..=0x7e`), and
+/// two-byte `Fp`/`Fe`/`Fs` sequences (`ESC 0x30..=0x7e`).
 ///
-/// Truncated escapes (such as a trailing `ESC`, an unterminated CSI sequence, or an unterminated
-/// OSC sequence at EOF) are dropped without panicking; an unterminated OSC sequence followed by
-/// another `ESC` (other than `ESC \`) stops before that `ESC` so the next escape is handled
-/// normally. A bare `ESC` followed by a non-Fe byte (outside `0x40..=0x5f`) is preserved
-/// verbatim. Every slice boundary falls on an ASCII byte (`< 0x80`) or EOF, so slicing stays on
-/// valid UTF-8 character boundaries when escapes contain or sit beside multi-byte text.
+/// Truncated escapes (such as a trailing `ESC`, an unterminated CSI/`nF` sequence, or an
+/// unterminated string sequence at EOF) are dropped without panicking; an unterminated string
+/// sequence followed by another `ESC` (other than `ESC \`) stops before that `ESC` so the next
+/// escape is handled normally. A bare `ESC` followed by a byte outside `0x20..=0x7e` (such as a
+/// C0 control, `0x7f`, or a UTF-8 lead byte) is preserved verbatim. Every slice boundary falls on
+/// or right after an ASCII byte (`< 0x80`) or at EOF, staying on valid UTF-8 character boundaries.
 pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
     let bytes = patch.as_bytes();
-    let Some(first) = bytes.iter().position(|&b| b == 0x1b) else {
+    let Some(first) = find_esc(bytes) else {
         return Cow::Borrowed(patch);
     };
     let mut out = String::with_capacity(patch.len());
     let mut seg_start = 0;
     let mut i = first;
-    while i < bytes.len() {
-        if bytes[i] != 0x1b {
-            i += 1;
-            continue;
-        }
+    loop {
         let end = match bytes.get(i + 1).copied() {
             Some(b'[') => {
                 let mut j = i + 2;
@@ -44,33 +80,34 @@ pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
                 }
                 j
             }
-            Some(b']') => {
+            Some(b']') => skip_string_terminated(bytes, i + 2, true),
+            Some(b'P' | b'X' | b'^' | b'_') => skip_string_terminated(bytes, i + 2, false),
+            Some(0x20..=0x2f) => {
                 let mut j = i + 2;
-                while j < bytes.len() {
-                    if bytes[j] == 0x07 {
-                        j += 1;
-                        break;
-                    }
-                    if bytes[j] == 0x1b {
-                        if bytes.get(j + 1) == Some(&b'\\') {
-                            j += 2;
-                        }
-                        break;
-                    }
+                while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && (0x30..=0x7e).contains(&bytes[j]) {
                     j += 1;
                 }
                 j
             }
-            Some(0x40..=0x5f) => i + 2,
+            Some(0x30..=0x7e) => i + 2,
             None => i + 1,
             Some(_) => {
-                i += 1;
+                let Some(rel) = find_esc(&bytes[i + 1..]) else {
+                    break;
+                };
+                i += 1 + rel;
                 continue;
             }
         };
         out.push_str(&patch[seg_start..i]);
-        i = end;
         seg_start = end;
+        let Some(rel) = find_esc(&bytes[end..]) else {
+            break;
+        };
+        i = end + rel;
     }
     out.push_str(&patch[seg_start..]);
     Cow::Owned(out)
@@ -112,32 +149,63 @@ pub fn parse_folded(patch: &str, context: u32) -> Vec<FileDiff> {
         .collect()
 }
 
-fn parse_unpaired(patch: &str) -> Vec<FileDiff> {
+/// Three-slot streaming line cursor over `\n`-delimited lines with one optional trailing `\r`
+/// stripped, matching `text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l))` without
+/// collecting a `Vec<&str>`.
+struct LineCursor<'a> {
+    iter: Split<'a, char>,
+    buf: [Option<&'a str>; 3],
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut iter = text.split('\n');
+        let b0 = Self::next_line(&mut iter);
+        let b1 = Self::next_line(&mut iter);
+        let b2 = Self::next_line(&mut iter);
+        Self {
+            iter,
+            buf: [b0, b1, b2],
+        }
+    }
+
+    fn next_line(iter: &mut Split<'a, char>) -> Option<&'a str> {
+        iter.next().map(|l| l.strip_suffix('\r').unwrap_or(l))
+    }
+
+    fn peek(&self, offset: usize) -> Option<&'a str> {
+        self.buf.get(offset).copied().flatten()
+    }
+
+    fn bump(&mut self) {
+        self.buf[0] = self.buf[1];
+        self.buf[1] = self.buf[2];
+        self.buf[2] = Self::next_line(&mut self.iter);
+    }
+}
+
+pub(super) fn parse_unpaired(patch: &str) -> Vec<FileDiff> {
     let clean = strip_ansi(patch);
     let mut files: Vec<FileDiff> = Vec::new();
-    let lines: Vec<&str> = clean
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-    let mut i = 0;
+    let mut cursor = LineCursor::new(&clean);
     let mut cur: Option<FileDiff> = None;
     // In a `diff --git` section, before its first hunk.
     let mut in_header = false;
-    while i < lines.len() {
-        let l = lines[i];
+    while let Some(l) = cursor.peek(0) {
         if let Some(rest) = l.strip_prefix("diff --git ") {
             files.extend(cur.take());
             let (a, b) = git_paths(rest);
             cur = Some(FileDiff::empty(a, b));
             in_header = true;
-            i += 1;
+            cursor.bump();
             continue;
         }
         if l.starts_with("--- ")
-            && lines.get(i + 1).is_some_and(|n| n.starts_with("+++ "))
-            && lines.get(i + 2).is_some_and(|n| n.starts_with("@@ "))
+            && let Some(next) = cursor.peek(1)
+            && next.starts_with("+++ ")
+            && cursor.peek(2).is_some_and(|n| n.starts_with("@@ "))
         {
-            let (a, b) = (path_of(&l[4..]), path_of(&lines[i + 1][4..]));
+            let (a, b) = (path_of(&l[4..]), path_of(&next[4..]));
             match cur.as_mut() {
                 Some(f) if in_header => {
                     // These name the paths unambiguously (and `/dev/null` for none).
@@ -150,23 +218,23 @@ fn parse_unpaired(patch: &str) -> Vec<FileDiff> {
                 }
             }
             in_header = false;
-            i += 2;
+            cursor.bump();
+            cursor.bump();
             continue;
         }
         if let Some(f) = cur.as_mut() {
             if l.starts_with("@@ ") {
                 in_header = false;
                 if let Some(h) = hunk_header(l) {
-                    let (h, next) = hunk_body(h, &lines, i + 1);
-                    f.hunks.push(h);
-                    i = next;
+                    cursor.bump();
+                    f.hunks.push(hunk_body(h, &mut cursor));
                     continue;
                 }
             } else if in_header {
                 header_line(f, l);
             }
         }
-        i += 1;
+        cursor.bump();
     }
     files.extend(cur);
     for f in &mut files {
@@ -450,6 +518,10 @@ fn unquote(p: &str) -> String {
             continue;
         }
         match it.next() {
+            Some(b'a') => bytes.push(0x07),
+            Some(b'b') => bytes.push(0x08),
+            Some(b'f') => bytes.push(0x0c),
+            Some(b'v') => bytes.push(0x0b),
             Some(b'n') => bytes.push(b'\n'),
             Some(b't') => bytes.push(b'\t'),
             Some(b'r') => bytes.push(b'\r'),
@@ -515,22 +587,21 @@ fn hunk_header(l: &str) -> Option<Hunk> {
         new_start: ns,
         new_count: nc,
         section: section.trim().to_owned(),
-        lines: Vec::new(),
+        lines: Vec::with_capacity(oc.max(nc).min(MAX_HUNK_PREALLOC) as usize),
     })
 }
 
-/// The lines of hunk `h` from `lines[i..]`, read until its counts are used up; returns the hunk
-/// and the index of the line after it.
-fn hunk_body(mut h: Hunk, lines: &[&str], mut i: usize) -> (Hunk, usize) {
+/// The lines of hunk `h` read from `cursor` until its counts are used up, leaving `cursor` on the
+/// first line after the hunk.
+fn hunk_body(mut h: Hunk, cursor: &mut LineCursor<'_>) -> Hunk {
     let (mut old, mut new) = (h.first(Side::Old), h.first(Side::New));
     let (mut old_left, mut new_left) = (h.old_count, h.new_count);
-    while i < lines.len() {
-        let l = lines[i];
+    while let Some(l) = cursor.peek(0) {
         if l.starts_with('\\') {
             if let Some(last) = h.lines.last_mut() {
                 last.no_newline = true;
             }
-            i += 1;
+            cursor.bump();
             continue;
         }
         if old_left == 0 && new_left == 0 {
@@ -539,7 +610,7 @@ fn hunk_body(mut h: Hunk, lines: &[&str], mut i: usize) -> (Hunk, usize) {
         let (kind, text) = match l.as_bytes().first() {
             Some(b' ') => (LineKind::Context, &l[1..]),
             // A context line whose space an editor trimmed.
-            None if i + 1 < lines.len() => (LineKind::Context, ""),
+            None if cursor.peek(1).is_some() => (LineKind::Context, ""),
             Some(b'-') if old_left > 0 => (LineKind::Removed, &l[1..]),
             Some(b'+') if new_left > 0 => (LineKind::Added, &l[1..]),
             _ => break,
@@ -568,9 +639,12 @@ fn hunk_body(mut h: Hunk, lines: &[&str], mut i: usize) -> (Hunk, usize) {
             }
         };
         h.lines.push(line);
-        i += 1;
+        cursor.bump();
+    }
+    if (old_left > 0 || new_left > 0) && h.lines.len() < h.lines.capacity() {
+        h.lines.shrink_to_fit();
     }
     h.old_count -= old_left;
     h.new_count -= new_left;
-    (h, i)
+    h
 }

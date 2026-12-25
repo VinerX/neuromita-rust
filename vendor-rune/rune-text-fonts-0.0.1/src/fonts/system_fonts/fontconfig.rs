@@ -3,19 +3,16 @@
 //! directories or spawning `fc-match`/`fc-list`.
 
 use std::borrow::Borrow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-
-use rune_core::fx::FxHashMap;
 
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Language, Script};
 
-use super::blobs;
 use super::coverage::{canonical_script_cache_key, script_tags};
 use super::fontconfig_ffi::FontconfigSystem;
 use super::warm::WarmSlot;
@@ -29,7 +26,7 @@ const MAX_SCRIPT_CACHE_ENTRIES: usize = 128;
 const MAX_PATH_CACHE_BYTES: usize = 256 * 1024;
 
 struct PathCache<K> {
-    map: FxHashMap<K, Vec<PathBuf>>,
+    map: HashMap<K, Vec<PathBuf>>,
     order: VecDeque<K>,
     bytes: usize,
     max_entries: usize,
@@ -39,7 +36,7 @@ struct PathCache<K> {
 impl<K: Eq + Hash + Clone> PathCache<K> {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: FxHashMap::default(),
+            map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
             max_entries,
@@ -132,49 +129,50 @@ pub fn prewarm() {
     );
 }
 
+const COMMON_FALLBACK_SAMPLES: [(char, Option<&'static str>); 9] = [
+    ('\u{6F22}', Some("zh-CN")),
+    ('\u{6F22}', None),
+    ('\u{6F22}', Some("zh-TW")),
+    ('\u{6F22}', Some("zh-HK")),
+    ('\u{6F22}', Some("ja")),
+    ('\u{6F22}', Some("ko")),
+    ('\u{3042}', Some("ja")),
+    ('\u{30A2}', Some("ja")),
+    ('\u{D55C}', Some("ko")),
+];
+
+/// Warms the lightweight in-memory path caches (`family_cache`, `script_cache`, `EMOJI_CACHE`,
+/// `MONO_CACHE`) without eagerly `mmap`ing fallback font blobs via `blobs::preload_paths`.
+/// Multi-megabyte CJK `.ttc` and colour-emoji files would otherwise be mapped on startup and
+/// evicted as soon as `blobs::trim_idle()` trims unreferenced entries back to `IDLE_BLOB_BYTES`
+/// (4 MiB). Font files instead load lazily on first cache miss via `blobs::load_blob` using these
+/// cached paths.
 fn preload_common_fallbacks() {
     for &name in super::LINUX_SYMBOL_FAMILIES {
         if !super::system_fonts_enabled() {
             return;
         }
-        let files = family_files(&[name]);
-        let _ = blobs::preload_paths(files);
+        let _ = family_files(&[name]);
     }
     if !super::system_fonts_enabled() {
         return;
     }
-    if let Some((_, files)) = emoji() {
-        let _ = blobs::preload_paths(files);
-    }
-    for (sample, locale) in [
-        ('\u{6F22}', Some("zh-CN")),
-        ('\u{6F22}', None),
-        ('\u{6F22}', Some("zh-TW")),
-        ('\u{6F22}', Some("zh-HK")),
-        ('\u{6F22}', Some("ja")),
-        ('\u{6F22}', Some("ko")),
-        ('\u{3042}', Some("ja")),
-        ('\u{30A2}', Some("ja")),
-        ('\u{D55C}', Some("ko")),
-    ] {
+    let _ = emoji();
+    for (sample, locale) in COMMON_FALLBACK_SAMPLES {
         if !super::system_fonts_enabled() {
             return;
         }
-        let files = fallback_family_files(&[sample], locale);
-        let _ = blobs::preload_paths(files.into_iter().take(16));
+        let _ = fallback_family_files(&[sample], locale);
     }
     if !super::system_fonts_enabled() {
         return;
     }
-    if let Some((_, files)) = monospace() {
-        let _ = blobs::preload_paths(files);
-    }
+    let _ = monospace();
     for &name in super::SYSTEM_MONO_FAMILIES {
         if !super::system_fonts_enabled() {
             return;
         }
-        let files = family_files(&[name]);
-        let _ = blobs::preload_paths(files.into_iter().take(12));
+        let _ = family_files(&[name]);
     }
 }
 
@@ -237,6 +235,41 @@ pub fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
 
 pub fn installed_families() -> Vec<super::installed::RawFamily> {
     with_system(|system| system.installed_families())
+}
+
+/// Returns every deduplicated, sorted loadable font file path (`.ttf`, `.otf`, `.ttc`, `.otc`)
+/// from fontconfig's in-process catalog, or `None` when system fonts are disabled,
+/// `libfontconfig` is unavailable, or the catalog contains no loadable font files.
+pub(super) fn all_files() -> Option<Vec<PathBuf>> {
+    if !super::system_fonts_enabled() {
+        return None;
+    }
+    // `FontconfigSystem::empty()` leaves `families` empty whenever `libfontconfig` fails to load
+    // or config initialization fails, so returning `None` on empty covers those cases too.
+    with_system(|system| {
+        collect_sorted_paths(
+            system
+                .families
+                .iter()
+                .flat_map(|family| family.faces.iter())
+                .map(|face| face.path.as_path()),
+        )
+    })
+}
+
+fn collect_sorted_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option<Vec<PathBuf>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for path in paths {
+        if seen.insert(path) && super::dirs::font_file_name(path).is_some() {
+            out.push(path.to_path_buf());
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
+    Some(out)
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -343,4 +376,41 @@ pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBu
         push_unique(&mut out, paths);
     }
     out
+}
+
+#[cfg(test)]
+#[path = "fontconfig_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod catalog_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::collect_sorted_paths;
+
+    #[test]
+    fn collect_sorted_paths_filters_dedups_and_returns_none_when_empty() {
+        assert_eq!(collect_sorted_paths(std::iter::empty()), None);
+        assert_eq!(
+            collect_sorted_paths([Path::new("/fonts/a.otb"), Path::new("/fonts/b.woff2")]),
+            None,
+        );
+        assert_eq!(
+            collect_sorted_paths([
+                Path::new("/fonts/Noto.ttc"),
+                Path::new("/fonts/skip.pfb"),
+                Path::new("/fonts/Alpha.OTF"),
+                Path::new("/fonts/Noto.ttc"),
+                Path::new("/fonts/DejaVu.ttf"),
+                Path::new("/fonts/skip.pcf.gz"),
+                Path::new("/fonts/Mono.otc"),
+            ]),
+            Some(vec![
+                PathBuf::from("/fonts/Alpha.OTF"),
+                PathBuf::from("/fonts/DejaVu.ttf"),
+                PathBuf::from("/fonts/Mono.otc"),
+                PathBuf::from("/fonts/Noto.ttc"),
+            ]),
+        );
+    }
 }

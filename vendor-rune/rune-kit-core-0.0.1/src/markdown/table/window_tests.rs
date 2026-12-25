@@ -421,6 +421,8 @@ fn aria_reports_exact_row_count_column_count_and_row_indices() {
         assert_eq!(find_a11y(&top_tree, "th").unwrap()["rowIndex"], 1, "{label}: header rowIndex");
         assert_eq!(find_a11y(&top_tree, "r0").unwrap()["rowIndex"], 2, "{label}: r0 rowIndex");
         assert_eq!(find_a11y(&top_tree, "r1").unwrap()["rowIndex"], 3, "{label}: r1 rowIndex");
+        assert_eq!(find_a11y(find_a11y(&top_tree, "th").unwrap(), "c0").unwrap()["columnIndex"], 1, "{label}: th c0");
+        assert_eq!(find_a11y(find_a11y(&top_tree, "r0").unwrap(), "c2").unwrap()["columnIndex"], 3, "{label}: r0 c2");
         assert!(find_a11y(&top_tree, "r49").is_none(), "{label}: r49 should start unmounted");
 
         rt.update(|_, tx| tx.scroll_to_bottom_instant("vp"));
@@ -431,6 +433,42 @@ fn aria_reports_exact_row_count_column_count_and_row_indices() {
         assert_eq!(table_bot["rowCount"], 51, "{label}: rowCount at bottom");
         assert_eq!(table_bot["columnCount"], 3, "{label}: columnCount at bottom");
         assert_eq!(find_a11y(&bot_tree, "r49").unwrap()["rowIndex"], 51, "{label}: r49 rowIndex");
+        assert_eq!(find_a11y(find_a11y(&bot_tree, "r49").unwrap(), "c1").unwrap()["columnIndex"], 2, "{label}: r49 c1");
+    }
+}
+
+#[test]
+fn non_windowed_table_reports_row_column_counts_and_indices() {
+    let kit = Kit::neutral(true);
+    let cases = [
+        ("plain-flex", MarkdownStyle::neutral(true).table_full_width(true), false),
+        ("plain-fixed", MarkdownStyle::neutral(true).table_full_width(true).text_width(360.0), true),
+        ("card-flex", MarkdownStyle::from_kit(&kit).table_card(&kit), false),
+        ("card-fixed", MarkdownStyle::from_kit(&kit).table_card(&kit).text_width(360.0), true),
+    ];
+    let src = "| Col A | Col B |\n|---|---|\n| Val 1 | Val 2 |\n| Val 3 | Val 4 |\n";
+
+    for (label, style, scroll_wide) in cases {
+        let mut rt = Runtime::new(
+            (src, style, scroll_wide),
+            |(doc, s, wide): &(&str, MarkdownStyle, bool), _| {
+                col().size(360.0, 240.0).child(Markdown::new(*doc).scroll_wide(*wide).windowed(false).render(s).key("md"))
+            },
+            (360.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+
+        let tree = rt.accessibility_json();
+        let table = find_a11y_by_role(&tree, "table").unwrap_or_else(|| panic!("{label}: missing table"));
+        assert_eq!(table["rowCount"], 3, "{label}: rowCount");
+        assert_eq!(table["columnCount"], 2, "{label}: columnCount");
+        for (row_key, want_row) in [("th", 1), ("r0", 2), ("r1", 3)] {
+            let row = find_a11y(&tree, row_key).unwrap_or_else(|| panic!("{label}: missing {row_key}"));
+            assert_eq!(row["rowIndex"], want_row, "{label}: {row_key} rowIndex");
+            assert_eq!(find_a11y(row, "c0").unwrap()["columnIndex"], 1, "{label}: {row_key} c0");
+            assert_eq!(find_a11y(row, "c1").unwrap()["columnIndex"], 2, "{label}: {row_key} c1");
+        }
     }
 }
 
@@ -895,4 +933,52 @@ fn windowed_gfm_table_append_under_bottom_pinned_growth_all_variants() {
             );
         }
     }
+}
+
+#[test]
+fn streaming_row_estimates_reuse_cache_and_invalidate_on_style_change() {
+    struct State {
+        src: AppendableSource,
+        style: MarkdownStyle,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().key("vp").size(360.0, 180.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            Markdown::for_stream(s.src.stream_key())
+                .key("est-stream")
+                .windowed(true)
+                .render_str(&s.style, s.src.as_str()),
+        )
+    }
+    let style = MarkdownStyle::neutral(true).table_full_width(true).text_width(360.0);
+    let mut initial = make_table(60, "", false);
+    initial.push_str("| row-60 | a");
+    let mut rt = Runtime::new(
+        State { src: AppendableSource::with_text(101, initial), style },
+        view,
+        (360.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Growing the open trailing row bumps `est_epoch` without changing column widths:
+    // settled rows 0..60 hit `TableEstCache`, recomputing only the single open row.
+    for tok in [" b", " c", " d"] {
+        window::reset_estimate_computes();
+        rt.update(|s, _| s.src.append(tok));
+        settle(&mut rt);
+        assert!(
+            window::estimate_computes() <= 1,
+            "open-tail token {tok:?} recomputed {} rows",
+            window::estimate_computes()
+        );
+    }
+
+    // Changing padding invalidates `TableEstCache` and updates `vrows` total height.
+    let h_before = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("vrows")).unwrap().rect[3];
+    window::reset_estimate_computes();
+    rt.update(|s, _| s.style = s.style.clone().table_cell_padding(10.0, 14.0));
+    settle(&mut rt);
+    assert!(window::estimate_computes() >= 20, "style change must recompute unmounted rows");
+    let h_after = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("vrows")).unwrap().rect[3];
+    assert!(h_after > h_before + 400.0, "padded vrows must grow: before={h_before}, after={h_after}");
 }

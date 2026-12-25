@@ -50,8 +50,8 @@ impl RuntimeCore {
             return None;
         }
         let id = self.top_hit_id_at(x, y)?;
-        let start = *self.tree.node_index.get(&id)?;
-        for index in focus::ancestor_indices(&self.tree.nodes, Some(start)) {
+        let start = self.tree.slot_of_id(id)?;
+        for index in focus::ancestor_indices(&self.tree, Some(start)) {
             if self.subtree_exiting(index)
                 || self.subtree_unmounted(index)
                 || !self.allowed(index)
@@ -61,7 +61,7 @@ impl RuntimeCore {
             if self.node_disabled(index) {
                 continue;
             }
-            let n = &self.tree.nodes[index];
+            let n = self.tree.node(index);
             let Some(spec) = n
                 .handlers
                 .get()
@@ -98,9 +98,7 @@ impl RuntimeCore {
             } else {
                 drawn_scale
             };
-            let radii = self
-                .scene
-                .presented(n.id)
+            let radii = self.scene_presented_at(index, n.id)
                 .map_or_else(|| n.vis.radii(), |p| p.radius.0);
             let max_r = radii.into_iter().fold(0.0f32, f32::max);
             let corner_radius = if max_r.is_finite() && max_r > 0.0 && scale.is_finite() && scale > 0.0 {
@@ -166,7 +164,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(on_action) = self.tree.nodes[idx]
+        let Some(on_action) = self.tree.node(idx)
             .handlers
             .get()
             .and_then(|h| h.system_context_menu.as_deref())

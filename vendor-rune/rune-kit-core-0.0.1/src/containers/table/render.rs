@@ -5,17 +5,25 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{Align, Color, Cursor, El, el, icon, row, text};
+use rune::{Align, BoolHandler, Color, Cursor, El, el, icon, row, text};
 
 use super::fit::FitTarget;
+use super::resize::KEYBOARD_RESIZE_STEP;
 use super::tree::{self, RowTreeBind, TreeVisuals};
 use super::view::{Layout, RowSpec, Table, TableBind};
 use super::window::{self, ColumnItem, ColumnPlan};
-use super::{Cell, CellContent, SortDir, TableColumn, TableState, TableStyle, Width};
-use crate::Kit;
+use super::{Cell, CellContent, ColumnResizeMode, SortDir, TableColumn, TableState, TableStyle, Width};
+use crate::{FocusRingMetrics, Kit};
 
 pub(super) type HeaderCellFn<S> = Rc<dyn Fn(&S, &str, &Kit) -> Option<El>>;
 pub(super) type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
+
+/// Pre-built focus-within handlers shared across mounted rows while column windowing is active.
+#[derive(Default)]
+pub(super) struct RowFocus {
+    pub(super) items: Vec<Option<BoolHandler>>,
+    pub(super) spanned: Option<BoolHandler>,
+}
 
 /// Resolved vertical sizing applied to a single mounted body row.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,17 +67,17 @@ pub(super) fn resolve_header_fn<'a, S>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_row_el(
-    st: &TableState,
+    st: Option<&TableState>,
     id: &str,
     i: usize,
     row_height: RowHeight,
     spec: &RowSpec,
     cell: &dyn Fn(&str) -> Cell,
-    bind_focus: &dyn Fn(El, &str, bool) -> El,
+    focus: &RowFocus,
     row_tree: Option<RowTreeBind<'_>>,
 ) -> El {
     let style = &spec.style;
-    let selected = spec.interactive_grid && st.is_selected(id);
+    let selected = spec.interactive_grid && st.is_some_and(|s| s.is_selected(id));
     let mut r = rune_headless::table::aria_row(
         row().key(id),
         spec.interactive_grid.then_some(selected),
@@ -103,7 +111,7 @@ pub(super) fn build_row_el(
         }
         Color { a: 1.0, ..spec.bg }
     };
-    if spec.interactive_grid && spec.cursor_outline && st.multi && st.cursor.as_deref() == Some(id) {
+    if spec.interactive_grid && spec.cursor_outline && st.is_some_and(|s| s.multi && s.cursor.as_deref() == Some(id)) {
         r = r.outline(1.0, -1.0, spec.focus);
     }
     if let (Some(rt), Some(tv)) = (&row_tree, &spec.tree)
@@ -114,19 +122,20 @@ pub(super) fn build_row_el(
                 .key(c.id.as_str())
                 .column_span(spec.cols.len())
                 .column_index(1);
-            if spec.plan.windowing_active {
-                el = bind_focus(el, &c.id, true);
+            if let Some(h) = focus.spanned.as_ref() {
+                el = el.on_focus_within_change_handler(h.clone());
             }
             r = r.child(el);
         }
         return r;
     }
-    for item in &spec.plan.items {
-        match item {
-            ColumnItem::Spacer { key, width } => {
-                r = r.child(window::spacer_el(key, *width));
+    r.reserve_children_pooled(spec.plan.items.len());
+    for (item_idx, item) in spec.plan.items.iter().enumerate() {
+        match *item {
+            ColumnItem::Spacer { spacer_index, width } => {
+                r.push_child(window::spacer_el(spacer_index, width));
             }
-            &ColumnItem::Col { index: j, frozen, in_base_window } => {
+            ColumnItem::Col { index: j, frozen, .. } => {
                 let c = &spec.cols[j];
                 let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
                 let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree)
@@ -135,10 +144,10 @@ pub(super) fn build_row_el(
                 if let Some(pin) = frozen {
                     el = window::apply_frozen(el, pin, frozen_fill, style.rule);
                 }
-                if spec.plan.windowing_active {
-                    el = bind_focus(el, &c.id, in_base_window);
+                if let Some(h) = focus.items.get(item_idx).and_then(Option::as_ref) {
+                    el = el.on_focus_within_change_handler(h.clone());
                 }
-                r = r.child(el);
+                r.push_child(el);
             }
         }
     }
@@ -294,12 +303,15 @@ fn spanned_cell_el(c: &TableColumn, mut cell: Cell, stretch: bool, spec: &RowSpe
     tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn header_row(
     k: &Kit,
     state: &TableState,
     layout: &Layout,
     plan: &ColumnPlan,
     style: &TableStyle,
+    resize_mode: ColumnResizeMode,
+    keyboard_resize: bool,
     bind: &dyn TableBind,
     tree: Option<&TreeVisuals>,
     rows_path: Option<&Rc<str>>,
@@ -313,8 +325,10 @@ pub(super) fn header_row(
     if plan.frozen_active {
         rule = rule.paint_order(1);
     }
+    let mut header_base = row().key("header");
+    header_base.reserve_children_pooled(1 + plan.items.len());
     let mut h = bind.bind_header_row_layout(
-        rune_headless::table::aria_row(row().key("header"), None, Some(1), None)
+        rune_headless::table::aria_row(header_base, None, Some(1), None)
             .w_full()
             .h(style.header_height)
             .child(rule),
@@ -323,8 +337,8 @@ pub(super) fn header_row(
     let header_bg = Color { a: 1.0, ..k.c.bg_base };
     for item in &plan.items {
         let &ColumnItem::Col { index: j, frozen, .. } = item else {
-            if let ColumnItem::Spacer { key, width } = item {
-                h = h.child(window::spacer_el(key, *width));
+            if let &ColumnItem::Spacer { spacer_index, width } = item {
+                h = h.child(window::spacer_el(spacer_index, width));
             }
             continue;
         };
@@ -377,13 +391,18 @@ pub(super) fn header_row(
             );
         }
         cell = bind.bind_header_secondary_press(cell, Rc::clone(columns), j);
-        cell = bind.bind_header_reorder(cell, c.id.clone(), Rc::clone(&layout.declared), layout.declared_id, held);
+        cell = bind.bind_header_reorder(cell, &c.id, Rc::clone(&layout.declared), layout.declared_id, held);
         if let Some((_, dx)) = dragged.filter(|&(from, _)| from == j) {
             // The dragged header follows the pointer over its neighbours.
             cell = cell.offset(dx, 0.0).raise().fill(k.c.bg_base).layer_opacity(0.9);
         }
         if c.resizable && bind.can_mutate_state() {
-            let next_idx = columns.get(j + 1).is_some_and(|n| n.resizable).then_some(j + 1);
+            let next_idx = match resize_mode {
+                ColumnResizeMode::Pair => {
+                    columns.get(j + 1).is_some_and(|n| n.resizable).then_some(j + 1)
+                }
+                ColumnResizeMode::Single => None,
+            };
             let fit_target = FitTarget {
                 style: *style,
                 sort_chevron_w: sort_tokens.chevron_size.ceil(),
@@ -392,7 +411,18 @@ pub(super) fn header_row(
                 rows_path: rows_path.cloned(),
                 overscan,
             };
-            cell = cell.child(resize_handle(Rc::clone(columns), j, next_idx, fit_target, style.rule, j == last, bind));
+            cell = cell.child(resize_handle(
+                k,
+                state,
+                Rc::clone(columns),
+                j,
+                next_idx,
+                fit_target,
+                style.rule,
+                j == last,
+                keyboard_resize,
+                bind,
+            ));
         } else if j != last {
             cell = cell.child(el().key("rule").pin(None, Some(8.0), Some(0.0), Some(8.0)).w(1.0).fill(style.rule).a11y_hidden());
         }
@@ -402,24 +432,54 @@ pub(super) fn header_row(
 }
 
 /// The drag target on a header cell's right edge: a hairline that trades width between this
-/// column and its resizable right neighbour (or resizes this column alone when trailing or beside
-/// a non-resizable column), clamped to each column's bounds. A double click puts them back.
+/// column and its resizable right neighbour in [`ColumnResizeMode::Pair`] (or resizes this column
+/// alone in [`ColumnResizeMode::Single`], when trailing, or beside a non-resizable column), clamped
+/// to each column's bounds. A double click resets the affected column(s) unless a fit hook handles
+/// it.
+#[allow(clippy::too_many_arguments)]
 fn resize_handle(
+    k: &Kit,
+    state: &TableState,
     columns: Rc<[TableColumn]>,
     left_idx: usize,
     right_idx: Option<usize>,
     fit_target: FitTarget,
     rule: Color,
     last: bool,
+    keyboard_resize: bool,
     bind: &dyn TableBind,
 ) -> El {
     let line = el().key("line").w(1.0).h_full().fill(if last { Color::TRANSPARENT } else { rule }).a11y_hidden();
-    let handle = rune_headless::table::aria_resize_handle(row().key("resize"), columns[left_idx].accessible_label())
-        .pin(None, Some(6.0), Some(-4.0), Some(6.0))
-        .w(9.0)
-        .justify_center()
-        .cursor(Cursor::ResizeColumn);
-    bind.bind_resize(handle, columns, left_idx, right_idx, fit_target).child(line)
+    let (current, min, max) =
+        state.resize_range(&columns[left_idx], right_idx.map(|ri| &columns[ri]));
+    let mut handle = rune_headless::table::aria_resize_handle(
+        row().key("resize"),
+        columns[left_idx].accessible_label(),
+    )
+    .range_value(f64::from(current), f64::from(min), f64::from(max))
+    .range_step(f64::from(KEYBOARD_RESIZE_STEP))
+    .pin(None, Some(6.0), Some(-4.0), Some(6.0))
+    .w(9.0)
+    .justify_center()
+    .cursor(Cursor::ResizeColumn);
+    if keyboard_resize {
+        let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+        handle = handle
+            .description(rune::labels::label(rune::Label::ResizeColumnHint))
+            .focusable(true)
+            .focus_ring(fr.width, fr.offset, k.c.border_focus);
+    } else {
+        handle = handle.focusable(false);
+    }
+    bind.bind_resize(
+        handle,
+        columns,
+        left_idx,
+        right_idx,
+        fit_target,
+        keyboard_resize,
+    )
+    .child(line)
 }
 
 impl<S: 'static> Table<S> {

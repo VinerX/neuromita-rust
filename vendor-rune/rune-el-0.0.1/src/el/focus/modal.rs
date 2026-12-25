@@ -4,7 +4,6 @@ use std::rc::Rc;
 
 use super::ModalSpec;
 use crate::el::{BackGestureHandler, El, InputKeyFn, PressFn, Tx};
-use crate::states::downcast;
 
 impl El {
     #[inline(never)]
@@ -70,12 +69,12 @@ impl El {
     /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
     /// keyboard input stay blocked outside the modal.
     pub fn modal<S: 'static>(self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
-        self.set_modal_inner(click_outside, Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))))
+        self.set_modal_inner(click_outside, Some(crate::el::handlers::zst_cache::cached_modal::<S, _>(dismiss)))
     }
     /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
     /// (`tx.instant()`), say.
     pub fn modal_tx<S: 'static>(self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_modal_inner(click_outside, Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))))
+        self.set_modal_inner(click_outside, Some(crate::el::handlers::zst_cache::cached_modal_tx::<S, _>(dismiss)))
     }
     /// Trap focus and make the background inert while mounted, with no Escape or outside-click
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
@@ -90,7 +89,7 @@ impl El {
     /// comes first), one inside it does. Focus inside goes back to the trigger
     /// ([`El::focus_return`]). rune-kit's `Popover` gives its content one from its close callback.
     pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_escape_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.set_escape_inner(crate::el::handlers::zst_cache::cached_on_escape::<S, _>(f))
     }
     /// Receives predictive back gesture events (`Started`, `Progressed`, `Cancelled`, `Committed`)
     /// on Android 14+ (`OnBackAnimationCallback`, with `Committed` fallback on older Android
@@ -139,7 +138,7 @@ impl El {
     /// first and `f` second, reborrowing state across both layers and meeting [`Tx::live_only`] /
     /// [`Tx::local_only`] flags.
     pub fn chain_on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.chain_escape_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.chain_escape_inner(crate::el::handlers::zst_cache::cached_chain_on_escape::<S, _>(f))
     }
     /// Keyboard layer for an open popup while another element keeps focus.
     ///
@@ -151,13 +150,13 @@ impl El {
     /// When focus is inside the layer, normal focused routing runs inside the layer with `f` at
     /// the layer boundary. Does not make this element focusable or a Tab stop.
     pub fn key_layer<S: 'static>(self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.set_key_layer_inner(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)))
+        self.set_key_layer_inner(crate::el::handlers::zst_cache::cached_key_layer::<S, _>(f))
     }
     /// Key-up counterpart to [`El::key_layer`]: receives key releases first when focus is outside
     /// the active key layer, or at the layer boundary after handlers inside the layer when focus
     /// is inside it. Returning `true` consumes the release; `false` falls through.
     pub fn key_layer_up<S: 'static>(self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.set_key_layer_up_inner(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)))
+        self.set_key_layer_up_inner(crate::el::handlers::zst_cache::cached_key_layer_up::<S, _>(f))
     }
     #[inline]
     fn modal_mut(&mut self) -> Option<&mut ModalSpec> {
@@ -236,5 +235,23 @@ impl El {
             return self;
         }
         self.set_modal_scope_inner(host.into())
+    }
+    /// Keeps this element, its descendants, and non-modal overlays anchored to or portaled from it
+    /// live outside active modal isolation (default `false`), for custom window chrome such as
+    /// titlebar drag bands and caption buttons.
+    ///
+    /// Exempt subtrees stay reachable for pointer events, hover, cursor resolution, window drag
+    /// and resize (including [`El::window_drag`], [`El::window_drag_only`], and
+    /// [`El::window_resize`], while respecting [`El::no_window_drag`] and [`El::inert`]), and
+    /// accessibility across whole-window and scoped modals without dismissing those modals. `Tab`
+    /// cycling and initial modal focus stay trapped inside the modal and exclude exempt chrome.
+    ///
+    /// Paint and hit order remain governed by the element tree: place exempt chrome above any
+    /// modal scrim so it receives hits in front of the scrim.
+    pub fn modal_exempt(mut self, exempt: bool) -> Self {
+        if exempt || self.cold.modal_exempt {
+            self.cold_mut().modal_exempt = exempt;
+        }
+        self
     }
 }

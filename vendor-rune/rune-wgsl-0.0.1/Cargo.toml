@@ -23,6 +23,16 @@ description = "Zero-dependency, pure-Rust WGSL parser, semantic validator, struc
 readme = false
 license = "MIT"
 
+[features]
+default = [
+    "hlsl",
+    "msl",
+    "spv",
+]
+hlsl = []
+msl = []
+spv = []
+
 [lib]
 name = "rune_wgsl"
 path = "src/lib.rs"

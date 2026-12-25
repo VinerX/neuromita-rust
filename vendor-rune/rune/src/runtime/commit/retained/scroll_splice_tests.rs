@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune_layout::prelude::{CompactStyle, Position, Style};
 
-use crate::present::{ScrollChromeDriver, VerticalNativeBarSnapshot, VerticalNativeChromeSpec};
+use crate::present::ScrollChromeDriver;
 use crate::{
     Anim, Color, Cx, Direction, El, Env, GrowthSpec, Live, RetainedFallbackReason, RetainedRegion,
     Runtime, ScrollPos, ScrollSpec, Spring, TextStyle, VirtualItems, col, el, row, text,
@@ -21,20 +21,22 @@ const THUMB: Color = Color { r: 0.62, g: 0.72, b: 0.86, a: 0.9 };
 
 fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
     let (iso_core, full_core) = (rt_iso.core(), rt_full.core());
-    let (iso_nodes, full_nodes) = (&iso_core.tree.nodes, &full_core.tree.nodes);
-    assert_eq!(iso_nodes.len(), full_nodes.len(), "{label}: node count mismatch");
-    for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
+    let (iso_tree, full_tree) = (&iso_core.tree, &full_core.tree);
+    assert_eq!(iso_tree.live_len(), full_tree.live_len(), "{label}: node count mismatch");
+    for (i, ((ia, a), (ib, b))) in iso_tree.walk_nodes().zip(full_tree.walk_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at {i}");
+        let (la, lb) = (iso_core.node_local(ia), full_core.node_local(ib));
         assert_eq!(
-            [a.local.x.to_bits(), a.local.y.to_bits(), a.local.w.to_bits(), a.local.h.to_bits()],
-            [b.local.x.to_bits(), b.local.y.to_bits(), b.local.w.to_bits(), b.local.h.to_bits()],
-            "{label}: local mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), a.local, b.local,
+            [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
+            [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
+            "{label}: local mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), la, lb,
         );
+        let (ta, tb) = (iso_core.node_target(ia), full_core.node_target(ib));
         assert_eq!(
-            a.target.map(f32::to_bits), b.target.map(f32::to_bits),
-            "{label}: target mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), a.target, b.target,
+            ta.map(f32::to_bits), tb.map(f32::to_bits),
+            "{label}: target mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), ta, tb,
         );
-        let (a_ins, b_ins) = (iso_core.tree.tables.node_inset(a), full_core.tree.tables.node_inset(b));
+        let (a_ins, b_ins) = (iso_core.node_inset(a), full_core.node_inset(b));
         assert_eq!(a_ins.map(f32::to_bits), b_ins.map(f32::to_bits), "{label}: inset mismatch at {i}");
         assert_eq!(a.text_layout().is_some(), b.text_layout().is_some(), "{label}: text_layout mismatch at {i}");
         if a.scroll.is_some() || b.scroll.is_some() {
@@ -114,12 +116,12 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
 }
 
 fn node_epoch_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> u32 {
-    rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}")).epoch
 }
 
 fn scroll_state_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::types::ScrollState {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport keyed {key:?}"));
     &rt.core().scroll.scrolls[&n.id]
 }
@@ -331,28 +333,8 @@ impl ScrollChromeDriver for TestBarDriver {
         self.0.sync_rects(at);
     }
 
-    fn snapshot_vertical_native(&self, _now: f64) -> Option<VerticalNativeBarSnapshot> {
-        let at = self.0.pos.get();
-        let len = at.viewport[1] - 8.0;
-        Some(VerticalNativeBarSnapshot {
-            spec: VerticalNativeChromeSpec {
-                viewport_size: at.viewport, max_scroll: at.max, strip_width: 10.0, thumb_width: 6.0,
-                widest_width: 6.0, edge_gap: 2.0, top_offset: 0.0, end_offset: 0.0, inset: 4.0,
-                min_thumb: 32.0, clear_border: 2.0, device_pixels: 0.0, gutter: false,
-                centered: false, thumb_only: false, rtl: at.direction == Direction::Rtl,
-            },
-            visible: at.max[1] > 0.5 && len >= 32.0,
-            overlay: false,
-        })
-    }
-
-    fn commit_pose_scroll(
-        &self, mut at: ScrollPos, slot_local_rect: [f32; 4], thumb_local_rect: [f32; 4], _overlay: bool, _now: f64,
-    ) {
-        at.viewport = at.drawn;
-        self.0.pos.set(at);
-        self.0.slot.store_quiet(slot_local_rect);
-        self.0.thumb.store_quiet(thumb_local_rect);
+    fn vertical_thumb_metrics(&self, _now: f64) -> Option<(f32, f32, f32)> {
+        Some((32.0, 0.0, 2.0))
     }
 }
 
@@ -741,7 +723,7 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
         rt_full.update(|s, tx| { s.x = 24.0; tx.instant(); });
         rt_iso.frame(DT);
         rt_full.frame(DT);
-        assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.nodes.len(), "Position::Static host must bypass subtree solve");
+        assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.live_len(), "Position::Static host must bypass subtree solve");
         assert_full_parity(&rt_iso, &rt_full, "static host abs child");
     }
 

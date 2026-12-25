@@ -336,6 +336,7 @@ fn consts0() {
     check_val!(Win32::UI::Accessibility::OrientationType_Vertical);
     check_val!(Win32::UI::Accessibility::Polite);
     check_val!(Win32::UI::Accessibility::ProviderOptions_ServerSideProvider);
+    check_val!(Win32::UI::Accessibility::ProviderOptions_UseComThreading);
     check_val!(Win32::UI::Accessibility::RowOrColumnMajor_RowMajor);
     check_val!(Win32::UI::Accessibility::ScrollAmount_LargeDecrement);
     check_val!(Win32::UI::Accessibility::ScrollAmount_LargeIncrement);
@@ -357,6 +358,7 @@ fn consts0() {
     check_val!(Win32::UI::Accessibility::ToggleState_Off);
     check_val!(Win32::UI::Accessibility::ToggleState_On);
     check_val!(Win32::UI::Accessibility::TreeScope_Descendants);
+    check_val!(Win32::UI::Accessibility::UIA_AcceleratorKeyPropertyId);
     check_val!(Win32::UI::Accessibility::UIA_AnnotationTypesAttributeId);
     check_val!(Win32::UI::Accessibility::UIA_AriaPropertiesPropertyId);
     check_val!(Win32::UI::Accessibility::UIA_AriaRolePropertyId);
@@ -473,6 +475,7 @@ fn consts0() {
     check_val!(Win32::UI::Accessibility::UIA_TextControlTypeId);
     check_val!(Win32::UI::Accessibility::UIA_TextPattern2Id);
     check_val!(Win32::UI::Accessibility::UIA_TextPatternId);
+    check_val!(Win32::UI::Accessibility::UIA_ThumbControlTypeId);
     check_val!(Win32::UI::Accessibility::UIA_TogglePatternId);
     check_val!(Win32::UI::Accessibility::UIA_ToggleToggleStatePropertyId);
     check_val!(Win32::UI::Accessibility::UIA_ToolBarControlTypeId);
@@ -516,6 +519,7 @@ fn consts0() {
     check_val!(Win32::UI::Input::Ime::CFS_EXCLUDE);
     check_val!(Win32::UI::Input::Ime::CFS_POINT);
     check_val!(Win32::UI::Input::Ime::CPS_CANCEL);
+    check_val!(Win32::UI::Input::Ime::CS_NOMOVECARET);
     check_val!(Win32::UI::Input::Ime::GCS_COMPATTR);
     check_val!(Win32::UI::Input::Ime::GCS_COMPCLAUSE);
     check_val!(Win32::UI::Input::Ime::GCS_COMPSTR);

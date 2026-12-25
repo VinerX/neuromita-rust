@@ -153,6 +153,7 @@ impl ReloadInput {
 
 pub(crate) struct ReloadSpec {
     pub(crate) input: ReloadInput,
+    pub(crate) svg_fonts: crate::cache::SvgFontSnapshot,
     pub(crate) waker: rune_core::Waker,
 }
 
@@ -220,6 +221,11 @@ struct GpuOnlyState {
 
 /// Shared controller for a `with_gpu_only(true)` still image, held by both `State` and
 /// `FrameData::GpuOnly`.
+///
+/// Lock order: `current` -> `extra_states` (dropped before locking any `FrameInner::frame`)
+/// -> `FrameInner::frame`. No caller acquires `current` while holding `extra_states` or a frame
+/// lock, so holding `current` across `Pixels` attach/restore/release keeps `current.decoded` and
+/// `FrameData::GpuOnly::decoded` consistent for concurrent readers without lock-order cycles.
 pub(crate) struct GpuOnlyImage {
     pub(crate) meta: GpuOnlyMeta,
     current: Mutex<GpuOnlyState>,
@@ -242,13 +248,35 @@ impl GpuOnlyImage {
         })
     }
 
+    /// Registers `state` as a follower and seeds its initial `FrameData::GpuOnly` entry from
+    /// `current.decoded` under `self.current`, releasing `extra_states` before locking
+    /// `FrameInner::frame` (`current -> extra_states -> FrameInner::frame`) and dropping any
+    /// displaced `FrameData` outside both locks.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn attach_follower_state(&self, state: Weak<State>) {
-        let mut extras = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
-        extras.retain(|w| w.strong_count() > 0);
-        if !extras.iter().any(|w| Weak::ptr_eq(w, &state)) {
-            extras.push(state);
-        }
+    pub(crate) fn attach_follower_and_sync(self: &Arc<Self>, state: &Arc<State>) {
+        let replaced = {
+            let st = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let weak = Arc::downgrade(state);
+            {
+                let mut extras = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
+                extras.retain(|w| w.strong_count() > 0);
+                if !extras.iter().any(|w| Weak::ptr_eq(w, &weak)) {
+                    extras.push(weak);
+                }
+            }
+            state.pixels.store_gpu_only_opt(Arc::clone(self), st.decoded.clone())
+        };
+        drop(replaced);
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
+    pub(crate) fn is_current_locked(&self) -> bool {
+        matches!(self.current.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
+    pub(crate) fn try_extra_states_len(&self) -> Option<usize> {
+        self.extra_states.try_lock().ok().map(|extras| extras.len())
     }
 
     /// Returns a snapshot of the currently resident CPU pixels, or `None` once released.
@@ -293,29 +321,35 @@ impl GpuOnlyImage {
         seq
     }
 
-    /// Releases the CPU pixel buffer matching `uploaded` from both `Pixels` and `GpuOnlyImage`,
-    /// keeping `meta` and `reload` intact and leaving any newer reload untouched.
-    pub(crate) fn release_cpu(&self, uploaded: &Arc<Decoded>) {
-        if let Some(state) = self.state.upgrade() {
-            state.pixels.release_gpu_only_decoded(uploaded);
-        }
-        let extras: Vec<Arc<State>> = {
+    fn live_states(&self) -> (Option<Arc<State>>, Vec<Arc<State>>) {
+        let primary = self.state.upgrade();
+        let extras = {
             let mut list = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
             list.retain(|w| w.strong_count() > 0);
             list.iter().filter_map(Weak::upgrade).collect()
         };
-        for extra in extras {
-            extra.pixels.release_gpu_only_decoded(uploaded);
-        }
-        let dropped = {
+        (primary, extras)
+    }
+
+    /// Releases the CPU pixel buffer matching `uploaded` from both `Pixels` and `GpuOnlyImage`,
+    /// keeping `meta` and `reload` intact and leaving any newer reload untouched.
+    pub(crate) fn release_cpu(&self, uploaded: &Arc<Decoded>) {
+        let (primary, extras, dropped) = {
             let mut st = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            if st.decoded.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, uploaded)) {
+            let (primary, extras) = self.live_states();
+            for state in primary.iter().chain(&extras) {
+                state.pixels.release_gpu_only_decoded(uploaded);
+            }
+            let dropped = if st.decoded.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, uploaded)) {
                 st.decoded.take()
             } else {
                 None
-            }
+            };
+            (primary, extras, dropped)
         };
         drop(dropped);
+        drop(extras);
+        drop(primary);
     }
 
     /// Clears `reloading` when a reload cancels, fails, or could not be scheduled.
@@ -327,24 +361,22 @@ impl GpuOnlyImage {
     /// Publishes re-decoded CPU pixels back into `GpuOnlyImage` and `Pixels`, waking subscribed
     /// windows without invalidating existing valid GPU slots in other atlases.
     pub(crate) fn finish_reload(self: &Arc<Self>, decoded: Arc<Decoded>) {
-        let primary = self.state.upgrade();
-        let extras: Vec<Arc<State>> = {
-            let mut list = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
-            list.retain(|w| w.strong_count() > 0);
-            list.iter().filter_map(Weak::upgrade).collect()
-        };
-        if primary.is_none() && extras.is_empty() {
-            self.clear_reloading();
-            return;
-        }
-        let replaced = {
+        let (primary, extras, replaced) = {
             let mut st = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let (primary, extras) = self.live_states();
+            if primary.is_none() && extras.is_empty() {
+                st.reloading = false;
+                return;
+            }
             st.reloading = false;
-            st.decoded.replace(Arc::clone(&decoded))
+            let replaced = st.decoded.replace(Arc::clone(&decoded));
+            for state in primary.iter().chain(&extras) {
+                state.pixels.restore_gpu_only_decoded(Arc::clone(self), Arc::clone(&decoded));
+            }
+            (primary, extras, replaced)
         };
         drop(replaced);
         for state in primary.into_iter().chain(extras) {
-            state.pixels.restore_gpu_only(Arc::clone(self), Arc::clone(&decoded));
             state.pixels.notify_all();
             if let Some(target_device) = state.gpu.take_pending_reload_device() {
                 let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, target_device);
@@ -376,6 +408,7 @@ impl GpuOnlyImage {
             if !crate::decode::decode_later(crate::decode::Job {
                 target: crate::decode::JobTarget::Reload(Arc::clone(self)),
                 input,
+                svg_fonts: self.reload.svg_fonts.clone(),
                 waker: self.reload.waker.clone(),
                 ktx2_register: None,
             }) {
@@ -404,7 +437,8 @@ pub(crate) fn run_reload_wasm(handle: Arc<GpuOnlyImage>, input: Input) {
             if !alive() {
                 return;
             }
-            let decoded = crate::cache::decode_input_web(input, &weak, &alive).await;
+            let svg_fonts = handle.reload.svg_fonts.clone();
+            let decoded = crate::cache::decode_input_web(input, svg_fonts, &weak, &alive).await;
             if let Some(Ok(decoded)) = decoded
                 && decoded.motion.is_none()
                 && decoded.is_non_empty()
@@ -423,7 +457,7 @@ pub(crate) fn run_reload_wasm(handle: Arc<GpuOnlyImage>, input: Input) {
         if !alive() {
             return;
         }
-        if let Some(Ok(decoded)) = input.decode(&alive)
+        if let Some(Ok(decoded)) = input.decode(&handle.reload.svg_fonts, &alive)
             && decoded.motion.is_none()
             && decoded.is_non_empty()
         {

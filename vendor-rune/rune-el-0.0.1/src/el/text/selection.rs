@@ -75,13 +75,15 @@ impl El {
     }
     /// Opts an [`El::selectable`] text element or [`El::selection_group`] container into keyboard
     /// caret browsing, as in Chrome's caret browsing mode: the element becomes focusable via click
-    /// or Tab, draws a 1.5 pt caret when focused and collapsed (coloured by [`El::caret`], else
-    /// [`El::color`] / [`Cx::foreground`](crate::Cx::foreground)), moves by character, word, visual
-    /// line, page, and line or document `Home`/`End`, extends the selection with `Shift` across
-    /// mounted sibling texts and unmounted `virtual_rows` / `virtualize` rows in tree order (keeping
-    /// offscreen anchors pinned for copy), collapses a non-empty selection on plain `Left`/`Right`,
-    /// scrolls enclosing viewports to keep the caret in view, preserves `Cmd/Ctrl+C` and
-    /// `Cmd/Ctrl+A`, and publishes the caret and selection to accessibility. Off by default,
+    /// or Tab, draws a 1.5 pt caret when focused and collapsed under keyboard focus modality
+    /// (matching `:focus-visible`, or on pointer focus too via [`El::caret_on_pointer_focus`];
+    /// coloured by [`El::caret`], else [`El::color`] / [`Cx::foreground`](crate::Cx::foreground)),
+    /// moves by character, word, visual line, page, and line or document `Home`/`End`, extends the
+    /// selection with `Shift` across mounted sibling texts and unmounted `virtual_rows` /
+    /// `virtualize` rows in tree order (keeping offscreen anchors pinned for copy), collapses a
+    /// non-empty selection on plain `Left`/`Right`, scrolls enclosing viewports to keep the caret
+    /// in view, preserves `Cmd/Ctrl+C` and `Cmd/Ctrl+A`, and always keeps logical selection,
+    /// arrow-key navigation, and accessibility `TextPattern` endpoints active. Off by default,
     /// leaving ordinary [`El::selectable`] text non-focusable and untouched.
     ///
     /// ```
@@ -100,6 +102,22 @@ impl El {
         if on || self.cold.get().is_some() {
             self.cold_mut().focus.caret_browsing = on;
         }
+        self
+    }
+    /// Show the collapsed [`El::caret_browsing`] caret on pointer focus too, rather than only
+    /// under keyboard focus modality (matching `:focus-visible`). Parallels
+    /// [`El::focus_ring_always`].
+    ///
+    /// ```
+    /// use rune::{El, text};
+    ///
+    /// let _doc: El = text("Always show caret on click")
+    ///     .selectable(true)
+    ///     .caret_browsing(true)
+    ///     .caret_on_pointer_focus();
+    /// ```
+    pub fn caret_on_pointer_focus(mut self) -> Self {
+        self.cold_mut().focus.caret_on_pointer_focus = true;
         self
     }
     /// What copying a text selection inside this element puts on the clipboard (Cmd+C and the
@@ -128,18 +146,23 @@ impl El {
         self.handlers.selection_copy = Some(Rc::new(f));
         self
     }
-    /// The HTML copying puts on the clipboard beside [`El::selection_copy`]'s text, for the same
+    /// The HTML copying puts on the clipboard beside the copied plain text, for the same
     /// selection: a document drawn from source copies its tables, lists and headings as rich text
-    /// for a word processor or a spreadsheet. Only read when this element's `selection_copy`
-    /// answers; returning `None` copies its text alone. Unset, the clipboard gets the HTML of the
-    /// text as drawn beside it, as without this.
+    /// for a word processor or a spreadsheet.
+    ///
+    /// Works on its own or paired with [`El::selection_copy`] on the same element. When
+    /// `selection_copy` is unset, the clipboard gets the drawn plain text
+    /// ([`TextSelection::text`](crate::TextSelection::text)) beside `f`'s HTML; when
+    /// `selection_copy` is also set on this element, `f` runs only when `selection_copy` returns
+    /// `Some`. Returning `None` copies plain text alone without HTML. When `selection_copy_html`
+    /// is unset, the clipboard gets the HTML of the text as drawn. The nearest ancestor around
+    /// both ends of the selection carrying either hook answers.
     ///
     /// ```
     /// # use rune::col;
     /// # let _ =
     /// col().selection_group(true)
-    ///     .selection_copy(|sel| Some(sel.text().to_uppercase()))
-    ///     .selection_copy_html(|sel| Some(format!("<p>{}</p>", sel.text().to_uppercase())))
+    ///     .selection_copy_html(|sel| Some(format!("<p>{}</p>", sel.text())))
     /// # ;
     /// ```
     pub fn selection_copy_html(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
@@ -241,7 +264,9 @@ impl El {
     ///   [`Runtime::step_selection_copy`](crate::Runtime::step_selection_copy)) still collect
     ///   unmounted rows.
     pub fn virtual_selection_skip_eager(mut self, skip: bool) -> Self {
-        self.cold_mut().virtual_selection_skip_eager = skip;
+        if self.cold.virtual_selection_skip_eager != skip {
+            self.cold_mut().virtual_selection_skip_eager = skip;
+        }
         self
     }
     /// Hears the [`El::selectable`] text selection change inside this element: when one starts
@@ -294,7 +319,12 @@ impl El {
     /// # ;
     /// ```
     pub fn copy_breaks(mut self, before: u8, after: u8) -> Self {
-        if let Some(t) = &mut self.text { t.cold.copy_breaks = [before, after]; }
+        let next = [before, after];
+        if self.text.as_deref().is_some_and(|t| t.cold.copy_breaks != next)
+            && let Some(t) = &mut self.text
+        {
+            t.cold.copy_breaks = next;
+        }
         self
     }
     /// Text copying puts before this [`El::selectable`] text when a selection takes it from its
@@ -321,7 +351,11 @@ impl El {
             i.selection = color;
             i.selection_inked = true;
         }
-        if let Some(t) = &mut self.text { t.cold.selection = color; }
+        if self.text.as_deref().is_some_and(|t| t.cold.selection != color)
+            && let Some(t) = &mut self.text
+        {
+            t.cold.selection = color;
+        }
         self
     }
 }

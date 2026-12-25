@@ -411,6 +411,7 @@ fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
     let (gate_tx, gate_rx) = mpsc::channel();
     let pending = cache.request(
         [0x61; 32],
+        crate::cache::SvgFontSnapshot::empty(),
         Input::Gated(Box::new(Input::Rgba(4, 4, Arc::from(vec![255u8; 4 * 4 * 4]))), gate_rx),
     );
     assert_eq!(pending.mip_count(), 0);
@@ -655,9 +656,12 @@ fn lazy_sub_mips_save_ram_at_unit_scale_and_sync_image_caches_gauge() {
         assert_eq!(trans_dec.mips[lv].pixels, t_eager.mips[lv].pixels, "translucent mip {lv} bit-exact parity");
     }
 
-    // 3. Huge image (> 1024x1024 px): built eagerly off-thread so paint thread never stalls.
+    // 3. Huge image (> 512x512 px): sub-mips stay lazy on decode and materialize on first access.
     let huge = mip_chain(1025, 1025, &vec![255u8; 1025 * 1025 * 4]).unwrap();
-    assert!(huge.mips.has_sub_mips(), ">1024x1024 images must materialize full pyramid eagerly");
+    assert!(!huge.mips.has_sub_mips(), ">512x512 opaque image must defer sub-mips lazily on decode");
+    assert_eq!(huge.mips.len(), mips::mip_count_for(1025, 1025));
+    assert!(huge.mips.get(1).is_some(), "requesting mip 1 must lazily build sub-mips");
+    assert!(huge.mips.has_sub_mips(), "sub-mips must be materialized after get(1)");
     drop(huge);
 
     // Clearing atlas zeroes its lease; dropping images + cache keeps gauge non-negative.
@@ -949,4 +953,38 @@ fn mip_chain_from_owned_and_premul_readback_match_borrowed_paths() {
     for (i, (a, b)) in direct.iter().zip(&reference).enumerate() {
         assert!(a.abs_diff(*b) <= 2, "channel {i}: direct={a}, ref={b}");
     }
+}
+
+#[test]
+fn halve_2x2_preserves_prefix_and_emits_zero_for_transparent_cells() {
+    let mut src = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u32 { for x in 0..8u32 {
+        let px = match y {
+            0 | 1 => [255, 0, 0, 255],
+            2 | 3 if x >= 4 && x % 2 == 0 && y == 2 => [255, 128, 64, 1],
+            2 | 3 => [255, 255, 255, 0],
+            4 if x < 2 => [255, 255, 255, 1],
+            6 | 7 if x >= 4 => [0, 0, 255, 255],
+            _ => [0, 0, 0, 0],
+        };
+        src.extend_from_slice(&px);
+    }}
+    let Ok(whole) = mip_chain(8, 8, &src) else { panic!("mip_chain failed"); };
+    let Ok(mut steps) = mips::MipSteps::new(8, 8, &src) else { panic!("MipSteps failed"); };
+    while !steps.step(1) {}
+    let sliced = steps.finish().mips;
+    for lv in 0..whole.mips.len() { assert_eq!(sliced[lv].pixels.as_ref(), whole.mips[lv].pixels.as_ref(), "lv {lv}"); }
+    assert!(sliced[1].pixels[..16].as_chunks::<4>().0.iter().all(|&p| p == [255, 0, 0, 255]));
+    assert!(sliced[1].pixels[16..32].iter().all(|&b| b == 0));
+    assert_eq!(&sliced[2].pixels[8..12], &[0, 0, 0, 0]);
+    assert!(sliced[2].pixels[15] > 0);
+    // 4x68 -> 2x34 crosses build_sub_mips's 32-row slice boundary with a non-empty `out` prefix.
+    let mut base_px = vec![0u8; 4 * 68 * 4];
+    base_px[..4 * 64 * 4].as_chunks_mut::<4>().0.fill([0, 255, 0, 255]);
+    base_px[4 * 64 * 4..].as_chunks_mut::<4>().0.fill([255, 255, 255, 0]);
+    base_px[4 * 64 * 4..4 * 64 * 4 + 4].copy_from_slice(&[200, 100, 50, 1]);
+    let sub = mips::build_sub_mips(&Mip { width: 4, height: 68, pixels: base_px.into_boxed_slice() });
+    assert_eq!((sub[0].width, sub[0].height, sub[0].pixels.len()), (2, 34, 2 * 34 * 4));
+    assert!(sub[0].pixels[..32 * 2 * 4].as_chunks::<4>().0.iter().all(|&p| p == [0, 255, 0, 255]));
+    assert!(sub[0].pixels[32 * 2 * 4..].iter().all(|&b| b == 0));
 }

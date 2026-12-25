@@ -211,22 +211,18 @@ float4 ps_main(VsOut i) : SV_Target {
     return float4(0.0, 1.0, 0.0, 1.0);
 }
 ";
-    let vs = super::resources::ShaderModule {
-        raw: Some(Arc::new(
-            device
-                .0
-                .create_shader_hlsl(Some("vs"), hlsl, "vs_main", "vs_5_1")
-                .expect("compile HLSL VS"),
-        )),
-    };
-    let ps = super::resources::ShaderModule {
-        raw: Some(Arc::new(
-            device
-                .0
-                .create_shader_hlsl(Some("ps"), hlsl, "ps_main", "ps_5_1")
-                .expect("compile HLSL PS"),
-        )),
-    };
+    let vs = super::resources::ShaderModule::from_module(
+        device
+            .0
+            .create_shader_hlsl(Some("vs"), hlsl, "vs_main", "vs_5_1")
+            .expect("compile HLSL VS"),
+    );
+    let ps = super::resources::ShaderModule::from_module(
+        device
+            .0
+            .create_shader_hlsl(Some("ps"), hlsl, "ps_main", "ps_5_1")
+            .expect("compile HLSL PS"),
+    );
     let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
         label: Some("empty_pl"),
         bind_group_layouts: &[],
@@ -659,7 +655,7 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
     use rune_win32::Win32::Foundation::HWND;
 
     use super::super::device::Dx12Instance;
-    use super::super::sync::{PendingMapCallback, PendingWorkCallback};
+    use super::super::sync::{PendingMapCallback, PendingMapKind, PendingWorkCallback};
     use crate::types::{CompositeAlphaMode, InstanceFlags};
 
     const WS_POPUP: u32 = 0x8000_0000;
@@ -739,18 +735,18 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
 
     let work_fired = Arc::new(AtomicBool::new(false));
     let work_cb = Arc::clone(&work_fired);
-    device.sync.work_callbacks.lock().unwrap().push(PendingWorkCallback {
+    device.sync.push_work_callback(PendingWorkCallback {
         submission: serial,
         callback: Box::new(move || work_cb.store(true, Ordering::Release)),
     });
     let map_fired = Arc::new(AtomicBool::new(false));
     let map_cb = Arc::clone(&map_fired);
-    device.sync.map_callbacks.lock().unwrap().push(PendingMapCallback {
+    device.sync.push_map_callback(PendingMapCallback {
         submission: serial,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             map_cb.store(true, Ordering::Release);
-        }),
+        })),
     });
 
     assert!(!work_fired.load(Ordering::Acquire));
@@ -760,4 +756,221 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
     assert!(map_fired.load(Ordering::Acquire), "unconfigure must invoke reaped map callbacks");
     drop(surface);
     drop(window);
+}
+
+#[test]
+fn dx12_exports_queue_submit_reports_errors_and_device_loss_to_error_hub() {
+    use super::super::sync::{PendingMapCallback, PendingMapKind};
+    use crate::types::{BufferDescriptor, Error, SubmissionIndex};
+
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    }))
+    .expect("WARP adapter on Windows DX12");
+    let (device, queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open dx12 device");
+
+    assert!(
+        Arc::ptr_eq(&device.0.error_hub, &queue.0.sync.error_hub),
+        "Dx12Device and Dx12SyncState must share the same ErrorHub",
+    );
+    assert!(core::ptr::eq(queue.0.error_hub(), device.0.error_hub.as_ref()));
+
+    let mapped_src = device.create_buffer(&BufferDescriptor {
+        label: Some("submit_err_mapped_src"),
+        size: 16,
+        usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
+        mapped_at_creation: true,
+    });
+    let dst = device.create_buffer(&BufferDescriptor {
+        label: Some("submit_err_dst"),
+        size: 16,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    // 1. Validation error from Queue::submit is captured by ErrorScope and bumps error_gen.
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&mapped_src, 0, &dst, 0, 16);
+    let cb = enc.finish();
+
+    let gen_before = device.error_gen();
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let idx = queue.submit([cb]);
+    assert_eq!(idx, SubmissionIndex::new(0));
+    let captured = rune_core::task::block_on(scope.pop());
+    match captured {
+        Some(Error::Validation { description, .. }) => {
+            assert!(
+                description.contains("mapped buffer"),
+                "unexpected submit validation message: {description}",
+            );
+        }
+        other => panic!("expected validation error captured from Queue::submit, got {other:?}"),
+    }
+    assert_eq!(device.error_gen(), gen_before + 1);
+
+    // 2. Uncaptured Queue::submit error dispatches to Device::on_uncaptured_error.
+    let uncaptured = Arc::new(Mutex::new(None::<String>));
+    let u2 = Arc::clone(&uncaptured);
+    device.on_uncaptured_error(Arc::new(move |err| {
+        *u2.lock().unwrap() = Some(err.to_string());
+    }));
+
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc2.copy_buffer_to_buffer(&mapped_src, 0, &dst, 0, 16);
+    let cb2 = enc2.finish();
+    assert_eq!(queue.submit([cb2]), SubmissionIndex::new(0));
+    let uncaptured_msg = uncaptured
+        .lock()
+        .unwrap()
+        .take()
+        .expect("uncaptured Queue::submit error must invoke on_uncaptured_error");
+    assert!(
+        uncaptured_msg.contains("mapped buffer"),
+        "unexpected uncaptured submit error: {uncaptured_msg}",
+    );
+    assert_eq!(device.error_gen(), gen_before + 2);
+
+    // 3. Device-lost error from Queue::submit marks ErrorHub lost, fires callback, and fails maps.
+    let (lost_dev, lost_queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open second dx12 device");
+    let lost_event = Arc::new(Mutex::new(None::<(DeviceLostReason, String)>));
+    let le2 = Arc::clone(&lost_event);
+    lost_dev.set_device_lost_callback(Box::new(move |reason, msg| {
+        *le2.lock().unwrap() = Some((reason, msg));
+    }));
+    let map_failed = Arc::new(AtomicBool::new(false));
+    let mf2 = Arc::clone(&map_failed);
+    lost_dev.0.sync.push_map_callback(PendingMapCallback {
+        submission: 1,
+        kind: PendingMapKind::Callback(Box::new(move |res| {
+            if res.is_err() {
+                mf2.store(true, Ordering::Release);
+            }
+        })),
+    });
+
+    lost_dev.0.sync.removed.store(true, Ordering::Release);
+    assert_eq!(lost_queue.submit([]), SubmissionIndex::new(0));
+    assert!(lost_dev.0.error_hub.is_lost(), "Queue::submit loss must mark ErrorHub lost");
+    assert!(map_failed.load(Ordering::Acquire), "Queue::submit loss must fail pending map callbacks");
+    let (reason, msg) = lost_event
+        .lock()
+        .unwrap()
+        .take()
+        .expect("Queue::submit loss must invoke device-lost callback");
+    assert_eq!(reason, DeviceLostReason::Unknown);
+    assert!(msg.contains("Queue::submit"), "expected Queue::submit context in lost msg: {msg}");
+}
+
+fn open_warp_device() -> (exports::Device, exports::Queue) {
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    }))
+    .expect("WARP adapter on Windows DX12");
+    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+        .expect("open dx12 device")
+}
+
+#[test]
+fn dx12_upload_ring_retains_capacity_and_fifo_order() {
+    let (device, _queue) = open_warp_device();
+    let (ring, raw) = (super::super::upload::UploadRing::new(), &device.0.raw);
+    for serial in [5u64, 2, 4] {
+        drop(ring.alloc_upload_slice(raw, 64, 16).expect("alloc slab"));
+        ring.seal_active_serial(serial);
+    }
+    let (active_cap, in_flight_cap, active_s, in_flight_s) = ring.queue_state_for_test();
+    assert!(active_cap > 0 && in_flight_cap >= 3 && active_s.is_empty());
+    assert_eq!(in_flight_s, [5, 2, 4]);
+
+    ring.retire_up_to(2);
+    let (ac2, ic2, _, inf2) = ring.queue_state_for_test();
+    assert_eq!((ac2, ic2), (active_cap, in_flight_cap));
+    assert_eq!(inf2, [5, 4]);
+
+    for serial in 6..=10u64 {
+        let pinned = ring.alloc_upload_slice(raw, 64, 16).expect("alloc pinned");
+        ring.seal_active_serial(serial);
+        ring.retire_up_to(serial);
+        let (ac_mid, ic_mid, act_mid, inf_mid) = ring.queue_state_for_test();
+        assert_eq!((ac_mid, ic_mid), (active_cap, in_flight_cap));
+        assert!(act_mid == [serial] && inf_mid.is_empty());
+        drop(pinned);
+        ring.retire_up_to(serial);
+        let (ac, ic, act, inf) = ring.queue_state_for_test();
+        assert!((ac, ic) == (active_cap, in_flight_cap) && act.is_empty() && inf.is_empty());
+    }
+    assert_eq!((ring.stats().recycled_slabs, ring.stats().total_map_calls), (2, 3));
+
+    drop(ring.alloc_upload_slice(raw, 2 * 1024 * 1024 + 256, 256).expect("transient slab"));
+    ring.seal_active_serial(11);
+    ring.retire_up_to(11);
+    let (ac_t, ic_t, _, _) = ring.queue_state_for_test();
+    assert_eq!((ac_t, ic_t, ring.stats().recycled_slabs), (active_cap, in_flight_cap, 2));
+
+    drop(ring.alloc_upload_slice(raw, 64, 16).expect("unsealed slab"));
+    ring.retire_up_to(u64::MAX);
+    assert_eq!(ring.queue_state_for_test().2, [0]);
+}
+
+#[test]
+fn dx12_exports_inline_bind_group_view_table_and_pipeline_layout() {
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, ShaderStages,
+    };
+    for n in 0..=16usize {
+        let mut buf = rune_alloc::SmallBuf::<usize, 12>::with_capacity(n);
+        for i in 0..n { buf.push(i); }
+        assert_eq!(buf.spilled(), n > 12);
+        let got: Vec<usize> = buf.with_slice(|s| s.to_vec());
+        assert!(got.iter().copied().eq(0..n));
+    }
+
+    let (device, _queue) = open_warp_device();
+    let ubo = device.create_buffer(&BufferDescriptor {
+        label: Some("inline_ubo"), size: 256, usage: BufferUsages::UNIFORM, mapped_at_creation: false,
+    });
+    let (base_alloc, err_before) = (device.0.heaps.stats().general_allocated, device.error_gen());
+    for n in [0u32, 1, 7, 12, 16] {
+        let layout_entries: Vec<_> = (0..n).map(|i| BindGroupLayoutEntry {
+            binding: i,
+            visibility: if i < 8 { ShaderStages::VERTEX } else { ShaderStages::FRAGMENT },
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None,
+            },
+            count: None,
+        }).collect();
+        let entries: Vec<_> = (0..n)
+            .map(|i| exports::BindGroupEntry { binding: i, resource: ubo.as_entire_binding() })
+            .collect();
+        let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+            label: None, entries: &layout_entries,
+        });
+        let bg = device.create_bind_group(&exports::BindGroupDescriptor {
+            label: None, layout: &bgl, entries: &entries,
+        });
+        let raw_bg = bg.raw.as_ref().expect("valid bind group");
+        assert_eq!(raw_bg.view_table.map(|h| h.count), (n > 0).then_some(n));
+        assert_eq!(device.0.heaps.stats().general_allocated, base_alloc + n);
+        drop(bg);
+        assert_eq!(device.0.heaps.stats().general_allocated, base_alloc);
+    }
+    assert_eq!(device.0.heaps.stage.lock().unwrap().capacity(), 0);
+    assert_eq!(device.error_gen(), err_before);
+
+    let bgl0 = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[] });
+    let pl0 = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 0 });
+    let pl4 = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl0); 4], immediate_size: 0 });
+    assert!(pl0.raw.is_some() && pl4.raw.is_some());
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let pl5 = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl0); 5], immediate_size: 0 });
+    assert!(pl5.raw.is_none() && rune_core::task::block_on(scope.pop()).is_some());
 }

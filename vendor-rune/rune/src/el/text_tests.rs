@@ -150,7 +150,7 @@ fn set_content_drops_the_old_strings_isolates_and_inline_ranges() {
         .inline(5, InlineBox::new(24.0, 18.0), el());
     label.set_content("hi");
     let t = label.text.as_ref().unwrap();
-    assert!(t.cold.isolates.is_empty(), "the old string's isolate must not slice the new one");
+    assert!(t.cold.isolates.is_none(), "the old string's isolate must not slice the new one");
     assert!(t.cold.inline_boxes.is_empty(), "no inline run keeps an old byte offset");
     assert!(t.cold.inline_anchors.is_empty(), "no authored anchor keeps an old byte offset");
     // Flattening for the next commit must not slice "hi" at the old bytes.
@@ -226,6 +226,6 @@ fn single_line_input_enables_flex_shrink_and_zero_min_width_without_clobbering_o
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay packed at 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must stay packed at 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must stay <= 104 bytes");
     }
 }

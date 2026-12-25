@@ -2,9 +2,9 @@
 //! upload spans already classified during shadow diff, patched slot, and block-hash walks.
 
 use super::block_hash::{
-    BlockDigest, changes_layer_structure, classify_patched_span, classify_shadow_span,
-    diff_with_hashes_with, diff_with_shadow_with, digest_all, hash_block_batch_and_images,
-    index_in_scopes, write_patched_slots_with,
+    BlockDigest, MAX_COALESCE_GAP, changes_layer_structure, classify_patched_span,
+    classify_shadow_span, diff_with_hashes_with, diff_with_shadow_with, digest_all,
+    hash_block_batch_and_images, index_in_scopes, write_patched_slots_with,
 };
 use super::image_fast::{
     SpanImageScan, is_promotable_unit_image, prepare_promoted_subslice_with_scan,
@@ -198,7 +198,7 @@ fn ref_diff_with_shadow(
             outcome.first_changed = Some(first);
         }
         match &mut open {
-            Some(o) if first <= o.end + BLOCK => o.end = last,
+            Some(o) if first <= o.end + MAX_COALESCE_GAP as usize => o.end = last,
             _ => {
                 if let Some(o) = open.replace(first..last) {
                     flush(&mut held, &mut scratch, &mut writes, o, &mut outcome);
@@ -211,7 +211,7 @@ fn ref_diff_with_shadow(
     }
     if next.len() > shared {
         match &mut open {
-            Some(o) if shared <= o.end + BLOCK => o.end = next.len(),
+            Some(o) if shared <= o.end + MAX_COALESCE_GAP as usize => o.end = next.len(),
             _ => {
                 if let Some(o) = open.replace(shared..next.len()) {
                     flush(&mut held, &mut scratch, &mut writes, o, &mut outcome);
@@ -240,6 +240,7 @@ fn ref_diff_with_hashes(
     let (mut spans, mut written) = (0u64, 0u64);
     let shared_blocks = new_blocks.min(hashes.len());
     hashes.resize(new_blocks, BlockDigest::ZERO);
+    let mut first_changed: Option<usize> = None;
     let mut open: Option<std::ops::Range<usize>> = None;
     for b in 0..new_blocks {
         let start = b * BLOCK;
@@ -254,6 +255,9 @@ fn ref_diff_with_hashes(
                 });
             }
             continue;
+        }
+        if first_changed.is_none() {
+            first_changed = Some(start);
         }
         let batch_hash = hash_block_batch(&next[start..end]);
         if b >= shared_blocks || hashes[b].batch != batch_hash {
@@ -282,7 +286,12 @@ fn ref_diff_with_hashes(
         });
     }
     let cap = scratch.capacity();
-    (DiffOutcome::full(changed, rebatch, spans, written), writes, hashes, cap)
+    let shared = next.len().min(prev.len());
+    let mut outcome = DiffOutcome::full(changed, rebatch, spans, written);
+    outcome.first_changed = first_changed
+        .map(|fc| fc.min(shared))
+        .or_else(|| (next.len() != prev.len()).then_some(shared));
+    (outcome, writes, hashes, cap)
 }
 
 fn assert_shadow_and_hash_parity(
@@ -732,7 +741,7 @@ fn renderer_upload_paths_preserve_batch_counts_promotion_and_loss_recovery() {
     assert_eq!(
         sr1.bytes - sr0.bytes,
         (geom.len() * size_of::<Instance>() + std::mem::size_of::<crate::render::Globals>()) as u64
-            + rune_render::layers::slab::PROJ_BYTES,
+            + rune_render_fx::layers::slab::PROJ_BYTES,
         "full recovery re-upload writes all instances, reset globals, and 16 B fallback projection",
     );
     assert_eq!(

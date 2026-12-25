@@ -10,8 +10,7 @@ const DT: f64 = 1.0 / 60.0;
 fn offset_y<S>(rt: &Runtime<S>, path: &str) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path == path)
         .unwrap_or_else(|| panic!("missing scroll node {path}"))
         .id;
@@ -21,8 +20,7 @@ fn offset_y<S>(rt: &Runtime<S>, path: &str) -> f64 {
 fn offset_x<S>(rt: &Runtime<S>, path: &str) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path == path)
         .unwrap_or_else(|| panic!("missing scroll node {path}"))
         .id;
@@ -129,15 +127,12 @@ fn forward_wheel_to_scrolls_sibling_viewport_with_notch_glide_and_chaining() {
     let builds_before = rt.state.builds.get();
     rt.wheel_event(WheelEvent::new(0.0, -60.0).at(30.0, 100.0).notch(true));
     assert!(rt.frame(DT), "first frame after forwarded whole notch starts glide");
-    assert_eq!(
-        offset_y(&rt, "root/page/body/area/transcript"),
-        0.0,
-        "default Chromium curve begins from rest on frame 0"
-    );
+    let first = offset_y(&rt, "root/page/body/area/transcript");
+    assert!(first > 0.0 && first < 60.0, "default Chromium curve moves on frame 0: {first}");
     let animating = rt.frame(DT);
     assert!(animating, "forwarded whole notch must ease when wheel_glide is enabled");
     let mid = offset_y(&rt, "root/page/body/area/transcript");
-    assert!(mid > 0.0 && mid < 60.0, "expected mid-glide offset in (0, 60), got {mid}");
+    assert!(mid > first && mid < 60.0, "expected mid-glide offset in ({first}, 60), got {mid}");
     assert_eq!(rt.state.builds.get(), builds_before, "returning false skips view rebuild");
     assert_eq!(rt.state.outer_calls, 0, "forwarding must not bubble to outer on_wheel");
     settle_frames(&mut rt, 120);
@@ -956,4 +951,37 @@ fn wheel_and_touch_wheel_fold_and_retract_retained_only() {
             "touch-wheel (release={release_inner}) must not leak retained_only to outer handler"
         );
     }
+}
+
+#[test]
+fn forward_wheel_event_to_applies_transformed_deltas_and_snaps_pixels() {
+    assert_eq!((WheelEvent::new(1.3, -2.7).snap_deltas(2.0).dx, WheelEvent::new(1.3, -2.7).snap_deltas(2.0).dy), (1.5, -2.5));
+    assert_eq!(WheelEvent::new(1.3, -2.7).snap_deltas(0.0).dx, 1.3);
+    fn view(_: &usize, _: &mut crate::Cx<usize>) -> El {
+        row().size(200.0, 100.0)
+            .child(el().key("proxy").size(50.0, 100.0).on_wheel(|n: &mut usize, mut ev, tx| {
+                *n += 1;
+                ev.dy = ev.ticks.map_or(ev.dy * 2.0, |t| t * -40.0);
+                ev.precise = true;
+                tx.forward_wheel_event_to("vp", ev.snap_deltas(2.0));
+                false
+            }))
+            .child(col().key("vp").size(150.0, 100.0).scroll(ScrollSpec { stick_bottom: false }).child(el().size(150.0, 600.0)))
+    }
+    let mut rt = Runtime::new(0usize, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.wheel_event(WheelEvent::new(0.0, -5.0).at(25.0, 50.0).ticks(Some(1.0)));
+    rt.frame(DT);
+    let y0 = rt.scroll_offset_f64("vp").map_or(0.0, |o| o.1);
+    assert!(y0 >= 39.0, "expected forwarded 40pt scroll delta, got {y0}");
+    // Consecutive phased deltas must all pass through the handler's snapping/scale policy.
+    rt.state = 0;
+    for (phase, dy) in [(GesturePhase::Began, -1.3), (GesturePhase::Moved, -2.7), (GesturePhase::Moved, -3.3), (GesturePhase::Ended, 0.0)] {
+        rt.wheel_event(WheelEvent::new(0.0, dy).at(25.0, 50.0).phase(phase).precise(true));
+        rt.frame(DT);
+    }
+    let y1 = rt.scroll_offset_f64("vp").map_or(0.0, |o| o.1);
+    assert_eq!(rt.state, 4, "every delta of the forwarded gesture must invoke on_wheel");
+    // (-2.6 -> -2.5), (-5.4 -> -5.5), (-6.6 -> -6.5) => total +14.5.
+    assert!((y1 - y0 - 14.5).abs() < 0.05, "expected +14.5 snapped scroll, got {}", y1 - y0);
 }

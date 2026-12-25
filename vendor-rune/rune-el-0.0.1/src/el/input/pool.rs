@@ -4,12 +4,22 @@
 //! inputs alongside one isolated large-document slot (`512 KiB < cap <= 64 MiB`) so typing in
 //! sibling Find/Search fields never evicts a warm multi-megabyte editor buffer (and vice versa).
 
-use super::InputSpec;
+use crate::color::Color;
+use crate::el::{DEFAULT_SELECTION, SharedSpans};
+
+use super::{InputMode, InputModelFlags, InputSpec, MultiCaretClick, WritingTools};
 
 const INPUT_SPEC_POOL_SMALL_SLOTS: usize = 4;
 const MAX_INPUT_SPEC_POOL_SMALL_TEXT_CAP: usize = 512 * 1024;
 const MAX_INPUT_SPEC_POOL_SMALL_TOTAL_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_SPEC_POOL_LARGE_TEXT_CAP: usize = 64 * 1024 * 1024;
+
+/// Estimated allocation size of one `SharedBox<TextEdit>` (`RcInner`: strong + weak counters + value).
+const TEXT_EDIT_RC_BYTES: usize =
+    std::mem::size_of::<crate::edit::TextEdit>() + 2 * std::mem::size_of::<usize>();
+
+/// Fixed heap bytes retained per parked `Box<InputSpec>` slot (excluding `edit.text`'s buffer).
+const INPUT_SPEC_SLOT_BYTES: usize = std::mem::size_of::<InputSpec>() + TEXT_EDIT_RC_BYTES;
 
 static INPUT_SPEC_POOL_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.el.input_pool");
 
@@ -41,7 +51,7 @@ impl InputSpecPool {
 
     #[inline]
     fn slot_bytes(spec: &InputSpec) -> usize {
-        std::mem::size_of::<InputSpec>().saturating_add(spec.edit.text.capacity())
+        INPUT_SPEC_SLOT_BYTES.saturating_add(spec.edit.text.capacity())
     }
 
     #[inline]
@@ -60,7 +70,7 @@ impl InputSpecPool {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static INPUT_SPEC_POOL: std::cell::RefCell<InputSpecPool> =
         const { std::cell::RefCell::new(InputSpecPool::new()) };
     static INPUT_POOL_HOOKS_REGISTERED: std::cell::Cell<bool> =
@@ -108,7 +118,7 @@ impl InputSpec {
             .flatten()
     }
 
-    #[doc(hidden)] pub fn take_pooled(model_id: u64) -> Option<Box<Self>> {
+    pub(super) fn take_pooled(model_id: u64) -> Option<Box<Self>> {
         let taken = Self::take_pooled_raw(model_id);
         #[cfg(any(test, feature = "test-helpers"))]
         if taken.is_some() {
@@ -124,11 +134,16 @@ impl InputSpec {
     }
 
     #[doc(hidden)] pub fn recycle_box(model_id: u64, mut spec: Box<Self>) {
+        if spec.edit.is_secure() || spec.secure {
+            Self::evict_model_from_pool(model_id);
+            return;
+        }
+        // Never clone a still-shared snapshot (or evict another parked slot) just to recycle it.
+        if !spec.is_edit_unique() {
+            return;
+        }
         let cap = spec.edit.text.capacity();
-        if spec.edit.is_secure()
-            || cap > MAX_INPUT_SPEC_POOL_LARGE_TEXT_CAP
-            || !spec.reset_for_pool()
-        {
+        if cap > MAX_INPUT_SPEC_POOL_LARGE_TEXT_CAP || !spec.reset_for_pool() {
             Self::evict_model_from_pool(model_id);
             return;
         }
@@ -252,5 +267,98 @@ impl InputSpec {
     #[doc(hidden)] pub fn reset_pool_stats() {
         INPUT_POOL_HITS.try_with(|c| c.set(0)).ok();
         INPUT_POOL_MISSES.try_with(|c| c.set(0)).ok();
+    }
+}
+
+impl InputSpec {
+    /// Resets every non-`edit` field to match [`InputSpec::new`], dropping all closures, vectors,
+    /// and overrides strictly outside any pool borrow while keeping `edit.text`'s heap capacity.
+    /// Returns `false` if `self` is secure or shares its `TextEdit` snapshot with another owner so
+    /// secure specs drop and wipe immediately and shared snapshots are never cloned to recycle.
+    #[doc(hidden)] pub fn reset_for_pool(&mut self) -> bool {
+        if self.secure
+            || self.edit.is_secure()
+            || !self.is_edit_unique()
+            || !self.edit.reset_for_non_secure_pool()
+        {
+            return false;
+        }
+        self.animate_layout = false;
+        self.placeholder = String::new();
+        self.placeholder_color = Color::WHITE.alpha(0.4);
+        self.placeholder_style = None;
+        self.caret = Color::WHITE;
+        self.selection = DEFAULT_SELECTION;
+        self.single_line = false;
+        self.input_budget = None;
+        self.placeholder_inked = false;
+        self.caret_inked = false;
+        self.caret_blink = true;
+        self.caret_style = None;
+        self.selection_inked = false;
+        self.model_flags = InputModelFlags::default();
+        self.revealed_override = None;
+        self.line_home_end_override = None;
+        self.return_inserts_newline_override = None;
+        self.concealed_override = None;
+        self.replacements_override = None;
+        self.byte_order_override = None;
+        self.viewport_text_fill = None;
+        self.decorations = SharedSpans::EMPTY;
+        self.decoration_strikes = Vec::new();
+        self.decoration_double_strikes = Vec::new();
+        self.decoration_double_underlines = Vec::new();
+        self.decoration_overlines = Vec::new();
+        self.decoration_lines = Vec::new();
+        self.highlights = Vec::new();
+        self.line_fills = Vec::new();
+        self.line_widgets = Vec::new();
+        self.line_layouts = Vec::new();
+        self.no_wrap_ranges = Vec::new();
+        self.span_styles = Vec::new();
+        self.rich_style = crate::edit::RichStyle::default();
+        self.code_block_style = crate::edit::CodeBlockStyle::DEFAULT;
+        self.pill_icon = None;
+        self.pill_image = None;
+        self.pill_inline_image = None;
+        self.pill_style = None;
+        self.pill_copy_text = None;
+        self.on_pill_press = None;
+        self.on_pill_secondary = None;
+        self.on_input_press = None;
+        self.access = None;
+        self.submit = None;
+        self.key = None;
+        self.change = None;
+        self.selection_change = None;
+        self.paste = None;
+        self.copy = None;
+        self.adaptive_glyph = None;
+        self.field_menu = None;
+        self.field_menu_disabled = false;
+        self.spellcheck = false;
+        self.spellcheck_skip = Vec::new();
+        self.reveal_caret_on_focus = false;
+        self.select_all_on_focus = false;
+        self.drag_selection = true;
+        self.accepts_text_drop = true;
+        self.indent_with_tab = true;
+        self.coalesce_edits = false;
+        self.multi_caret_click = MultiCaretClick::Off;
+        self.read_only = false;
+        self.selectable = false;
+        self.local_only = false;
+        self.secure = false;
+        self.selection_style = None;
+        self.input_mode = InputMode::Text;
+        self.enter_key_hint = None;
+        self.autofill = None;
+        self.autocapitalize = None;
+        self.autocorrect = None;
+        self.writing_tools = WritingTools::Default;
+        self.substitutions_override = None;
+        self.text_replacements = None;
+        self.geometry = None;
+        true
     }
 }

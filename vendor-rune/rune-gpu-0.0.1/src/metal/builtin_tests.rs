@@ -37,7 +37,7 @@ fn core_and_effects_metallibs_are_valid_and_macos_core_stays_lean() {
         core_macos.len(),
         100 * 1024,
     );
-    // iOS keeps uber (classic + windfoil) alongside the 7 flat-frame core shaders, while still
+    // iOS keeps uber (classic + windfoil) alongside the 8 flat-frame core shaders, while still
     // excluding effects, rune-fx, rune-light, and rune-media.
     assert!(
         core_ios.len() < 220 * 1024 && core_ios_sim.len() < 220 * 1024,
@@ -66,13 +66,13 @@ fn core_and_effects_tables_are_sorted_unique_and_strictly_disjoint() {
 
     assert_eq!(
         macos_sources.len(),
-        7,
-        "expected 7 flat-frame core macOS shaders (no effects/fx/light/media/uber)"
+        8,
+        "expected 8 flat-frame core macOS shaders (no effects/fx/light/media/uber)"
     );
     assert_eq!(
         ios_sources.len(),
-        9,
-        "expected 9 core iOS shaders (7 flat-frame core + 2 uber)"
+        10,
+        "expected 10 core iOS shaders (8 flat-frame core + 2 uber)"
     );
     assert_eq!(
         effects_sources.len(),
@@ -290,7 +290,7 @@ fn register_builtin_library_is_idempotent_and_resolves_registered_entries() {
 #[test]
 fn transparent_clear_shader_hits_precompiled_metallib_key() {
     use super::shader::{EntryPointResources, Ir, Point, ShaderStage};
-    // Exact WGSL from crates/rune-render/src/damaged/retained/blit.rs (CLEAR_WGSL)
+    // Exact WGSL from crates/rune-render-core/src/damaged/retained/blit.rs (CLEAR_WGSL)
     // and ShaderRuntimeChecks::checked() must produce keys present in MACOS_FUNCTIONS.
     let checks_dbg = format!("{:?}", crate::types::ShaderRuntimeChecks::checked());
     assert!(
@@ -320,4 +320,132 @@ fn transparent_clear_shader_hits_precompiled_metallib_key() {
     let fs_key = builtin::key(&ir, &Point { kind: ShaderStage::Fragment, entry: Some("fs"), constants: &[] }, &empty, false);
     assert!(builtin::has_function_key(&vs_key), "missing precompiled clear vs key {vs_key}");
     assert!(builtin::has_function_key(&fs_key), "missing precompiled clear fs key {fs_key}");
+}
+
+#[test]
+fn builtin_key_is_inline_copy_and_matches_legacy_format_and_btree_debug() {
+    use std::collections::BTreeMap;
+
+    use super::builtin::BuiltinKey;
+    use super::shader::{
+        BindExternalTextureTarget, BindSamplerTarget, BindTarget, EntryPointResources, Ir, Point,
+        ResourceBinding, ShaderStage, Slot,
+    };
+    use crate::types::ShaderRuntimeChecks;
+
+    fn legacy_debug(
+        resources: BTreeMap<ResourceBinding, BindTarget>,
+        immediates_buffer: Option<Slot>,
+        sizes_buffer: Option<Slot>,
+    ) -> (String, String) {
+        #[derive(Debug)]
+        struct EntryPointResources {
+            resources: BTreeMap<ResourceBinding, BindTarget>,
+            immediates_buffer: Option<Slot>,
+            sizes_buffer: Option<Slot>,
+        }
+        let legacy = EntryPointResources { resources, immediates_buffer, sizes_buffer };
+        assert!(legacy.resources.len() <= 64);
+        assert_eq!(legacy.immediates_buffer, immediates_buffer);
+        assert_eq!(legacy.sizes_buffer, sizes_buffer);
+        (format!("{legacy:?}"), format!("{legacy:#?}"))
+    }
+
+    assert_eq!(std::mem::size_of::<BuiltinKey>(), 33);
+    assert_eq!(std::mem::align_of::<BuiltinKey>(), 1);
+
+    let sample_entries = [
+        (ResourceBinding { group: 1, binding: 4 }, BindTarget {
+            external_texture: Some(BindExternalTextureTarget { planes: [1, 2, 3], params: 4 }),
+            ..Default::default()
+        }),
+        (ResourceBinding { group: 0, binding: 0 }, BindTarget {
+            buffer: Some(1),
+            mutable: false,
+            ..Default::default()
+        }),
+        (ResourceBinding { group: 0, binding: 2 }, BindTarget {
+            sampler: Some(BindSamplerTarget::Resource(0)),
+            ..Default::default()
+        }),
+        (ResourceBinding { group: 0, binding: 0 }, BindTarget {
+            buffer: Some(2),
+            mutable: true,
+            ..Default::default()
+        }),
+        (ResourceBinding { group: 0, binding: 1 }, BindTarget {
+            texture: Some(0),
+            ..Default::default()
+        }),
+    ];
+
+    let mut populated = EntryPointResources {
+        immediates_buffer: Some(0),
+        sizes_buffer: Some(5),
+        ..Default::default()
+    };
+    let mut populated_map = BTreeMap::new();
+    for (binding, target) in sample_entries {
+        populated.insert(binding, target.clone());
+        populated_map.insert(binding, target);
+    }
+    assert_eq!(populated.resources.len(), 4);
+    assert!(!populated.resources.spilled());
+    let (pop_dbg, pop_pretty) = legacy_debug(populated_map, Some(0), Some(5));
+    assert_eq!(format!("{populated:?}"), pop_dbg);
+    assert_eq!(format!("{populated:#?}"), pop_pretty);
+
+    let mut spilled = EntryPointResources::default();
+    let mut spilled_map = BTreeMap::new();
+    for (step, idx) in [9u32, 3, 0, 7, 5, 8, 1, 6, 4, 2, 3, 9, 0].into_iter().enumerate() {
+        let binding = ResourceBinding { group: idx / 5, binding: idx % 5 };
+        let target = BindTarget {
+            buffer: Some(step as u8),
+            mutable: step % 2 == 1,
+            ..Default::default()
+        };
+        spilled.insert(binding, target.clone());
+        spilled_map.insert(binding, target);
+    }
+    assert_eq!(spilled.resources.len(), 10);
+    assert!(spilled.resources.spilled());
+    let mut asc = EntryPointResources::default();
+    for (&binding, target) in &spilled_map {
+        asc.insert(binding, target.clone());
+    }
+    assert_eq!(spilled, asc);
+    let (spill_dbg, spill_pretty) = legacy_debug(spilled_map, None, None);
+    assert_eq!(format!("{spilled:?}"), spill_dbg);
+    assert_eq!(format!("{spilled:#?}"), spill_pretty);
+
+    let empty = EntryPointResources::default();
+    let (empty_dbg, empty_pretty) = legacy_debug(BTreeMap::new(), None, None);
+    assert_eq!(format!("{empty:?}"), empty_dbg);
+    assert_eq!(format!("{empty:#?}"), empty_pretty);
+
+    let empty_constants: &[(&str, f64)] = &[];
+    let some_constants: &[(&str, f64)] = &[("mode", 2.0), ("scale", 0.5)];
+    for (kind, entry, constants, checks, points, resources, res_dbg) in [
+        (ShaderStage::Vertex, None, empty_constants, ShaderRuntimeChecks::checked(), false, &empty, &empty_dbg),
+        (ShaderStage::Fragment, Some("fs_main"), some_constants, ShaderRuntimeChecks::checked(), true, &populated, &pop_dbg),
+        (ShaderStage::Compute, Some("cs"), empty_constants, ShaderRuntimeChecks::unchecked(), false, &spilled, &spill_dbg),
+    ] {
+        let ir = Ir::for_key_test("@compute @workgroup_size(1) fn cs() {}", checks);
+        let point = Point { kind, entry, constants };
+        let key = builtin::key(&ir, &point, resources, points);
+        let copied: BuiltinKey = key;
+        let mut hasher = rune_core::blake3::Hasher::new();
+        hasher.update(ir.hash.as_bytes());
+        hasher.update(
+            format!("{kind:?}|{entry:?}|{constants:?}|{checks:?}|{points}|{res_dbg}").as_bytes(),
+        );
+        let expected = format!("k{}", &hasher.finalize().to_hex()[..32]);
+        assert_eq!(key.as_str(), expected.as_str());
+        assert_eq!(copied.as_str(), expected.as_str());
+        let deref_str: &str = &key;
+        assert_eq!(deref_str, expected.as_str());
+        assert_eq!(format!("{key}"), expected);
+        assert_eq!(format!("{key:?}"), format!("{expected:?}"));
+        assert_eq!(key, copied);
+    }
 }

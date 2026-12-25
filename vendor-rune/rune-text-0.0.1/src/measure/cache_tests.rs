@@ -108,9 +108,15 @@ fn invalidates_on_families_emoji_add_font_pretty_wrap_guards_and_isolation() {
     let mono_style = TextStyle::new(14.0, 400.0).mono();
     let sans_style = TextStyle::new(14.0, 400.0);
 
+    // Warm lazy `ui-monospace` loading once so the first probe below does not change
+    // `collection_epoch` / `files_len` mid-measure and discard its cache insertion.
+    let _ = lend(&mut ts, || measure("warmup", &[], mono_style, None));
+    clear_cache();
+
     // 1. set_families invalidates immediately.
     let s0 = scope_of(&ts);
     let _ = lend(&mut ts, || measure("iiiiiiiiii", &[], mono_style, None));
+    assert_eq!(scope_of(&ts), s0, "warmed mono measurement must keep shared scope stable");
     assert!(cache_len_for_test() > 0);
     assert!(ts.set_families("Inter", "Inter"));
     let s1 = scope_of(&ts);
@@ -416,4 +422,57 @@ fn non_finite_styles_max_widths_and_scales_hit_cache_and_stay_finite() {
         assert!(got.0.is_finite() && got.1.is_finite(), "non-finite measure for scale={bad_scale:?}");
         assert_eq!((got.0.to_bits(), got.1.to_bits()), (expected.0.to_bits(), expected.1.to_bits()));
     }
+}
+
+#[test]
+fn cached_measure_config_hash_invalidates_and_get_tracks_last_capacity_changes() {
+    let mut ts = TextSystem::with_config(FontConfig::new().families("Inter", "Inter").system_fonts(false));
+    assert!(ts.measure_config.get().is_none());
+    let h0 = ts.measure_config_hash();
+    assert!(ts.measure_config.get().is_some());
+    assert_eq!(ts.measure_config_hash(), h0);
+
+    // `lazy_pua_reg_epoch` and `has_embedded_inter` can change without bumping `invalidation_epoch`;
+    // both must still invalidate the cached fingerprint.
+    let inv0 = ts.font_state.invalidation_epoch;
+    ts.font_state.lazy_pua_reg_epoch = ts.font_state.lazy_pua_reg_epoch.wrapping_add(1);
+    assert_eq!(ts.font_state.invalidation_epoch, inv0);
+    let h1 = ts.measure_config_hash();
+    assert_ne!(h1, h0, "lazy_pua_reg_epoch must invalidate cached measure_config_hash");
+
+    ts.font_state.has_embedded_inter = !ts.font_state.has_embedded_inter;
+    let h2 = ts.measure_config_hash();
+    assert_ne!(h2, h1, "has_embedded_inter must invalidate cached measure_config_hash");
+
+    ts.apply_emoji_family(Some("Twemoji"));
+    let h3 = ts.measure_config_hash();
+    assert_ne!(h3, h2, "invalidation_epoch bump must invalidate cached measure_config_hash");
+
+    // `MeasureCache::get` keeps `lease` synced when `last.text` shrinks, stays flat, or grows.
+    let mut cache = MeasureCache::default();
+    let meta = MeasureKey {
+        kind: MeasureKind::Measure,
+        max_width_bits: None,
+        options_bits: 0,
+        language: None,
+        style: StyleKey::from(TextStyle::new(14.0, 400.0)),
+    };
+    let short = "hi";
+    let short_h = MeasureCache::hash_key(short, meta);
+    let short2 = "ok";
+    let short2_h = MeasureCache::hash_key(short2, meta);
+    let long = "x".repeat(512);
+    let long_h = MeasureCache::hash_key(&long, meta);
+    cache.insert(short_h, short, meta, (10.0, 16.0));
+    cache.insert(short2_h, short2, meta, (12.0, 16.0));
+    cache.insert(long_h, &long, meta, (512.0, 16.0));
+    assert_eq!(cache.lease.bytes(), cache.heap_bytes());
+
+    assert_eq!(cache.get(short_h, short, meta), Some((10.0, 16.0)));
+    assert_eq!(cache.lease.bytes(), cache.heap_bytes(), "shrink on hit must sync gauge");
+    assert_eq!(cache.get(short2_h, short2, meta), Some((12.0, 16.0)));
+    assert_eq!(cache.lease.bytes(), cache.heap_bytes(), "same-capacity hit keeps gauge exact");
+    assert_eq!(cache.get(long_h, &long, meta), Some((512.0, 16.0)));
+    assert_eq!(cache.lease.bytes(), cache.heap_bytes(), "grow on hit must sync gauge");
+    assert!(cache.heap_bytes() <= MAX_BYTES);
 }

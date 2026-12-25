@@ -12,10 +12,10 @@ use crate::{
 
 fn brute_authored_opaque(core: &RuntimeCore, mut j: usize) -> bool {
     loop {
-        if core.tree.nodes[j].vis.opacity <= 0.001 {
+        if core.tree.node(j).vis.opacity <= 0.001 {
             return false;
         }
-        let Some(p) = core.tree.nodes[j].parent() else {
+        let Some(p) = core.tree.node(j).parent() else {
             return true;
         };
         j = p;
@@ -27,7 +27,7 @@ fn brute_top_hit_where(core: &RuntimeCore, x: f32, y: f32, accept: impl Fn(usize
         if !core.hit_contains(id, r, x, y) {
             return None;
         }
-        let i = *core.tree.node_index.get(&id)?;
+        let i = core.tree.node_index.get(&id)?;
         (!core.subtree_exiting(i) && core.allowed(i) && accept(i)).then_some(i)
     })
 }
@@ -42,14 +42,14 @@ fn brute_point_in_modal_layer(
     if brute_top_hit_where(core, x, y, in_own).is_some() {
         return true;
     }
-    (0..core.tree.nodes.len()).any(|j| {
+    core.tree.iter_slot_nodes().any(|(j, n)| {
         in_own(j)
             && !core.subtree_exiting(j)
             && (j == layer.index
-                || core.tree.nodes[j].above.is_some()
-                || core.tree.nodes[j].is_portal_surface()
-                || core.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
-                || core.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
+                || n.above.is_some()
+                || n.is_portal_surface()
+                || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+                || n.focus.get().is_some_and(|f| f.enabled))
             && brute_authored_opaque(core, j)
             && core.node_contains(j, x, y)
     })
@@ -70,10 +70,10 @@ fn brute_point_in_host(
     if brute_authored_opaque(core, h) && core.node_contains(h, x, y) {
         return true;
     }
-    (0..core.tree.nodes.len()).any(|j| {
+    core.tree.iter_slot_nodes().any(|(j, n)| {
         host_nodes.get(j).copied().unwrap_or(false)
             && !core.subtree_exiting(j)
-            && !core.tree.nodes[j].above.as_ref().is_some_and(|a| a.backdrop)
+            && !n.above.as_ref().is_some_and(|a| a.backdrop)
             && brute_authored_opaque(core, j)
             && core.node_contains(j, x, y)
     })
@@ -113,41 +113,40 @@ fn brute_modal_at_point(core: &RuntimeCore, x: f32, y: f32) -> Option<usize> {
 }
 
 fn brute_covered_by_overlay_above(core: &RuntimeCore, i: usize, x: f32, y: f32) -> bool {
-    (i + 1..core.tree.nodes.len()).any(|j| {
+    (i + 1..core.tree.live_len()).any(|j| {
         core.allowed(j)
             && !core.subtree_exiting(j)
             && !core.subtree_unmounted(j)
-            && core.tree.nodes[j].above.as_ref().is_some_and(|a| !a.backdrop)
+            && core.tree.node(j).above.as_ref().is_some_and(|a| !a.backdrop)
             && brute_authored_opaque(core, j)
             && core.node_contains(j, x, y)
     })
 }
 
 fn brute_active_key_layer(core: &RuntimeCore) -> Option<usize> {
-    (0..core.tree.nodes.len()).rev().find(|&i| {
-        core.tree.nodes[i]
-            .handlers
+    core.tree.iter_slot_nodes().filter(|&(i, n)| {
+        n.handlers
             .get()
             .is_some_and(|h| h.key_layer.is_some() || h.key_layer_up.is_some())
             && core.allowed(i)
             && !core.subtree_exiting(i)
             && !core.subtree_unmounted(i)
-    })
+    }).map(|(i, _)| i).last()
 }
 
 fn brute_textbox_input(core: &RuntimeCore, i: usize) -> Option<usize> {
-    if core.tree.nodes[i].input.is_some() {
+    if core.tree.node(i).input.is_some() {
         return core.can_focus(i).then_some(i);
     }
-    if core.tree.nodes[i].role() != "textbox" {
+    if core.tree.node(i).role() != "textbox" {
         return None;
     }
-    let mut inputs = (0..core.tree.nodes.len()).filter(|&j| {
-        core.tree.nodes[j].input.is_some()
+    let mut inputs = core.tree.iter_slot_nodes().filter(|&(j, n)| {
+        n.input.is_some()
             && core.can_focus(j)
-            && std::iter::successors(core.tree.nodes[j].parent(), |&p| core.tree.nodes[p].parent())
+            && std::iter::successors(n.parent(), |&p| core.tree.node(p).parent())
                 .any(|p| p == i)
-    });
+    }).map(|(j, _)| j);
     let first = inputs.next()?;
     inputs.next().is_none().then_some(first)
 }
@@ -160,8 +159,8 @@ fn brute_chain_start(core: &RuntimeCore, x: f32, y: f32, skip_wheel_below: bool)
         if !core.hit_contains(id, r, x, y) {
             return None;
         }
-        let i = *core.tree.node_index.get(&id)?;
-        let ok = !skip_wheel_below || !core.tree.nodes[i].handlers.wheel_passes_below;
+        let i = core.tree.node_index.get(&id)?;
+        let ok = !skip_wheel_below || !core.tree.node(i).handlers.wheel_passes_below;
         (!core.subtree_exiting(i) && core.allowed(i) && ok).then_some(i)
     })
 }
@@ -176,7 +175,7 @@ fn brute_collect_hits(
     let mut out = Vec::new();
     let mut seen = HashSet::default();
     let resolve = |id: NodeId| {
-        let i = *core.tree.node_index.get(&id)?;
+        let i = core.tree.node_index.get(&id)?;
         (!core.subtree_exiting(i) && core.allowed(i)).then_some(i)
     };
     let mut push = |id: NodeId, r: [f32; 4]| {
@@ -229,7 +228,7 @@ fn assert_point_parity(core: &RuntimeCore, x: f32, y: f32, label: &str) {
     let want_hover = if modal_block.is_some() {
         None
     } else {
-        brute_top_hit_where(core, x, y, |i| !core.tree.nodes[i].focus.hover_below)
+        brute_top_hit_where(core, x, y, |i| !core.tree.node(i).focus.hover_below)
     };
     assert_eq!(core.top_hover_hit(x, y), want_hover, "{label}: top_hover_hit({x}, {y})");
 
@@ -251,7 +250,7 @@ fn assert_point_parity(core: &RuntimeCore, x: f32, y: f32, label: &str) {
     assert_eq!(got_help, want_help, "{label}: top_help_at({x}, {y})");
 
     let resolve = |id: NodeId| {
-        let i = *core.tree.node_index.get(&id)?;
+        let i = core.tree.node_index.get(&id)?;
         (!core.subtree_exiting(i) && core.allowed(i)).then_some(i)
     };
     let want_drop_or_hit = core.hit.top_drop_or_hit(|id, r| core.hit_contains(id, r, x, y), resolve);
@@ -460,7 +459,7 @@ fn parity_across_large_grid_wide_rows_tall_columns_z_layers_help_and_drops() {
     }
 
     // Check `covered_by_overlay_above` parity for sampled nodes and points.
-    for i in (0..rt.core().tree.nodes.len()).step_by(19) {
+    for (i, _) in rt.core().tree.iter_slot_nodes().step_by(19) {
         for &(x, y) in pts.iter().step_by(23) {
             assert_eq!(
                 rt.core().covered_by_overlay_above(i, x, y),
@@ -868,7 +867,7 @@ fn input_indices_parity_key_layers_press_modal_key_up_textbox_and_fallback() {
     rt.frame(0.0);
 
     // `textbox_input` parity on every node in the tree (single input, multi-input, non-textbox).
-    for i in 0..rt.core().tree.nodes.len() {
+    for (i, _) in rt.core().tree.iter_slot_nodes() {
         assert_eq!(rt.core().textbox_input(i), brute_textbox_input(rt.core(), i), "textbox_input({i})");
     }
     let single = rt.core().tree.selects_index("tb-single").expect("tb-single");

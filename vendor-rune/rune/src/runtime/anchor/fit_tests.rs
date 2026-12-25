@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use super::{cross_fit_bound, fit_bound, is_suppressed, unzoom_fit_bound};
+use super::{cross_fit_bound, fit_bound, is_suppressed_tree, unzoom_fit_bound};
 use crate::el::{Align, Anchor, GrowthSpec, Side, col, el, row};
 use crate::runtime::{MRect, Runtime};
 use crate::{Color, Cx, El, Env, ScrollSpec};
@@ -23,15 +23,16 @@ fn test_anchor(side: Side, gap: f32) -> Anchor {
         unscaled: false,
         round: false,
         backdrop: false,
+        flip: true,
+        flip_align: true,
+        shift: true,
     }
 }
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -42,22 +43,26 @@ fn rect_bits(r: MRect) -> [u32; 4] {
 fn assert_nodes_bit_exact<S: 'static>(rt_cand: &Runtime<S>, rt_ref: &Runtime<S>, label: &str) {
     let cand_core = rt_cand.core();
     let ref_core = rt_ref.core();
-    let cand_nodes = &cand_core.tree.nodes;
-    let ref_nodes = &ref_core.tree.nodes;
-    assert_eq!(cand_nodes.len(), ref_nodes.len(), "{label}: node count mismatch");
-    for (i, (a, b)) in cand_nodes.iter().zip(ref_nodes.iter()).enumerate() {
+    let cand_tree = &cand_core.tree;
+    let ref_tree = &ref_core.tree;
+    assert_eq!(cand_tree.live_len(), ref_tree.live_len(), "{label}: node count mismatch");
+    for (i, ((sa, a), (sb, b))) in cand_tree.walk_nodes().zip(ref_tree.walk_nodes()).enumerate() {
         let p = a.path.as_str();
         assert_eq!(p, b.path.as_str(), "{label}: path mismatch at {i}");
         assert_eq!(a.key, b.key, "{label}: key mismatch at {i} ({p:?})");
-        assert_eq!(a.parent(), b.parent(), "{label}: parent mismatch at {i} ({p:?})");
         assert_eq!(
-            rect_bits(a.local),
-            rect_bits(b.local),
+            a.parent().and_then(|pp| cand_tree.get_node(pp)).map(|n| n.path.as_str()),
+            b.parent().and_then(|pp| ref_tree.get_node(pp)).map(|n| n.path.as_str()),
+            "{label}: parent mismatch at {i} ({p:?})"
+        );
+        assert_eq!(
+            rect_bits(cand_core.node_local(sa)),
+            rect_bits(ref_core.node_local(sb)),
             "{label}: local mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            cand_core.node_target(sa).map(f32::to_bits),
+            ref_core.node_target(sb).map(f32::to_bits),
             "{label}: target mismatch at {i} ({p:?})"
         );
         let ra = a.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.resolved_anchor);
@@ -272,7 +277,7 @@ fn negative_and_sub_half_room_do_not_reclamp_zero_length_overlays() {
     }
     for key in ["pos-neg", "pos-sub"] {
         let idx = node_idx(&rt, key);
-        assert_eq!(rt.core().tree.nodes[idx].local.h, 0.0, "{key:?} must clamp to 0.0");
+        assert_eq!(rt.core().node_local(idx).h, 0.0, "{key:?} must clamp to 0.0");
         assert!(
             saved.iter().any(|&(i, _)| i == idx),
             "positive-length overlay {key:?} must be recorded in above_fit_styles"
@@ -372,10 +377,10 @@ fn zoomed_and_overflow_suppressed_sibling_fit_popovers_admit_bounded_remounts() 
     let zoomed_idx = node_idx(&rt_cand, "sib-pop-zoomed");
     let overflow_idx = node_idx(&rt_cand, "sib-pop-overflow");
     let zero_idx = node_idx(&rt_cand, "sib-pop-zero-room");
-    let got_h = rt_cand.core().tree.nodes[zoomed_idx].local.h;
+    let got_h = rt_cand.core().node_local(zoomed_idx).h;
     assert_eq!(got_h.to_bits(), want_h.to_bits(), "zoomed popover must use unzoomed ceiling");
     assert!(got_h * 1.4_f32 <= 464.0_f32, "re-zoomed height must stay <= window bound");
-    assert!(!is_suppressed(&rt_cand.core().tree.nodes[zoomed_idx]));
+    assert!(!is_suppressed_tree(zoomed_idx, &rt_cand.core().tree, rt_cand.core().geom()));
     assert!(
         rt_cand
             .core()
@@ -387,11 +392,11 @@ fn zoomed_and_overflow_suppressed_sibling_fit_popovers_admit_bounded_remounts() 
         "zoomed popover must be recorded in above_fit_styles"
     );
     assert!(
-        is_suppressed(&rt_cand.core().tree.nodes[overflow_idx]),
+        is_suppressed_tree(overflow_idx, &rt_cand.core().tree, rt_cand.core().geom()),
         "overflowing anchored_rect_fit popover must be suppressed"
     );
     assert_eq!(
-        rt_cand.core().tree.nodes[zero_idx].local.h, 0.0,
+        rt_cand.core().node_local(zero_idx).h, 0.0,
         "negative-room popover must clamp to 0.0"
     );
 

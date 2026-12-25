@@ -18,20 +18,21 @@ use super::{
 };
 
 const SCOPE_TAG_RETAINED: u64 = 0x7265_7461_696e_6564;
-const SCOPE_TAG_NAMED: u64 = 0x6e61_6d65_645f_6d65;
-const SCOPE_TAG_DIGEST: u64 = 0x6469_6765_7374_5f6d;
+pub(super) const SCOPE_TAG_NAMED: u64 = 0x6e61_6d65_645f_6d65;
+pub(super) const SCOPE_TAG_DIGEST: u64 = 0x6469_6765_7374_5f6d;
 
 mod vrow;
 
 #[cfg(any(test, feature = "test-helpers"))]
 use vrow::LAZY_VROW_HASHES;
-use vrow::current_virtual_row;
-#[doc(hidden)] pub use vrow::{in_virtual_row_lazy, virtual_list_seed};
+pub(super) use vrow::current_virtual_row;
+#[doc(hidden)] pub use vrow::{in_virtual_row_lazy, in_virtual_row_lazy_bytes, virtual_list_seed};
 pub use vrow::{
     VirtualRowResetGuard, VirtualRowScope, in_virtual_row_eager, restore_active_virtual_row,
 };
 
 /// Active enclosing memo/cached frame on `Scope::path`.
+#[cfg_attr(debug_assertions, derive(Clone))]
 #[doc(hidden)] pub enum ScopeFrame {
     Named {
         id: Rc<str>,
@@ -72,6 +73,8 @@ fn public_memo_id(id: &Rc<str>) -> Rc<str> {
 fn record_hit_on_entry(
     e: &mut Entry,
     gauges: &mut retention::MemoGauges,
+    retained_index: &mut rune_core::HashMap<u64, rune_core::HashSet<EntryKey>>,
+    retention: &mut retention::RetentionTrack,
     replayed: &mut Replayed,
     reads: &mut [Reads],
     nested_stack: &mut [Vec<EntryKey>],
@@ -81,14 +84,23 @@ fn record_hit_on_entry(
     virtual_row: u64,
     retained_region: u64,
 ) -> (BuiltRc, Option<Rc<str>>) {
-    e.pass = pass;
     if e.commit != keep_epoch {
         e.promoted = true;
         e.commit = keep_epoch;
     }
-    retention::revive_entry(gauges, e);
+    retention::touch_and_revive(gauges, retention, e, pass);
     e.virtual_row = virtual_row;
-    e.set_retained_region(retained_region);
+    let prev_region = e.cold.retained_region;
+    if prev_region != retained_region {
+        if prev_region != 0 {
+            retention::remove_retained_key(retained_index, prev_region, &e.id);
+        }
+        if retained_region != 0 {
+            retained_index.entry(retained_region).or_default().insert(e.id.clone());
+        }
+        e.set_retained_region(retained_region);
+        retention.invalidate();
+    }
     if let Some(r) = e.reads.get() {
         r.replay_cx(replayed);
         note_reads(reads, &r.cx, &r.states, &r.deps, &r.deferred);
@@ -139,6 +151,8 @@ fn finish_entry_reuse(
     let out = record_hit_on_entry(
         e,
         &mut s.cache.gauges,
+        &mut s.cache.retained_index,
+        &mut s.cache.retention,
         &mut s.replayed,
         &mut s.reads,
         &mut s.nested,
@@ -185,7 +199,7 @@ pub fn current_memo_site_id() -> Option<u64> {
 }
 
 #[inline]
-fn current_scope_hash(path: &[ScopeFrame], retained_region: u64) -> u64 {
+pub(super) fn current_scope_hash(path: &[ScopeFrame], retained_region: u64) -> u64 {
     if let Some(frame) = path.last() {
         let (base, frame_retained) = match frame {
             ScopeFrame::Named { scope_hash, retained_region, .. }
@@ -203,7 +217,7 @@ fn current_scope_hash(path: &[ScopeFrame], retained_region: u64) -> u64 {
 }
 
 #[inline]
-fn current_owner_path(path: &[ScopeFrame]) -> Option<Rc<str>> {
+pub(super) fn current_owner_path(path: &[ScopeFrame]) -> Option<Rc<str>> {
     match path.last()? {
         ScopeFrame::Named { id, .. } => Some(id.clone()),
         ScopeFrame::Digest { owner_path, .. } => owner_path.clone(),
@@ -297,7 +311,7 @@ fn ensure_digest_prefix(path: &mut [ScopeFrame], buf: &mut String) -> Rc<str> {
 /// Writes the active nesting prefix (`<parent>/`, `\0r<region>/`, and/or `\0v<row>/`) into
 /// `scratch`; returns `true` when a prefix was written. `public_memo_id` strips `\0`-prefixed
 /// segments.
-fn write_scope_prefix(
+pub(super) fn write_scope_prefix(
     scratch: &mut String,
     path: &mut [ScopeFrame],
     retained_region: u64,
@@ -407,6 +421,8 @@ fn write_scope_prefix(
                             reused = Some(record_hit_on_entry(
                                 e,
                                 &mut s.cache.gauges,
+                                &mut s.cache.retained_index,
+                                &mut s.cache.retention,
                                 &mut s.replayed,
                                 &mut s.reads,
                                 &mut s.nested,
@@ -502,7 +518,6 @@ fn write_scope_prefix(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn finish_build(
     el: El,
     id: EntryKey,
@@ -510,8 +525,7 @@ fn write_scope_prefix(
     store: bool,
     region: bool,
     named: bool,
-    states: Vec<(u64, u64)>,
-    deps: Vec<crate::tracked::RecordedDep>,
+    tracked_scope: Option<crate::tracked::ReadScope>,
 ) -> El {
     SCOPES.with_borrow_mut(|scopes| {
         let Some(s) = scopes.last_mut() else {
@@ -525,21 +539,10 @@ fn write_scope_prefix(
         };
         let nested = s.nested.pop().unwrap_or_default();
         let mut reads = s.reads.pop().unwrap_or_default();
-        if !states.is_empty() {
-            if reads.states.capacity() == 0 {
-                reads.states = states;
-            } else {
-                reads.states.extend(states);
-            }
+        if let Some(ts) = tracked_scope {
+            ts.finish_generational_into(&mut reads.states, &mut reads.deps);
         }
         dedup_states(&mut reads.states);
-        if !deps.is_empty() {
-            if reads.deps.capacity() == 0 {
-                reads.deps = deps;
-            } else {
-                reads.deps.extend(deps);
-            }
-        }
         dedup_deps(&mut reads.deps);
         if !reads.is_empty() {
             note_reads(
@@ -642,9 +645,13 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::WindowWidth(_) => "window_width".into(),
             Read::WindowHeight(_) => "window_height".into(),
             Read::VisibleViewport(_) => "visible_viewport".into(),
+            Read::KeyboardInset => "keyboard_inset".into(),
+            Read::KeyboardShift(_) => "keyboard_shift".into(),
             Read::UnoccludedViewportSize(_) => "unoccluded_viewport_size".into(),
             Read::KeyboardResizesViewport(_) => "keyboard_resizes_viewport".into(),
             Read::WindowFocused(_) => "window_focused".into(),
+            Read::A11yActive(_) => "a11y_active".into(),
+            Read::SystemScreenReader(..) => "system_screen_reader".into(),
             Read::PopupOpen(..) => "popup_menu_fallback_open".into(),
             Read::EdrHeadroom(..) => "edr_headroom".into(),
             Read::ShaderStatus(_, hash, _) => format!("shader_status {hash:#x}"),
@@ -654,6 +661,8 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::WallWake(..) => "wall_wake".into(),
             Read::SystemChrome(..) => "system_chrome".into(),
             Read::ShortcutsInhibitStatus(..) => "shortcuts_inhibit_status".into(),
+            Read::BlurAllowed(..) => "blur_allowed".into(),
+            Read::CurrentUrl(..) => "current_url".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }
@@ -685,6 +694,7 @@ static DIGEST_SEEDS: std::sync::LazyLock<(
 /// Shared with `rune-kit`'s Markdown memoising so a subtree digest hashes each input once in
 /// both crates.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct PairHasher {
     a: std::collections::hash_map::DefaultHasher,
     b: std::collections::hash_map::DefaultHasher,
@@ -724,6 +734,78 @@ impl Hasher for PairHasher {
     fn write(&mut self, bytes: &[u8]) {
         self.a.write(bytes);
         self.b.write(bytes);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.a.write_u8(i);
+        self.b.write_u8(i);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.a.write_u16(i);
+        self.b.write_u16(i);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.a.write_u32(i);
+        self.b.write_u32(i);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.a.write_u64(i);
+        self.b.write_u64(i);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.a.write_u128(i);
+        self.b.write_u128(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.a.write_usize(i);
+        self.b.write_usize(i);
+    }
+
+    #[inline]
+    fn write_i8(&mut self, i: i8) {
+        self.a.write_i8(i);
+        self.b.write_i8(i);
+    }
+
+    #[inline]
+    fn write_i16(&mut self, i: i16) {
+        self.a.write_i16(i);
+        self.b.write_i16(i);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.a.write_i32(i);
+        self.b.write_i32(i);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.a.write_i64(i);
+        self.b.write_i64(i);
+    }
+
+    #[inline]
+    fn write_i128(&mut self, i: i128) {
+        self.a.write_i128(i);
+        self.b.write_i128(i);
+    }
+
+    #[inline]
+    fn write_isize(&mut self, i: isize) {
+        self.a.write_isize(i);
+        self.b.write_isize(i);
     }
 }
 
@@ -771,16 +853,71 @@ pub fn cached(digest: (u64, u64), build: impl FnOnce() -> El) -> El {
 fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
     let (id, version) = match prepare_step(StepKey::Digest { h1, h2 }) {
         PrepStep::Reuse(built, key) => return built.placeholder(key),
-        PrepStep::Plain => return build(),
+        PrepStep::Plain => {
+            #[cfg(debug_assertions)]
+            let _frame = super::verify::push_digest_frame(h1, h2);
+            return build();
+        }
         PrepStep::Build { id, version, .. } => (id, version),
     };
     let el = {
         let _paused = crate::tracked::Paused::new();
         build()
     };
-    finish_build(el, id, version, true, false, false, Vec::new(), Vec::new())
+    finish_build(el, id, version, true, false, false, None)
 }
 
 #[cfg(test)]
 #[path = "lazy_vrow_tests.rs"]
 mod lazy_vrow_tests;
+
+#[cfg(test)]
+mod pair_hasher_tests {
+    use std::hash::Hasher;
+
+    use super::PairHasher;
+
+    #[test]
+    fn integer_writes_forward_to_both_lanes_matching_ne_bytes() {
+        macro_rules! check {
+            ($method:ident, $a:expr, $b:expr) => {{
+                let (va, vb) = ($a, $b);
+                let (mut ha, mut hb, mut hc) =
+                    (PairHasher::new(), PairHasher::default(), PairHasher::new());
+                ha.$method(va);
+                hb.write(&va.to_ne_bytes());
+                hc.$method(vb);
+                assert_eq!(ha.finish128(), hb.finish128(), stringify!($method));
+                assert_eq!(ha.finish(), ha.finish128().0, stringify!($method));
+                assert_ne!(ha.finish128(), hc.finish128(), stringify!($method));
+            }};
+        }
+        check!(write_u8, 0x5au8, 0xa5u8);
+        check!(write_u16, 0x1234u16, 0x4321u16);
+        check!(write_u32, 0x1234_5678u32, 0x8765_4321u32);
+        check!(write_u64, 0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64);
+        check!(write_u128, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128, 1u128);
+        check!(write_usize, 0x1234usize, 0x5678usize);
+        check!(write_i8, -42i8, 42i8);
+        check!(write_i16, -1234i16, 1234i16);
+        check!(write_i32, -0x1234_5678i32, 0x1234_5678i32);
+        check!(write_i64, -0x0123_4567_89ab_cdefi64, 0x0123_4567_89ab_cdefi64);
+        check!(write_i128, -99i128, 99i128);
+        check!(write_isize, -777isize, 777isize);
+
+        let (mut seq, mut raw) = (PairHasher::new(), PairHasher::new());
+        seq.write_u8(7);
+        seq.write_u16(0x0203);
+        seq.write_i32(-19);
+        seq.write_u64(0xdead_beef_cafe_babe);
+        seq.write_usize(99);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&7u8.to_ne_bytes());
+        bytes.extend_from_slice(&0x0203u16.to_ne_bytes());
+        bytes.extend_from_slice(&(-19i32).to_ne_bytes());
+        bytes.extend_from_slice(&0xdead_beef_cafe_babeu64.to_ne_bytes());
+        bytes.extend_from_slice(&99usize.to_ne_bytes());
+        raw.write(&bytes);
+        assert_eq!(seq.finish128(), raw.finish128());
+    }
+}

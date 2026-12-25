@@ -151,7 +151,7 @@ impl TextSystem {
         }
         let old_content = laid.keyed.as_ref().and_then(|k| k.content.clone());
         let hi = laid.hanging_indent;
-        if matches!(hi, HangingIndent::Chars(_)) && old_content.is_none() {
+        if hi.reads_text() && old_content.is_none() {
             return false;
         }
         let mut pl = (**laid).clone();
@@ -186,6 +186,7 @@ impl TextSystem {
                     pretty: para_pretty,
                     dir: para_dir,
                     language: spec.language,
+                    redacted: spec.redacted,
                     ..TextInput::plain(words, &spans_vec, spec.style)
                 };
                 self.reshape_dirty_para(&mut pl, i, &para_in, scale, max_width, align, a == b, line, primary, spans_vec.is_empty());

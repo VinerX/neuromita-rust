@@ -91,6 +91,8 @@ impl NodeFlags {
     const EXPANDED_VAL: u32 = 1 << 11;
     const SELECTED_SET: u32 = 1 << 12;
     const SELECTED_VAL: u32 = 1 << 13;
+    pub const MULTILINE: u32 = 1 << 14;
+    pub const TEXT_RUNS_SUPPRESSED: u32 = 1 << 15;
 
     #[inline]
     pub const fn has(self, bit: u32) -> bool {
@@ -508,6 +510,20 @@ impl NodeMore {
 }
 
 impl Node {
+    /// Returns whether an out-of-line `NodeMore` allocation is present with all fields empty.
+    #[inline]
+    pub(crate) fn has_empty_more(&self) -> bool {
+        self.more.as_deref().is_some_and(NodeMore::is_empty)
+    }
+
+    /// Drops an out-of-line `NodeMore` allocation once all of its fields are empty.
+    #[inline]
+    pub(crate) fn prune_empty_more(&mut self) {
+        if self.has_empty_more() {
+            self.more = None;
+        }
+    }
+
     /// Approximate Rust heap bytes owned by this node (excluding inline `size_of::<Node>()`).
     #[inline]
     pub fn heap_bytes(&self) -> usize {

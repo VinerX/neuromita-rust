@@ -94,15 +94,15 @@ impl El {
     el_handler_setters! {
         /// [`El::on_drop_files`] accepting a pre-erased [`DropFilesHandler`] without an extra `Rc`
         /// allocation.
-        [boxed(drop)] on_drop_files_handler(handler: DropFilesHandler) => on_drop;
+        [@iso boxed(drop)] on_drop_files_handler(handler: DropFilesHandler) => on_drop;
 
         /// [`El::on_drop_file_handles`] accepting a pre-erased [`DropFileHandlesHandler`] without an
         /// extra `Rc` allocation.
-        [boxed(drop)] on_drop_file_handles_handler(handler: DropFileHandlesHandler) => on_drop_handles;
+        [@iso boxed(drop)] on_drop_file_handles_handler(handler: DropFileHandlesHandler) => on_drop_handles;
 
         /// [`El::on_drop_text`] accepting a pre-erased [`DropTextHandler`] without an extra `Rc`
         /// allocation.
-        [boxed(drop)] on_drop_text_handler(handler: DropTextHandler) => on_drop_text;
+        [@iso boxed(drop)] on_drop_text_handler(handler: DropTextHandler) => on_drop_text;
 
         /// [`El::on_drop_rejected`] accepting a pre-erased [`DropFilesHandler`] without an extra `Rc`
         /// allocation.
@@ -135,7 +135,7 @@ impl El {
 
     /// [`El::on_drag_payload`] accepting a pre-erased [`DragPayloadHandler`] without an extra `Rc`
     /// allocation.
-    #[inline]
+    #[inline(never)]
     pub fn on_drag_payload_handler(mut self, handler: DragPayloadHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.app_drag.get_or_insert_default().payload = Some(handler.0);
@@ -144,7 +144,7 @@ impl El {
 
     /// [`El::drag_preview`] accepting a pre-erased [`DragPreviewHandler`] without an extra `Rc`
     /// allocation.
-    #[inline]
+    #[inline(never)]
     pub fn drag_preview_handler(mut self, handler: DragPreviewHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.app_drag.get_or_insert_default().preview_el = Some(handler.0);
@@ -156,7 +156,7 @@ impl El {
     ///
     /// Replaces any previously installed drop handler on this element while preserving any payload
     /// type filter(s) already registered by [`El::on_payload_drop_as`].
-    #[inline]
+    #[inline(never)]
     pub fn on_payload_drop_handler(mut self, handler: PayloadDropHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers

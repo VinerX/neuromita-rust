@@ -27,8 +27,12 @@ fn clamp(content: &'static str, lines: usize, marked: Option<(usize, usize)>, wi
     rt
 }
 
+fn node_idx<S>(rt: &Runtime<S>, key: &str) -> usize {
+    rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap()
+}
+
 fn node(rt: &Runtime<S>) -> &Node {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap()
+    rt.tree.node(node_idx(rt, "t"))
 }
 
 /// The string node "t" draws, its cut, its line count and its height in points.
@@ -39,7 +43,8 @@ fn drawn(rt: &Runtime<S>) -> (String, Option<Elision>, usize, f32) {
         Some(e) => [&content[..e.head], "…", &content[e.tail..]].concat(),
         None => content.to_string(),
     };
-    (shown, n.elided, n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len(), n.target[3] - n.target[1])
+    let nt = rt.core().node_target(node_idx(rt, "t"));
+    (shown, n.elided, n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len(), nt[3] - nt[1])
 }
 
 #[test]
@@ -106,7 +111,7 @@ fn cuts_fall_between_graphemes() {
 #[test]
 fn copying_a_clamped_text_copies_all_of_it() {
     let mut rt = clamp(TITLE, 2, None, 200.0);
-    let r = node(&rt).target;
+    let r = rt.core().node_target(node_idx(&rt, "t"));
     let (x, y) = (r[0] + 20.0, r[1] + 8.0);
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
@@ -140,7 +145,8 @@ const TOKEN: &str = "line_clamp_measures_the_whole_identifier_before_it_decides_
 /// The drawn last line's width and the element's, in points.
 fn widths(rt: &Runtime<S>) -> (f32, f32) {
     let n = node(rt);
-    (last_line_width(n.text_layout().and_then(crate::text::TextLayout::single).unwrap(), (n.text().unwrap().max_lines as usize).max(1)) / 2.0, n.target[2] - n.target[0])
+    let nt = rt.core().node_target(node_idx(rt, "t"));
+    (last_line_width(n.text_layout().and_then(crate::text::TextLayout::single).unwrap(), (n.text().unwrap().max_lines as usize).max(1)) / 2.0, nt[2] - nt[0])
 }
 
 #[test]
@@ -176,7 +182,7 @@ fn a_wrapped_word_fills_the_last_line() {
     }
     let mut rt = Runtime::new((), anywhere, (200.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("the token wraps past two lines at 200 pt");
     let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     assert_eq!(l.len(), 2, "wraps onto two lines before cutting");
@@ -194,10 +200,11 @@ fn a_text_field_ignores_the_clamp_and_truncation() {
     let mut rt = Runtime::new(crate::TextEdit::new(TITLE), view, (200.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     for key in ["t", "u"] {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let idx = node_idx(&rt, key);
+        let n = rt.tree.node(idx);
         let t = n.text().unwrap();
         assert!(n.elided.is_none() && t.max_lines == 0 && !t.truncate, "{key}");
-        let r = n.target;
+        let r = rt.core().node_target(idx);
         let (x, y) = (r[2] - 4.0, r[1] + 8.0);
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
@@ -224,14 +231,13 @@ fn clamped_elision_cache_reuses_cut_across_commits() {
 
 #[test]
 fn narrow_clamped_text_clips_to_box_and_draws_nothing_at_zero_width() {
-    use crate::render::KIND_GLYPH;
     let zero = clamp("Hello world", 1, None, 0.0);
-    assert_eq!(zero.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count(), 0);
+    assert_eq!(zero.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(), 0);
 
     let narrow = clamp("Hello world", 1, None, 5.0);
-    let n = node(&narrow);
-    let (x0, x1) = (n.target[0] * 2.0, n.target[2] * 2.0);
-    let glyphs: Vec<_> = narrow.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let nt = narrow.core().node_target(node_idx(&narrow, "t"));
+    let (x0, x1) = (nt[0] * 2.0, nt[2] * 2.0);
+    let glyphs: Vec<_> = narrow.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!glyphs.is_empty());
     for g in glyphs {
         assert!(g.clip[0] >= x0 - 0.5 && g.clip[2] <= x1 + 0.5, "glyph clip {:?} overflows [{x0}, {x1}]", g.clip);
@@ -255,7 +261,7 @@ fn max_lines_elide_middle_keeps_extension_measures_n_lines_and_is_order_independ
     let mut rt = Runtime::new(120.0f32, view, (400.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let shown_of = |rt: &Runtime<f32>, key: &str| {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
         let content = &n.text().unwrap().content;
         let shown = match n.elided {
             Some(e) => [&content[..e.head], "…", &content[e.tail..]].concat(),
@@ -263,7 +269,8 @@ fn max_lines_elide_middle_keeps_extension_measures_n_lines_and_is_order_independ
         };
         let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         let max_line_w = l.lines().map(|line| (line.metrics().advance - line.metrics().hanging_advance) / 2.0).fold(0.0f32, f32::max);
-        (shown, n.elided, l.len(), n.target[3] - n.target[1], max_line_w)
+        let nt = rt.core().node_target(node_idx(rt, key));
+        (shown, n.elided, l.len(), nt[3] - nt[1], max_line_w)
     };
 
     let (end_shown, end_e, end_lines, end_h, _) = shown_of(&rt, "end");
@@ -290,7 +297,7 @@ fn max_lines_elide_middle_keeps_extension_measures_n_lines_and_is_order_independ
     assert_eq!(ak.value().or(ak.label()), Some(FILE_NAME));
 
     // Selecting all copies the whole string across the ellipsis.
-    let r = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mid_after")).unwrap().target;
+    let r = rt.core().node_target(node_idx(&rt, "mid_after"));
     rt.pointer_move(r[0] + 10.0, r[1] + 8.0);
     rt.pointer_down(r[0] + 10.0, r[1] + 8.0);
     rt.pointer_up(r[0] + 10.0, r[1] + 8.0);
@@ -329,13 +336,14 @@ fn max_lines_elide_head_keeps_end_and_is_order_independent() {
     let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let info = |key: &str| {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
         let content = &n.text().unwrap().content;
         let e = n.elided.expect("overflowing path elides");
         let shown = [&content[..e.head], "…", &content[e.tail..]].concat();
         let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         let max_line_w = l.lines().map(|line| (line.metrics().advance - line.metrics().hanging_advance) / 2.0).fold(0.0f32, f32::max);
-        (shown, e, l.len(), n.target[3] - n.target[1], max_line_w)
+        let nt = rt.core().node_target(node_idx(&rt, key));
+        (shown, e, l.len(), nt[3] - nt[1], max_line_w)
     };
     let (sa, ea, la, ha, wa) = info("ha");
     let (sb, eb, lb, hb, wb) = info("hb");
@@ -379,7 +387,7 @@ fn max_lines_elide_middle_and_head_preserve_visible_spans_and_links() {
 
     let mut mid_rt = Runtime::new(false, view, (300.0, 200.0), Env::new(true, 2.0));
     mid_rt.frame(0.0);
-    let n = mid_rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = mid_rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("middle elided");
     assert!(e.head >= head_mark.1 && e.head <= mid_mark.0 && e.tail >= mid_mark.1 && e.tail <= tail_mark.0, "{e:?}");
     let paths: Vec<_> = mid_rt.elements().into_iter().map(|e| e.path).collect();
@@ -417,7 +425,7 @@ fn max_lines_elide_middle_and_head_unicode_graphemes_and_rtl() {
         rt.update(move |s, _| *s = w as f32);
         rt.frame(0.1);
         for (key, bounds) in [("m_mid", &mixed_bounds), ("m_head", &mixed_bounds), ("r_mid", &rtl_bounds), ("r_head", &rtl_bounds)] {
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
             let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
             assert!(l.len() <= 2, "{key} at {w}: {} lines", l.len());
             if let Some(e) = n.elided {
@@ -443,7 +451,7 @@ fn max_lines_elide_cache_separates_end_middle_and_head() {
     let mut rt = Runtime::new((), view, (300.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let cut_of = |rt: &Runtime<()>, key: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().elided.expect(key)
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().elided.expect(key)
     };
     let (e_end, e_mid, e_head) = (cut_of(&rt, "end"), cut_of(&rt, "mid"), cut_of(&rt, "head"));
     assert_eq!(e_end.tail, FILE_NAME.len());
@@ -462,7 +470,7 @@ fn max_lines_elide_cache_separates_end_middle_and_head() {
 
 #[test]
 fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
-    use crate::{LiveText, TextEdit, render::KIND_GLYPH, text, text_input};
+    use crate::{LiveText, TextEdit, text, text_input};
     let huge = format!("start {} end.xlsx", "word ".repeat(600));
     struct State {
         huge: String,
@@ -488,7 +496,7 @@ fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
     rt.frame(0.0);
 
     fn find<'a>(rt: &'a Runtime<State>, key: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap()
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap()
     }
     assert!(find(&rt, "empty").elided.is_none());
     assert!(find(&rt, "zero_lines").elided.is_none());
@@ -520,7 +528,7 @@ fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
         col().w(0.0).child(text(FILE_NAME).key("z").font(style()).max_lines(2).elide_middle())
     }, (0.0, 200.0), Env::new(true, 2.0));
     zero.frame(0.0);
-    assert_eq!(zero.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count(), 0);
+    assert_eq!(zero.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(), 0);
 }
 
 #[test]
@@ -547,14 +555,15 @@ fn huge_one_mb_single_line_and_multiline_clamp_stay_bounded_with_exact_parity() 
         rt.set_srgb_blend(false);
         rt.frame(0.0);
         let (max_layout_bytes, max_cut_bytes) = clamp_probe_stats();
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let c = &n.text().unwrap().content;
         let shown = match n.elided {
             Some(e) => [&c[..e.head], "…", &c[e.tail..]].concat(),
             None => c.to_string(),
         };
         let lines = n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len();
-        let h = n.target[3] - n.target[1];
+        let nt = rt.core().node_target(node_idx(&rt, "t"));
+        let h = nt[3] - nt[1];
         let a11y = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t")).and_then(|e| e.text);
         (shown, n.elided, lines, h, max_layout_bytes, max_cut_bytes, a11y)
     }
@@ -631,7 +640,7 @@ fn huge_one_mb_single_line_and_multiline_clamp_stay_bounded_with_exact_parity() 
     );
 
     // Selecting all still copies the full 1 MB string across the ellipsis.
-    let r = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().target;
+    let r = rt.core().node_target(node_idx(&rt, "t"));
     rt.pointer_move(r[0] + 10.0, r[1] + 8.0);
     rt.pointer_down(r[0] + 10.0, r[1] + 8.0);
     rt.pointer_up(r[0] + 10.0, r[1] + 8.0);
@@ -674,7 +683,7 @@ fn huge_one_mb_middle_and_head_elision_bound_both_ends() {
         rt.frame(0.0);
         let (max_lay, max_cut) = clamp_probe_stats();
         let extract = |key: &str| {
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
             let c = &n.text().unwrap().content;
             let e = n.elided.expect(key);
             let ell = e.ellipsis_str(n.text().unwrap());
@@ -732,7 +741,7 @@ fn bounded_clamp_handles_combining_marks_zwj_emoji_cjk_and_rtl() {
         let mut rt = Runtime::new(S { content: content.clone(), is_rtl }, view, (320.0, 400.0), Env::new(true, 2.0));
         rt.frame(0.0);
         let (max_lay, max_cut) = clamp_probe_stats();
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let e = n.elided.expect(label);
         let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         assert_eq!(l.len(), 3, "{label}: clamped to 3 lines");
@@ -760,7 +769,7 @@ fn bounded_mixed_bidi_auto_matches_full_layout() {
     let mut rt = Runtime::new(content.clone(), view, (320.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let (max_lay, max_cut) = clamp_probe_stats();
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let spec = n.text().unwrap();
     assert_eq!(spec.dir(), crate::el::TextDir::Auto);
     let b_e = n.elided.expect("bounded mixed-BiDi must clamp");

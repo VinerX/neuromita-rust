@@ -164,14 +164,14 @@ impl RuntimeCore {
             return None;
         }
         self.hit.find_hit(|id, r| {
-            if r[2] <= r[0] || r[3] <= r[1] {
+            let r = self.hit_screen_rect(id, r); if r[2] <= r[0] || r[3] <= r[1] {
                 return None;
             }
-            let i = *self.tree.node_index.get(&id)?;
+            let i = self.tree.slot_of_id(id)?;
             (!self.subtree_exiting(i)
                 && self.allowed(i)
                 && !self.node_disabled(i)
-                && self.tree.nodes[i].handlers.get().is_some_and(|h| h.pointer_lock.is_some()))
+                && self.tree.node(i).handlers.get().is_some_and(|h| h.pointer_lock.is_some()))
             .then_some(i)
         })
     }
@@ -272,7 +272,7 @@ impl RuntimeCore {
             return;
         }
         let Some(i) = self.pointer_lock_target() else { return };
-        let path = &self.tree.nodes[i].path;
+        let path = &self.tree.node(i).path;
         let current_mods = ModifiersSnapshot {
             mods: self.kbd.held_mods,
             key_modifier_state: self.kbd.key_modifier_state,
@@ -286,6 +286,6 @@ impl RuntimeCore {
             delta[1] += dy;
             return;
         }
-        self.frame.queue.push(Action::PointerLockMotion(path.to_string(), [dx, dy]));
+        self.frame.queue.push(Action::PointerLockMotion(path.clone(), [dx, dy]));
     }
 }

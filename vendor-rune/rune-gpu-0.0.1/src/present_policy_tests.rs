@@ -1,12 +1,16 @@
 use super::{
-    ARM_VENDOR_ID, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
-    MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID,
-    dx12_disables_compact_glyphs, dx12_disables_sub4byte_t2t_copy, dx12_driver_version,
-    dx12_handover_swapchain_kind, dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames,
-    is_dx12_warp, is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
-    is_low_fill_rate_intel_igpu, is_mobile_gpu, outline_gliding_for_adapter_with,
-    parse_dx12_driver_version, parse_outline_glide_override, warp_handover_prefers_hwnd,
-    whole_frames_reason,
+    ARM_VENDOR_ID, CPU_FIRST_ENV, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
+    MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR,
+    MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD, NVIDIA_VENDOR_ID, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID,
+    defer_macos_intel_for, dx12_disables_compact_glyphs,
+    dx12_disables_sub4byte_t2t_copy, dx12_driver_version, dx12_handover_swapchain_kind,
+    dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames, is_dx12_warp,
+    is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
+    is_low_fill_rate_intel_igpu, is_mobile_gpu, is_nvidia_kepler_device_id, is_nvidia_kepler_nvk,
+    outline_gliding_for_adapter_with,
+    parse_dx12_driver_version, parse_macos_intel_defer_override, parse_outline_glide_override,
+    pick_preferred_macos_metal_index, should_prefer_cpu_for_macos_gpu, warp_handover_prefers_hwnd,
+    whole_frames_reason, whole_frames_reason_for_build,
 };
 
 fn adapter(
@@ -506,4 +510,299 @@ fn direct_dx12_driver_info_adapter_shape_matches_wgpu_driver_shape() {
     let xe2_direct = direct(DeviceType::IntegratedGpu, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "", "32.0.101.6078");
     assert_eq!(flags(&arc_direct), (false, false, false, false));
     assert_eq!(flags(&xe2_direct), (false, false, false, false));
+}
+
+#[test]
+fn whole_frames_reason_for_build_guards_win10_pre_2004_dx12() {
+    use crate::{Backend, DeviceType};
+
+    assert_eq!(MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD, 19_041);
+
+    let gtx1070 = adapter(
+        Backend::Dx12,
+        DeviceType::DiscreteGpu,
+        0x10DE,
+        0x1B81,
+        "NVIDIA GeForce GTX 1070",
+        "32.0.15.6636",
+    );
+    let iris_xe = adapter(
+        Backend::Dx12,
+        DeviceType::IntegratedGpu,
+        INTEL_VENDOR_ID,
+        0x9A49,
+        "Intel(R) Iris(R) Xe Graphics",
+        "31.0.101.5590",
+    );
+    for info in [&gtx1070, &iris_xe] {
+        assert_eq!(whole_frames_reason_for_build(info, None), None);
+        assert_eq!(
+            whole_frames_reason_for_build(info, Some(18_362)),
+            Some("win10 pre-2004 dx12")
+        );
+        assert_eq!(
+            whole_frames_reason_for_build(info, Some(18_363)),
+            Some("win10 pre-2004 dx12")
+        );
+        assert_eq!(
+            whole_frames_reason_for_build(info, Some(19_040)),
+            Some("win10 pre-2004 dx12")
+        );
+        assert_eq!(whole_frames_reason_for_build(info, Some(19_041)), None);
+        assert_eq!(whole_frames_reason_for_build(info, Some(22_621)), None);
+    }
+
+    for backend in [
+        Backend::Vulkan,
+        Backend::Metal,
+        Backend::Gl,
+        Backend::BrowserWebGpu,
+        Backend::Noop,
+    ] {
+        let non_dx12 = adapter(
+            backend,
+            DeviceType::DiscreteGpu,
+            0x10DE,
+            0x1B81,
+            "NVIDIA GeForce GTX 1070",
+            "32.0.15.6636",
+        );
+        assert_eq!(
+            whole_frames_reason_for_build(&non_dx12, Some(18_363)),
+            None,
+            "must not gate non-DX12 backend {backend:?}"
+        );
+    }
+
+    let warp = adapter(
+        Backend::Dx12,
+        DeviceType::Cpu,
+        0x1414,
+        0x008C,
+        "Microsoft Basic Render Driver",
+        "10.0.18362.1",
+    );
+    let legacy_intel = adapter(
+        Backend::Dx12,
+        DeviceType::IntegratedGpu,
+        INTEL_VENDOR_ID,
+        0x0412,
+        "Intel(R) HD Graphics 4600",
+        "20.19.15.5126",
+    );
+    assert_eq!(
+        whole_frames_reason_for_build(&warp, Some(18_363)),
+        Some("dx12 warp")
+    );
+    assert_eq!(
+        whole_frames_reason_for_build(&legacy_intel, Some(18_363)),
+        Some("legacy intel dx12")
+    );
+}
+
+#[test]
+fn nvidia_kepler_nvk_matches_only_kepler_on_mesa_nvk_vulkan() {
+    use crate::{Backend, DeviceType};
+
+    // Kepler boundary IDs and representative cards across all five PCI ranges.
+    let kepler_ids = [
+        (0x0FC0, "NVIDIA GeForce GT 640 (NVK GK107)"),
+        (0x0FC6, "NVIDIA GeForce GTX 650 (NVK GK107)"),
+        (0x0FFF, "NVIDIA Quadro 410 (NVK GK107)"),
+        (0x1000, "NVIDIA GK110 (NVK GK110)"),
+        (0x1004, "NVIDIA GeForce GTX 780 (NVK GK110)"),
+        (0x102D, "NVIDIA Tesla K80 (NVK GK210)"),
+        (0x103F, "NVIDIA GK110GL (NVK GK110)"),
+        (0x1180, "NVIDIA GeForce GTX 680 (NVK GK104)"),
+        (0x11BF, "NVIDIA GRID K2 (NVK GK104)"),
+        (0x11C0, "NVIDIA GeForce GTX 660 (NVK GK106)"),
+        (0x11FF, "NVIDIA GK106GL (NVK GK106)"),
+        (0x1280, "NVIDIA GeForce GT 635 (NVK GK208)"),
+        (0x128B, "NVIDIA GeForce GT 710 (NVK GK208B)"),
+        (0x12BF, "NVIDIA GK208 (NVK GK208)"),
+    ];
+    for (device, name) in kepler_ids {
+        assert!(is_nvidia_kepler_device_id(device), "expected Kepler for {device:#06x}");
+        let native_vk = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, device, name, "Vulkan");
+        assert!(is_nvidia_kepler_nvk(&native_vk), "expected Kepler NVK for {name} ({device:#06x})");
+    }
+
+    // Driver-property and driver_info variants (case-insensitive) plus whole-word guard.
+    let by_driver = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "NVK");
+    assert!(is_nvidia_kepler_nvk(&by_driver));
+    let by_driver_lower = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "nvk");
+    assert!(is_nvidia_kepler_nvk(&by_driver_lower));
+    let mut by_driver_info = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "Vulkan");
+    by_driver_info.driver_info = "Mesa 26.0.1 (NVK)".into();
+    assert!(is_nvidia_kepler_nvk(&by_driver_info));
+    let substring_only = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650 (NVK2)", "envk");
+    assert!(!is_nvidia_kepler_nvk(&substring_only));
+
+    // Proprietary NVIDIA driver (native or driver-properties) is never deferred.
+    let mut prop_470 = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "NVIDIA");
+    prop_470.driver_info = "470.256.02".into();
+    assert!(!is_nvidia_kepler_nvk(&prop_470));
+    let prop_native = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "Vulkan");
+    assert!(!is_nvidia_kepler_nvk(&prop_native));
+
+    // Non-Vulkan backends and non-NVIDIA vendors never match.
+    for backend in [Backend::Dx12, Backend::Gl, Backend::Metal, Backend::BrowserWebGpu, Backend::Noop] {
+        let other_backend = adapter(backend, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650 (NVK GK107)", "NVK");
+        assert!(!is_nvidia_kepler_nvk(&other_backend), "must not match backend {backend:?}");
+    }
+    for vendor in [INTEL_VENDOR_ID, 0x1002, 0x10005] {
+        let other_vendor = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, vendor, 0x0FC6, "GPU (NVK)", "NVK");
+        assert!(!is_nvidia_kepler_nvk(&other_vendor), "must not match vendor {vendor:#06x}");
+    }
+
+    // Fermi neighbors and Maxwell+ generations must never match.
+    for (device, name) in [
+        (0x0FBF, "NVIDIA GF119 (NVK)"),
+        (0x1040, "NVIDIA GeForce GT 520 (NVK)"),
+        (0x117F, "NVIDIA GF117 (NVK)"),
+        (0x1200, "NVIDIA GeForce GTX 560 Ti (NVK)"),
+        (0x127F, "NVIDIA GF116 (NVK)"),
+        (0x12C0, "NVIDIA Unassigned (NVK)"),
+        (0x1340, "NVIDIA GeForce 830M (NVK GM108)"),
+        (0x1380, "NVIDIA GeForce GTX 750 Ti (NVK GM107)"),
+        (0x13C0, "NVIDIA GeForce GTX 980 (NVK GM204)"),
+        (0x1B06, "NVIDIA GeForce GTX 1080 Ti (NVK GP102)"),
+        (0x1E04, "NVIDIA GeForce RTX 2080 Ti (NVK TU102)"),
+        (0x2206, "NVIDIA GeForce RTX 3080 (NVK GA102)"),
+        (0x2684, "NVIDIA GeForce RTX 4090 (NVK AD102)"),
+        (0x2C05, "NVIDIA GeForce RTX 5070 Ti (NVK GB203)"),
+    ] {
+        assert!(!is_nvidia_kepler_device_id(device), "must not treat {device:#06x} ({name}) as Kepler");
+        let newer = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, device, name, "NVK");
+        assert!(!is_nvidia_kepler_nvk(&newer), "must not defer {name} ({device:#06x})");
+    }
+}
+
+#[test]
+fn macos_intel_cpu_fallback_matches_only_intel_on_macos_13_plus() {
+    assert_eq!(MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR, 13);
+
+    // macOS < 13 (including Monterey 12 and unknown 0) stays on Metal for Intel GPUs.
+    for major in [0, 10, 11, 12] {
+        for has_metal3 in [false, true] {
+            assert!(!should_prefer_cpu_for_macos_gpu(major, "Intel Iris Plus Graphics", false, has_metal3));
+            assert!(!should_prefer_cpu_for_macos_gpu(major, "Intel(R) UHD Graphics 630", false, has_metal3));
+        }
+    }
+
+    // macOS >= 13 Intel GPUs (Ice Lake Iris Plus, UHD 630, and legacy Intel HD/Iris) defer to CPU
+    // regardless of Metal 3 support (Ice Lake and UHD 630 report MTLGPUFamily::Metal3).
+    for major in [13, 14, 15, 26, 27] {
+        for name in [
+            "Intel Iris Plus Graphics",
+            "Intel(R) Iris(TM) Plus Graphics",
+            "Intel(R) UHD Graphics 630",
+            "Intel UHD Graphics 630",
+            "Intel(R) Iris(TM) Graphics 550",
+            "Intel(R) HD Graphics 4000",
+            "intel uhd graphics 617",
+        ] {
+            for has_metal3 in [false, true] {
+                assert!(
+                    should_prefer_cpu_for_macos_gpu(major, name, false, has_metal3),
+                    "expected CPU preference on macOS {major} for {name:?} (metal3={has_metal3})",
+                );
+            }
+        }
+    }
+
+    // AMD Radeon Pro (Metal 3 and legacy Polaris/Metal 2), Apple Silicon, paravirtual, and
+    // non-Intel names remain on Metal on macOS >= 13.
+    for major in [13, 14, 15, 26] {
+        for has_metal3 in [false, true] {
+            for name in [
+                "AMD Radeon Pro 5300M",
+                "AMD Radeon Pro 5500M",
+                "AMD Radeon Pro 560X",
+                "AMD Radeon RX 580",
+                "Apple Paravirtual device",
+                "Scintilla Graphics",
+                "",
+            ] {
+                assert!(
+                    !should_prefer_cpu_for_macos_gpu(major, name, false, has_metal3),
+                    "must stay on Metal on macOS {major} for {name:?} (metal3={has_metal3})",
+                );
+            }
+            assert!(!should_prefer_cpu_for_macos_gpu(major, "Apple M1", true, has_metal3));
+            assert!(!should_prefer_cpu_for_macos_gpu(major, "Apple M4 Max", true, has_metal3));
+            assert!(!should_prefer_cpu_for_macos_gpu(major, "Intel Iris Plus Graphics", true, has_metal3));
+        }
+    }
+}
+
+#[test]
+fn pick_preferred_macos_metal_index_skips_deferred_intel_when_healthy_gpu_exists() {
+    for defer_intel in [false, true] {
+        assert_eq!(pick_preferred_macos_metal_index(&[], true, defer_intel), None);
+        assert_eq!(pick_preferred_macos_metal_index(&[], false, defer_intel), None);
+
+        // Single Apple Silicon GPU.
+        assert_eq!(pick_preferred_macos_metal_index(&[(true, false)], true, defer_intel), Some(0));
+        assert_eq!(pick_preferred_macos_metal_index(&[(true, false)], false, defer_intel), Some(0));
+
+        // Dual-GPU MacBookPro16,1 on macOS 12 (< 13): both healthy, honors power preference.
+        let healthy_dual = [(true, false), (false, false)];
+        assert_eq!(pick_preferred_macos_metal_index(&healthy_dual, true, defer_intel), Some(0));
+        assert_eq!(pick_preferred_macos_metal_index(&healthy_dual, false, defer_intel), Some(1));
+
+        // Intel-only on macOS >= 13 (reached via CpuFirst::Off / prefer-gpu): falls back to the only GPU.
+        assert_eq!(pick_preferred_macos_metal_index(&[(true, true)], true, defer_intel), Some(0));
+        assert_eq!(pick_preferred_macos_metal_index(&[(true, true)], false, defer_intel), Some(0));
+
+        // All-deferred GPUs still honor prefer_integrated regardless of defer_intel.
+        assert_eq!(pick_preferred_macos_metal_index(&[(false, true), (true, true)], true, defer_intel), Some(1));
+        assert_eq!(pick_preferred_macos_metal_index(&[(false, true), (true, true)], false, defer_intel), Some(0));
+    }
+
+    // Dual-GPU MacBookPro16,1 on macOS >= 13 (Intel UHD 630 + AMD Radeon Pro):
+    // defer_intel = true (CpuFirst::Auto) picks AMD even for low-power requests;
+    // defer_intel = false (explicit opt-out) honors low-power Intel regardless of device order.
+    let deferred_dual = [(true, true), (false, false)];
+    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, true, true), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, false, true), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, true, false), Some(0));
+    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, false, false), Some(1));
+
+    let amd_first = [(false, false), (true, true)];
+    assert_eq!(pick_preferred_macos_metal_index(&amd_first, true, true), Some(0));
+    assert_eq!(pick_preferred_macos_metal_index(&amd_first, false, true), Some(0));
+    assert_eq!(pick_preferred_macos_metal_index(&amd_first, true, false), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&amd_first, false, false), Some(0));
+
+    // Multiple GPUs honor prefer_integrated within the healthy tier when defer_intel = true,
+    // and across the full list when defer_intel = false.
+    let mixed = [(true, true), (false, false), (true, false)];
+    assert_eq!(pick_preferred_macos_metal_index(&mixed, true, true), Some(2));
+    assert_eq!(pick_preferred_macos_metal_index(&mixed, false, true), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&mixed, true, false), Some(0));
+    assert_eq!(pick_preferred_macos_metal_index(&mixed, false, false), Some(1));
+}
+
+#[test]
+fn macos_intel_defer_override_honors_cpu_first_opt_outs() {
+    assert_eq!(CPU_FIRST_ENV, "RUNE_CPU_FIRST");
+    assert_eq!(parse_macos_intel_defer_override(None), None);
+    for unknown in ["", "   ", "1", "true", "bogus"] {
+        assert_eq!(parse_macos_intel_defer_override(Some(unknown)), None, "env={unknown:?}");
+        assert!(defer_macos_intel_for(true, Some(unknown)));
+        assert!(!defer_macos_intel_for(false, Some(unknown)));
+    }
+    for auto in ["auto", "AUTO", " Auto "] {
+        assert_eq!(parse_macos_intel_defer_override(Some(auto)), Some(true), "env={auto:?}");
+        assert!(defer_macos_intel_for(true, Some(auto)));
+        assert!(defer_macos_intel_for(false, Some(auto)));
+    }
+    for opt_out in ["gpu", "GPU", "prefer-gpu", " Prefer-GPU ", "off", "OFF", "0", " 0 ", "only"] {
+        assert_eq!(parse_macos_intel_defer_override(Some(opt_out)), Some(false), "env={opt_out:?}");
+        assert!(!defer_macos_intel_for(true, Some(opt_out)));
+        assert!(!defer_macos_intel_for(false, Some(opt_out)));
+    }
+    assert!(defer_macos_intel_for(true, None));
+    assert!(!defer_macos_intel_for(false, None));
 }

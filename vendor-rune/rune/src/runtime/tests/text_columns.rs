@@ -15,17 +15,15 @@ iota kappa lambda mu nu xi omicron pi.";
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node by key")
 }
 
 fn node_index_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .expect("node index by key")
 }
 
@@ -82,7 +80,7 @@ fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
     let mut rt = Runtime::new((), view, (500.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let h1 = node_by_key(&rt, "single").local.h;
+    let h1 = rt.geom().h(node_by_key(&rt, "single"));
     let c2_node = node_by_key(&rt, "cols2");
     let c3_node = node_by_key(&rt, "cols3");
     let cl2 = c2_node.text_layout().unwrap().columns().expect("2-col layout");
@@ -90,9 +88,10 @@ fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
 
     assert_eq!(cl2.column_count(), 2);
     assert_eq!(cl3.column_count(), 3);
-    assert!(c2_node.local.h < h1, "2-column height {} must be < single-column {h1}", c2_node.local.h);
-    assert!(c2_node.local.h < cl2.layout.height(), "2-column height {} must be < unwrapped-stack {}", c2_node.local.h, cl2.layout.height());
-    assert!(c3_node.local.h <= c2_node.local.h, "3-column height {} must be <= 2-column {}", c3_node.local.h, c2_node.local.h);
+    let (c2_h, c3_h) = (rt.geom().h(c2_node), rt.geom().h(c3_node));
+    assert!(c2_h < h1, "2-column height {} must be < single-column {h1}", c2_h);
+    assert!(c2_h < cl2.layout.height(), "2-column height {} must be < unwrapped-stack {}", c2_h, cl2.layout.height());
+    assert!(c3_h <= c2_h, "3-column height {} must be <= 2-column {}", c3_h, c2_h);
 
     // Shrink-to-fit element matches its laid-out column height (no re-wrap mismatch between measure and layout).
     let s2_node = node_by_key(&rt, "shrink2");
@@ -100,10 +99,11 @@ fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
     let scl2 = s2_laid.columns().expect("shrink 2-col layout");
     assert_eq!(scl2.column_count(), 2);
     let s2_h = s2_laid.view().height();
+    let s2_node_h = rt.geom().h(s2_node);
     assert!(
-        (s2_node.local.h - s2_h).abs() <= 1.0,
+        (s2_node_h - s2_h).abs() <= 1.0,
         "shrink-to-fit measured h={} must match laid-out h={s2_h}",
-        s2_node.local.h
+        s2_node_h
     );
 }
 
@@ -176,7 +176,7 @@ fn drag_selection_across_columns_copies_exact_utf8_without_tab_and_never_bridges
 
     let idx = node_index_by_key(&rt, "mc");
     let rect = rt.core().drawn_box(idx);
-    let cl = rt.tree.nodes[idx].text_layout().unwrap().columns().unwrap().clone();
+    let cl = rt.tree.node(idx).text_layout().unwrap().columns().unwrap().clone();
     assert_eq!(cl.column_count(), 2);
     let c0 = &cl.columns[0];
     let c1 = &cl.columns[1];
@@ -232,7 +232,7 @@ fn drag_selection_across_columns_copies_exact_utf8_without_tab_and_never_bridges
     let painted_sel: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_RECT && inst.fill[3] > 0.0 && inst.fill[2] > inst.fill[0])
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Rect) && inst.fill[3] > 0.0 && inst.fill[2] > inst.fill[0])
         .map(|inst| inst.rect)
         .collect();
     assert!(painted_sel.len() >= 2, "expected multiple painted selection quads across columns");
@@ -280,7 +280,7 @@ fn link_spanning_column_break_keeps_single_identity_and_ignores_gutter() {
 
     // Pick a byte range strictly spanning the column 0 -> column 1 break.
     let idx = node_index_by_key(&rt, "mc");
-    let cl = rt.tree.nodes[idx].text_layout().unwrap().columns().unwrap().clone();
+    let cl = rt.tree.node(idx).text_layout().unwrap().columns().unwrap().clone();
     let break_byte = cl.columns[1].byte_range.start;
     let a = ARTICLE.floor_char_boundary(break_byte.saturating_sub(12));
     let b = ARTICLE.ceil_char_boundary((break_byte + 12).min(ARTICLE.len()));
@@ -289,7 +289,7 @@ fn link_spanning_column_break_keeps_single_identity_and_ignores_gutter() {
 
     let idx = node_index_by_key(&rt, "mc");
     let rect = rt.core().drawn_box(idx);
-    let cl = rt.tree.nodes[idx].text_layout().unwrap().columns().unwrap().clone();
+    let cl = rt.tree.node(idx).text_layout().unwrap().columns().unwrap().clone();
     let gutter_lo = rect[0] + cl.columns[0].x + cl.columns[0].col_width;
     let gutter_hi = rect[0] + cl.columns[1].x;
     let gutter_mid = (gutter_lo + gutter_hi) * 0.5;
@@ -509,7 +509,7 @@ fn toggling_orphans_and_widows_updates_intrinsic_height_in_taffy_cache() {
     rt.frame(0.0);
 
     let node0 = node_by_key(&rt, "mc");
-    let h0 = node0.local.h;
+    let h0 = rt.geom().h(node0);
     let cl0 = node0.text_layout().unwrap().columns().expect("unconstrained 2-col layout");
     assert_eq!(cl0.column_count(), 2);
     assert_eq!(cl0.columns[0].lines, 0..2);
@@ -521,7 +521,7 @@ fn toggling_orphans_and_widows_updates_intrinsic_height_in_taffy_cache() {
     rt.frame(1.0 / 60.0);
 
     let node1 = node_by_key(&rt, "mc");
-    let h1 = node1.local.h;
+    let h1 = rt.geom().h(node1);
     let cl1 = node1.text_layout().unwrap().columns().expect("constrained layout");
     assert_eq!(cl1.column_count(), 1);
     assert_eq!(cl1.columns[0].lines, 0..3);
@@ -538,9 +538,10 @@ fn toggling_orphans_and_widows_updates_intrinsic_height_in_taffy_cache() {
     let cl2 = node2.text_layout().unwrap().columns().expect("restored 2-col layout");
     assert_eq!(cl2.column_count(), 2);
     assert_eq!(cl2.columns[0].lines, 0..2);
+    let node2_h = rt.geom().h(node2);
     assert!(
-        (node2.local.h - h0).abs() <= 1.0,
+        (node2_h - h0).abs() <= 1.0,
         "restoring unconstrained columns must restore measured height ({h0} vs {})",
-        node2.local.h
+        node2_h
     );
 }

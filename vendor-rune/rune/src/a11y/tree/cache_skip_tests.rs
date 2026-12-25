@@ -9,6 +9,8 @@
 //!   side-panel toggles (`geom_hashed <= 35`, `by_id.capacity() == 0`), multi-commit + `prune_exited`
 //!   span composition, and negative flex-resize invalidation (`1200 -> 600` width).
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use super::*;
 use crate::a11y::node;
 use crate::{Color, Icon, InlineIcon, RetainedRegion, RichStyle, TextStyle};
@@ -131,11 +133,9 @@ fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
         let tree = view.a11y().expect("active tree");
         let shared = tree.shared.read();
         let find_nid = |k: &str| {
-            view.nodes()
-                .iter()
-                .find(|n| n.key.as_deref() == Some(k))
+            view.iter_slot_nodes()
+                .find_map(|(_, n)| (n.key.as_deref() == Some(k)).then_some(n.id))
                 .unwrap_or_else(|| panic!("missing node {k}"))
-                .id
         };
         let plain_nid = find_nid("panel-plain");
         let heading_nid = find_nid("panel-heading");
@@ -308,12 +308,12 @@ fn part_b1_step1_flags_can_focus_and_scroll_enter_parity() {
 
     let assert_s1_parity = |rt: &Runtime<S>, label: &str| {
         let view = rt.core().semantic_view();
-        let nodes = view.nodes();
         let has_exiting = view.has_exiting();
-        let mut anc_disabled = vec![false; nodes.len()];
-        let mut anc_invisible = vec![false; nodes.len()];
-        let mut anc_exiting = vec![false; nodes.len()];
-        for (i, n) in nodes.iter().enumerate() {
+        let cap = view.slot_cap();
+        let mut anc_disabled = vec![false; cap];
+        let mut anc_invisible = vec![false; cap];
+        let mut anc_exiting = vec![false; cap];
+        for (i, n) in view.walk_nodes() {
             let p = n.parent();
             let a_dis = p.is_some_and(|p| anc_disabled[p]);
             let a_inv = p.is_some_and(|p| anc_invisible[p]);
@@ -325,8 +325,8 @@ fn part_b1_step1_flags_can_focus_and_scroll_enter_parity() {
                 && !is_ex
                 && !n.inert()
                 && n.vis.opacity > 0.0
-                && n.local.w > 0.0
-                && n.local.h > 0.0
+                && rt.geom().w(n) > 0.0
+                && rt.geom().h(n) > 0.0
                 && view.allowed(i)
                 && view.locally_focusable(n);
             assert_eq!(
@@ -523,12 +523,15 @@ fn part_b2_side_panel_toggle_skips_memo_and_retained_region_and_invalidates_on_r
     rt.frame(0.0);
     for _ in 0..120 {
         rt.frame(1.0 / 60.0);
-        if rt.core().semantic_view().is_preorder() && !rt.core().semantic_view().has_exiting() {
+        let sv = rt.core().semantic_view();
+        if sv.present_count() == sv.live_len() && !sv.has_exiting() {
             break;
         }
     }
-    assert!(
-        rt.core().semantic_view().is_preorder(),
+    let sv = rt.core().semantic_view();
+    assert_eq!(
+        sv.present_count(),
+        sv.live_len(),
         "exiting toast should have been compacted by prune_exited"
     );
     let _ = step_and_assert(
@@ -540,7 +543,7 @@ fn part_b2_side_panel_toggle_skips_memo_and_retained_region_and_invalidates_on_r
     let stats_comp = rt.core().a11y_last_walk_stats();
     assert!(
         stats_comp.geom_hashed <= 35,
-        "multi-commit + prune_exited must preserve composed A11yReusedSpan skip: {stats_comp:?}"
+        "multi-commit + prune_exited must preserve composed A11yDeltaTracker skip: {stats_comp:?}"
     );
 }
 
@@ -760,7 +763,7 @@ fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() 
     }
     assert!(!rt.core().a11y_non_streaming_motion_active());
     let settled = link
-        .update_paced(rt.core_mut(), &mut throttle, t_urg + Duration::from_millis(16))
+        .update_paced(rt.core_mut(), &mut throttle, t_urg + crate::a11y::throttle::GEOMETRY_SETTLE_DEBOUNCE)
         .expect("post-motion settle flush");
     mirror.apply(settled.clone());
     mirror.assert_matches_full(&rt, "post-motion settle flush");
@@ -921,8 +924,9 @@ fn repeated_urgent_updates_do_not_starve_motion_deadline_bounds_flush() {
     assert!(rt.core().a11y_non_streaming_motion_active());
     let t_defer = t0 + Duration::from_millis(16);
     let cap = t_defer + MOTION_MAX_DEFER;
+    let settle = crate::a11y::throttle::GEOMETRY_SETTLE_DEBOUNCE;
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t_defer).is_none());
-    assert_eq!(throttle.deadline(), Some(cap));
+    assert_eq!(throttle.deadline(), Some(t_defer + settle));
 
     let click_action = |rt: &mut Runtime<S>, expected: usize| {
         let (ax, ay) = rt.find("action").expect("action center");
@@ -933,7 +937,7 @@ fn repeated_urgent_updates_do_not_starve_motion_deadline_bounds_flush() {
         assert_eq!(rt.state.clicks, expected);
         assert!(rt.core().a11y_non_streaming_motion_active());
     };
-    let mut sync_at = |rt: &mut Runtime<S>, throttle: &mut ThrottleState, start: crate::time::Instant, dur: Duration| {
+    let mut sync_at = |link: &mut AccessibilityLink, rt: &mut Runtime<S>, throttle: &mut ThrottleState, start: crate::time::Instant, dur: Duration| {
         let call = Cell::new(0u8);
         let mut out = None;
         assert!(link.sync_paced_with(
@@ -944,27 +948,34 @@ fn repeated_urgent_updates_do_not_starve_motion_deadline_bounds_flush() {
         out.expect("dispatched TreeUpdate")
     };
 
-    // Repeated urgent updates (with non-zero dispatch time) must not extend `cap` while
-    // suppressing bounds-only sibling geometry.
-    for (step, offset_ms) in [(1, 300), (2, 650)] {
+    // Repeated urgent updates (with non-zero dispatch time) during ongoing motion ticks must not
+    // extend `cap` while suppressing bounds-only sibling geometry.
+    for (step, offset_ms, ticks) in [(1, 300u64, &[100u64, 200][..]), (2, 650, &[400, 500, 600][..])] {
+        for &tick_ms in ticks {
+            assert!(link.update_paced(rt.core_mut(), &mut throttle, t_defer + Duration::from_millis(tick_ms)).is_none());
+        }
         click_action(&mut rt, step);
-        let upd = sync_at(&mut rt, &mut throttle, t_defer + Duration::from_millis(offset_ms), Duration::from_millis(15));
+        let upd = sync_at(&mut link, &mut rt, &mut throttle, t_defer + Duration::from_millis(offset_ms), Duration::from_millis(15));
         let label = format!("Clicks {step}");
         assert!(upd.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some(label.as_str())));
         assert!(!upd.nodes.iter().any(|(id, _)| *id == moved_id));
-        assert_eq!(throttle.deadline(), Some(cap));
+        assert_eq!(throttle.deadline(), Some((t_defer + Duration::from_millis(offset_ms) + settle).min(cap)));
         mirror.apply(upd);
         assert_eq!(mirror.by_key("moved-btn").unwrap().1.bounds().unwrap().x0, x0_init);
     }
 
     // An urgent update at `cap` flushes both the urgent label and deferred sibling bounds,
     // then advances the next cap past sync completion.
+    for tick_ms in [750u64, 850, 950] {
+        assert!(link.update_paced(rt.core_mut(), &mut throttle, t_defer + Duration::from_millis(tick_ms)).is_none());
+    }
     click_action(&mut rt, 3);
     let dispatch_dur = Duration::from_millis(10);
-    let due_upd = sync_at(&mut rt, &mut throttle, cap, dispatch_dur);
+    let due_upd = sync_at(&mut link, &mut rt, &mut throttle, cap, dispatch_dur);
     assert!(due_upd.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some("Clicks 3")));
     assert!(due_upd.nodes.iter().any(|(id, _)| *id == moved_id));
-    assert_eq!(throttle.deadline(), Some(cap + dispatch_dur + MOTION_MAX_DEFER));
+    assert_eq!(throttle, ThrottleState::SettleCooldown { last_sync: cap + dispatch_dur });
+    assert_eq!(throttle.deadline(), None);
     mirror.apply(due_upd);
     mirror.assert_matches_full(&rt, "urgent deadline flush");
     assert!(mirror.by_key("moved-btn").unwrap().1.bounds().unwrap().x0 > x0_init + 1.0);

@@ -1,57 +1,118 @@
-//! Plain `N`-child container (`children.len() > MAX_PLAIN_REUSE_CHILDREN`) flattening and
-//! batched sibling recycling.
+//! Plain container (`children.len() > MAX_PLAIN_REUSE_CHILDREN`, or any `<= 4`-child container
+//! with a nested or `memo` child) flattening and batched sibling recycling.
 //!
 //! For owned containers, each child is tested by shared reference via
-//! [`super::try_reuse_plain_same_slot`] first; only dirty or non-reused children are swapped out
-//! with a zero-alloc empty [`El`] and handed back to the iterative driver in [`super::super::iter`].
-//! Every reused child subtree stays inside `children` until container exit and is harvested and
-//! parked under a single `EL_POOL` borrow.
+//! [`super::try_reuse_plain_in_container_owned`] using hoisted parent/frame state first; only
+//! dirty or non-reused children are swapped out with a zero-alloc empty [`El`] and handed back to
+//! the iterative driver in [`super::super::iter`]. Contiguous recycled identity slots are buffered
+//! in [`ReuseRun`] and flushed before any `path_ids` fallback, child yield, or container exit.
 
 #![forbid(unsafe_code)]
 
-use super::super::iter::FlattenInput;
+use super::super::iter::{FlattenInput, advance_old_child_cursor};
+use super::super::source::DoneNode;
 use super::super::*;
 use super::{
-    MAX_PLAIN_REUSE_CHILDREN, MatchedPlainRoot, match_plain_root, record_reused_span,
-    take_reused_node, try_reuse_plain_same_slot,
+    MAX_PLAIN_REUSE_CHILDREN, MatchedPlainRoot, PendingUndoGuard, PlainChildCtx, ReuseRun,
+    match_plain_root, record_plain_reuse_hit, slot_needs_touch, touch_reused_plain_slot,
+    try_reuse_plain_in_container_owned, try_reuse_plain_in_container_ref,
 };
-
-#[inline]
-fn reused_spans_cover_exact(
-    spans: &[memo_reuse::ReusedSpan],
-    mut cur_new: usize,
-    mut cur_old: usize,
-    len: usize,
-) -> bool {
-    let target_new = cur_new + len;
-    for s in spans {
-        if !s.same_path || !s.moved || s.new_start != cur_new || s.old_start != cur_old {
-            return false;
-        }
-        cur_new += s.len;
-        cur_old += s.len;
-    }
-    cur_new == target_new
-}
 
 enum PlainContainerChildren<'e> {
     Owned(Vec<El>),
     Borrowed(&'e [El]),
 }
 
-impl PlainContainerChildren<'_> {
-    #[inline]
-    #[doc(hidden)] pub fn len(&self) -> usize {
-        match self {
-            Self::Owned(v) => v.len(),
-            Self::Borrowed(s) => s.len(),
+/// Classifies a direct child of a plain container in one pass over its `cold` slot and `children`:
+/// - `Some(Ok(bits))`: plain leaf or 1-level row with packed instant-motion `inline_cold_bits`.
+/// - `Some(Err(()))`: text node with children (cannot plain-reuse inline or open a plain container).
+/// - `None`: non-plain, memoized, or nested plain/virtual container (yield with `try_plain = true`).
+#[inline(always)]
+fn classify_plain_child(child: &El) -> Option<Result<u8, ()>> {
+    let (f, o) = child.cold.plain_instant_motion()?;
+    let len = child.children.len();
+    if child.text.is_some() {
+        return Some(if len == 0 {
+            Ok(types::NodeLayoutFlags::encode_instant_motion(f, o))
+        } else {
+            Err(())
+        });
+    }
+    let flat = match len {
+        0 => true,
+        1 => {
+            let c0 = &child.children[0];
+            c0.children.is_empty() && !c0.cold.has_memo()
         }
+        2..=MAX_PLAIN_REUSE_CHILDREN => child
+            .children
+            .iter()
+            .all(|c| c.children.is_empty() && !c.cold.has_memo()),
+        _ => false,
+    };
+    flat.then(|| Ok(types::NodeLayoutFlags::encode_instant_motion(f, o)))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn record_reused_inline(
+    me: usize,
+    kids_start: usize,
+    all_reused: &mut bool,
+    child_mark: &mut Option<usize>,
+    node_count: &mut usize,
+    j: &mut usize,
+    next_old_child: &mut Option<types::NodeSlot>,
+    expected_child: &mut Option<types::NodeSlot>,
+    reused: DoneNode,
+    t: &mut FlattenTarget<'_, '_>,
+    plain_kids: &mut Vec<SlotId>,
+    child_slots: &mut Vec<types::NodeSlot>,
+) {
+    let kid_slot = reused.slot.0 as usize;
+    child_slots.push(kid_slot);
+    *node_count += reused.count;
+    *j += 1;
+    if *all_reused && *expected_child == Some(kid_slot) {
+        plain_kids.push(reused.slot);
+        let next = node_prep::next_present_sibling(t.tree, kid_slot);
+        *expected_child = next;
+        if *next_old_child == Some(kid_slot) {
+            *next_old_child = next;
+        } else {
+            advance_old_child_cursor(t.tree, next_old_child, me, kid_slot);
+        }
+    } else {
+        record_non_contiguous(
+            me, kids_start, all_reused, child_mark, next_old_child,
+            reused.slot, kid_slot, t, plain_kids,
+        );
     }
 }
 
-enum ChildPoll<'e> {
-    Reused((SlotId, bool)),
-    Yield(FlattenInput<'e>, bool),
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn record_non_contiguous(
+    me: usize,
+    kids_start: usize,
+    all_reused: &mut bool,
+    child_mark: &mut Option<usize>,
+    next_old_child: &mut Option<types::NodeSlot>,
+    slot: SlotId,
+    kid_slot: types::NodeSlot,
+    t: &mut FlattenTarget<'_, '_>,
+    plain_kids: &mut Vec<SlotId>,
+) {
+    advance_old_child_cursor(t.tree, next_old_child, me, kid_slot);
+    if *all_reused {
+        *all_reused = false;
+        *child_mark = Some(t.taffy.begin_children());
+        for s in plain_kids.drain(kids_start..) {
+            t.taffy.push_child(s);
+        }
+    }
+    t.taffy.push_child(slot);
 }
 
 #[doc(hidden)] pub struct PlainContainerFrame<'e> {
@@ -59,252 +120,271 @@ enum ChildPoll<'e> {
     old_id: NodeId,
     old_taffy: SlotId,
     me: usize,
-    vis: Visual,
     style: CompactStyle,
     env: ChildEnv,
-    reused_before: usize,
+    child_ctx: Option<PlainChildCtx>,
+    reuse_run: ReuseRun,
     frozen_before: usize,
     prev_len: usize,
-    old_limit: usize,
-    stack_kids: [SlotId; 64],
-    overflow_kids: Vec<SlotId>,
+    kids_start: usize,
+    #[doc(hidden)] pub child_slots_mark: usize,
     child_mark: Option<usize>,
     all_reused: bool,
     children_dirty: bool,
+    node_count: usize,
     j: usize,
+    next_old_child: Option<types::NodeSlot>,
+    expected_child: Option<types::NodeSlot>,
     #[doc(hidden)] pub children: PlainContainerChildren<'e>,
-    in_flight: (usize, usize, Option<SlotId>),
 }
 
 #[allow(clippy::too_many_arguments)]
 fn begin_plain_container_body<'e>(
     matched: MatchedPlainRoot,
-    key: types::NodeKey,
-    role_tag: crate::el::RoleTag,
-    vis_flags: crate::el::VisualFlags,
-    vis: Visual,
     style: CompactStyle,
     at: Place,
     prev_len: usize,
+    kids_start: usize,
+    child_slots_mark: usize,
     children: PlainContainerChildren<'e>,
-    t: &mut FlattenTarget<'_, '_>,
+    t: &FlattenTarget<'_, '_>,
 ) -> PlainContainerFrame<'e> {
-    let oi = matched.oi;
-    let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
-    let (old_id, old_taffy, old_motion_idx, old_layout_flags) = {
-        let r = &t.memo_ctx.old_nodes[oi];
-        (r.id, r.taffy, r.motion_idx, r.layout_flags)
+    let me = matched.slot;
+    let old_taffy = SlotId(me as u32);
+    let me_node = t.tree.node(me);
+    let old_id = me_node.id;
+    let parent_is_stack = t.tree.node(matched.parent_idx).growth.is_some();
+    let first_child = t.tree.first_present_child(me);
+    let in_row = match at.in_row {
+        RowLayout::Free if parent_is_stack => RowLayout::Snaps,
+        r => r,
     };
-    let parent_is_stack = t.nodes[matched.parent_idx].growth.is_some();
-    let me = t.nodes.len();
-    let mut node_flags = matched.root_flags;
-    node_flags.set(types::NodeFlags::VIRTUAL_MOUNT, matched.new_vm);
-    node_flags.set(types::NodeFlags::REBUILT, true);
-    node_flags.set(types::NodeFlags::REPAINTED, true);
-    types::reserve_quarter_octave(t.nodes, 1);
-    t.nodes.push(Node {
-        id: old_id,
-        path: types::NodePath::empty(),
-        key,
-        handlers: crate::cold::Cold::default(),
-        cold: types::NodeColdSlot::default(),
-        vis: Visual::default(),
-        target: [0.0; 4],
-        local: MRect::ZERO,
-        taffy: old_taffy,
-        epoch: 0,
-        flags: node_flags,
-        parent_idx: types::ParentIdx::from_option(Some(matched.parent_idx)),
-        role_tag,
-        vis_flags,
-        hover_within_idx: matched.hw_idx,
-        motion_idx: old_motion_idx,
-        inset_idx: types::NodeTables::ZERO_INSET,
-        layout_flags: old_layout_flags,
-        lang_idx: matched.lang_idx,
-    });
-    t.memo_ctx.old_cursor = oi + 1;
+    let child_ctx = PlainChildCtx::new(
+        me,
+        me_node,
+        in_row,
+        at.motion,
+        t.scale.to_bits(),
+        t.memo_ctx.foreground,
+        PlainChildCtx::read_allow_defer_patch(),
+        t.taffy.is_full_flattening(),
+    );
     let env = ChildEnv {
         me,
         motion: at.motion,
-        in_row: match at.in_row {
-            RowLayout::Free if parent_is_stack => RowLayout::Snaps,
-            r => r,
-        },
-        row: matches!(
-            style.flex_direction(),
-            FlexDirection::Row | FlexDirection::RowReverse
-        ),
+        in_row,
+        row: matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse),
         sx: None,
         attach_taffy: false,
     };
-    let reused_before = t.memo_ctx.reused.len();
-    let frozen_before = t.memo_ctx.frozen_applied;
     PlainContainerFrame {
         matched,
         old_id,
         old_taffy,
         me,
-        vis,
         style,
         env,
-        reused_before,
-        frozen_before,
+        child_ctx,
+        reuse_run: ReuseRun::default(),
+        frozen_before: t.memo_ctx.frozen_applied,
         prev_len,
-        old_limit,
-        stack_kids: [SlotId(0); 64],
-        overflow_kids: Vec::new(),
+        kids_start,
+        child_slots_mark,
         child_mark: None,
         all_reused: true,
         children_dirty: false,
+        node_count: 1,
         j: 0,
+        next_old_child: first_child,
+        expected_child: first_child,
         children,
-        in_flight: (0, 0, None),
     }
 }
 
 impl<'e> PlainContainerFrame<'e> {
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)] pub fn record_child(
         &mut self,
-        (kid, kid_dirty): (SlotId, bool),
+        done: DoneNode,
         t: &mut FlattenTarget<'_, '_>,
+        plain_kids: &mut Vec<SlotId>,
+        child_slots: &mut Vec<types::NodeSlot>,
     ) {
-        let j = self.j;
-        let (child_node_idx, child_oi, expected_kid_taffy) = self.in_flight;
-        self.j = j + 1;
-        self.children_dirty |= kid_dirty;
-        if self.all_reused {
-            if !kid_dirty
-                && expected_kid_taffy == Some(kid)
-                && t.memo_ctx.old_cursor == child_oi + (t.nodes.len() - child_node_idx)
-            {
-                if j < self.stack_kids.len() {
-                    self.stack_kids[j] = kid;
-                } else {
-                    if self.overflow_kids.is_empty() {
-                        self.overflow_kids
-                            .reserve(self.children.len().saturating_sub(self.stack_kids.len()));
-                    }
-                    self.overflow_kids.push(kid);
-                }
+        let kid_slot = done.slot.0 as usize;
+        child_slots.push(kid_slot);
+        self.node_count += done.count;
+        self.j += 1;
+        self.children_dirty |= done.dirty;
+        if self.all_reused && done.reused && !done.dirty && self.expected_child == Some(kid_slot) {
+            plain_kids.push(done.slot);
+            let next = node_prep::next_present_sibling(t.tree, kid_slot);
+            self.expected_child = next;
+            if self.next_old_child == Some(kid_slot) {
+                self.next_old_child = next;
             } else {
-                self.all_reused = false;
-                self.child_mark = Some(t.taffy.begin_children());
-                for &s in &self.stack_kids[..j.min(self.stack_kids.len())] {
-                    t.taffy.push_child(s);
-                }
-                for &s in &self.overflow_kids {
-                    t.taffy.push_child(s);
-                }
-                t.taffy.push_child(kid);
+                advance_old_child_cursor(t.tree, &mut self.next_old_child, self.me, kid_slot);
             }
-        } else {
-            t.taffy.push_child(kid);
+            return;
         }
+        record_non_contiguous(
+            self.me, self.kids_start, &mut self.all_reused, &mut self.child_mark,
+            &mut self.next_old_child, done.slot, kid_slot, t, plain_kids,
+        );
     }
 
     #[doc(hidden)] pub fn next_child(
         &mut self,
         t: &mut FlattenTarget<'_, '_>,
-    ) -> Option<(FlattenInput<'e>, Place, bool)> {
-        let total = self.children.len();
-        while self.j < total {
-            let j = self.j;
-            let (child_node_idx, child_oi) = (t.nodes.len(), t.memo_ctx.old_cursor);
-            let expected_kid_taffy = (self.all_reused && child_oi < self.old_limit)
-                .then(|| {
-                    let oc = &t.memo_ctx.old_nodes[child_oi];
-                    (!oc.is_moved_stub() && oc.parent() == Some(self.matched.oi)).then_some(oc.taffy)
-                })
-                .flatten();
-            let place = self.env.place(j);
-            let poll = match &mut self.children {
-                PlainContainerChildren::Owned(children) => {
-                    let child_ref = &children[j];
-                    if child_ref.children.len() <= MAX_PLAIN_REUSE_CHILDREN
-                        && child_ref.cold.is_empty()
-                        && !child_ref.cold.has_memo()
-                    {
-                        if let Some(reused) = try_reuse_plain_same_slot(child_ref, place, t) {
-                            ChildPoll::Reused(reused)
-                        } else {
-                            let owned = std::mem::replace(&mut children[j], crate::el());
-                            ChildPoll::Yield(FlattenInput::Owned(owned), false)
-                        }
-                    } else {
-                        let owned = std::mem::replace(&mut children[j], crate::el());
-                        ChildPoll::Yield(FlattenInput::Owned(owned), true)
-                    }
+        plain_kids: &mut Vec<SlotId>,
+        child_slots: &mut Vec<types::NodeSlot>,
+    ) -> Option<(FlattenInput<'e>, Place, bool, Option<types::NodeSlot>)> {
+        let PlainContainerFrame {
+            me, env, child_ctx, reuse_run, kids_start, child_mark, all_reused,
+            node_count, j, next_old_child, expected_child, children, ..
+        } = self;
+        let me = *me;
+        let kids_start = *kids_start;
+        let env = *env;
+        let Some(ctx) = *child_ctx else {
+            let idx = *j;
+            let hint = *next_old_child;
+            let input = match children {
+                PlainContainerChildren::Owned(v) if idx < v.len() => {
+                    FlattenInput::Owned(std::mem::replace(&mut v[idx], crate::el()))
                 }
-                PlainContainerChildren::Borrowed(children) => {
-                    let slice = *children;
-                    let child_ref = &slice[j];
-                    if child_ref.children.len() <= MAX_PLAIN_REUSE_CHILDREN
-                        && child_ref.cold.is_empty()
-                        && !child_ref.cold.has_memo()
-                    {
-                        if let Some(reused) = try_reuse_plain_same_slot(child_ref, place, t) {
-                            ChildPoll::Reused(reused)
-                        } else {
-                            ChildPoll::Yield(FlattenInput::Borrowed(child_ref), false)
-                        }
-                    } else {
-                        ChildPoll::Yield(FlattenInput::Borrowed(child_ref), true)
-                    }
+                PlainContainerChildren::Borrowed(s) if idx < s.len() => {
+                    FlattenInput::Borrowed(&s[idx])
                 }
+                _ => return None,
             };
-            self.in_flight = (child_node_idx, child_oi, expected_kid_taffy);
-            match poll {
-                ChildPoll::Reused(reused) => self.record_child(reused, t),
-                ChildPoll::Yield(input, try_plain) => return Some((input, place, try_plain)),
+            return Some((input, env.place(idx), false, hint));
+        };
+        let children = match children {
+            PlainContainerChildren::Owned(children) => children,
+            PlainContainerChildren::Borrowed(_) => {
+                return self.next_child_borrowed(ctx, t, plain_kids, child_slots);
             }
+        };
+        let mut run = *reuse_run;
+        let mut patch_undo = PendingUndoGuard::new();
+        while *j < children.len() {
+            let idx = *j;
+            let hint = *next_old_child;
+            let child = &mut children[idx];
+            let try_plain = match classify_plain_child(child) {
+                Some(Ok(bits)) => {
+                    if let Some(reused) = try_reuse_plain_in_container_owned(
+                        child, idx, hint, bits, &ctx, &mut run, &mut patch_undo, t,
+                    ) {
+                        record_reused_inline(
+                            me, kids_start, all_reused, child_mark, node_count, j,
+                            next_old_child, expected_child, reused, t, plain_kids, child_slots,
+                        );
+                        continue;
+                    }
+                    false
+                }
+                Some(Err(())) => false,
+                None => true,
+            };
+            run.flush(t.taffy);
+            *reuse_run = ReuseRun::default();
+            let owned = std::mem::replace(child, crate::el());
+            return Some((FlattenInput::Owned(owned), env.place(idx), try_plain, hint));
         }
+        *reuse_run = run;
+        None
+    }
+
+    #[inline(never)]
+    fn next_child_borrowed(
+        &mut self,
+        ctx: PlainChildCtx,
+        t: &mut FlattenTarget<'_, '_>,
+        plain_kids: &mut Vec<SlotId>,
+        child_slots: &mut Vec<types::NodeSlot>,
+    ) -> Option<(FlattenInput<'e>, Place, bool, Option<types::NodeSlot>)> {
+        let PlainContainerFrame {
+            me, env, reuse_run, kids_start, child_mark, all_reused,
+            node_count, j, next_old_child, expected_child, children, ..
+        } = self;
+        let PlainContainerChildren::Borrowed(slice) = *children else { return None };
+        let mut run = *reuse_run;
+        let mut patch_undo = PendingUndoGuard::new();
+        while *j < slice.len() {
+            let idx = *j;
+            let hint = *next_old_child;
+            let child_ref = &slice[idx];
+            let try_plain = match classify_plain_child(child_ref) {
+                Some(Ok(bits)) => {
+                    if let Some(reused) = try_reuse_plain_in_container_ref(
+                        child_ref, idx, hint, bits, &ctx, &mut run, &mut patch_undo, t,
+                    ) {
+                        record_reused_inline(
+                            *me, *kids_start, all_reused, child_mark, node_count, j,
+                            next_old_child, expected_child, reused, t, plain_kids, child_slots,
+                        );
+                        continue;
+                    }
+                    false
+                }
+                Some(Err(())) => false,
+                None => true,
+            };
+            run.flush(t.taffy);
+            *reuse_run = ReuseRun::default();
+            return Some((FlattenInput::Borrowed(child_ref), env.place(idx), try_plain, hint));
+        }
+        *reuse_run = run;
         None
     }
 
     #[doc(hidden)] pub fn finish(
-        self,
+        mut self,
         t: &mut FlattenTarget<'_, '_>,
-    ) -> (SlotId, bool) {
-        let oi = self.matched.oi;
-        let total_children = self.children.len();
-        let subtree_nodes = t.nodes.len() - (self.me + 1);
-        let end_oi = oi + 1 + subtree_nodes;
+        plain_kids: &mut Vec<SlotId>,
+        new_children: &[types::NodeSlot],
+    ) -> DoneNode {
         let can_reuse_root = self.all_reused
+            && !self.matched.is_virtual
             && !self.children_dirty
+            && self.expected_child.is_none()
             && t.memo_ctx.frozen_applied == self.frozen_before
-            && t.memo_ctx.old_cursor == end_oi
-            && t.taffy.can_reuse(self.old_id.0, self.old_taffy)
-            && (end_oi == self.old_limit
-                || t.memo_ctx.old_nodes[end_oi].parent().is_none_or(|p| p < oi))
-            && reused_spans_cover_exact(
-                &t.memo_ctx.reused[self.reused_before..],
-                self.me + 1,
-                oi + 1,
-                subtree_nodes,
-            );
+            && t.taffy.can_reuse(self.old_id.0, self.old_taffy);
         let out = if can_reuse_root {
-            let slot = &mut t.memo_ctx.old_nodes[oi];
-            t.taffy.reuse_slot(self.old_taffy, self.me as u32);
-            t.nodes[self.me] = take_reused_node(slot, self.matched.parent_idx, self.matched.new_vm);
-            t.memo_ctx.reused.truncate(self.reused_before);
-            record_reused_span(t, &self.matched, self.me, 1 + subtree_nodes);
-            (self.old_taffy, false)
+            plain_kids.truncate(self.kids_start);
+            debug_assert!(
+                t.tree
+                    .children(self.me)
+                    .filter(|&c| t.tree.is_present(c))
+                    .eq(new_children.iter().copied())
+            );
+            self.reuse_run.flush_with_root(self.old_taffy, t.taffy);
+            debug_assert_eq!(
+                self.matched.needs_touch,
+                slot_needs_touch(t.tree.node(self.me).flags, self.matched.new_vm)
+            );
+            if self.matched.needs_touch {
+                touch_reused_plain_slot(t.tree, self.me, self.matched.new_vm, t.undo, t.delta);
+            }
+            record_plain_reuse_hit();
+            DoneNode { slot: self.old_taffy, dirty: false, count: self.node_count, reused: true }
         } else {
+            self.reuse_run.flush(t.taffy);
+            t.tree.replace_children(self.me, new_children, t.undo, t.delta);
             let mark = self.child_mark.unwrap_or_else(|| {
                 let m = t.taffy.begin_children();
-                for &s in &self.stack_kids[..total_children.min(self.stack_kids.len())] {
-                    t.taffy.push_child(s);
-                }
-                for &s in &self.overflow_kids {
+                for s in plain_kids.drain(self.kids_start..) {
                     t.taffy.push_child(s);
                 }
                 m
             });
-            debug_assert!(!t.memo_ctx.old_nodes[oi].is_moved_stub());
-            t.nodes[self.me].path = t.memo_ctx.old_nodes[oi].path.clone();
-            t.nodes[self.me].vis = self.vis;
-            t.nodes[self.me].epoch = crate::runtime::paint_keep::next_epoch();
+            t.tree.record_node_mutation(self.me, t.undo, Some(t.delta));
+            let n = t.tree.node_mut(self.me);
+            n.flags.set(types::NodeFlags::REBUILT, true);
+            n.flags.set(types::NodeFlags::REPAINTED, true);
+            n.set_virtual_mount(self.matched.new_vm);
+            n.epoch = crate::runtime::paint::state::next_epoch();
             let (slot, dirty) = t.taffy.sync_node_hinted(
                 self.old_id.0,
                 Some(self.old_taffy),
@@ -315,8 +395,8 @@ impl<'e> PlainContainerFrame<'e> {
                 mark,
                 self.children_dirty,
             );
-            t.nodes[self.me].taffy = slot;
-            (slot, dirty)
+            debug_assert_eq!(slot, self.old_taffy);
+            DoneNode { slot, dirty, count: self.node_count, reused: false }
         };
         if let PlainContainerChildren::Owned(children) = self.children {
             crate::el::pool::recycle_children(children);
@@ -326,32 +406,31 @@ impl<'e> PlainContainerFrame<'e> {
     }
 }
 
-/// Begins flattening a plain `N`-child container (`children.len() > MAX_PLAIN_REUSE_CHILDREN`)
-/// matching `old_nodes[old_cursor]`.
+/// Begins flattening a plain container (`is_plain_container`) matching a live present slot in place.
 #[inline]
 #[doc(hidden)] pub fn begin_plain_container_owned(
     mut el: El,
     at: Place,
+    is_virtual: bool,
+    kids_start: usize,
+    child_slots_mark: usize,
+    hint_slot: Option<types::NodeSlot>,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Result<PlainContainerFrame<'static>, El> {
-    let Some(matched) = match_plain_root(&el, at, t) else {
+    let Some(matched) = match_plain_root(&el, at, is_virtual, hint_slot, t) else {
         return Err(el);
     };
     let prev_len = t.path_buf.len();
     push_segment(t.path_buf, el.key.as_deref(), at.index);
-    let key = el.key.take_node_key();
-    let vis = std::mem::take(&mut el.vis);
     let style = std::mem::take(&mut el.style);
     let children = std::mem::take(&mut el.children);
     Ok(begin_plain_container_body(
         matched,
-        key,
-        el.role,
-        el.vis_flags,
-        vis,
         style,
         at,
         prev_len,
+        kids_start,
+        child_slots_mark,
         PlainContainerChildren::Owned(children),
         t,
     ))
@@ -362,20 +441,21 @@ impl<'e> PlainContainerFrame<'e> {
 #[doc(hidden)] pub fn begin_plain_container_ref<'e>(
     el: &'e El,
     at: Place,
+    kids_start: usize,
+    child_slots_mark: usize,
+    hint_slot: Option<types::NodeSlot>,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<PlainContainerFrame<'e>> {
-    let matched = match_plain_root(el, at, t)?;
+    let matched = match_plain_root(el, at, false, hint_slot, t)?;
     let prev_len = t.path_buf.len();
     push_segment(t.path_buf, el.key.as_deref(), at.index);
     Some(begin_plain_container_body(
         matched,
-        el.key.to_node_key(),
-        el.role,
-        el.vis_flags,
-        el.vis.clone(),
         el.style.clone(),
         at,
         prev_len,
+        kids_start,
+        child_slots_mark,
         PlainContainerChildren::Borrowed(el.children.as_slice()),
         t,
     ))

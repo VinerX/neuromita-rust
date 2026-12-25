@@ -337,13 +337,12 @@ fn toast_stack_place_collapsed_and_expanded_geometry() {
 fn toast_stack_guards_non_finite_timers_clocks_and_placement() {
     let mut stack = ToastStack::<&str>::default();
 
-    // Non-finite `secs`, overflowing `now + secs`, and non-finite `now` become `Forever`.
+    // Non-finite `secs` and overflowing `now + secs` become `Forever`.
     for (key, secs, now) in [
         ("nan-s", Some(f64::NAN), 1.0),
         ("inf-s", Some(f64::INFINITY), 1.0),
         ("ninf-s", Some(f64::NEG_INFINITY), 1.0),
         ("ovf", Some(1e308), f64::MAX),
-        ("nan-now", Some(5.0), f64::NAN),
     ] {
         assert_eq!(
             effects(stack.step(ToastEvent::Shown { key: key.into(), options: key, secs, now })),
@@ -446,4 +445,63 @@ fn toast_stack_guards_non_finite_timers_clocks_and_placement() {
     drop(s3.step(ToastEvent::PointerLeft { now: f64::NAN }));
     assert_eq!(effects(s3.step(ToastEvent::Tick { now: 130.0 })), vec![ToastEffect::WakeAt(133.0)]);
     assert_eq!(effects(s3.step(ToastEvent::Tick { now: 133.0 })), vec![ToastEffect::Closed(id_b)]);
+}
+
+#[test]
+fn toast_event_derives_and_non_finite_shown_pauses_until_finite_clock() {
+    let ev = ToastEvent::Shown { key: "k".into(), options: "msg", secs: Some(5.0), now: 1.0 };
+    assert_eq!(ev.clone(), ev);
+    assert_ne!(ev, ToastEvent::Dismissed { id: None, now: 1.0 });
+    assert!(!format!("{ev:?}").is_empty());
+
+    for bad_now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut stack = ToastStack::<&str>::default();
+        assert_eq!(
+            effects(stack.step(ToastEvent::Shown {
+                key: "t".into(),
+                options: "T",
+                secs: Some(5.0),
+                now: bad_now,
+            })),
+            vec![]
+        );
+        let id = stack.entries()[0].id;
+        assert_eq!(stack.entries()[0].timer, ToastTimer::Paused { left: 5.0 });
+        assert_eq!(stack.next_due(), None);
+
+        // Next finite clock resumes the paused timer instead of pinning it to `Forever`.
+        assert_eq!(
+            effects(stack.step(ToastEvent::Tick { now: 10.0 })),
+            vec![ToastEffect::WakeAt(15.0)]
+        );
+        assert_eq!(stack.entries()[0].timer, ToastTimer::Running { due: 15.0 });
+        assert_eq!(
+            effects(stack.step(ToastEvent::Tick { now: 15.0 })),
+            vec![ToastEffect::Closed(id)]
+        );
+    }
+}
+
+#[test]
+fn toast_omits_blank_description_and_preserves_described_by() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let t_ws = Toast::new("t-ws")
+            .label("Saved")
+            .description("   ")
+            .described_by("t-hint")
+            .content(col().size(200.0, 40.0).child(text("Details").key("t-hint")))
+            .build();
+        let t_empty = Toast::new("t-empty")
+            .label("Done")
+            .description("")
+            .content(col().size(200.0, 40.0))
+            .build();
+        col().child(t_ws).child(t_empty)
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 160.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&tree, "t-ws").unwrap()["description"], "Details");
+    assert!(find_a11y(&tree, "t-empty").unwrap()["description"].is_null());
 }

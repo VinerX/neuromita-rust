@@ -173,6 +173,7 @@ fn explicit_transitions_play_inside_a_growth_row() {
 /// more than two base ems below the clip still paints the ascenders that reach inside.
 #[test]
 fn a_long_scrolled_text_paints_only_its_visible_lines() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{text, text_input, Span, TextEdit, TextStyle};
     struct Note { edit: TextEdit }
     fn view(s: &Note, _: &mut Cx<Note>) -> El {
@@ -221,7 +222,7 @@ fn a_window_resize_lands_rewrapped_rows_under_a_pinned_tail() {
         end("viewport") - end("last")
     };
     let rest = gap(&rt);
-    let first = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("first")).unwrap().id;
+    let first = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("first")).unwrap().id;
     let before = rt.motion.grows[&first].h;
     // One step a frame, as a person drags the corner.
     for w in (420..600).rev().step_by(6) {
@@ -234,7 +235,7 @@ fn a_window_resize_lands_rewrapped_rows_under_a_pinned_tail() {
         assert!(a[1] + a[3] <= b[1] + 0.5, "at width {w} the first row runs into the last: {a:?} {b:?}");
     }
     assert!(rt.motion.grows[&first].h > before + 1.0, "the first row rewrapped taller");
-    let measured = rt.tree.nodes.iter().find(|n| n.id == first).unwrap().local.h;
+    let measured = rt.geom().h(rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.id == first).unwrap());
     assert_eq!(rt.motion.grows[&first].h, measured, "and its slot landed with it");
 }
 

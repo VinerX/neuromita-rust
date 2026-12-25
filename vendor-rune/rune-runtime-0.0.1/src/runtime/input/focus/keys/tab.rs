@@ -97,6 +97,7 @@ impl RuntimeCore {
                 exit_tx.strip_live_only_motion();
             } else {
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
                 if !exit_tx.local_only {
                     ran_callback = true;
                     app.notify_state_changed();
@@ -183,7 +184,7 @@ impl RuntimeCore {
     ) -> FocusKeyOutcome {
         if self
             .focused_index()
-            .is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], shift))
+            .is_some_and(|i| self.edit.link_tab(self.tree.node(i), shift))
         {
             let mut cb_dirty = false;
             let space_cb = self
@@ -196,6 +197,7 @@ impl RuntimeCore {
             for (dirty, cb_shared, cb_tx) in [space_cb, link_cb].into_iter().flatten() {
                 if dirty {
                     self.commit.dirty = true;
+                    self.commit.note_state_mutated();
                     cb_dirty = true;
                 }
                 if cb_shared {
@@ -212,8 +214,8 @@ impl RuntimeCore {
         let trap_modal = self.modal_tab_scope();
         let exit_at_boundary = self.should_exit_focus_at_tab_boundary(trap_modal, layer_scope);
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
-            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
-            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            trap_modal_path: trap_modal.map(|m| self.tree.node(m).path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.node(l).path.to_string()),
             clamp_scope_path: None,
             option_tab,
             ring: true,
@@ -244,21 +246,31 @@ impl RuntimeCore {
             }
             return FocusKeyOutcome::Ignored;
         }
-        let current = order
+        let mut current = order
             .iter()
-            .position(|&i| self.kbd.focus.is(&self.tree.nodes[i].path));
+            .position(|&i| self.kbd.focus.is(&self.tree.node(i).path));
+        let mut virtual_key = None;
+        if current.is_none() {
+            match self.virtual_tab_anchor(&order, None) {
+                Ok(pos) => current = Some(pos),
+                Err(key) => virtual_key = key,
+            }
+        }
         // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
         // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),
         // it goes on from that element's place, as a browser's does.
-        let from = self
-            .kbd
-            .focus
-            .tab_start()
-            .filter(|_| self.commit.defaults.web_focus)
-            .and_then(|p| self.tree.find_path(p, |_| true))
-            .or_else(|| self.focused_index().filter(|_| current.is_none()));
-        let next = match (current, from) {
-            (Some(i), _) if shift => {
+        let from = if current.is_some() || virtual_key.is_some() {
+            None
+        } else {
+            self.kbd
+                .focus
+                .tab_start()
+                .filter(|_| self.commit.defaults.web_focus)
+                .and_then(|p| self.node_index(p))
+                .or_else(|| self.focused_index())
+        };
+        let next = match (current, from, virtual_key) {
+            (Some(i), _, _) if shift => {
                 if i == 0 {
                     if exit_at_boundary {
                         None
@@ -269,7 +281,7 @@ impl RuntimeCore {
                     Some(i - 1)
                 }
             }
-            (Some(i), _) => {
+            (Some(i), _, _) => {
                 if i + 1 >= order.len() {
                     if exit_at_boundary {
                         None
@@ -280,30 +292,44 @@ impl RuntimeCore {
                     Some(i + 1)
                 }
             }
-            (None, Some(k)) if shift => {
-                let key = tab_sort_key(&self.tree.nodes, k);
+            (None, Some(k), _) if shift => {
                 match order
                     .iter()
-                    .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
+                    .rposition(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Less)
                 {
                     Some(pos) => Some(pos),
                     None if exit_at_boundary => None,
                     None => Some(order.len() - 1),
                 }
             }
-            (None, Some(k)) => {
-                let key = tab_sort_key(&self.tree.nodes, k);
+            (None, Some(k), _) => {
                 match order
                     .iter()
-                    .position(|&j| tab_sort_key(&self.tree.nodes, j) > key)
+                    .position(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Greater)
                 {
                     Some(pos) => Some(pos),
                     None if exit_at_boundary => None,
                     None => Some(0),
                 }
             }
-            (None, None) if shift => Some(order.len() - 1),
-            (None, None) => Some(0),
+            (None, None, Some(key)) if shift => match order
+                .iter()
+                .rposition(|&j| key.follows(&self.tree, j))
+            {
+                Some(pos) => Some(pos),
+                None if exit_at_boundary => None,
+                None => Some(order.len() - 1),
+            },
+            (None, None, Some(key)) => match order
+                .iter()
+                .position(|&j| !key.follows(&self.tree, j))
+            {
+                Some(pos) => Some(pos),
+                None if exit_at_boundary => None,
+                None => Some(0),
+            },
+            (None, None, None) if shift => Some(order.len() - 1),
+            (None, None, None) => Some(0),
         };
         let Some(next) = next else {
             let exit = if shift {
@@ -318,12 +344,13 @@ impl RuntimeCore {
             };
         };
         let target = if self.commit.defaults.tab_into_view {
-            self.tab_into_view(&order, next, current.map(|c| order[c]).or(from), shift, &tab_ctx)
+            let from_view = current.map(|c| order[c]).or(from).or_else(|| self.active_virtual_focus_host());
+            self.tab_into_view(&order, next, from_view, shift, &tab_ctx)
         } else {
             order[next]
         };
         let (prev_is_input, prev_is_shared_input) = match self.focused_index() {
-            Some(fi) if self.tree.nodes[fi].input.is_some() => (true, !self.is_node_local_only(fi)),
+            Some(fi) if self.tree.node(fi).input.is_some() => (true, !self.is_node_local_only(fi)),
             _ => match self
                 .kbd
                 .focus
@@ -334,15 +361,15 @@ impl RuntimeCore {
                 None => (false, false),
             },
         };
-        let target_is_input = self.tree.nodes[target].input.is_some();
+        let target_is_input = self.tree.node(target).input.is_some();
         let target_is_shared_input = target_is_input && !self.is_node_local_only(target);
         let (input_focus_changed, shared_input_focus_changed) = if let Some(host) = self
             .caret_row_stops_host_of(target)
-            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
             let (after_is_input, after_is_shared_input) = match self.focused_index() {
-                Some(ni) if self.tree.nodes[ni].input.is_some() => {
+                Some(ni) if self.tree.node(ni).input.is_some() => {
                     (true, !self.is_node_local_only(ni))
                 }
                 _ => (false, false),
@@ -387,8 +414,8 @@ impl RuntimeCore {
             .active_key_layer()
             .filter(|&l| self.focus_inside_layer(l));
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
-            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
-            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            trap_modal_path: trap_modal.map(|m| self.tree.node(m).path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.node(l).path.to_string()),
             clamp_scope_path: None,
             option_tab: false,
             ring: true,
@@ -410,7 +437,7 @@ impl RuntimeCore {
         tx.local_only = true;
         if let Some(host) = self
             .caret_row_stops_host_of(target)
-            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, backward, &tab_ctx, &mut tx);
         } else {
@@ -438,8 +465,8 @@ impl RuntimeCore {
         let layer_scope = self.active_key_layer();
         let exit_at_boundary = self.should_exit_focus_at_tab_boundary(trap_modal, layer_scope);
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
-            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
-            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            trap_modal_path: trap_modal.map(|m| self.tree.node(m).path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.node(l).path.to_string()),
             clamp_scope_path: None,
             option_tab: false,
             ring: true,
@@ -466,7 +493,7 @@ impl RuntimeCore {
             return true;
         }
         let matches_view = |idx: usize| {
-            self.tree.nodes[idx]
+            self.tree.node(idx)
                 .native_view
                 .as_ref()
                 .is_some_and(|nv| nv.view_id() == view)
@@ -538,7 +565,7 @@ impl RuntimeCore {
         tx.local_only = true;
         if let Some(caret_host) = self
             .caret_row_stops_host_of(target)
-            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree, h, l)))
         {
             self.enter_caret_row_stops_host(app, caret_host, back, &tab_ctx, &mut tx);
         } else {
@@ -554,10 +581,27 @@ impl RuntimeCore {
     /// stops while a sibling/unrelated scope behind the modal retains none of them).
     #[doc(hidden)] pub fn clamp_scope_node(&self, path: &str) -> Option<usize> {
         self.tree.find_path(path, |i| {
-            !self.tree.nodes[i].hidden()
-                && !self.tree.nodes[i].inert()
+            !self.tree.node(i).hidden()
+                && !self.tree.node(i).inert()
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
+        })
+    }
+
+    /// Resolves a `TabFilterCtx::trap_modal_path` to its live or active-modal node index.
+    ///
+    /// An outer modal stays active in `modal_scope.layers` even when a nested modal scoped to it
+    /// removes the outer root from `modal_scope.members` (causing `live` to return `None`), so
+    /// falling back to an active, mounted, visible, non-inert, non-exiting layer keeps Tab trapped
+    /// inside the modal's `own` surface.
+    pub(crate) fn trap_modal_node(&self, path: &str) -> Option<usize> {
+        self.tree.find_path(path, |i| {
+            !self.subtree_exiting(i)
+                && (self.allowed(i)
+                    || (self.is_active_modal(i)
+                        && !self.tree.node(i).hidden()
+                        && !self.tree.node(i).inert()
+                        && !self.subtree_unmounted(i)))
         })
     }
 
@@ -566,23 +610,29 @@ impl RuntimeCore {
         &self,
         ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx,
     ) -> Vec<usize> {
-        let mut order = self.tab_order();
-        if let Some(mp) = ctx.trap_modal_path.as_deref()
-            && let Some(m) = self.live(mp)
-        {
-            order.retain(|&i| self.modal_own_member(m, i));
-        }
+        let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.trap_modal_node(p));
+        let clamp_scope = if let Some(sp) = ctx.clamp_scope_path.as_deref() {
+            let Some(scope) = self.clamp_scope_node(sp) else {
+                return Vec::new();
+            };
+            Some(scope)
+        } else {
+            None
+        };
+        let (mut order, clamp_applied) = if let Some(m) = trap_modal {
+            (self.tab_order_in_modal(m), false)
+        } else if let Some(scope) = clamp_scope {
+            (self.tab_order_in_subtree(scope, false), true)
+        } else {
+            (self.tab_order(), false)
+        };
         if let Some(lp) = ctx.layer_scope_path.as_deref()
             && let Some(layer) = self.live(lp)
         {
-            order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
+            order.retain(|&i| path_inside(&self.tree, i, layer));
         }
-        if let Some(sp) = ctx.clamp_scope_path.as_deref() {
-            if let Some(scope) = self.clamp_scope_node(sp) {
-                order.retain(|&i| i != scope && node_in_subtree(&self.tree.nodes, i, scope));
-            } else {
-                order.clear();
-            }
+        if let Some(scope) = clamp_scope && !clamp_applied {
+            order.retain(|&i| i != scope && self.tree.contains_descendant(scope, i));
         }
         if !self.kbd.tab_visits_all() && !ctx.option_tab {
             order.retain(|&i| self.tab_mode_admits(i, ctx.option_tab));
@@ -597,17 +647,17 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn tab_mode_admits(&self, i: usize, option_tab: bool) -> bool {
         self.kbd.tab_visits_all()
             || option_tab
-            || self.tree.nodes[i].input.is_some()
-            || self.tree.nodes[i]
+            || self.tree.node(i).input.is_some()
+            || self.tree.node(i)
                 .native_view
                 .as_ref()
                 .is_some_and(crate::el::HostedNativeView::takes_tab_focus)
-            || self.tree.nodes[i].focus.key.is_some()
-            || self.tree.nodes[i].focus.tab_always
-            || self.is_caret_browsing_node(&self.tree.nodes[i])
+            || self.tree.node(i).focus.key.is_some()
+            || self.tree.node(i).focus.tab_always
+            || self.is_caret_browsing_node(self.tree.node(i))
             || self.focus_group(i).is_some_and(|g| {
-                LIST_ROLES.contains(&self.tree.nodes[g].role())
-                    || self.tree.nodes[g].focus.tab_always
+                LIST_ROLES.contains(&self.tree.node(g).role())
+                    || self.tree.node(g).focus.tab_always
             })
     }
 }

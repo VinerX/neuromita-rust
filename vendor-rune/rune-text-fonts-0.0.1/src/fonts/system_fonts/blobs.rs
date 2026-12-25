@@ -4,14 +4,11 @@
 //! UI-thread file I/O.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Mutex, OnceLock};
-
-#[cfg(not(target_arch = "wasm32"))]
-use rune_core::fx::FxHashMap;
+use std::sync::{Mutex, OnceLock, TryLockError};
 
 use crate::fonts::blob::FontBlob;
 
@@ -25,8 +22,11 @@ const IDLE_BLOB_ENTRIES: usize = 8;
 const IDLE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
+type RetiredBlobTables = (HashMap<PathBuf, Option<FontBlob>>, VecDeque<PathBuf>);
+
+#[cfg(not(target_arch = "wasm32"))]
 struct BlobCache {
-    map: FxHashMap<PathBuf, Option<FontBlob>>,
+    map: HashMap<PathBuf, Option<FontBlob>>,
     order: VecDeque<PathBuf>,
     bytes: usize,
     /// Sum of mapped font file lengths across resident `Some(FontBlob)` entries (total cached file
@@ -41,7 +41,7 @@ struct BlobCache {
 impl BlobCache {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: FxHashMap::default(),
+            map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
             mapped_bytes: 0,
@@ -121,8 +121,8 @@ impl BlobCache {
         self.insert_into(path, blob, &mut evicted);
     }
 
-    fn shrink_tables(&mut self) {
-        let cap = self.map.len().saturating_mul(2).max(IDLE_BLOB_ENTRIES);
+    fn shrink_tables(&mut self, min_cap: usize) {
+        let cap = self.map.len().saturating_mul(2).max(min_cap);
         if self.map.capacity() > rune_core::hash_usable_cap(cap) {
             self.map.shrink_to(cap);
         }
@@ -130,9 +130,8 @@ impl BlobCache {
         self.sync_gauge();
     }
 
-    fn trim_idle_into(&mut self, max_entries: usize, max_bytes: usize, evicted: &mut Vec<FontBlob>) {
+    fn evict_idle_into(&mut self, max_entries: usize, max_bytes: usize, evicted: &mut Vec<FontBlob>) {
         if self.map.len() <= max_entries && self.bytes <= max_bytes {
-            self.shrink_tables();
             return;
         }
         let map = &mut self.map;
@@ -160,7 +159,23 @@ impl BlobCache {
                 true
             }
         });
-        self.shrink_tables();
+    }
+
+    fn trim_idle_into(&mut self, max_entries: usize, max_bytes: usize, evicted: &mut Vec<FontBlob>) {
+        self.evict_idle_into(max_entries, max_bytes, evicted);
+        self.shrink_tables(IDLE_BLOB_ENTRIES);
+    }
+
+    fn rest_into(&mut self, evicted: &mut Vec<FontBlob>) -> RetiredBlobTables {
+        self.evict_idle_into(0, 0, evicted);
+        if self.map.is_empty() {
+            let map = std::mem::take(&mut self.map);
+            let order = std::mem::take(&mut self.order);
+            self.sync_gauge();
+            return (map, order);
+        }
+        self.shrink_tables(0);
+        (HashMap::new(), VecDeque::new())
     }
 
     #[cfg(test)]
@@ -203,6 +218,32 @@ pub fn trim_idle() {
 #[cfg(target_arch = "wasm32")]
 pub fn trim_idle() {}
 
+/// Evicts all unreferenced (`strong_count() == 1`) and negative (`None`) system-font blob cache
+/// entries on idle rest, dropping evicted blobs and empty backing tables outside the mutex.
+/// Externally held blobs stay resident so live `FontCollection`s keep sharing them and Apple HVGL
+/// rasterization can still resolve [`path_for_blob`]. Skips without blocking if a background load
+/// currently holds the lock.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn rest() {
+    let Some(cache) = CACHE.get() else {
+        return;
+    };
+    let mut evicted = Vec::new();
+    let retired = {
+        let mut guard = match cache.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        guard.rest_into(&mut evicted)
+    };
+    drop(retired);
+    drop(evicted);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn rest() {}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn mapped_file_bytes() -> usize {
@@ -211,8 +252,29 @@ pub fn mapped_file_bytes() -> usize {
     })
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+rune_core::tls::thread_local! {
+    static TEST_LOAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn record_test_load_call() {
+    TEST_LOAD_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(
+    not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))),
+    allow(dead_code)
+)]
+pub(super) fn test_load_calls() -> usize {
+    TEST_LOAD_CALLS.with(std::cell::Cell::get)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_blob(path: &Path) -> Option<FontBlob> {
+    #[cfg(test)]
+    record_test_load_call();
     {
         let cache = shared_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = cache.get(path) {
@@ -252,6 +314,8 @@ pub fn try_cached_blob(path: &Path) -> Option<Option<FontBlob>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn preload_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, FontBlob)> {
+    #[cfg(test)]
+    record_test_load_call();
     let paths = paths.into_iter();
     let mut out = Vec::with_capacity(paths.size_hint().0);
     for path in paths {
@@ -273,6 +337,26 @@ pub fn try_cached_paths(paths: &[PathBuf]) -> Option<Vec<(PathBuf, FontBlob)>> {
         }
     }
     Some(out)
+}
+
+/// Returns the cached filesystem path backing `blob_id`, if it is currently resident in the
+/// shared system-font blob cache.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn path_for_blob(blob_id: u64) -> Option<PathBuf> {
+    let cache = CACHE.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .map
+        .iter()
+        .filter_map(|(path, entry)| (entry.as_ref()?.id() == blob_id).then_some(path))
+        .min()
+        .cloned()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub fn path_for_blob(_blob_id: u64) -> Option<std::path::PathBuf> {
+    None
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

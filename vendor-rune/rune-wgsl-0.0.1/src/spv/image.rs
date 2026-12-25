@@ -6,9 +6,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::calls::parse_vec_ctor;
+use super::f16::{round_cv_f16, round_cv_f16_bits, round_to_f16};
 use super::layout::MAX_COMPOSITE_CONSTITUENTS;
 use super::matrix::{OP_CONSTANT_NULL, resolve_array_len};
-use super::{OP_CONSTANT_COMPOSITE, SpvBuilder, ptr_wg, push_inst};
+use super::{OP_CONSTANT_COMPOSITE, SpvBuilder, ptr_wg, push_inst, push_inst_parts};
 use crate::WgslError;
 use crate::ast::{AccessMode, BinOp, ConstDecl, Expr, Literal, TemplateArg, TypeExpr, UnOp};
 use crate::check::{
@@ -256,53 +257,7 @@ fn check_not_override(module: &ValidatedModule, name: &str) -> Result<(), WgslEr
     Ok(())
 }
 
-/// Rounds `v` directly to IEEE-754 binary16 (round-to-nearest, ties-to-even) and widens to `f32`.
-fn round_to_f16(v: f64) -> f32 {
-    let b = v.to_bits();
-    let sign = ((b >> 32) as u32) & 0x8000_0000;
-    let exp = ((b >> 52) & 0x7ff) as i32;
-    let mant = b & 0x000f_ffff_ffff_ffff;
-    if exp == 0x7ff {
-        return f32::from_bits(sign | if mant == 0 { 0x7f80_0000 } else { 0x7fc0_0000 });
-    }
-    let rne = |sig: u64, sh: u32| -> u32 {
-        let q = (sig >> sh) as u32;
-        let r = sig & ((1u64 << sh) - 1);
-        let half = 1u64 << (sh - 1);
-        q + u32::from(r > half || (r == half && (q & 1) != 0))
-    };
-    let e = exp - 1008; // rebias binary64 (1023) to binary16 (15)
-    let (h_exp, h_mant) = if e >= 31 {
-        (31, 0)
-    } else if e > 0 {
-        let m = rne(mant, 42);
-        (e as u32 + (m >> 10), m & 0x3ff)
-    } else if e >= -10 {
-        let m = rne(mant | (1u64 << 52), (43 - e) as u32);
-        (m >> 10, m & 0x3ff)
-    } else {
-        (0, 0)
-    };
-    f32::from_bits(if h_exp >= 31 {
-        sign | 0x7f80_0000
-    } else if h_exp == 0 && h_mant == 0 {
-        sign
-    } else if h_exp == 0 {
-        let sh = h_mant.leading_zeros() - 21;
-        sign | ((113 - sh) << 23) | (((h_mant << sh) & 0x3ff) << 13)
-    } else {
-        sign | ((h_exp + 112) << 23) | (h_mant << 13)
-    })
-}
 
-fn round_cv_f16(cv: ConstValue) -> Option<f32> {
-    Some(round_to_f16(match cv {
-        ConstValue::F32(v) => f64::from(v),
-        ConstValue::AbstractFloat(v) => v,
-        ConstValue::AbstractInt(v) => v as f64,
-        _ => return None,
-    }))
-}
 
 #[derive(Default)]
 pub(super) struct PrivConstCtx<'a> {
@@ -522,6 +477,10 @@ impl<'a> SpvBuilder<'a> {
             Scalar::U32 => self.intern_const_u32(cv.as_u32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
             Scalar::I32 => self.intern_const_i32(cv.as_i32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
             Scalar::F32 => self.intern_const_f32(cv.as_f32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
+            Scalar::F16 if self.native_f16() => {
+                let bits = round_cv_f16_bits(cv).ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?;
+                self.intern_const_f16_bits(bits)
+            }
             Scalar::F16 => self.intern_const_f32(round_cv_f16(cv).ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
         }
     }
@@ -531,6 +490,7 @@ impl<'a> SpvBuilder<'a> {
             Scalar::Bool => self.intern_const_bool(false),
             Scalar::U32 => self.intern_const_u32(0),
             Scalar::I32 => self.intern_const_i32(0),
+            Scalar::F16 if self.native_f16() => self.intern_const_f16_bits(0),
             Scalar::F32 | Scalar::F16 => self.intern_const_f32(0.0),
         }
     }
@@ -553,11 +513,7 @@ impl<'a> SpvBuilder<'a> {
         }
         let tid = self.intern_type(self.spv_type_for(ty, false)?)?;
         let id = self.alloc_id();
-        let mut words = Vec::with_capacity(2 + elems.len());
-        words.push(tid);
-        words.push(id);
-        words.extend_from_slice(elems);
-        push_inst(&mut self.types_consts, OP_CONSTANT_COMPOSITE, &words);
+        push_inst_parts(&mut self.types_consts, OP_CONSTANT_COMPOSITE, &[tid, id], elems);
         Ok(id)
     }
 
@@ -659,7 +615,8 @@ impl<'a> SpvBuilder<'a> {
                     && let Ok(cv) = eval_scalar_const(module, &args[0], depth + 1, ctx)
                 {
                     let sid = self.intern_const_scalar(*s, cv)?;
-                    return self.push_const_composite(ty, &vec![sid; usize::from(*n)]);
+                    let splat = [sid; 4];
+                    return self.push_const_composite(ty, &splat[..usize::from(*n)]);
                 }
                 let mut elems = Vec::with_capacity(usize::from(*n));
                 self.collect_vec_const_elems(*s, args, &mut elems, depth + 1, ctx)?;
@@ -676,24 +633,25 @@ impl<'a> SpvBuilder<'a> {
                     return self.intern_const_null(ty);
                 }
                 let col_ty = Type::Vec(*r, *s);
-                let mut cols = Vec::with_capacity(usize::from(*c));
-                if args.len() == usize::from(*c) {
-                    for a in args {
-                        cols.push(self.emit_private_const_init(&col_ty, a, depth + 1, ctx)?);
+                let (nc, nr) = (usize::from(*c), usize::from(*r));
+                let mut cols = [0u32; 4];
+                if args.len() == nc {
+                    for (slot, a) in cols[..nc].iter_mut().zip(args) {
+                        *slot = self.emit_private_const_init(&col_ty, a, depth + 1, ctx)?;
                     }
-                } else if args.len() == usize::from(*c) * usize::from(*r) {
+                } else if args.len() == nc * nr {
                     let scalar_ty = Type::Scalar(*s);
-                    for chunk in args.chunks_exact(usize::from(*r)) {
-                        let mut col_elems = Vec::with_capacity(usize::from(*r));
-                        for a in chunk {
-                            col_elems.push(self.emit_private_const_init(&scalar_ty, a, depth + 1, ctx)?);
+                    for (slot, chunk) in cols[..nc].iter_mut().zip(args.chunks_exact(nr)) {
+                        let mut col_elems = [0u32; 4];
+                        for (eslot, a) in col_elems[..nr].iter_mut().zip(chunk) {
+                            *eslot = self.emit_private_const_init(&scalar_ty, a, depth + 1, ctx)?;
                         }
-                        cols.push(self.push_const_composite(&col_ty, &col_elems)?);
+                        *slot = self.push_const_composite(&col_ty, &col_elems[..nr])?;
                     }
                 } else {
                     return Err(WgslError::msg(PRIV_INIT_ERR));
                 }
-                self.push_const_composite(ty, &cols)
+                self.push_const_composite(ty, &cols[..nc])
             }
             Type::Array { elem, len: Some(n), .. } => {
                 if callee != "array"

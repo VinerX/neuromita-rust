@@ -1,8 +1,9 @@
 //! CPU/GPU page-backed RGBA atlas (`ImageAtlas`) placing `Pixels` slots across frames.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use rune_core::{FxHashMap, FxHashSet};
 
 use crate::animated::clock::AnimClock;
 use crate::pixels::{FrameData, Pixels};
@@ -115,7 +116,7 @@ pub struct ImageAtlas {
     pub(crate) slots: Slots,
     /// When each animated image drawn here started playing, on the effective animation clock: its
     /// first draw, kept while the atlas holds it.
-    starts: HashMap<u64, AnimTrack>,
+    starts: FxHashMap<u64, AnimTrack>,
     /// Window-level pause clock gate for animated images drawn through this atlas.
     anim_clock: AnimClock,
     /// Monotonic frame counter advanced by `end_frame`, used for LRU eviction.
@@ -132,6 +133,7 @@ pub struct ImageAtlas {
     /// Active GPU upload-worker device key when running on a live GPU renderer with off-UI-thread
     /// image uploads enabled (`None` on CPU-only/headless frame-0 or `wasm32`).
     pub(super) gpu_device_key: Option<u64>,
+    pub(super) gpu_pins: crate::gpu_upload::GpuPinSet,
     /// Process-unique atlas identity for global GPU residency budgeting.
     pub(super) atlas_id: u64,
     /// Monotonic counter incremented whenever at-rest shelf compaction relocates live slots.
@@ -157,23 +159,27 @@ pub struct ImageAtlas {
     pub(super) touched_pages: Vec<usize>,
     /// Pages marked `shown = true` in the last completed frame.
     pub(super) shown_pages: Vec<usize>,
+    pub(super) touched_cached: Vec<(u64, u64, std::sync::Weak<crate::pixels::FrameInner>)>,
+    pub(super) touched_cached_index: FxHashMap<u64, usize>,
+    pub(super) shown_cached: Vec<(u64, u64, std::sync::Weak<crate::pixels::FrameInner>)>,
     /// O(1) index from `source_id` -> mip levels of standalone/block head slots in this atlas.
-    pub(super) head_slots_by_source: HashMap<u64, Vec<usize>>,
+    pub(super) head_slots_by_source: FxHashMap<u64, Vec<usize>>,
     /// O(1) index from `source_id` -> mip levels of tail slots in this atlas.
-    pub(super) tail_slots_by_source: HashMap<u64, Vec<usize>>,
+    pub(super) tail_slots_by_source: FxHashMap<u64, Vec<usize>>,
     /// O(1) map from `(device_key, tail_page_id)` -> atlas page index for device-shared tail pages.
-    pub(super) shared_tail_pages: HashMap<(u64, u64), usize>,
+    pub(super) shared_tail_pages: FxHashMap<(u64, u64), usize>,
     /// Per-atlas cursor into `residency`'s monotonic eviction/drop event ring.
     pub(super) residency_event_cursor: u64,
     /// Disjoint index of live unmanaged (`Pixels` / non-head / non-tail) slots so budgeted
     /// `end_frame` never scans budgeted slots even when unmanaged shelf images coexist (#6505).
-    pub(super) unmanaged_slots: HashSet<crate::slots::SlotKey>,
+    pub(super) unmanaged_slots: FxHashSet<crate::slots::SlotKey>,
     /// Disjoint index of active unmanaged page indices.
-    pub(super) unmanaged_pages: HashSet<usize>,
+    pub(super) unmanaged_pages: FxHashSet<usize>,
     /// Whether fallback per-atlas tail pages or unmanaged pages changed since last `sync_budget_pages`.
     pub(super) budget_pages_dirty: bool,
     /// True after non-budgeted mutations skip budget-only indices; triggers one rebuild on reactivation.
     pub(super) budget_indices_dirty: bool,
+    budget_scratch: dirty::BudgetPlanScratch,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
     gauge: procwatch::Lease,
     /// Frames copied in so far, used by the idle meter and tooltip overlay redraws to detect new
@@ -230,7 +236,11 @@ impl ImageAtlas {
     #[inline]
     pub fn set_gpu_device_key(&mut self, key: Option<u64>) {
         let old_scope = self.budget_scope();
-        self.gpu_device_key = key;
+        if self.gpu_device_key != key {
+            if rune_core::render_used::image_used() { self.on_gpu_device_key_changed(key); }
+            else { self.gpu_pins.set_empty_device(key); }
+            self.gpu_device_key = key;
+        }
         let new_scope = self.budget_scope();
         if rune_core::render_used::image_used() && old_scope != new_scope && self.gpu_budget_active() {
             crate::residency::migrate_scope(old_scope, new_scope);
@@ -268,7 +278,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, |_| {}).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}, true).map(|(p, next, _)| (p, next))
     }
 
     /// [`Self::place_at_filtered`] also returning a [`Held`] token for still images (`None` for
@@ -279,7 +289,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered_held called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, |_| {})
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}, true)
     }
 
     #[cfg(test)]
@@ -288,9 +298,9 @@ impl ImageAtlas {
         pixels: &Pixels,
         drawn: [f32; 2],
         now: Option<f64>,
-        on_copy_row: impl FnMut(usize),
+        mut on_copy_row: impl FnMut(usize),
     ) -> Option<(Placed, Option<f64>)> {
-        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, on_copy_row).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, &mut on_copy_row, true).map(|(p, next, _)| (p, next))
     }
 
     #[inline(never)] fn place_at_inner(
@@ -299,7 +309,7 @@ impl ImageAtlas {
         drawn: [f32; 2],
         now: Option<f64>,
         filter: ImageFilter,
-        mut on_copy_row: impl FnMut(usize),
+        on_copy_row: &mut dyn FnMut(usize), allow_reload: bool,
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
         let limit = max_side();
         let existing_slot = if let Some(slot) = self.slots.get_mut(&(pixels.id, 0)) {
@@ -408,6 +418,7 @@ impl ImageAtlas {
         }
         if let Some(dispatch) = block_dispatch {
             let mut block_pre_uploaded = pre_uploaded;
+            self.pin_and_refresh_pre_uploaded(pixels, generation, &mut block_pre_uploaded);
             if !block_pre_uploaded
                 && self.backing == Backing::Gpu
                 && let Some(device_key) = self.gpu_device_key
@@ -421,6 +432,7 @@ impl ImageAtlas {
                 {
                     block_pre_uploaded = true;
                 } else {
+                    self.mark_gpu_pin_deferred(pixels);
                     return None;
                 }
             }
@@ -470,6 +482,7 @@ impl ImageAtlas {
             _ => None,
         };
         if let Some(dispatch) = standalone_dispatch {
+            self.pin_and_refresh_pre_uploaded(pixels, generation, &mut pre_uploaded);
             return match dispatch {
                 StandaloneDispatch::Retained(decoded) => {
                     let base_size = decoded.size()?;
@@ -648,7 +661,10 @@ impl ImageAtlas {
                         if need_relocate { pixels.inner.request_gpu_only_reload(); }
                         return Some((placed, None, held));
                     }
-                    pixels.inner.request_gpu_only_reload();
+                    if allow_reload {
+                        pixels.inner.request_gpu_only_reload();
+                        if pixels.inner.generation.load(Ordering::Acquire) != generation || !pixels.inner.is_gpu_only_released() { return self.place_at_inner(pixels, drawn, now, filter, on_copy_row, false); }
+                    }
                     return None;
                 }
             },
@@ -725,9 +741,9 @@ impl ImageAtlas {
                     MipSource::Raw(rgba) => rgba,
                 };
                 if let Some(rects) = partial {
-                    for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut on_copy_row); }
+                    for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut *on_copy_row); }
                 } else {
-                    page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, &mut on_copy_row);
+                    page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, on_copy_row);
                 }
                 if let FrameData::GpuOnly { handle, decoded: Some(decoded) } = &data {
                     page.record_cpu_gpu_only_write(slot_rect, handle, decoded);

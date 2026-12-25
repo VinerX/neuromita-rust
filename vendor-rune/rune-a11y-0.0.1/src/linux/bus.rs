@@ -11,10 +11,10 @@ use crate::model::NodeId;
 
 use super::context::get_or_init_app_context;
 use super::interfaces::{
-    ActionInterface, ApplicationInterface, CacheInterface, ComponentInterface, DocumentInterface,
-    EditableTextInterface, HyperlinkInterface, ImageInterface, NodeAccessibleInterface,
-    RootAccessibleInterface, SelectionInterface, TableCellInterface, TextInterface, ValueInterface,
-    cache_item_for_node,
+    ActionInterface, ApplicationInterface, CacheInterface, CollectionInterface, ComponentInterface,
+    DocumentInterface, EditableTextInterface, HyperlinkInterface, HypertextInterface,
+    ImageInterface, NodeAccessibleInterface, RootAccessibleInterface, SelectionInterface,
+    TableCellInterface, TableInterface, TextInterface, ValueInterface, cache_item_for_node,
 };
 use super::node::{PlatformNode, PlatformRoot};
 use super::wire::{
@@ -103,6 +103,12 @@ impl Bus {
         if new_interfaces.contains(Interface::Action) {
             self.conn.serve_at(path.as_str(), ActionInterface::new(node.clone()));
         }
+        if new_interfaces.contains(Interface::Collection) {
+            self.conn.serve_at(
+                path.as_str(),
+                CollectionInterface::new(bus_name.clone(), node.clone()),
+            );
+        }
         if new_interfaces.contains(Interface::Component) {
             self.conn.serve_at(path.as_str(), ComponentInterface::new(bus_name.clone(), node.clone()));
         }
@@ -115,6 +121,12 @@ impl Bus {
         if new_interfaces.contains(Interface::Hyperlink) {
             self.conn.serve_at(path.as_str(), HyperlinkInterface::new(bus_name.clone(), node.clone()));
         }
+        if new_interfaces.contains(Interface::Hypertext) {
+            self.conn.serve_at(
+                path.as_str(),
+                HypertextInterface::new(bus_name.clone(), node.clone()),
+            );
+        }
         if new_interfaces.contains(Interface::Image) {
             self.conn.serve_at(path.as_str(), ImageInterface::new(node.clone()));
         }
@@ -123,6 +135,9 @@ impl Bus {
         }
         if new_interfaces.contains(Interface::Text) {
             self.conn.serve_at(path.as_str(), TextInterface::new(node.clone()));
+        }
+        if new_interfaces.contains(Interface::Table) {
+            self.conn.serve_at(path.as_str(), TableInterface::new(bus_name.clone(), node.clone()));
         }
         if new_interfaces.contains(Interface::TableCell) {
             self.conn.serve_at(path.as_str(), TableCellInterface::new(bus_name.clone(), node.clone()));
@@ -142,13 +157,16 @@ impl Bus {
         let all = [
             Interface::Accessible,
             Interface::Action,
+            Interface::Collection,
             Interface::Component,
             Interface::Document,
             Interface::EditableText,
             Interface::Hyperlink,
+            Interface::Hypertext,
             Interface::Image,
             Interface::Selection,
             Interface::Text,
+            Interface::Table,
             Interface::TableCell,
             Interface::Value,
         ];

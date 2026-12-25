@@ -94,6 +94,7 @@ pub(in crate::metal) fn new(
         timestamp_period,
         state: Mutex::new(State::default()),
         pool: super::super::pool::SubmitPool::default(),
+        trim: super::super::trim::TrimState::new(),
         buffers: Arc::default(),
         bind_groups: Arc::default(),
         textures: Arc::default(),
@@ -108,6 +109,7 @@ pub(in crate::metal) fn new(
         default_external_texture_params: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
         builtin: Mutex::new(crate::builtin_lib::BuiltinLibSet::new()),
+        stage_cache: Mutex::new(super::super::shader::StageCache::default()),
         lost: Mutex::new(Lost::default()),
         callback_retires: crate::retire::CallbackRetireTracker::default(),
         scopes: Mutex::new(ErrorScopes::default()),
@@ -116,6 +118,7 @@ pub(in crate::metal) fn new(
         faults: AtomicU32::new(0),
         device,
     });
+    super::super::trim::register_device(&shared);
     let mut limits = desc.required_limits.clone();
     limits.max_color_attachments = max_color_attachments;
     let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits };

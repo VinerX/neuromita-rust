@@ -2,6 +2,8 @@
 //! cleanly via `Live<f32>` bindings (`El::live_conic_angle`, `El::live_dash_phase`) and animation
 //! loops (`LoopSpec::conic_angle`, `LoopSpec::dash_phase`) with zero `view()` rebuilds.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::Duration;
@@ -20,7 +22,7 @@ fn halo_stops() -> [(f32, Color); 3] {
 fn conic_angle_of<S: 'static>(rt: &Runtime<S>) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_RADIAL && i.uv[2] < 0.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Radial) && i.uv[2] < 0.0)
         .expect("expected conic gradient KIND_RADIAL instance")
         .uv[3]
 }
@@ -28,7 +30,7 @@ fn conic_angle_of<S: 'static>(rt: &Runtime<S>) -> f32 {
 fn dash_phase_of<S: 'static>(rt: &Runtime<S>) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_DASHED && i.uv[3] == 0.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Dashed) && i.uv[3] == 0.0)
         .expect("expected dashed border KIND_DASHED instance")
         .uv[2]
 }
@@ -45,7 +47,7 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 #[cfg(target_pointer_width = "64")]
 fn el_and_node_sizes_remain_pinned() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
 }
 
 #[test]
@@ -345,7 +347,7 @@ fn live_conic_angle_and_live_dash_phase_support_smooth_reduced_motion_and_tween(
         let mut out = Vec::new();
         let mut last_rect = None;
         for i in &rt.instances {
-            if i.params[1] == KIND_RADIAL && i.uv[2] < 0.0 && last_rect != Some(i.rect) {
+            if i.kind() == Some(crate::render::Kind::Radial) && i.uv[2] < 0.0 && last_rect != Some(i.rect) {
                 last_rect = Some(i.rect);
                 out.push(i.uv[3]);
             }
@@ -355,7 +357,7 @@ fn live_conic_angle_and_live_dash_phase_support_smooth_reduced_motion_and_tween(
     let dash_phases = |rt: &Runtime<State>| -> Vec<f32> {
         rt.instances
             .iter()
-            .filter(|i| i.params[1] == KIND_DASHED && i.uv[3] == 0.0)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Dashed) && i.uv[3] == 0.0)
             .map(|i| i.uv[2])
             .collect()
     };
@@ -400,7 +402,6 @@ fn live_conic_angle_and_live_dash_phase_support_smooth_reduced_motion_and_tween(
 
 #[test]
 fn cached_layer_invalidates_when_live_conic_angle_or_dash_phase_changes() {
-    use crate::render::KIND_LAYER;
     use crate::runtime::paint::cache_layer::RasterPhase;
 
     struct State {
@@ -442,13 +443,12 @@ fn cached_layer_invalidates_when_live_conic_angle_or_dash_phase_changes() {
 
     let cache_id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("cached"))
         .expect("missing cached node")
         .id;
     let cache_state = |rt: &Runtime<State>| -> (u64, u64, [u32; 4]) {
-        let entry = rt.paint.node_caches.get(&cache_id).expect("cached layer entry");
+        let entry = rt.paint.node_caches.or_init().get(&cache_id).expect("cached layer entry");
         let paint_hash = match entry.phase {
             RasterPhase::Raster { paint_hash } => paint_hash,
             RasterPhase::Live => panic!("expected RasterPhase::Raster, found Live"),
@@ -456,7 +456,7 @@ fn cached_layer_invalidates_when_live_conic_angle_or_dash_phase_changes() {
         let marker_uv = rt
             .instances
             .iter()
-            .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+            .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
             .expect("cached layer marker")
             .uv
             .map(f32::to_bits);

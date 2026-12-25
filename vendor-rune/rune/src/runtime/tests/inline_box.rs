@@ -4,6 +4,8 @@
 //! skipping the box, `Tx::link_rect` beside an inline box, truncation/line-clamp hiding, RTL,
 //! AccessKit bounds, web a11y mirror, PaintKeep & `text_quads` isolation, and zero idle wakes.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use crate::color::Color;
 use crate::el::{col, el, rich, row, text, text_input};
@@ -147,7 +149,7 @@ fn relayout_resize_fast_path_and_memo_reuse_update_inline_children() {
     rt.state.version = 2;
     rt.commit.dirty = true;
     rt.frame(1.0 / 60.0);
-    let updated_text = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("m-text")).unwrap();
+    let updated_text = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("m-text")).unwrap();
     assert_eq!(updated_text.text_spec().unwrap().content, "v2");
 }
 
@@ -292,7 +294,7 @@ fn selection_copy_skips_box_and_link_rect_stays_accurate() {
     assert_eq!(rt.selected_text().as_deref(), Some("Open  and read docs"));
 
     // Click the "docs" link after the inline box: Tx::link_rect returns its exact rect past the box.
-    let node_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sel-line")).unwrap();
+    let node_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sel-line")).unwrap();
     let expected = rt.core().link_first_rect(node_idx, 0).expect("link rect exists");
     assert!(expected[0] > badge_r[0] + badge_r[2], "link sits past the inline box: {expected:?} vs {badge_r:?}");
     let (lx, ly) = (expected[0] + expected[2] * 0.5, expected[1] + expected[3] * 0.5);
@@ -338,7 +340,7 @@ fn truncation_and_max_lines_hide_elided_children_from_paint_hit_a11y_and_web_mir
     // Elided child has zero rect, emits no painted CHIP_BG rect, is absent from AccessKit and web mirror.
     assert_eq!(find_rect(&rt, "tail-btn").unwrap(), [0.0; 4]);
     let painted_chip = rt.instances.iter().any(|q| {
-        q.params[1] == crate::render::KIND_RECT
+        q.kind() == Some(crate::render::Kind::Rect)
             && (q.fill[0] - CHIP_BG.r).abs() < 0.03
             && (q.fill[2] - CHIP_BG.b).abs() < 0.03
     });
@@ -460,14 +462,14 @@ fn paint_keep_text_quads_and_noop_edge_cases() {
     let mut rt = Runtime::new(Toggle { with_box: false }, toggle_view, (300.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let plain_w = find_rect(&rt, "t").unwrap()[2];
-    let plain_glyphs: Vec<[f32; 4]> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_GLYPH).map(|q| q.rect).collect();
+    let plain_glyphs: Vec<[f32; 4]> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect).collect();
 
     // Flip to with_box = true on the same NodeId: text_quads MUST NOT copy the old unboxed glyph quads.
     rt.state.with_box = true;
     rt.commit.dirty = true;
     settle(&mut rt);
     let boxed_w = find_rect(&rt, "t").unwrap()[2];
-    let boxed_glyphs: Vec<[f32; 4]> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_GLYPH).map(|q| q.rect).collect();
+    let boxed_glyphs: Vec<[f32; 4]> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect).collect();
     assert!(boxed_w > plain_w + 35.0, "inline box widened text: {plain_w} -> {boxed_w}");
     assert_ne!(boxed_glyphs, plain_glyphs, "glyph quads shifted for inline box instead of copying stale text_quads");
 
@@ -576,8 +578,8 @@ fn live_text_with_inline_box_preserves_room_and_places_child_across_tabular_and_
     let node_content = |rt: &Runtime<State>, k: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap()
             .text()
@@ -588,8 +590,8 @@ fn live_text_with_inline_box_preserves_room_and_places_child_across_tabular_and_
     let layout_full_width = |rt: &Runtime<State>, k: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap()
             .text_layout()

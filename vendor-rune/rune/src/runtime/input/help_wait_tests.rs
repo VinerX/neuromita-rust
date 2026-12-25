@@ -257,7 +257,8 @@ fn target_matches_and_over_ref_into_owned_preserve_paths_and_links() {
     assert!(!node_target.matches(link0_ref));
     assert!(link0.matches(link0_ref));
     assert!(!link0.matches(link1_ref));
-    assert!(!link0.matches(TargetRef { path: "root/other", link: Some(0) }));
+    let other = crate::runtime::types::NodePath::from("root/other");
+    assert!(!link0.matches(TargetRef { path: &other, link: Some(0) }));
 
     assert_eq!(OverRef::Away.into_owned(), Over::Away);
     assert_eq!(OverRef::Nothing.into_owned(), Over::Nothing);
@@ -318,7 +319,7 @@ fn help_changes_and_over_ref_match_element_link_forced_and_suppressed_transition
     assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Row B tip"));
 
     // Link targets on the same text node carry distinct link indices in OverRef / help_changes.
-    let links_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("links")).expect("links node");
+    let links_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("links")).expect("links node");
     let boxes = rt.link_boxes(links_i, rt.drawn_box(links_i));
     let box_for = |idx: usize| boxes.iter().find(|&&(k, _)| k == idx).expect("link box").1;
     let a = box_for(0);
@@ -359,7 +360,6 @@ fn help_changes_and_over_ref_match_element_link_forced_and_suppressed_transition
 
 #[test]
 fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_atlas_churn() {
-    use crate::render::KIND_GLYPH;
     use crate::text::outline::{Emit, Support};
     use crate::FontSmoothing;
 
@@ -406,7 +406,7 @@ fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_a
     for step in 1..=8u64 {
         rt.frame(1.0 / 120.0);
         assert_eq!(rt.text.emit(), Emit::Atlas, "step {step}: draw_tip_text must restore Emit");
-        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty(), "step {step}: fading tooltip must emit glyphs");
         assert!(
             glyphs.iter().all(|g| g.radii[3] > 0.0),
@@ -457,7 +457,7 @@ fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_a
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.tree.build_gen, build_gen_before_fade, "fade-in landing must stay overlay-only");
-    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!settled_glyphs.is_empty());
     assert!(
         settled_glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -473,7 +473,7 @@ fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_a
     let commits_before_out = rt.commit.commits;
     rt.core_mut().dismiss_help();
     rt.frame(0.05);
-    let out_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let out_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!out_glyphs.is_empty(), "fading-out tooltip must still emit glyphs");
     assert!(
         out_glyphs.iter().all(|g| g.radii[3] > 0.0),
@@ -678,4 +678,264 @@ fn tooltip_fading_cross_fade_focus_time_scale_and_reduced_motion_advance_digest_
     assert!(!toggled.core().tooltip_fading(), "reduced_motion(true) must clear tooltip_fading()");
     assert_eq!(toggled.core().motion.loop_wake(), None, "reduced_motion(true) must leave zero stale loop_wake");
     assert_eq!(toggled.wake_deadline(), None);
+}
+
+#[test]
+fn help_target_ref_shares_node_path_and_native_regions_reuse_capacity() {
+    use crate::runtime::types::NodePath;
+
+    // 1. TargetRef::into_owned and OverRef::into_owned clone the shared NodePath without reallocating.
+    let src = NodePath::from("root/item");
+    let ptr = src.as_str().as_ptr();
+    let tref = TargetRef { path: &src, link: Some(2) };
+    let owned = tref.into_owned();
+    assert_eq!(owned.path.as_str().as_ptr(), ptr);
+    assert_eq!(src.strong_count(), 2);
+    assert_eq!(owned.link, Some(2));
+    assert!(owned.matches(tref));
+    assert_eq!(TargetRef::from_target(&owned).path.as_str().as_ptr(), ptr);
+    drop(owned);
+    assert_eq!(src.strong_count(), 1);
+    assert!(matches!(
+        &OverRef::Help(tref, (4.0, 8.0)).into_owned(),
+        Over::Help(t, pos) if t.path.as_str().as_ptr() == ptr && *pos == (4.0, 8.0)
+    ));
+
+    // 2. Live tooltip lookup and Tip state share Node::path across Waiting and Open.
+    let mut rt = Runtime::new((), wide_row_view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let row_ptr = rt
+        .tree
+        .iter_nodes()
+        .find(|n| n.key.as_deref() == Some("wide-row"))
+        .expect("wide-row node")
+        .path
+        .as_str()
+        .as_ptr();
+    rt.pointer_move(20.0, 20.0);
+    assert!(matches!(
+        rt.core().help_over_ref().0,
+        OverRef::Help(t, _) if t.path.as_str().as_ptr() == row_ptr && t.link.is_none()
+    ));
+    rt.frame(0.01);
+    assert_eq!(
+        rt.core().pointer.help.state.target().map(|t| t.path.as_str().as_ptr()),
+        Some(row_ptr)
+    );
+    rt.frame(0.50);
+    assert!(matches!(
+        &rt.core().pointer.help.state,
+        Tip::Open { target, .. } if target.path.as_str().as_ptr() == row_ptr
+    ));
+
+    // 3. Native update_help reuses regions capacity across frames and preserves multi-occluder cuts.
+    fn native_view(cover: &u8, _: &mut Cx<u8>) -> El {
+        let mut root = el()
+            .w_full()
+            .h_full()
+            .child(el().key("box").size(100.0, 100.0).pin(Some(0.0), Some(0.0), None, None).help("Box"));
+        if *cover == 1 || *cover == 2 {
+            root = root.child(
+                el().key("hole").size(20.0, 20.0).pin(Some(40.0), Some(40.0), None, None).on_press(|_: &mut u8| {}),
+            );
+        }
+        if *cover == 2 {
+            root = root.child(
+                el().key("strip").size(100.0, 40.0).pin(Some(0.0), Some(0.0), None, None).on_press(|_: &mut u8| {}),
+            );
+        }
+        if *cover == 3 {
+            root = root.child(
+                el().key("full").size(100.0, 100.0).pin(Some(0.0), Some(0.0), None, None).on_press(|_: &mut u8| {}),
+            );
+        }
+        root
+    }
+
+    let mut native = Runtime::new(1u8, native_view, (200.0, 200.0), Env::new(true, 1.0));
+    native.pointer.help.native = true;
+    native.frame(0.0);
+    let rects = |r: &Runtime<u8>| r.help_regions().iter().map(|(b, _)| *b).collect::<Vec<_>>();
+    assert_eq!(rects(&native).len(), 4);
+    let cap = native.core().pointer.help.regions.capacity();
+    let buf_ptr = native.core().pointer.help.regions.as_ptr();
+    assert!(cap >= 4);
+
+    native.update(|c, _| *c = 2);
+    native.frame(0.016);
+    assert_eq!(
+        rects(&native),
+        [[0.0, 60.0, 100.0, 100.0], [0.0, 40.0, 40.0, 60.0], [60.0, 40.0, 100.0, 60.0]]
+    );
+    assert_eq!(native.core().pointer.help.regions.capacity(), cap);
+    assert_eq!(native.core().pointer.help.regions.as_ptr(), buf_ptr);
+
+    native.update(|c, _| *c = 0);
+    native.frame(0.016);
+    assert_eq!(rects(&native), [[0.0, 0.0, 100.0, 100.0]]);
+    assert_eq!(native.core().pointer.help.regions.capacity(), cap);
+    assert_eq!(native.core().pointer.help.regions.as_ptr(), buf_ptr);
+
+    native.update(|c, _| *c = 3);
+    native.frame(0.016);
+    assert!(native.help_regions().is_empty());
+    assert_eq!(native.core().pointer.help.regions.capacity(), cap);
+    assert_eq!(native.core().pointer.help.regions.as_ptr(), buf_ptr);
+}
+
+#[test]
+fn tooltip_fade_and_unoccluded_reuse_buffers_and_match_pose() {
+    fn tip_view(label: &String, cx: &mut Cx<String>) -> El {
+        cx.help_look(HelpLook::system(true).delay(0.5).fade(0.12, 0.2, 0.96));
+        col()
+            .size(200.0, 100.0)
+            .child(el().key("btn").size(100.0, 40.0).help(label.clone()))
+    }
+
+    let mut rt = Runtime::new(
+        String::from("Longer tooltip label"),
+        tip_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.01);
+    rt.frame(0.5);
+    let (drawn_ptr, drawn_cap) = {
+        let d = rt.core().pointer.help.drawn.as_ref().expect("drawn");
+        (d.text.as_ptr(), d.text.capacity())
+    };
+    let (tip_ptr, tip_cap) = {
+        let (t, _) = rt.core().pointer.help.tip.as_ref().expect("tip");
+        (t.as_ptr(), t.capacity())
+    };
+    assert!(drawn_cap >= "Longer tooltip label".len());
+    assert!(tip_cap >= "Longer tooltip label".len());
+
+    // Fade-in frames with unchanged text reuse both `Drawn::text` and `tip` allocations.
+    for _ in 0..3 {
+        rt.frame(1.0 / 120.0);
+        let d = rt.core().pointer.help.drawn.as_ref().expect("drawn");
+        let (t, _) = rt.core().pointer.help.tip.as_ref().expect("tip");
+        assert_eq!(
+            (d.text.as_str(), d.text.as_ptr(), d.text.capacity()),
+            ("Longer tooltip label", drawn_ptr, drawn_cap)
+        );
+        assert_eq!(
+            (t.as_str(), t.as_ptr(), t.capacity()),
+            ("Longer tooltip label", tip_ptr, tip_cap)
+        );
+    }
+
+    // `draw_tooltip_pose` matches `draw_tooltip` with overridden alpha and scale without cloning.
+    let sample = rt.core().pointer.help.drawn.clone().expect("drawn");
+    let mut pose_rt = Runtime::new(
+        String::from("Pose"),
+        tip_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    pose_rt.frame(0.0);
+    let start_a = pose_rt.instances.len();
+    let box_pose = pose_rt.core_mut().draw_tooltip_pose(&sample, 0.45, 0.97);
+    let inst_pose = pose_rt.core_mut().instances.split_off(start_a);
+    let start_b = pose_rt.instances.len();
+    let box_direct = pose_rt.core_mut().draw_tooltip(&super::Drawn {
+        alpha: 0.45,
+        scale: 0.97,
+        ..sample
+    });
+    let inst_direct = pose_rt.core_mut().instances.split_off(start_b);
+    assert_eq!(box_pose, box_direct);
+    assert!(!inst_pose.is_empty());
+    assert_eq!(inst_pose.len(), inst_direct.len());
+    assert!(
+        inst_pose
+            .iter()
+            .zip(&inst_direct)
+            .all(|(a, b)| a.rect == b.rect && a.fill == b.fill && a.border == b.border)
+    );
+
+    // Updating the open tooltip to shorter text keeps the backing allocations and capacity.
+    rt.update(|label, _| *label = "Short".into());
+    rt.frame(1.0 / 120.0);
+    let d = rt.core().pointer.help.drawn.as_ref().expect("drawn");
+    let (t, _) = rt.core().pointer.help.tip.as_ref().expect("tip");
+    assert_eq!(
+        (d.text.as_str(), d.text.as_ptr(), d.text.capacity()),
+        ("Short", drawn_ptr, drawn_cap)
+    );
+    assert_eq!(
+        (t.as_str(), t.as_ptr(), t.capacity()),
+        ("Short", tip_ptr, tip_cap)
+    );
+
+    // Fade-out keeps `leaving`'s `Drawn` buffer and base pose intact across frames.
+    rt.core_mut().dismiss_help();
+    let (leave_ptr, leave_alpha, leave_scale) = {
+        let (d, _) = rt.core().pointer.help.leaving.as_ref().expect("leaving");
+        (d.text.as_ptr(), d.alpha, d.scale)
+    };
+    assert_eq!(leave_ptr, drawn_ptr);
+    assert!(rt.help_tooltip().is_none());
+    rt.frame(0.05);
+    let (d, _) = rt.core().pointer.help.leaving.as_ref().expect("still leaving");
+    assert_eq!(
+        (d.text.as_ptr(), d.alpha, d.scale),
+        (leave_ptr, leave_alpha, leave_scale)
+    );
+    assert!(rt.help_tooltip().is_none());
+    assert!(rt.core().pointer.help.drawn.is_none());
+
+    // Native `update_help` handles single-rect keycap strings and spills past 8 unoccluded rects.
+    fn native_grid_view(split: &bool, _: &mut Cx<bool>) -> El {
+        let label = if *split {
+            "Grid".to_owned()
+        } else {
+            format!("Save{}S", crate::el::HELP_KEY)
+        };
+        let mut root = el().w_full().h_full().child(
+            el().key("box")
+                .size(100.0, 100.0)
+                .pin(Some(0.0), Some(0.0), None, None)
+                .help(label),
+        );
+        if *split {
+            for (key, x, y, w, h) in [
+                ("h1", 0.0, 20.0, 100.0, 10.0),
+                ("h2", 0.0, 60.0, 100.0, 10.0),
+                ("v1", 20.0, 0.0, 10.0, 100.0),
+                ("v2", 60.0, 0.0, 10.0, 100.0),
+            ] {
+                root = root.child(
+                    el().key(key)
+                        .size(w, h)
+                        .pin(Some(x), Some(y), None, None)
+                        .on_press(|_: &mut bool| {}),
+                );
+            }
+        }
+        root
+    }
+
+    let mut native = Runtime::new(false, native_grid_view, (200.0, 200.0), Env::new(true, 1.0));
+    native.pointer.help.native = true;
+    native.frame(0.0);
+    assert_eq!(native.help_regions().len(), 1);
+    assert_eq!(
+        native.help_regions()[0],
+        ([0.0, 0.0, 100.0, 100.0], String::from("Save S"))
+    );
+
+    native.update(|split, _| *split = true);
+    native.frame(0.016);
+    assert_eq!(native.help_regions().len(), 9);
+    assert!(native.help_regions().iter().all(|(_, text)| text == "Grid"));
+    let area: f32 = native
+        .help_regions()
+        .iter()
+        .map(|(r, _)| (r[2] - r[0]) * (r[3] - r[1]))
+        .sum();
+    assert_eq!(area, 6400.0);
 }

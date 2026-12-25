@@ -40,8 +40,9 @@ impl RuntimeCore {
         self.host.in_window_popup_menus || !crate::runtime::host_hooks::popup_menu_supported()
     }
 
-    /// Whether `(tx, ty)` lands directly inside any painted glyph box of model byte range
-    /// `(ra, rb)` in `e` (never in blank space beside or below a field's text).
+    /// Whether `(tx, ty)` lands directly inside any painted glyph box of model byte range `(ra, rb)`
+    /// in `e` using unclamped local coordinates (never in blank space or vertical padding above,
+    /// beside, or below a field's text). Caret placement keeps its own clamping separately.
     fn field_range_hit(
         e: &crate::edit::TextEdit,
         l: TextFlow<'_>,
@@ -49,7 +50,6 @@ impl RuntimeCore {
         tx: f32,
         ty: f32,
         s: f32,
-        single: bool,
     ) -> bool {
         if ra >= rb || e.text.is_empty() {
             return false;
@@ -58,16 +58,68 @@ impl RuntimeCore {
         if da >= db {
             return false;
         }
-        let px = tx * s;
-        let max_y = (l.height() - 1e-3).max(0.0);
-        let py = if single || tx < 0.0 { (ty * s).clamp(0.0, max_y) } else { (ty * s).max(0.0) };
+        let (px, py) = (tx * s, ty * s);
         l.range_boxes(da, db, true)
             .into_iter()
             .any(|(bb, _)| px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1)
     }
 
+    /// Whether a resolved custom-geometry or shaped-layout point lands directly inside any painted
+    /// glyph box of model byte range `(ra, rb)` in `e`.
+    fn resolved_range_hit(
+        e: &crate::edit::TextEdit,
+        geom_lines: Option<(&[crate::el::TextGeometryLine], f32, f32)>,
+        layout_pt: Option<(TextFlow<'_>, [f32; 2])>,
+        (ra, rb): (usize, usize),
+        s: f32,
+    ) -> bool {
+        if ra >= rb || e.text.is_empty() {
+            return false;
+        }
+        if let Some((lines, gx, gy)) = geom_lines {
+            return crate::runtime::selection::field_lines::geometry_glyph_offset(e, lines, gx, gy)
+                .is_some_and(|glyph| glyph >= ra && glyph < rb);
+        }
+        let Some((l, [tx, ty])) = layout_pt else {
+            return false;
+        };
+        Self::field_range_hit(e, l, (ra, rb), tx, ty, s)
+    }
+
+    /// Whether window point `(x, y)` lands directly inside any painted glyph box of model byte
+    /// range `range` in editable field node `i`, matching `resolve_input_hit`'s fallback from
+    /// custom `TextGeometryLine`s to the shaped `TextLayout` when geometry is empty or yields no
+    /// hit (for example non-finite line rects).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn field_point_in_range(
+        &self,
+        i: usize,
+        e: &crate::edit::TextEdit,
+        x: f32,
+        y: f32,
+        range: (usize, usize),
+    ) -> bool {
+        let Some(n) = self.tree.get_node(i) else {
+            return false;
+        };
+        let geom_lines = n
+            .input
+            .as_deref()
+            .and_then(|inp| inp.geometry.as_deref())
+            .filter(|lines| !lines.is_empty())
+            .zip(self.input_geometry_point(i, x, y))
+            .and_then(|(lines, [gx, gy])| {
+                super::input_click::hit_input_geometry(e, lines, gx, gy).map(|_| (lines, gx, gy))
+            });
+        let layout_pt = n
+            .text_layout()
+            .map(TextLayout::view)
+            .zip(self.input_text_point(i, x, y));
+        Self::resolved_range_hit(e, geom_lines, layout_pt, range, self.env.scale)
+    }
+
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
-    /// in the blank space beside or below a field's text).
+    /// in the blank space or vertical padding around a field's text).
     fn field_word_hit(
         e: &crate::edit::TextEdit,
         l: TextFlow<'_>,
@@ -75,7 +127,6 @@ impl RuntimeCore {
         tx: f32,
         ty: f32,
         s: f32,
-        single: bool,
     ) -> Option<(usize, usize)> {
         if e.is_secure() || e.text.is_empty() {
             return None;
@@ -84,7 +135,7 @@ impl RuntimeCore {
         if wa >= wb || e.text[wa..wb].trim().is_empty() {
             return None;
         }
-        Self::field_range_hit(e, l, (wa, wb), tx, ty, s, single).then_some((wa, wb))
+        Self::field_range_hit(e, l, (wa, wb), tx, ty, s).then_some((wa, wb))
     }
 
     #[doc(hidden)] pub fn build_field_menu_impl(
@@ -95,21 +146,24 @@ impl RuntimeCore {
         at: (f32, f32),
         hit_offset: Option<usize>,
     ) -> Option<(PopupMenu, FieldMenu)> {
-        let input = self.tree.nodes[i].input.as_deref()?;
+        let input = self.tree.node(i).input.as_deref()?;
         if input.field_menu_disabled {
             return None;
         }
         let access = input.access.clone()?;
+        let pill_copy_text = input.pill_copy_text.clone();
+        let has_custom_copy = input.copy.is_some();
         let custom_hook = input.field_menu.clone();
         let secure = input.edit.is_secure() || self.tree.node_is_secure(i);
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
-        let toggle = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .find_map(|j| self.tree.nodes[j].handlers.on_spellcheck.clone());
-        let keep = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .find_map(|j| self.tree.nodes[j].handlers.on_spellcheck_languages.clone());
-        let (a, b, caret, word, suggestions, has_selection) = {
+        let toggle = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
+            .find_map(|j| self.tree.node(j).handlers.on_spellcheck.clone());
+        let keep = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
+            .find_map(|j| self.tree.node(j).handlers.on_spellcheck_languages.clone());
+        let (a, b, caret, word, suggestions, has_selection, copy_text) = {
             let e = access(app.states())?;
+            let is_secure = secure || e.is_secure();
             let (a, b) = e.range();
             let word = spell
                 .then(|| crate::spell::misspelled(&e.text, None))
@@ -123,7 +177,18 @@ impl RuntimeCore {
                 .as_ref()
                 .map(|w| crate::spell::suggest(&w.2).into_iter().map(String::into_boxed_str).collect())
                 .unwrap_or_default();
-            (a, b, e.focus, word, suggestions, e.has_any_selection())
+            let copy_text = (!is_secure && !has_custom_copy && e.has_any_selection())
+                .then(|| {
+                    if e.has_extra_carets() {
+                        e.selected_all()
+                    } else if let Some(f) = &pill_copy_text {
+                        e.selected_with_pills(|id| f(id))
+                    } else {
+                        e.selected().to_owned()
+                    }
+                })
+                .filter(|t| !t.is_empty());
+            (a, b, e.focus, word, suggestions, e.has_any_selection(), copy_text)
         };
         let mut menu = PopupMenu::new();
         if word.is_some() {
@@ -184,14 +249,14 @@ impl RuntimeCore {
         if menu.entries().is_empty() {
             return None;
         }
-        Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick }))
+        Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick, copy_text }))
     }
 
     #[doc(hidden)] pub fn field_menu_impl(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, from_touch: bool, one: &mut Tx) -> bool {
         let Some(i) = self.live(&path) else { return false };
         if self.node_disabled(i) { return false; }
-        let field_key = self.tree.nodes[i].key.clone();
-        let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
+        let field_key = self.tree.node(i).key.clone();
+        let Some(input) = self.tree.node(i).input.as_deref() else { return false };
         if let (Some(f), Some((hx, hy))) = (input.on_pill_secondary.clone(), hit_at)
             && let Some(pill_id) = self.input_pill_at(i, hx, hy)
             && f(app.states(), &pill_id, crate::PointerPress { x: at.0, y: at.1 }, one)
@@ -205,9 +270,9 @@ impl RuntimeCore {
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
         let overrides = super::input_click::ViewEditOverrides::from_input(input);
-        let geometry = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.geometry.clone());
+        let geometry = self.tree.node(i).input.as_deref().and_then(|inp| inp.geometry.clone());
         let geom_point = geometry.as_ref().and_then(|_| hit_at.and_then(|(x, y)| self.input_geometry_point(i, x, y)));
-        let layout = self.tree.nodes[i].text_layout().cloned();
+        let layout = self.tree.node(i).text_layout().cloned();
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
         let select_word = self.host.text_menus || from_touch;
@@ -237,17 +302,9 @@ impl RuntimeCore {
                 }).flatten()
             });
             let point_in_range = |e: &crate::edit::TextEdit, ra: usize, rb: usize| -> bool {
-                if ra >= rb {
-                    return false;
-                }
-                if let Some((_, lines, gx, gy)) = geom_hit {
-                    crate::runtime::selection::field_lines::geometry_glyph_offset(e, lines, gx, gy)
-                        .is_some_and(|glyph| glyph >= ra && glyph < rb)
-                } else if let Some((l, [tx, ty])) = layout.as_ref().map(TextLayout::view).zip(point) {
-                    Self::field_range_hit(e, l, (ra, rb), tx, ty, s, single)
-                } else {
-                    false
-                }
+                let geom_lines = geom_hit.map(|(_, lines, gx, gy)| (lines, gx, gy));
+                let layout_pt = layout.as_ref().map(TextLayout::view).zip(point);
+                Self::resolved_range_hit(e, geom_lines, layout_pt, (ra, rb), s)
             };
             if let Some(h) = resolved_hit {
                 let caret = h.caret;
@@ -270,11 +327,10 @@ impl RuntimeCore {
                         .then(|| crate::spell::misspelled_at(&e.text, caret))
                         .flatten()
                         .filter(|&(wa, wb)| {
-                            (!select_word || point_in_range(&e, wa, wb))
+                            point_in_range(&e, wa, wb)
                                 && !self
                                     .tree
-                                    .nodes
-                                    .get(i)
+                                    .get_node(i)
                                     .and_then(|n| n.input.as_deref())
                                     .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
                                 && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
@@ -285,7 +341,7 @@ impl RuntimeCore {
                                     if let Some((_, lines, gx, gy)) = geom_hit {
                                         super::input_click::geometry_word_hit(&e, lines, h, gx, gy)
                                     } else if let Some((l, [tx, ty])) = layout.as_ref().map(TextLayout::view).zip(point) {
-                                        Self::field_word_hit(&e, l, h, tx, ty, s, single)
+                                        Self::field_word_hit(&e, l, h, tx, ty, s)
                                     } else {
                                         None
                                     }
@@ -373,8 +429,20 @@ impl RuntimeCore {
     ) {
         let Some((token, id)) = self.host.deferred_field_menu_pick.take() else { return };
         let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
-        if pending.token != token || self.live(&pending.field.path).is_none() {
+        if pending.token != token {
             return;
+        }
+        if self.live(&pending.field.path).is_none() {
+            if self.active_modal().is_some() {
+                return;
+            }
+            let can_copy_snapshot = id == "copy"
+                && pending.field.copy_text.as_deref().is_some_and(|t| !t.is_empty());
+            if !can_copy_snapshot {
+                self.host.field_menu_fallback = None;
+                self.trace_event("field-menu:cancel");
+                return;
+            }
         }
         let mut post_tx = self.transaction(app);
         self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);
@@ -420,7 +488,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
+        let Some(input) = self.tree.node(i).input.as_deref() else { return false };
         if !input.spellcheck
             || input.edit.is_secure()
             || input.is_spellcheck_explicitly_skipped(a, b)
@@ -438,18 +506,25 @@ impl RuntimeCore {
     /// Does what `picked` in field menu `menu` asks, on its field.
     #[doc(hidden)] pub fn field_menu_pick_impl(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
         let menu_path = menu.path;
-        if self.kbd.focus.path() != Some(&*menu_path) && self.live(&menu_path).is_some() {
+        let is_live = self.live(&menu_path).is_some();
+        if self.kbd.focus.path() != Some(&*menu_path) && is_live {
             self.set_focus(app, Some(menu_path.as_ref().to_owned()), false);
         }
         let key_platform = self.kbd.key_platform;
         match picked {
             "cut" => {
-                self.copy_or_cut_focused(app, true, one);
+                if is_live {
+                    self.copy_or_cut_focused(app, true, one);
+                }
             }
             "copy" => {
-                self.copy_or_cut_focused(app, false, one);
+                if is_live {
+                    self.copy_or_cut_focused(app, false, one);
+                } else if let Some(text) = menu.copy_text.filter(|t| !t.is_empty()) {
+                    one.copy_text_or_html(text, None);
+                }
             }
-            "select-all" => {
+            "select-all" if is_live => {
                 let ev = KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } };
                 let layout = self.focused_layout();
                 let ro = self.focused_input_read_only();
@@ -464,11 +539,12 @@ impl RuntimeCore {
                     one,
                 );
             }
-            "paste" => {
+            "paste" if is_live => {
                 if !self.focused_input_read_only() {
                     one.request_paste();
                 }
             }
+            "select-all" | "paste" => {}
             "learn-spelling" => {
                 if let Some((a, b, word)) = &menu.word
                     && self.can_apply_spelling_action(app, &menu_path, *a, *b, word)

@@ -135,31 +135,47 @@ impl RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[i];
+        self.flash_node_press_visual(i);
+        if self.tree.node(i).is_press_group() {
+            let i_present = self.tree.is_present(i);
+            let mut next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, i);
+            while let Some(j) = next {
+                next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, j);
+                if self.tree.node(j).is_group_press()
+                    && self.press_group_above(j) == Some(i)
+                    && self.node_own_press_visual(j)
+                {
+                    self.flash_node_press_visual(j);
+                }
+            }
+        }
+    }
+
+    fn flash_node_press_visual(&mut self, i: usize) {
+        let n = self.tree.node(i);
         let id = n.id;
         let tracks_press = n.vis.tracks_press();
-        let (press_scale, press_offset) = n
-            .handlers
-            .get()
-            .map_or((None, None), |h| (h.press_scale_opt(), h.press_offset));
+        let press_scale = n.press_scale_opt(self.node_target(i));
+        let press_offset = n.handlers.get().and_then(|h| h.press_offset);
+        let snap_reduced = n.press_snap_reduced();
         let mut flashed = false;
         if tracks_press {
-            self.scene.set(id, P_PRESS, 1.0);
+            self.scene_set_at(i, id, P_PRESS, 1.0);
             flashed = true;
         }
-        if let Some([sx, sy]) = press_scale.filter(|_| !self.reduced_motion) {
-            self.scene.set(id, P_PRESS_SCALE, sx);
+        if let Some([sx, sy]) = press_scale.filter(|_| !self.reduced_motion || snap_reduced) {
+            self.scene_set_at(i, id, P_PRESS_SCALE, sx);
             if sx != sy {
-                self.scene.set(id, P_PRESS_SCALE_Y, sy);
+                self.scene_set_at(i, id, P_PRESS_SCALE_Y, sy);
             } else if self.scene.store().has(id, P_PRESS_SCALE_Y) {
-                self.scene.set(id, P_PRESS_SCALE_Y, 1.0);
+                self.scene_set_at(i, id, P_PRESS_SCALE_Y, 1.0);
                 self.scene.store_mut().remove(id, P_PRESS_SCALE_Y);
             }
             flashed = true;
         }
         if let Some(off) = press_offset.filter(|_| !self.reduced_motion) {
-            self.scene.set(id, P_PRESS_OX, off[0]);
-            self.scene.set(id, P_PRESS_OY, off[1]);
+            self.scene_set_at(i, id, P_PRESS_OX, off[0]);
+            self.scene_set_at(i, id, P_PRESS_OY, off[1]);
             flashed = true;
         }
         if flashed {
@@ -168,10 +184,27 @@ impl RuntimeCore {
         }
     }
 
-    /// Immediately snaps visual press tracks of `id` back to rest when a scroll pan cancels a
-    /// touch press, so neither a continuing pan nor a same-frame pan-and-lift replays a release
-    /// spring while the viewport scrolls.
+    /// Immediately snaps visual press tracks of `id` (and any owned `group_press` descendants)
+    /// back to rest when a scroll pan cancels a touch press, so neither a continuing pan nor a
+    /// same-frame pan-and-lift replays a release spring while the viewport scrolls.
     #[doc(hidden)] pub fn snap_touch_press_tracks_to_rest(&mut self, id: NodeId) {
+        self.snap_one_touch_press_track(id);
+        if let Some(i) = self.tree.slot_of_id(id)
+            && self.tree.node(i).is_press_group()
+        {
+            let i_present = self.tree.is_present(i);
+            let mut next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, i);
+            while let Some(j) = next {
+                next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, j);
+                if self.tree.node(j).is_group_press() && self.press_group_above(j) == Some(i) {
+                    let cid = self.tree.node(j).id;
+                    self.snap_one_touch_press_track(cid);
+                }
+            }
+        }
+    }
+
+    fn snap_one_touch_press_track(&mut self, id: NodeId) {
         let mut snapped = false;
         for (prop, rest) in [
             (P_PRESS, 0.0),
@@ -182,9 +215,9 @@ impl RuntimeCore {
         ] {
             if self.scene.store().has(id, prop)
                 && (self.scene.store().target(id, prop) != Some(rest)
-                    || self.scene.get(id, prop) != Some(rest))
+                    || self.scene_get(id, prop) != Some(rest))
             {
-                self.scene.set(id, prop, rest);
+                self.scene_set(id, prop, rest);
                 snapped = true;
             }
         }
@@ -193,24 +226,42 @@ impl RuntimeCore {
         }
     }
 
-    /// Whether live node `i` has any visual press feedback (`El::press`, `El::press_scale`, or
-    /// `El::press_offset`) that could flash during a touch pan.
+    fn node_own_press_visual(&self, i: usize) -> bool {
+        if !self.allowed(i) || self.node_disabled(i) || self.subtree_exiting(i) {
+            return false;
+        }
+        let n = self.tree.node(i);
+        n.vis.tracks_press()
+            || n.has_press_scale()
+            || n.handlers.get().is_some_and(|h| h.press_offset.is_some())
+    }
+
+    /// Whether live node `i` (or an owned `group_press` descendant when `i` is a `press_group`)
+    /// has any visual press feedback that could flash during a touch pan.
     fn node_has_press_visual(&self, i: usize) -> bool {
         if !self.allowed(i) || self.node_disabled(i) || self.subtree_exiting(i) {
             return false;
         }
-        let n = &self.tree.nodes[i];
-        n.vis.tracks_press()
-            || n.handlers
-                .get()
-                .is_some_and(|h| h.has_press_scale() || h.press_offset.is_some())
+        if self.node_own_press_visual(i) {
+            return true;
+        }
+        if !self.tree.node(i).is_press_group() {
+            return false;
+        }
+        let i_present = self.tree.is_present(i);
+        self.tree.walk_preorder(i).skip(1).any(|j| {
+            !(i_present && self.tree.is_exiting(j))
+                && self.tree.node(j).is_group_press()
+                && self.press_group_above(j) == Some(i)
+                && self.node_own_press_visual(j)
+        })
     }
 
     /// Whether node `i` has a strict ancestor scroll viewport that can actually scroll along at
     /// least one axis (`max > 0.0` vertically or `x.max > 0.0` horizontally).
     fn node_has_scrollable_ancestor(&self, i: usize) -> bool {
-        std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent()).any(|p| {
-            let id = self.tree.nodes[p].id;
+        std::iter::successors(self.tree.node(i).parent(), |&p| self.tree.node(p).parent()).any(|p| {
+            let id = self.tree.node(p).id;
             let Some(st) = self.scroll.scrolls.get(&id) else {
                 return false;
             };

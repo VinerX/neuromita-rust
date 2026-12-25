@@ -47,14 +47,27 @@ impl SpanLetterSpacings {
 
     #[allow(clippy::too_many_arguments)]
     fn walk_spaced_runs(&self, layout: &crate::BrokenParagraph, zero_spacing: &[Range<usize>], style_tracking: f32, scale: f32, given: &impl Fn(usize) -> f32, run_trak: &mut impl FnMut(&crate::engine::ShapedFace, f32) -> f32, mut on_sub: impl FnMut(Range<usize>, f32, f32) -> bool) {
+        let mut last_face: Option<(u64, u32, u32, f32)> = None;
         for line in layout.lines() {
             for run in line.runs() {
-                let run_size = run.font_size() / scale;
+                let font_size = run.font_size();
+                let run_size = font_size / scale;
                 let default_tracking = if run_size <= 0.0 { 0.0 } else { style_tracking };
                 let (mut rt, mut stop) = (None, false);
                 self.visit_run_subranges(run.text_range(), zero_spacing, |sub, entry| {
                     if stop { return; }
-                    let trak = *rt.get_or_insert_with(|| run_trak(run.font(), run_size));
+                    let trak = *rt.get_or_insert_with(|| {
+                        let face = run.font();
+                        let key = (face.blob.id(), face.index, font_size.to_bits());
+                        match last_face {
+                            Some((id, idx, sz, t)) if (id, idx, sz) == key => t,
+                            _ => {
+                                let t = run_trak(face, run_size);
+                                last_face = Some((key.0, key.1, key.2, t));
+                                t
+                            }
+                        }
+                    });
                     let (needed, actual) = match entry {
                         Some((ov, pushed)) => (ov + trak, pushed),
                         None => (default_tracking + trak, given(sub.start)),
@@ -86,4 +99,90 @@ impl SpanLetterSpacings {
         });
         exact
     }
+
+    /// Checks that `pre_exact` and every shaped run in `layout` cover `0..text_len` contiguously
+    /// without gaps, that every byte's required `style_tracking + trak` matches `pre_exact`
+    /// bit-for-bit (rejecting signed-zero `-0.0` inputs/spacings), and that at least one run
+    /// differs from `base_spacing` by more than `1e-4`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matches_preselected(
+        &self,
+        layout: &crate::BrokenParagraph,
+        text_len: usize,
+        zero_spacing: &[Range<usize>],
+        style_tracking: f32,
+        base_spacing: f32,
+        scale: f32,
+        pre_exact: &[(Range<usize>, f32)],
+        mut run_trak: impl FnMut(&crate::engine::ShapedFace, f32) -> f32,
+    ) -> bool {
+        if !self.map.is_empty()
+            || !zero_spacing.is_empty()
+            || pre_exact.is_empty()
+            || is_neg_zero(style_tracking)
+            || is_neg_zero(base_spacing)
+        {
+            return false;
+        }
+        let mut pre_end = 0usize;
+        for (r, _) in pre_exact {
+            if r.start != pre_end || r.start >= r.end {
+                return false;
+            }
+            pre_end = r.end;
+        }
+        if pre_end != text_len {
+            return false;
+        }
+        let mut covered = 0usize;
+        let mut pi = 0usize;
+        let mut has_diff = false;
+        let mut last_face: Option<(u64, u32, u32, f32)> = None;
+        for run in &layout.shaped.runs {
+            let range = run.byte_range();
+            if range.is_empty() {
+                continue;
+            }
+            if range.start != covered || range.end > text_len {
+                return false;
+            }
+            let run_size = run.font_size / scale;
+            let default_tracking = if run_size <= 0.0 { 0.0 } else { style_tracking };
+            let face = &layout.shaped.faces[run.face_id as usize];
+            let key = (face.blob.id(), face.index, run.font_size.to_bits());
+            let trak = match last_face {
+                Some((id, idx, sz, t)) if (id, idx, sz) == key => t,
+                _ => {
+                    let t = run_trak(face, run_size);
+                    last_face = Some((key.0, key.1, key.2, t));
+                    t
+                }
+            };
+            let needed = default_tracking + trak;
+            if !needed.is_finite() || is_neg_zero(trak) || is_neg_zero(needed) {
+                return false;
+            }
+            has_diff |= (needed - base_spacing).abs() > 1e-4;
+            let mut pos = range.start;
+            while pos < range.end {
+                while pi < pre_exact.len() && pre_exact[pi].0.end <= pos {
+                    pi += 1;
+                }
+                let Some((pr, pv)) = pre_exact.get(pi) else {
+                    return false;
+                };
+                if pr.start > pos || pv.to_bits() != needed.to_bits() {
+                    return false;
+                }
+                pos = pr.end.min(range.end);
+            }
+            covered = range.end;
+        }
+        covered == text_len && has_diff
+    }
+}
+
+#[inline]
+fn is_neg_zero(v: f32) -> bool {
+    v == 0.0 && v.is_sign_negative()
 }

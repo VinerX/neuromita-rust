@@ -254,8 +254,111 @@ pub(in crate::code_editor) fn project_display_line_fills(
     out
 }
 
+/// Stack-allocated UTF-8 buffer for formatting short prefixed keys and labels with decimal suffixes
+/// without heap allocation or `core::fmt` overhead.
+pub(super) struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: u8,
+}
+
+const STACK_KEY_CAP: usize = 48;
+
+/// 48-byte stack buffer covering every gutter line/fill key and fallback marker label through `u64::MAX`.
+pub(super) type StackKey = StackBuf<STACK_KEY_CAP>;
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        const { assert!(N <= u8::MAX as usize) };
+        Self { buf: [0u8; N], len: 0 }
+    }
+
+    #[inline]
+    pub(super) fn try_push_str(&mut self, s: &str) -> bool {
+        let start = usize::from(self.len);
+        let Some(end) = start.checked_add(s.len()) else { return false };
+        if end > N {
+            return false;
+        }
+        self.buf[start..end].copy_from_slice(s.as_bytes());
+        self.len = end as u8;
+        true
+    }
+
+    #[inline]
+    pub(super) fn try_push_usize(&mut self, mut n: usize) -> bool {
+        let mut digits = [0u8; 20];
+        let mut pos = digits.len();
+        loop {
+            pos -= 1;
+            digits[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let slice = &digits[pos..];
+        let start = usize::from(self.len);
+        let end = start + slice.len();
+        if end > N {
+            return false;
+        }
+        self.buf[start..end].copy_from_slice(slice);
+        self.len = end as u8;
+        true
+    }
+
+    #[inline]
+    pub(super) fn prefixed(prefix: &str, value: usize) -> Self {
+        let mut out = Self::new();
+        let fits = out.try_push_str(prefix) && out.try_push_usize(value);
+        debug_assert!(fits, "StackBuf capacity ({N} B) exceeded for prefix {prefix:?}");
+        out
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..usize::from(self.len)])
+            .expect("StackBuf only stores valid UTF-8 slices and ASCII digits")
+    }
+}
+
+const _: () = {
+    const MAX_USIZE_DEC_DIGITS: usize = 20;
+    assert!("code-line-fill-bg-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+    assert!("code-line-fill-bar-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+    assert!("gutter-line-fill-bg-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+    assert!("gutter-line-fill-bar-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+    assert!("gutter-line-fill-dot-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+};
+
 #[inline]
-fn pinned_bg_band(key: String, top: f32, height: f32, color: Color) -> El {
+fn code_line_fill_bg_key(idx: usize) -> StackKey {
+    StackKey::prefixed("code-line-fill-bg-", idx)
+}
+
+#[inline]
+fn code_line_fill_bar_key(idx: usize) -> StackKey {
+    StackKey::prefixed("code-line-fill-bar-", idx)
+}
+
+#[inline]
+fn gutter_line_fill_bg_key(idx: usize) -> StackKey {
+    StackKey::prefixed("gutter-line-fill-bg-", idx)
+}
+
+#[inline]
+fn gutter_line_fill_bar_key(idx: usize) -> StackKey {
+    StackKey::prefixed("gutter-line-fill-bar-", idx)
+}
+
+#[inline]
+fn gutter_line_fill_dot_key(idx: usize) -> StackKey {
+    StackKey::prefixed("gutter-line-fill-dot-", idx)
+}
+
+#[inline]
+fn pinned_bg_band(key: &str, top: f32, height: f32, color: Color) -> El {
     el().key(key)
         .pin(Some(0.0), Some(top), Some(0.0), None)
         .h(height)
@@ -268,7 +371,7 @@ fn pinned_bg_band(key: String, top: f32, height: f32, color: Color) -> El {
 }
 
 #[inline]
-fn pinned_left_bar(key: String, top: f32, width: f32, height: f32, color: Color) -> El {
+fn pinned_left_bar(key: &str, top: f32, width: f32, height: f32, color: Color) -> El {
     el().key(key)
         .pin(Some(0.0), Some(top), None, None)
         .w(width)
@@ -294,13 +397,13 @@ pub(in crate::code_editor) fn build_code_pane_row_fills(
     let mut out = Vec::with_capacity(rows.len() * if include_left_bar { 2 } else { 1 });
     for (idx, row) in rows.iter().enumerate() {
         if let Some(bg) = row.bg {
-            out.push(pinned_bg_band(format!("code-line-fill-bg-{idx}"), pad_y + row.y, row.height, bg));
+            out.push(pinned_bg_band(code_line_fill_bg_key(idx).as_str(), pad_y + row.y, row.height, bg));
         }
     }
     if include_left_bar {
         for (idx, row) in rows.iter().enumerate() {
             if let Some((bar_w, color)) = row.left_bar {
-                out.push(pinned_left_bar(format!("code-line-fill-bar-{idx}"), pad_y + row.y, bar_w, row.height, color));
+                out.push(pinned_left_bar(code_line_fill_bar_key(idx).as_str(), pad_y + row.y, bar_w, row.height, color));
             }
         }
     }
@@ -319,11 +422,30 @@ pub(in crate::code_editor) fn build_gutter_fills(
     if row_fills.is_empty() && gutter_fills.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let mut cap = 0usize;
+    for row in row_fills {
+        cap += usize::from(row.bg.is_some()) + usize::from(row.left_bar.is_some());
+    }
+    for fill in gutter_fills {
+        if !fill.is_visible() || (fill.bg.is_none() && fill.left_bar.is_none() && fill.dot.is_none()) {
+            continue;
+        }
+        let Some((vis_lo, vis_hi)) = plan.visible_range_for_source_lines(fill.start_line, fill.end_line) else {
+            continue;
+        };
+        cap += usize::from(fill.bg.is_some()) + usize::from(fill.left_bar.is_some());
+        if fill.dot.is_some() {
+            cap = cap.saturating_add(vis_hi - vis_lo + 1);
+        }
+    }
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(cap);
     let mut bg_idx = 0usize;
     for row in row_fills {
         if let Some(bg) = row.bg {
-            out.push(pinned_bg_band(format!("gutter-line-fill-bg-{bg_idx}"), pad_y + row.y, row.height, bg));
+            out.push(pinned_bg_band(gutter_line_fill_bg_key(bg_idx).as_str(), pad_y + row.y, row.height, bg));
             bg_idx += 1;
         }
     }
@@ -335,14 +457,14 @@ pub(in crate::code_editor) fn build_gutter_fills(
         let Some((y, height)) = visible_span_bounds(plan, fill.start_line, fill.end_line) else {
             continue;
         };
-        out.push(pinned_bg_band(format!("gutter-line-fill-bg-{bg_idx}"), pad_y + y, height, bg));
+        out.push(pinned_bg_band(gutter_line_fill_bg_key(bg_idx).as_str(), pad_y + y, height, bg));
         bg_idx += 1;
     }
 
     let mut bar_idx = 0usize;
     for row in row_fills {
         if let Some((bar_w, color)) = row.left_bar {
-            out.push(pinned_left_bar(format!("gutter-line-fill-bar-{bar_idx}"), pad_y + row.y, bar_w, row.height, color));
+            out.push(pinned_left_bar(gutter_line_fill_bar_key(bar_idx).as_str(), pad_y + row.y, bar_w, row.height, color));
             bar_idx += 1;
         }
     }
@@ -354,7 +476,7 @@ pub(in crate::code_editor) fn build_gutter_fills(
         let Some((y, height)) = visible_span_bounds(plan, fill.start_line, fill.end_line) else {
             continue;
         };
-        out.push(pinned_left_bar(format!("gutter-line-fill-bar-{bar_idx}"), pad_y + y, bar_w, height, color));
+        out.push(pinned_left_bar(gutter_line_fill_bar_key(bar_idx).as_str(), pad_y + y, bar_w, height, color));
         bar_idx += 1;
     }
 
@@ -374,7 +496,7 @@ pub(in crate::code_editor) fn build_gutter_fills(
             };
             let dot_y = pad_y + y + (first_subrow_h - DOT_SIZE) * 0.5;
             out.push(
-                el().key(format!("gutter-line-fill-dot-{dot_idx}"))
+                el().key(gutter_line_fill_dot_key(dot_idx).as_str())
                     .pin(Some(dot_x), Some(dot_y), None, None)
                     .size(DOT_SIZE, DOT_SIZE)
                     .radius(DOT_SIZE * 0.5)
@@ -401,16 +523,26 @@ pub(in crate::code_editor) fn resolve_gutter_number_colors(
     gutter_fills: &[GutterLineFill],
 ) -> Vec<(usize, Color)> {
     let vis_count = plan.visible_line_count();
-    let has_fill_colors = gutter_fills.iter().any(|f| f.is_visible() && f.number_color.is_some());
-    if !has_fill_colors {
-        return match active_vis.filter(|&v| v < vis_count) {
+    let active_vis = active_vis.filter(|&v| v < vis_count);
+    let mut fill_entries = 0usize;
+    for fill in gutter_fills {
+        if fill.is_visible()
+            && fill.number_color.is_some()
+            && let Some((vis_lo, vis_hi)) = plan.visible_range_for_source_lines(fill.start_line, fill.end_line)
+        {
+            fill_entries = fill_entries.saturating_add(vis_hi - vis_lo + 1);
+        }
+    }
+    if fill_entries == 0 {
+        return match active_vis {
             Some(v) => vec![(v, active_color)],
             None => Vec::new(),
         };
     }
-    let mut entries: Vec<(usize, usize, Color)> = Vec::new();
+    let mut entries: Vec<(usize, usize, Color)> =
+        Vec::with_capacity(fill_entries.saturating_add(usize::from(active_vis.is_some())));
     let mut seq = 0usize;
-    if let Some(av) = active_vis.filter(|&v| v < vis_count) {
+    if let Some(av) = active_vis {
         entries.push((av, seq, active_color));
         seq += 1;
     }
@@ -427,7 +559,7 @@ pub(in crate::code_editor) fn resolve_gutter_number_colors(
         }
         seq += 1;
     }
-    entries.sort_unstable_by_key(|&(vis_idx, order, _)| (vis_idx, order));
+    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| (a.0, a.1) < (b.0, b.1));
     let mut out: Vec<(usize, Color)> = Vec::with_capacity(entries.len());
     for (vis_idx, _, color) in entries {
         if let Some(last) = out.last_mut()
@@ -495,8 +627,8 @@ pub(super) fn build_aligned_gutter_lines(
             } else {
                 k.c.text_faint
             };
-            text(line.line_number.to_string())
-                .key(format!("gutter-line-{idx}"))
+            text(format_args!("{}", line.line_number))
+                .key(StackKey::prefixed("gutter-line-", idx).as_str())
                 .dir(Direction::Ltr)
                 .font(style)
                 .align(Align::End)
@@ -508,4 +640,79 @@ pub(super) fn build_aligned_gutter_lines(
                 .a11y_hidden()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::TextStr;
+
+    use super::{
+        AlignedGutterLine, Color, GutterLineFill, GutterPlan, Kit, ProjectedRowFill, STACK_KEY_CAP, StackBuf, StackKey,
+        build_aligned_gutter_lines, build_code_pane_row_fills, build_gutter_fills, code_line_fill_bar_key,
+        code_line_fill_bg_key, gutter_line_fill_bar_key, gutter_line_fill_bg_key, gutter_line_fill_dot_key,
+    };
+
+    #[test]
+    fn fill_keys_match_formatted_strings() {
+        for i in (0..=200).chain([1000, usize::MAX]) {
+            for (got, expected) in [
+                (code_line_fill_bg_key(i), format!("code-line-fill-bg-{i}")),
+                (code_line_fill_bar_key(i), format!("code-line-fill-bar-{i}")),
+                (gutter_line_fill_bg_key(i), format!("gutter-line-fill-bg-{i}")),
+                (gutter_line_fill_bar_key(i), format!("gutter-line-fill-bar-{i}")),
+                (gutter_line_fill_dot_key(i), format!("gutter-line-fill-dot-{i}")),
+            ] {
+                assert_eq!(got.as_str(), expected);
+                assert!(got.as_str().len() <= STACK_KEY_CAP, "idx={i} expected={expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn stack_buf_and_aligned_or_tall_fill_builders_match_formatted_strings() {
+        let mut small = StackBuf::<8>::new();
+        assert!(small.try_push_str("ab"));
+        assert!(!small.try_push_str("1234567"));
+        assert_eq!(small.as_str(), "ab");
+        assert!(!small.try_push_str("éééé"));
+        assert_eq!(small.as_str(), "ab");
+        assert!(small.try_push_usize(123_456));
+        assert_eq!(small.as_str(), "ab123456");
+        assert!(!small.try_push_usize(0));
+        assert_eq!(small.as_str(), "ab123456");
+        assert_eq!(StackKey::prefixed("gutter-line-", usize::MAX).as_str(), format!("gutter-line-{}", usize::MAX));
+
+        let k = Kit::neutral(true);
+        let nums: Vec<usize> = (0..=200).chain([1000, usize::MAX]).collect();
+        let aligned: Vec<AlignedGutterLine> =
+            nums.iter().map(|&line_number| AlignedGutterLine { line_number, y: 0.0, height: 18.0 }).collect();
+        let line_els = build_aligned_gutter_lines(&k, &aligned, k.ty.mono, 4.0, 4.0, 0.0, &[]);
+        assert_eq!(line_els.len(), nums.len());
+        for (idx, (el, &line_num)) in line_els.iter().zip(&nums).enumerate() {
+            assert_eq!(el.key_ref(), Some(format!("gutter-line-{idx}").as_str()));
+            let content = &el.text.as_deref().expect("aligned gutter line text").content;
+            assert_eq!(content.as_str(), line_num.to_string());
+            assert!(matches!(content, TextStr::Inline(_)), "line_num={line_num} must stay inline");
+        }
+
+        let rows = vec![
+            ProjectedRowFill { y: 0.0, height: 18.0, bg: Some(Color::WHITE), left_bar: Some((2.0, Color::WHITE)) };
+            201
+        ];
+        let pane_els = build_code_pane_row_fills(&rows, 0.0, true);
+        assert_eq!(pane_els.len(), 402);
+        for i in 0..=200 {
+            assert_eq!(pane_els[i].key_ref(), Some(format!("code-line-fill-bg-{i}").as_str()));
+            assert_eq!(pane_els[201 + i].key_ref(), Some(format!("code-line-fill-bar-{i}").as_str()));
+        }
+
+        let plan = GutterPlan { vis_count: 201, uniform_rows: Some((201, 18.0)), line_px: 18.0, ..GutterPlan::default() };
+        let gutter_els = build_gutter_fills(&plan, &rows, &[GutterLineFill::new(0, 200).dot(Color::WHITE)], 8.0, 0.0);
+        assert_eq!(gutter_els.len(), 603);
+        for i in 0..=200 {
+            assert_eq!(gutter_els[i].key_ref(), Some(format!("gutter-line-fill-bg-{i}").as_str()));
+            assert_eq!(gutter_els[201 + i].key_ref(), Some(format!("gutter-line-fill-bar-{i}").as_str()));
+            assert_eq!(gutter_els[402 + i].key_ref(), Some(format!("gutter-line-fill-dot-{i}").as_str()));
+        }
+    }
 }

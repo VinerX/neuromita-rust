@@ -14,10 +14,11 @@ use crate::el::{
 use crate::states::{StateAccess, downcast};
 use crate::{ClipboardContent, FieldMenuContext, PopupMenu};
 
-use super::handles::{define_erased_handler, impl_erased_handler_debug};
+use super::handles::{define_erased_cached_handler, impl_erased_handler_debug};
+use super::zst_cache::{CachedHandler, HandleAny, HandleFromErased, HandleNew};
 use super::setters::el_handler_setters;
 
-define_erased_handler! {
+define_erased_cached_handler! {
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, &InputPress, &mut Tx) -> bool`.
     ///
@@ -96,34 +97,52 @@ impl PasteHandler {
     /// Creates a `PasteHandler` that downcasts the active state to `&mut S`.
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_isolation(); Self(Rc::new(move |s, content, tx| {
-            content.has_plain() && {
-                f(downcast::<S>(s), content.text(), tx);
-                true
-            }
-        }))
+        rune_core::render_used::mark_layer_isolation();
+        Self(<InputPasteFn as CachedHandler>::get_or_init::<(Self, HandleNew), S, _>(
+            f,
+            |f| -> InputPasteFn {
+                Rc::new(move |s, content, tx| {
+                    content.has_plain() && {
+                        f(downcast::<S>(s), content.text(), tx);
+                        true
+                    }
+                })
+            },
+        ))
     }
 
     /// Creates a state-independent `PasteHandler` that works in any app.
     #[inline]
     pub fn any(f: impl Fn(&str, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_isolation(); Self(Rc::new(move |_, content, tx| {
-            content.has_plain() && {
-                f(content.text(), tx);
-                true
-            }
-        }))
+        rune_core::render_used::mark_layer_isolation();
+        Self(<InputPasteFn as CachedHandler>::get_or_init::<(Self, HandleAny), (), _>(
+            f,
+            |f| -> InputPasteFn {
+                Rc::new(move |_, content, tx| {
+                    content.has_plain() && {
+                        f(content.text(), tx);
+                        true
+                    }
+                })
+            },
+        ))
     }
 
     /// Creates a `PasteHandler` operating directly on [`StateAccess`].
     #[inline]
     pub fn from_erased(f: impl Fn(StateAccess<'_>, &str, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_isolation(); Self(Rc::new(move |s, content, tx| {
-            content.has_plain() && {
-                f(StateAccess::new(s), content.text(), tx);
-                true
-            }
-        }))
+        rune_core::render_used::mark_layer_isolation();
+        Self(<InputPasteFn as CachedHandler>::get_or_init::<(Self, HandleFromErased), (), _>(
+            f,
+            |f| -> InputPasteFn {
+                Rc::new(move |s, content, tx| {
+                    content.has_plain() && {
+                        f(StateAccess::new(s), content.text(), tx);
+                        true
+                    }
+                })
+            },
+        ))
     }
 
     /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
@@ -154,28 +173,46 @@ impl PasteContentHandler {
     /// Creates a `PasteContentHandler` that downcasts the active state to `&mut S`.
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &ClipboardContent, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_isolation(); Self(Rc::new(move |s, content, tx| {
-            f(downcast::<S>(s), content, tx);
-            true
-        }))
+        rune_core::render_used::mark_layer_isolation();
+        Self(<InputPasteFn as CachedHandler>::get_or_init::<(Self, HandleNew), S, _>(
+            f,
+            |f| -> InputPasteFn {
+                Rc::new(move |s, content, tx| {
+                    f(downcast::<S>(s), content, tx);
+                    true
+                })
+            },
+        ))
     }
 
     /// Creates a state-independent `PasteContentHandler` that works in any app.
     #[inline]
     pub fn any(f: impl Fn(&ClipboardContent, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_isolation(); Self(Rc::new(move |_, content, tx| {
-            f(content, tx);
-            true
-        }))
+        rune_core::render_used::mark_layer_isolation();
+        Self(<InputPasteFn as CachedHandler>::get_or_init::<(Self, HandleAny), (), _>(
+            f,
+            |f| -> InputPasteFn {
+                Rc::new(move |_, content, tx| {
+                    f(content, tx);
+                    true
+                })
+            },
+        ))
     }
 
     /// Creates a `PasteContentHandler` operating directly on [`StateAccess`].
     #[inline]
     pub fn from_erased(f: impl Fn(StateAccess<'_>, &ClipboardContent, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_isolation(); Self(Rc::new(move |s, content, tx| {
-            f(StateAccess::new(s), content, tx);
-            true
-        }))
+        rune_core::render_used::mark_layer_isolation();
+        Self(<InputPasteFn as CachedHandler>::get_or_init::<(Self, HandleFromErased), (), _>(
+            f,
+            |f| -> InputPasteFn {
+                Rc::new(move |s, content, tx| {
+                    f(StateAccess::new(s), content, tx);
+                    true
+                })
+            },
+        ))
     }
 
     /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
@@ -221,11 +258,11 @@ impl El {
 
         /// [`El::on_input_paste`] accepting a pre-erased [`InputPasteHandler`] without an extra `Rc`
         /// allocation. No-op when this element is not a [`text_input`](crate::text_input).
-        [input] on_input_paste_handler(handler: InputPasteHandler) => paste;
+        [@iso input] on_input_paste_handler(handler: InputPasteHandler) => paste;
 
         /// [`El::on_input_copy`] accepting a pre-erased [`InputCopyHandler`] without an extra `Rc`
         /// allocation. No-op when this element is not a [`text_input`](crate::text_input).
-        [input] on_input_copy_handler(handler: InputCopyHandler) => copy;
+        [@iso input] on_input_copy_handler(handler: InputCopyHandler) => copy;
 
         /// [`El::on_pill_press`] accepting a pre-erased [`PillPressHandler`] without an extra `Rc`
         /// allocation. No-op when this element is not a [`text_input`](crate::text_input).
@@ -239,7 +276,7 @@ impl El {
     /// [`El::field_menu`] accepting pre-erased [`FieldMenuBuildHandler`] and
     /// [`FieldMenuPickHandler`] handles without extra `Rc` allocations. No-op when this element is
     /// not a [`text_input`](crate::text_input).
-    #[inline]
+    #[inline(never)]
     pub fn field_menu_handler(
         mut self,
         build: FieldMenuBuildHandler,
@@ -275,7 +312,7 @@ impl El {
     }
 
     /// [`El::on_paste`] accepting a pre-erased [`PasteHandler`] without an extra `Rc` allocation.
-    #[inline]
+    #[inline(never)]
     pub fn on_paste_handler(mut self, handler: PasteHandler) -> Self {
         rune_core::render_used::mark_layer_isolation(); crate::el::used::mark_clipboard();
         self.handlers.on_paste = Some(PasteFn {
@@ -287,7 +324,7 @@ impl El {
 
     /// [`El::on_paste_content`] accepting a pre-erased [`PasteContentHandler`] without an extra
     /// `Rc` allocation. Replaces any prior `on_paste` / `on_paste_handler` on the same element.
-    #[inline]
+    #[inline(never)]
     pub fn on_paste_content_handler(mut self, handler: PasteContentHandler) -> Self {
         rune_core::render_used::mark_layer_isolation(); crate::el::used::mark_clipboard();
         self.handlers.on_paste = Some(PasteFn {

@@ -24,13 +24,26 @@ readme = false
 license = "MIT"
 
 [features]
+aat = [
+    "text-full",
+    "rune-font?/aat",
+]
+apple-private-apis = []
+autohint = [
+    "text-full",
+    "rune-font?/autohint",
+]
 autohint-shaping = ["text-full"]
 default = [
     "text-full",
     "embedded-fonts",
+    "icons",
     "png",
     "svg",
     "web-browser",
+    "aat",
+    "autohint",
+    "tt-hinting",
     "rune-image/default",
 ]
 embedded-fonts = [
@@ -47,6 +60,10 @@ embedded-sans = [
     "text-full",
     "rune-text-fonts/embedded-sans",
 ]
+icons = [
+    "text-full",
+    "rune-text-raster?/icons",
+]
 lite-api = [
     "dep:rune-core",
     "dep:rune-image",
@@ -58,15 +75,18 @@ lite-api = [
 png = [
     "text-full",
     "rune-image/png",
+    "rune-text-raster/png",
 ]
 segmenter-dictionaries = []
 svg = [
     "text-full",
+    "icons",
     "rune-image/svg",
     "rune-svg/svg",
+    "rune-text-raster/svg",
 ]
+test-hooks = ["rune-text-fonts?/test-hooks"]
 text-full = [
-    "dep:bytemuck",
     "dep:libc",
     "dep:procwatch",
     "dep:rune-core",
@@ -76,9 +96,9 @@ text-full = [
     "dep:rune-motion",
     "dep:rune-objc",
     "dep:rune-paint",
-    "dep:rune-shape",
     "dep:rune-svg",
     "dep:rune-text-fonts",
+    "dep:rune-text-raster",
     "dep:rune-text-types",
     "dep:rune-unicode",
     "dep:rune-win32",
@@ -95,15 +115,18 @@ text-system-core = [
     "dep:rune-objc",
     "dep:rune-win32",
 ]
+tt-hinting = [
+    "text-full",
+    "rune-font?/tt-hinting",
+]
 web-browser = [
     "text-full",
+    "icons",
     "rune-image/web-browser",
     "rune-text-fonts/web-browser",
+    "rune-text-raster/web-browser",
     "rune-text-types/web-browser",
-    "dep:js-sys",
     "dep:wasm-bindgen",
-    "dep:web-sys",
-    "rune-svg/svg",
 ]
 woff2 = [
     "text-full",
@@ -144,11 +167,6 @@ name = "shaper_hit_alloc"
 path = "tests/shaper_hit_alloc.rs"
 required-features = ["text-full"]
 
-[dependencies.bytemuck]
-version = "1.25"
-features = ["min_const_generics"]
-optional = true
-
 [dependencies.procwatch]
 path = '..\procwatch'
 optional = true
@@ -161,6 +179,7 @@ default-features = false
 [dependencies.rune-font]
 path = '..\rune-font'
 optional = true
+default-features = false
 
 [dependencies.rune-image]
 path = '..\rune-image'
@@ -193,6 +212,11 @@ path = '..\rune-text-fonts'
 optional = true
 default-features = false
 
+[dependencies.rune-text-raster]
+path = '..\rune-text-raster'
+optional = true
+default-features = false
+
 [dependencies.rune-text-types]
 path = '..\rune-text-types'
 optional = true
@@ -209,29 +233,13 @@ path = '..\rune-text-fonts'
 features = ["test-hooks"]
 default-features = false
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
-version = "0.3"
-optional = true
+[dev-dependencies.rune-text-raster]
+path = '..\rune-text-raster'
+features = ["test-hooks"]
+default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
-optional = true
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
-version = "0.3"
-features = [
-    "CanvasGradient",
-    "CanvasRenderingContext2d",
-    "CanvasWindingRule",
-    "Document",
-    "Element",
-    "HtmlCanvasElement",
-    "ImageData",
-    "OffscreenCanvas",
-    "OffscreenCanvasRenderingContext2d",
-    "Path2d",
-    "Window",
-]
 optional = true
 
 [target.'cfg(target_os = "windows")'.dependencies.rune-win32]

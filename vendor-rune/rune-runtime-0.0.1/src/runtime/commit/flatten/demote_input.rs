@@ -38,7 +38,7 @@ fn build_rich_copy_spec(inp: &InputSpec) -> RichCopySpec {
         }
     }
     RichCopySpec {
-        edit: inp.edit.clone(),
+        edit: (*inp.edit).clone(),
         pill_replacements,
         isolate_marks: Vec::new(),
     }
@@ -55,6 +55,11 @@ fn build_rich_copy_spec(inp: &InputSpec) -> RichCopySpec {
         t.replace_content(TextStr::from(inp.edit.text.as_str()));
     }
     t.selectable = true;
+    if !inp.drag_selection {
+        t.cold.no_drag_selection = true;
+    } else if let Some(cold) = t.cold.get_mut_if_some() {
+        cold.no_drag_selection = false;
+    }
     if no_cursor {
         t.flags.set(TextFlags::SELECTABLE_CURSOR, true);
     }
@@ -106,7 +111,10 @@ fn build_rich_copy_spec(inp: &InputSpec) -> RichCopySpec {
 #[cold]
 #[inline(never)]
 #[doc(hidden)] pub fn clear_cold_read_only(cold: &mut Cold<NodeCold>) {
-    if let Some(nc) = cold.get_mut_if_some()
+    if cold
+        .get()
+        .is_some_and(|nc| nc.a11y.more.as_deref().is_some_and(A11yMore::read_only))
+        && let Some(nc) = cold.get_mut_if_some()
         && let Some(more) = nc.a11y.more.as_deref_mut()
     {
         more.set_read_only(false);

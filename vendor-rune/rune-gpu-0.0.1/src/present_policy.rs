@@ -10,11 +10,51 @@
 //!   legacy non-D3D12 hardware (WDDM 1.x / Direct3D 10.1 GPUs), where both `Present1` partial
 //!   dirty rects and mid-session DirectComposition composition swap chains can corrupt output.
 //!
-//! Modern Windows 10/11 hardware adapters (Intel DCH driver `>= 26.*` Skylake+/Iris Xe/Arc, AMD,
-//! and NVIDIA) and all non-DX12 backends return `None` / `DxgiFromVisual` with zero behavior change.
+//! Additionally, Windows 10 builds earlier than 2004 (`build < 19_041`, e.g. 1903/1909 builds
+//! `18362`/`18363`) under DX12 are forced to whole frames when the caller supplies the OS build via
+//! `whole_frames_reason_for_build`.
+//!
+//! Modern Windows 10 (build `>= 19_041`) / Windows 11 hardware adapters (Intel DCH driver `>= 26.*`
+//! Skylake+/Iris Xe/Arc, AMD, and NVIDIA) and all non-DX12 backends return `None` /
+//! `DxgiFromVisual` with zero behavior change.
 
 /// PCI vendor ID for Intel GPUs.
 pub const INTEL_VENDOR_ID: u32 = 0x8086;
+
+/// PCI vendor ID for NVIDIA GPUs.
+pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Whether `device_id` (paired with [`NVIDIA_VENDOR_ID`]) is an NVIDIA Kepler GPU (`GK104`,
+/// `GK106`, `GK107`, `GK110`/`GK110B`, `GK208`/`GK208B`, or `GK210`).
+///
+/// Excludes Fermi (`0x0F00..=0x0FBF`, `0x1040..=0x10FF`, `0x1140..=0x117F`, `0x1200..=0x127F`),
+/// Maxwell (`0x1340..`, e.g. `GM108`/`GM107`/`GM20x`), Pascal, Turing, Ampere, Ada, and Blackwell.
+pub const fn is_nvidia_kepler_device_id(device_id: u32) -> bool {
+    matches!(
+        device_id,
+        0x0FC0..=0x0FFF // GK107 / GK107M / GK107GLM (e.g. GTX 650 0x0FC6, GT 640/740, Quadro K600/K2000)
+            | 0x1000..=0x103F // GK110 / GK110B / GK210 (e.g. GTX 780/Titan, Quadro K6000, Tesla K20/K40/K80)
+            | 0x1180..=0x11BF // GK104 / GK104M / GK104GL (e.g. GTX 670/680/760/770, Quadro K4200/K5000)
+            | 0x11C0..=0x11FF // GK106 / GK106M / GK106GL (e.g. GTX 650 Ti/660, Quadro K4000)
+            | 0x1280..=0x12BF // GK208 / GK208B / GK208M (e.g. GT 630/710/720/730, 920M)
+    )
+}
+
+/// Whether `info` describes an NVIDIA Kepler GPU running on Mesa's `NVK` Vulkan driver.
+///
+/// Rune's native Vulkan backend currently populates `info.driver` as `"Vulkan"` and keeps
+/// `VkPhysicalDeviceProperties::deviceName` in `info.name` (where Mesa `NVK` appends
+/// `"(NVK ...)"`), while `VK_KHR_driver_properties` callers also report `driver = "NVK"` or an
+/// `NVK` token in `driver_info`. Matching `NVK` as an ASCII word keeps the proprietary NVIDIA
+/// Vulkan driver, non-Vulkan backends, and Maxwell+ `NVK` GPUs unaffected.
+pub fn is_nvidia_kepler_nvk(info: &crate::AdapterInfo) -> bool {
+    info.backend == crate::Backend::Vulkan
+        && info.vendor == NVIDIA_VENDOR_ID
+        && is_nvidia_kepler_device_id(info.device)
+        && (info.driver.eq_ignore_ascii_case("nvk")
+            || has_ascii_word_ignore_case(&info.name, "nvk")
+            || has_ascii_word_ignore_case(&info.driver_info, "nvk"))
+}
 
 /// PCI vendor ID for Microsoft's WARP software rasterizer (`Microsoft Basic Render Driver`).
 const WARP_VENDOR_ID: u32 = 0x1414;
@@ -25,6 +65,10 @@ const WARP_DEVICE_ID: u32 = 0x008C;
 /// Lowest Intel Windows WDDM/DX12 driver major version allowed to use partial frames and DX12
 /// `Present1` `pDirtyRects` (`20.19`–`25.20` are pre-DCH WDDM 2.0–2.5; `26.20.100.x` is DCH).
 pub const MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR: u16 = 26;
+
+/// Lowest Windows build number allowed to use partial frames and DX12 `Present1` `pDirtyRects`
+/// (Windows 10 2004 / 20H1 is `19_041`; 1903/1909 builds `18362`/`18363` are gated to whole frames).
+pub const MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD: u32 = 19_041;
 
 /// Lowest Intel Windows DX12 driver major version allowed to run GPU Windfoil glyph-atlas fills
 /// and the multi-root-signature compact glyph pipeline.
@@ -182,17 +226,39 @@ pub fn dx12_disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
     is_pre_27_or_haswell_intel_dx12(info)
 }
 
-/// Returns the static diagnostic reason when `info` requires whole-frame redraws and whole-frame
-/// presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None` when partial
-/// presentation is safe.
-pub fn whole_frames_reason(info: &crate::AdapterInfo) -> Option<&'static str> {
+/// Returns the static diagnostic reason when `(info, build)` requires whole-frame redraws and
+/// whole-frame presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None`
+/// when partial presentation is safe.
+///
+/// Adapter-level reasons (`"dx12 warp"`, `"legacy intel dx12"`) take precedence over the Windows 10
+/// pre-2004 build guard (`build < MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD`). Passing `None`, a build
+/// `>= 19_041`, or any non-DX12 backend never triggers the OS-build guard.
+pub fn whole_frames_reason_for_build(
+    info: &crate::AdapterInfo,
+    build: Option<u32>,
+) -> Option<&'static str> {
     if is_dx12_warp(info) {
         Some("dx12 warp")
     } else if is_legacy_intel_dx12(info) {
         Some("legacy intel dx12")
+    } else if info.backend == crate::Backend::Dx12
+        && build.is_some_and(|b| b < MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD)
+    {
+        Some("win10 pre-2004 dx12")
     } else {
         None
     }
+}
+
+/// Returns the static diagnostic reason when `info` requires whole-frame redraws and whole-frame
+/// presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None` when partial
+/// presentation is safe.
+///
+/// Delegates to [`whole_frames_reason_for_build`] with `None` so adapter-level checks stay pure and
+/// independent of the host OS build; Windows surface setup passes the cached `RtlGetVersion` build
+/// to [`whole_frames_reason_for_build`].
+pub fn whole_frames_reason(info: &crate::AdapterInfo) -> Option<&'static str> {
+    whole_frames_reason_for_build(info, None)
 }
 
 /// Whether `info` forces whole-frame redraws and whole-frame presents.
@@ -405,6 +471,99 @@ pub fn outline_gliding_for_adapter_with(
 pub fn outline_gliding_for_adapter(info: &crate::AdapterInfo) -> bool {
     let env_val = rune_core::env::var(OUTLINE_GLIDE_ENV);
     outline_gliding_for_adapter_with(info, parse_outline_glide_override(env_val.as_deref()))
+}
+
+/// First macOS major version (macOS 13 Ventura, matching `LSMinimumSystemVersion = 13.0`) where
+/// Intel Metal GPUs are defensively routed to `CpuPainter` under `CpuFirst::Auto` when no healthy
+/// non-Intel Metal GPU is present.
+pub const MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR: u32 = 13;
+
+/// Whether a macOS Metal adapter should be deferred to `CpuPainter` under `CpuFirst::Auto`.
+///
+/// On `macOS >= 13` (covering macOS 13, 14, 15, and 26+), Intel Metal drivers (including
+/// `AppleIntelICLGraphicsMTLDriver 24.5.9` on `MacBookPro16,2`, macOS 15.8.4, macOS 26, and
+/// OCLP-patched Intel Macs) can fault inside `IGRenderClearEncoder::writePSState` during render
+/// command encoder setup (Refs `anomalyco/opencode#72889`). Intel Ice Lake (Iris Plus) and UHD 630
+/// report `MTLGPUFamily::Metal3`, so `has_metal3` does not exempt Intel GPUs here. Apple Silicon
+/// (`MTLGPUFamily::Apple1`), AMD Radeon GPUs, `macOS < 13`, and explicit `CpuFirst::Off` /
+/// `CpuFirst::Gpu` (`prefer-gpu`) / `WGPU_ADAPTER_NAME` overrides stay on Metal.
+pub fn should_prefer_cpu_for_macos_gpu(
+    macos_major: u32,
+    adapter_name: &str,
+    is_apple_silicon: bool,
+    has_metal3: bool,
+) -> bool {
+    let _ = has_metal3;
+    macos_major >= MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR
+        && !is_apple_silicon
+        && !has_ascii_word_ignore_case(adapter_name, "amd")
+        && !has_ascii_word_ignore_case(adapter_name, "radeon")
+        && has_ascii_word_ignore_case(adapter_name, "intel")
+}
+
+/// Environment variable selecting Rune's startup CPU-first mode (`0`/`off`, `only`, `auto`,
+/// `gpu`/`prefer-gpu`), mirrored here so `rune-gpu` follows `rune_host::CpuFirst::parse_env`
+/// without depending on `rune-host`.
+pub const CPU_FIRST_ENV: &str = "RUNE_CPU_FIRST";
+
+/// Parses whether an explicit [`CPU_FIRST_ENV`] (`RUNE_CPU_FIRST`) override defers Intel Metal
+/// GPUs on `macOS >= 13`.
+///
+/// Matches `rune_host::CpuFirst::parse_env` paired with `defers_intel_macos`:
+/// - `"auto"` returns `Some(true)`.
+/// - `"gpu"`, `"prefer-gpu"`, `"off"`, `"0"`, and `"only"` return `Some(false)`.
+/// - Unset, empty, or unrecognized values return `None`, leaving the caller's default (`true` for
+///   `CpuFirst::Auto`, `false` otherwise) in effect.
+pub fn parse_macos_intel_defer_override(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("gpu")
+        || trimmed.eq_ignore_ascii_case("prefer-gpu")
+        || trimmed.eq_ignore_ascii_case("only")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolves whether Intel Metal GPUs on `macOS >= 13` are deprioritized for `default_defer`
+/// (`true` only under `CpuFirst::Auto`) and an optional [`CPU_FIRST_ENV`] override (which wins
+/// when recognized). `macOS < 13` stays unchanged.
+pub fn defer_macos_intel_for(default_defer: bool, env_val: Option<&str>) -> bool {
+    parse_macos_intel_defer_override(env_val).unwrap_or(default_defer)
+}
+
+/// Picks the preferred Metal device index among `candidates` (`(unified_memory, deferred)`).
+///
+/// When `defer_intel` is `true` (resolved `CpuFirst::Auto`), keeps non-deferred GPUs ahead of
+/// Intel GPUs deferred on `macOS >= 13` (so dual-GPU Macs such as `MacBookPro16,1` choose AMD
+/// Radeon Pro instead of Intel UHD 630) while honoring `prefer_integrated` within each tier and
+/// falling back to deferred devices when none are healthy. When `defer_intel` is `false` (for
+/// example, explicit `CpuFirst::Gpu` / `RUNE_CPU_FIRST=gpu` / `prefer-gpu` or `CpuFirst::Off` /
+/// `RUNE_CPU_FIRST=off` / `0`), ignores `deferred` and honors `prefer_integrated` directly so
+/// dual-GPU low-power requests select Intel again.
+pub fn pick_preferred_macos_metal_index(
+    candidates: &[(bool, bool)],
+    prefer_integrated: bool,
+    defer_intel: bool,
+) -> Option<usize> {
+    if defer_intel {
+        if let Some(index) = candidates
+            .iter()
+            .position(|&(unified, deferred)| !deferred && unified == prefer_integrated)
+            .or_else(|| candidates.iter().position(|&(_, deferred)| !deferred))
+        {
+            return Some(index);
+        }
+    }
+    candidates
+        .iter()
+        .position(|&(unified, _)| unified == prefer_integrated)
+        .or_else(|| (!candidates.is_empty()).then_some(0))
 }
 
 #[cfg(test)]

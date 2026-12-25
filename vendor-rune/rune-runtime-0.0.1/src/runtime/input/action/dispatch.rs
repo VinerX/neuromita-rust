@@ -24,7 +24,22 @@ impl RuntimeCore {
                 true
             }};
         }
-        let repeat = matches!(action, Action::DragRepeat(..));
+        if matches!(
+            action,
+            Action::WindowFocus(false) | Action::FocusControl(_) | Action::HoverFocus(_)
+                | Action::Dismiss(_) | Action::ScrimWheelDismiss(_) | Action::PressingChange(..)
+                | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
+                | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..)
+                | Action::LinkSecondary(_, _, _, true, _) | Action::SecondaryPress(..)
+                | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..)
+                | Action::EdgeDrag(..) | Action::LongPress(..) | Action::LongPressDrag(..)
+                | Action::DragStart(_) | Action::DragEnd(..) | Action::Wheel(_)
+                | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(_)
+                | Action::GestureArena(_) | Action::Focus(..) | Action::FieldMenu(..)
+                | Action::HandleDrag(..) | Action::TextDrag(_) | Action::Blur | Action::HostBlur(_)
+        ) {
+            self.kbd.pending_nav_key = false;
+        }
         match action {
             Action::WindowFocus(focused) => {
                 let mut cues_changed = false;
@@ -38,8 +53,7 @@ impl RuntimeCore {
                 }
                 let Some(f) = self
                     .tree
-                    .nodes
-                    .get(self.app_root())
+                    .get_node(self.app_root())
                     .and_then(|n| n.handlers.on_window_focus.clone())
                 else {
                     return cues_changed;
@@ -62,7 +76,7 @@ impl RuntimeCore {
             }
             Action::HoverFocus(path) => match path {
                 Some(path) => {
-                    self.set_focus(app, Some(path), false);
+                    self.set_focus(app, Some(path.into()), false);
                     self.kbd.focus.step(focus_machine::FocusEvent::Hover(true));
                     one.commit = one.commit.instant();
                     one.local_only = true;
@@ -95,7 +109,7 @@ impl RuntimeCore {
                 else {
                     return false;
                 };
-                let Some(f) = self.tree.nodes[i].handlers.pointer_lock.clone() else {
+                let Some(f) = self.tree.node(i).handlers.pointer_lock.clone() else {
                     return false;
                 };
                 f(app.states(), delta, one);
@@ -159,7 +173,7 @@ impl RuntimeCore {
                     (!inside)
                         .then(|| self.tree.find_path(&path, |_| true))
                         .flatten()
-                        .and_then(|i| self.tree.nodes[i].handlers.on_hover_change.clone())
+                        .and_then(|i| self.tree.node(i).handlers.on_hover_change.clone())
                 };
                 let Some(f) = self
                     .node(&path)
@@ -176,6 +190,7 @@ impl RuntimeCore {
                 true
             }
             Action::PressingChange(_, pressing, id) => {
+                let more_queued = self.pointer.consume_pressing_queued(id) > 0;
                 if pressing {
                     let Some(path) = self.pointer.pressing_path_for(id).map(str::to_owned) else {
                         return false;
@@ -187,26 +202,45 @@ impl RuntimeCore {
                         self.pointer.discard_pressing_id(id);
                         return false;
                     };
-                    let Some(f) = self.tree.nodes[i].handlers.on_pressing_change.clone() else {
+                    let Some(f) = self.tree.node(i).handlers.on_pressing_change.clone() else {
                         self.pointer.discard_pressing_id(id);
                         return false;
                     };
                     self.pointer.mark_pressing_delivered(id);
                     f(app.states(), true, one);
                     true
-                } else {
-                    let Some(gone) = self.pointer.take_pressing_gone(id) else {
+                } else if self.pointer.has_pressing_gone(id) {
+                    let Some((path, fallback, was_delivered)) = (if more_queued {
+                        self.pointer.peek_pressing_gone_mut(id).map(|g| {
+                            let was = g.delivered;
+                            g.delivered = false;
+                            (g.path.clone(), g.handler.clone(), was)
+                        })
+                    } else {
+                        self.pointer
+                            .take_pressing_gone(id)
+                            .map(|g| (g.path, g.handler, g.delivered))
+                    }) else {
                         return false;
                     };
-                    if !gone.delivered {
+                    if !was_delivered {
                         return false;
                     }
                     let f = self
-                        .node(&gone.path)
+                        .node(&path)
                         .and_then(|n| n.handlers.on_pressing_change.clone())
-                        .unwrap_or(gone.handler);
+                        .unwrap_or(fallback);
                     f(app.states(), false, one);
                     true
+                } else if let Some((path, fallback)) = self.pointer.take_active_pressing_drag_out(id) {
+                    let f = self
+                        .node(&path)
+                        .and_then(|n| n.handlers.on_pressing_change.clone())
+                        .unwrap_or(fallback);
+                    f(app.states(), false, one);
+                    true
+                } else {
+                    false
                 }
             }
             Action::SelectionChange(path, change) => {
@@ -269,7 +303,7 @@ impl RuntimeCore {
                 else {
                     return false;
                 };
-                let Some(f) = self.tree.nodes[i]
+                let Some(f) = self.tree.node(i)
                     .handlers
                     .get()
                     .and_then(|h| h.matching_modified_press(mods, self.kbd.key_platform))
@@ -288,7 +322,7 @@ impl RuntimeCore {
                 let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i)) else {
                     return false;
                 };
-                let Some(f) = self.tree.nodes[i].handlers.on_any_press.clone() else {
+                let Some(f) = self.tree.node(i).handlers.on_any_press.clone() else {
                     return false;
                 };
                 log_event!(self, "any press {path}");
@@ -323,11 +357,11 @@ impl RuntimeCore {
             Action::SecondaryPress(path, point, clicks) => {
                 let Some(i) = self
                     .node_index(&path)
-                    .filter(|&i| !self.is_exiting(self.tree.nodes[i].id) && !self.node_disabled(i))
+                    .filter(|&i| !self.is_exiting(self.tree.node(i).id) && !self.node_disabled(i))
                 else {
                     return false;
                 };
-                if let Some(f) = self.tree.nodes[i].handlers.on_secondary_press.clone() {
+                if let Some(f) = self.tree.node(i).handlers.on_secondary_press.clone() {
                     log_event!(self, "secondary press {path}");
                     one.press_clicks = clicks;
                     f(app.states(), point, one);
@@ -337,45 +371,9 @@ impl RuntimeCore {
                 }
             }
             Action::SecondaryRepost { inner } => self.run_secondary_repost(app, *inner, one),
-            Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
-                let gone = (d.phase == Phase::Up)
-                    .then(|| self.pointer.take_drag_gone(&path))
-                    .flatten();
-                let Some(f) = gone
-                    .or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone()))
-                    .or_else(|| {
-                        self.pointer
-                            .press_held()
-                            .filter(|h| h.path == path && self.virtual_drag_alive(&path))
-                            .and_then(|h| h.drag_handler.clone())
-                    })
-                    .or_else(|| {
-                        (d.phase == Phase::Move)
-                            .then(|| self.pointer.peek_drag_gone(&path))
-                            .flatten()
-                    })
-                else {
-                    return false;
-                };
-                one.button = button;
-                one.drag_repeat = repeat;
-                let saved = (
-                    self.pointer.drag_data(),
-                    self.pointer.drag_data_xy(),
-                    self.pointer.drag_data_rect(),
-                );
-                let (data, data_xy, data_rect) =
-                    invoke_drag(app, &mut d, saved, |s, d, tx| f(s, d, tx), one);
-                self.pointer.set_drag_data(data);
-                self.pointer.set_drag_data_xy(data_xy);
-                self.pointer.set_drag_data_rect(data_rect);
-                if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
-                    self.arm_press_repeat(&path, after);
-                }
-                if d.phase != Phase::Move {
-                    log_event!(self, "drag {:?} {path}", d.phase);
-                }
-                true
+            Action::Drag(path, d, button) => self.dispatch_drag(app, &path, d, button, false, one),
+            Action::DragRepeat(path, d, button) => {
+                self.dispatch_drag(app, &path, d, button, true, one)
             }
             Action::EdgeDrag(path, mut d) => {
                 let gone = (d.phase == Phase::Up && d.cancelled)
@@ -408,8 +406,8 @@ impl RuntimeCore {
                 }
                 true
             }
-            Action::LongPress(path, point) => self.run_long_press(app, path, point, one),
-            Action::LongPressDrag(path, d) => self.run_long_press_drag(app, path, d, one),
+            Action::LongPress(path, point) => self.run_long_press(app, &path, point, one),
+            Action::LongPressDrag(path, d) => self.run_long_press_drag(app, &path, d, one),
             Action::DragStart(path) => {
                 let fallback = self.pointer.app_drag.take_handoff_drag_start(&path);
                 let Some(f) = self
@@ -468,8 +466,9 @@ impl RuntimeCore {
                     chain,
                     ev,
                     phased,
+                    sub_detent,
                 } = *wheel;
-                self.run_wheel(app, gesture, chain, ev, phased, one)
+                self.run_wheel(app, gesture, chain, ev, phased, sub_detent, one)
             }
             Action::WheelRepost(repost) => self.run_wheel_repost(app, *repost, one),
             Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),
@@ -564,6 +563,14 @@ impl RuntimeCore {
                 f(app.states(), result, one);
                 true
             }
+            Action::OpenWithDone(f, result) => {
+                f(app.states(), result, one);
+                true
+            }
+            Action::Trashed(f, result) => {
+                f(app.states(), result, one);
+                true
+            }
             Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
             Action::AfterPresented(id, outcome) => self.run_after_presented(app, id, outcome, one),
             Action::FrameLanded(landed) => {
@@ -588,5 +595,54 @@ impl RuntimeCore {
             Action::HostBlur(exit) => self.host_blur(app, exit, one),
             Action::A11y(path, act) => self.run_a11y(app, path, act, one),
         }
+    }
+
+    fn dispatch_drag(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: &types::NodePath,
+        mut d: Drag,
+        button: crate::PointerButton,
+        repeat: bool,
+        one: &mut Tx,
+    ) -> bool {
+        let gone = (d.phase == Phase::Up)
+            .then(|| self.pointer.take_drag_gone(path))
+            .flatten();
+        let Some(f) = gone
+            .or_else(|| self.node(path).and_then(|n| n.handlers.on_drag.clone()))
+            .or_else(|| {
+                self.pointer
+                    .press_held()
+                    .filter(|h| h.path == path.as_str() && self.virtual_drag_alive(path))
+                    .and_then(|h| h.drag_handler.clone())
+            })
+            .or_else(|| {
+                (d.phase == Phase::Move)
+                    .then(|| self.pointer.peek_drag_gone(path))
+                    .flatten()
+            })
+        else {
+            return false;
+        };
+        one.button = button;
+        one.drag_repeat = repeat;
+        let saved = (
+            self.pointer.drag_data(),
+            self.pointer.drag_data_xy(),
+            self.pointer.drag_data_rect(),
+        );
+        let (data, data_xy, data_rect) =
+            invoke_drag(app, &mut d, saved, |s, d, tx| f(s, d, tx), one);
+        self.pointer.set_drag_data(data);
+        self.pointer.set_drag_data_xy(data_xy);
+        self.pointer.set_drag_data_rect(data_rect);
+        if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
+            self.arm_press_repeat(path, after);
+        }
+        if d.phase != Phase::Move {
+            log_event!(self, "drag {:?} {path}", d.phase);
+        }
+        true
     }
 }

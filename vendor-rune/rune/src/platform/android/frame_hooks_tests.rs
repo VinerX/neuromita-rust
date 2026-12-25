@@ -436,6 +436,13 @@ fn embed_damage_report_preserves_partial_scroll_blit_and_whole_reasons() {
         EmbedDamageReport { damage_pct: 18, whole_why: None }
     );
     assert_eq!(
+        resolve_embed_damage_report(true, 18, None, Ok(KeptDraw::PartialWholePresent)),
+        EmbedDamageReport {
+            damage_pct: 100,
+            whole_why: Some("whole present")
+        }
+    );
+    assert_eq!(
         resolve_embed_damage_report(true, 18, None, Ok(KeptDraw::Whole)),
         EmbedDamageReport { damage_pct: 100, whole_why: Some("kept behind") }
     );
@@ -519,4 +526,340 @@ fn android_compositor_quiet_skip_and_gpu_timing_gating() {
     assert!(!use_encoder_gpu_timer(true, ts));
     assert!(!use_encoder_gpu_timer(true, Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
     assert!(use_encoder_gpu_timer(true, ts_enc));
+}
+#[test]
+fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
+    use crate::frame::present_time::DisplayTimingTracker;
+    use crate::frame::stage::CompletedPresentTime;
+    use rune_gpu::PastPresentationTiming;
+
+    let sample = |id: u32, actual: u64| PastPresentationTiming {
+        present_id: id,
+        desired_present_time_ns: 0,
+        actual_present_time_ns: actual,
+        earliest_present_time_ns: actual,
+        present_margin_ns: 0,
+    };
+
+    let now = crate::time::now();
+    let now_ns = 1_000_000_000_000u64;
+    let mut tracker = DisplayTimingTracker::new();
+    tracker.set_refresh_duration_ns(Some(0));
+    assert_eq!(tracker.refresh_duration_ns(), None);
+    tracker.set_refresh_duration_ns(Some(8_333_333));
+    assert_eq!(tracker.refresh_duration_ns(), Some(8_333_333));
+
+    let (id1, _) = tracker.alloc_and_record(1, 0, 10, Some(now + Duration::from_millis(8)), now, now_ns);
+    let (id2, _) = tracker.alloc_and_record(1, 0, 11, Some(now + Duration::from_millis(16)), now, now_ns);
+    let (id3, _) = tracker.alloc_and_record(1, 0, 12, Some(now + Duration::from_millis(24)), now, now_ns);
+    let (id4, _) = tracker.alloc_and_record(1, 0, 13, Some(now + Duration::from_millis(32)), now, now_ns);
+    assert_ne!(id1, 0);
+    assert_eq!(id2, id1 + 1);
+
+    let mut out = Vec::new();
+    tracker.ingest(
+        &[
+            sample(0, now_ns + 5_000_000),
+            sample(999, now_ns + 6_000_000),
+            sample(id1, now_ns + 9_500_000),
+            sample(id2, now_ns + 15_500_000),
+            sample(id3, 0),
+            sample(id4, now_ns + 33_000_000),
+        ],
+        now_ns + 34_000_000,
+        |_, _, pt| out.push(pt),
+        |_, _| {},
+    );
+    assert_eq!(
+        out,
+        vec![
+            CompletedPresentTime { seq: 10, present_dt_us: None, target_lag_us: Some(1_500) },
+            CompletedPresentTime { seq: 11, present_dt_us: Some(6_000), target_lag_us: Some(-500) },
+            CompletedPresentTime { seq: 13, present_dt_us: None, target_lag_us: Some(1_000) },
+        ]
+    );
+
+    // Skewed timestamp (> 60 s from submitted_ns) is discarded before updating cadence history so
+    // it neither emits a bogus sample nor poisons subsequent valid frame cadence.
+    let (id5, _) = tracker.alloc_and_record(1, 0, 14, Some(now), now, now_ns);
+    let (id5a, _) = tracker.alloc_and_record(1, 0, 140, Some(now + Duration::from_millis(41)), now, now_ns);
+    let (id5b, _) = tracker.alloc_and_record(1, 0, 141, Some(now + Duration::from_millis(49)), now, now_ns);
+    out.clear();
+    tracker.ingest(
+        &[
+            sample(id5, now_ns + 120_000_000_000),
+            sample(id5a, now_ns + 41_000_000),
+            sample(id5b, now_ns + 49_000_000),
+        ],
+        now_ns + 50_000_000,
+        |_, _, pt| out.push(pt),
+        |_, _| {},
+    );
+    assert_eq!(
+        out,
+        vec![
+            CompletedPresentTime { seq: 140, present_dt_us: None, target_lag_us: Some(0) },
+            CompletedPresentTime { seq: 141, present_dt_us: Some(8_000), target_lag_us: Some(0) },
+        ]
+    );
+
+    // Clear drops pending entries and cadence while advancing next_id so old tags cannot alias.
+    let (id6, _) = tracker.alloc_and_record(1, 0, 15, None, now, now_ns);
+    tracker.clear();
+    assert_eq!(tracker.refresh_duration_ns(), None);
+    let (id7, _) = tracker.alloc_and_record(1, 0, 16, None, now, now_ns);
+    assert_ne!(id6, id7);
+    assert_ne!(id7, 0);
+    out.clear();
+    tracker.ingest(&[sample(id6, now_ns + 1_000_000)], now_ns + 1_000_000, |_, _, pt| out.push(pt), |_, _| {});
+    assert!(out.is_empty());
+
+    // AndroidGpuTelemetry clears stale correlations on swapchain generation change and delivers
+    // FrameObservation::PresentedTime through FrameReports.
+    let gate = FrameGate::new(true);
+    let seen = Rc::new(RefCell::new(Vec::<CompletedPresentTime>::new()));
+    let seen_cb = Rc::clone(&seen);
+    let obs = new_host_observability(
+        WindowObservability {
+            on_frame_observation: Some(ObservationRegistration {
+                gate: gate.clone(),
+                hook: Box::new(move |ev| {
+                    if let FrameObservation::PresentedTime(pt) = ev {
+                        seen_cb.borrow_mut().push(pt);
+                    }
+                }),
+            }),
+            ..Default::default()
+        },
+        Some("main"),
+    );
+    use crate::platform::android::surface::telemetry::SharedDisplayTiming;
+    let slot: Option<ObservationSlot> = obs.observation_slot();
+    let owner = slot.as_ref().unwrap().observer_id();
+    let ep = gate.state().1;
+    let mut reports = FrameReports::with_observability(None, obs.wants_stages(), slot, Some("main"));
+    let shared = SharedDisplayTiming::new_handle();
+    let stale_id = shared.borrow_mut().record_present_submitted(1, owner, ep, || reports.observation_slot(), 20, None, now, now_ns).unwrap();
+    let live_id = shared.borrow_mut().record_present_submitted(2, owner, ep, || reports.observation_slot(), 21, Some(now + Duration::from_millis(4)), now, now_ns).unwrap();
+    shared.borrow_mut().ingest(
+        &[sample(stale_id, now_ns + 1_000_000), sample(live_id, now_ns + 5_000_000)],
+        now_ns + 5_000_000,
+    );
+    let mut scope = obs.enter_frame(&mut reports);
+    let saved = scope.saved_attempt();
+    scope.end();
+    let _ = SharedDisplayTiming::deliver_all(&shared, None);
+    reports.end_attempt(saved);
+    assert_eq!(
+        *seen.borrow(),
+        vec![CompletedPresentTime { seq: 21, present_dt_us: None, target_lag_us: Some(1_000) }]
+    );
+
+    // Draining a full 16-frame burst (exceeding the 8-entry GPU timer ring) retains all 16 samples.
+    seen.borrow_mut().clear();
+    let mut batch = Vec::with_capacity(16);
+    for i in 0u64..16 {
+        let target = now + Duration::from_millis((i + 1) * 8);
+        let id = shared.borrow_mut().record_present_submitted(2, owner, ep, || reports.observation_slot(), 100 + i, Some(target), now, now_ns).unwrap();
+        batch.push(sample(id, now_ns + (i + 1) * 8_000_000));
+    }
+    shared.borrow_mut().ingest(&batch, now_ns + 16 * 8_000_000);
+    let mut scope2 = obs.enter_frame(&mut reports);
+    let saved2 = scope2.saved_attempt();
+    scope2.end();
+    let _ = SharedDisplayTiming::deliver_all(&shared, None);
+    reports.end_attempt(saved2);
+    let delivered = seen.borrow();
+    assert_eq!(delivered.len(), 16, "all 16 completed present-time samples must be retained");
+    assert_eq!(delivered[0].seq, 100);
+    assert_eq!(delivered[15].seq, 115);
+    assert_eq!(delivered[15].present_dt_us, Some(8_000));
+}
+
+#[test]
+fn android_acquire_and_present_worker_attribution_checks_session_and_preserves_none() {
+    use super::surface::telemetry::{
+        PresentWaitRecord, PresentWorkerOrigin, build_frame_acquire_timing, deliver_acquire_timing,
+        resolve_waited_on_seq,
+    };
+    use crate::frame::stage::ObserverSession;
+    use crate::{FrameAcquireTiming, FrameGate, FrameObservation, ObservationSpan};
+
+    let session_a0 = ObserverSession {
+        observer_id: 1,
+        epoch: 0,
+    };
+    let session_a1 = ObserverSession {
+        observer_id: 1,
+        epoch: 1,
+    };
+    let session_b0 = ObserverSession {
+        observer_id: 2,
+        epoch: 0,
+    };
+    let origin = PresentWorkerOrigin {
+        session: session_a0,
+        seq: 4,
+    };
+
+    assert_eq!(resolve_waited_on_seq(Some(origin), session_a0), Some(4));
+    assert_eq!(resolve_waited_on_seq(Some(origin), session_a1), None);
+    assert_eq!(resolve_waited_on_seq(Some(origin), session_b0), None);
+    assert_eq!(resolve_waited_on_seq(None, session_a0), None);
+
+    let now = crate::time::now();
+    let w_span = ObservationSpan {
+        completed_at: now,
+        duration: Duration::from_millis(3),
+    };
+    let i_span = ObservationSpan {
+        completed_at: now + Duration::from_millis(1),
+        duration: Duration::from_millis(1),
+    };
+
+    assert_eq!(build_frame_acquire_timing(session_a0, 5, None, None), None);
+    assert_eq!(
+        build_frame_acquire_timing(
+            session_a0,
+            5,
+            Some(PresentWaitRecord {
+                span: w_span,
+                origin: Some(origin),
+            }),
+            Some(i_span),
+        ),
+        Some(FrameAcquireTiming {
+            seq: 5,
+            waited_on_seq: Some(4),
+            prev_worker_wait: Some(w_span),
+            image_wait: Some(i_span),
+        })
+    );
+    // Cross-page wait preserves measured prev_worker_wait while clearing waited_on_seq.
+    assert_eq!(
+        build_frame_acquire_timing(
+            session_b0,
+            0,
+            Some(PresentWaitRecord {
+                span: w_span,
+                origin: Some(origin),
+            }),
+            None,
+        ),
+        Some(FrameAcquireTiming {
+            seq: 0,
+            waited_on_seq: None,
+            prev_worker_wait: Some(w_span),
+            image_wait: None,
+        })
+    );
+
+    // Disabled gate skips acquire delivery; enabled gate delivers while scope is open.
+    let gate = FrameGate::new(false);
+    let acqs = Rc::new(RefCell::new(Vec::<FrameAcquireTiming>::new()));
+    let workers = Rc::new(RefCell::new(Vec::<crate::PresentWorkerTiming>::new()));
+    let (asink, wsink) = (Rc::clone(&acqs), Rc::clone(&workers));
+    let obs = crate::frame::stage::HostObservability::new(
+        crate::frame::stage::WindowObservability {
+            on_frame_observation: Some(crate::frame::stage::ObservationRegistration {
+                gate: gate.clone(),
+                hook: Box::new(move |ev| match ev {
+                    FrameObservation::Acquire(a) => asink.borrow_mut().push(*a),
+                    FrameObservation::PresentWorker(w) => wsink.borrow_mut().push(*w),
+                    _ => {}
+                }),
+            }),
+            ..Default::default()
+        },
+        Some("main"),
+    );
+    let mut reports = crate::frame::encoded::FrameReports::with_observability(
+        None,
+        true,
+        obs.observation_slot(),
+        Some("main"),
+    );
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        assert_eq!(reports.obs_session(), None);
+        deliver_acquire_timing(&reports, None, Some(i_span));
+        scope.end();
+        reports.end_attempt(scope.saved_attempt());
+    }
+    assert!(acqs.borrow().is_empty());
+
+    gate.set_enabled(true);
+    let _session = {
+        let mut scope = obs.enter_frame(&mut reports);
+        let (session, seq) = reports.obs_session().expect("enabled session");
+        assert_eq!(seq, 0);
+        deliver_acquire_timing(&reports, None, Some(i_span));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use super::surface::telemetry::{
+                capture_worker_origin, record_offloaded_present_timing,
+            };
+            assert_eq!(capture_worker_origin(true, &reports), None);
+            let (origin, ui_tid) = capture_worker_origin(false, &reports).expect("worker origin");
+            assert_eq!(origin, PresentWorkerOrigin { session, seq });
+            // Same-thread (inline fallback) call must NOT emit a PresentWorkerTiming event.
+            record_offloaded_present_timing(Some((origin, ui_tid)), now, now);
+            let t0 = crate::time::now();
+            let mut worker = crate::frame::present_worker::PresentWorker::spawn().expect("worker");
+            assert!(!worker.is_busy() && !worker.is_inline());
+            worker.run(move || {
+                let t1 = crate::time::now();
+                record_offloaded_present_timing(Some((origin, ui_tid)), t0, t1);
+            });
+            assert!(worker.is_busy());
+            worker.wait();
+            assert!(!worker.is_busy());
+        }
+        scope.end();
+        reports.end_attempt(scope.saved_attempt());
+        session
+    };
+    assert_eq!(acqs.borrow().len(), 1);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let w = workers.borrow();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].seq, 0);
+        assert!(w[0].submit.is_some() && w[0].present.is_some());
+    }
+
+    // Inner GPU-loss guard skipping get_texture must keep image_wait as None.
+    let mut skipped_timer = super::surface::telemetry::ImageAcquireTimer::new(true, None);
+    let skipped = super::surface::acquire_guarded(
+        || true,
+        true,
+        || skipped_timer.record(|| super::surface::AcquireOutcome::Ready(())),
+        || Ok(()),
+    );
+    assert!(matches!(
+        skipped,
+        crate::frame::host_step::Acquire::Missed(crate::window::Missed::Unconfigured)
+    ));
+    assert_eq!(skipped_timer.finish(), None);
+
+    // When get_texture actually runs, image_wait is recorded when measuring and None when disabled.
+    let mut ok_timer = super::surface::telemetry::ImageAcquireTimer::new(true, None);
+    let ok = super::surface::acquire_guarded(
+        || false,
+        true,
+        || ok_timer.record(|| super::surface::AcquireOutcome::Ready(42u32)),
+        || Ok(()),
+    );
+    assert!(matches!(ok, crate::frame::host_step::Acquire::Ready(42)));
+    assert!(ok_timer.finish().is_some());
+
+    let mut off_timer = super::surface::telemetry::ImageAcquireTimer::new(false, None);
+    let off = super::surface::acquire_guarded(
+        || false,
+        true,
+        || off_timer.record(|| super::surface::AcquireOutcome::Ready(())),
+        || Ok(()),
+    );
+    assert!(matches!(off, crate::frame::host_step::Acquire::Ready(())));
+    assert_eq!(off_timer.finish(), None);
 }

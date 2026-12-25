@@ -1,3 +1,6 @@
+use crate::platform::web::app::WebAppExt as _;
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use rune_window::keyboard::ModifiersState;
@@ -11,14 +14,18 @@ mod window;
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
+    #[wasm_bindgen(js_name = wheelLineHeight)]
+    fn wheel_line_height() -> f32;
     fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool, preserve_host_focus: bool, fast_callback: &js_sys::Function) -> JsValue;
     #[wasm_bindgen(js_name = syncClickThrough)]
     fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
     #[wasm_bindgen(js_name = syncRuneFocus)]
     fn sync_rune_focus(handle: &JsValue, focused: bool);
-    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool, enter_key_hint: &str, autocapitalize: &str, autocorrect: &str);
+    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool, enter_key_hint: &str, autocapitalize: &str, autocorrect: &str, clamped: bool);
     #[wasm_bindgen(js_name = syncCopy)]
     pub(super) fn sync_copy(handle: &JsValue, text: &str);
+    #[wasm_bindgen(js_name = syncFieldCopy)]
+    pub(super) fn sync_field_copy(handle: &JsValue, text: &str);
     #[wasm_bindgen(js_name = syncA11y)]
     fn sync_a11y(handle: &JsValue, json: &str);
     #[wasm_bindgen(js_name = syncScrollX)]
@@ -133,10 +140,10 @@ pub(super) enum CopyStamp {
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
     _panic_cleanup: super::panic_hook::CleanupGuard,
-    _callback: Closure<dyn FnMut(String)>,
+    _callback: Closure<dyn FnMut(String) -> bool>,
     _fast_callback: Closure<dyn FnMut(u8, u32, f32, f32)>,
     dispose_viewport: js_sys::Function,
-    pub(super) mods: ModifiersState, pub(super) is_mac: bool,
+    pub(super) mods: ModifiersState, pub(super) is_mac: bool, pub(super) wheel_line_px: Option<f32>,
     pub(super) control_click: bool,
     pub(super) mirror: crate::runtime::web_runtime::Mirror,
     a11y: crate::runtime::web_a11y::A11yMirror,
@@ -156,8 +163,10 @@ pub(super) struct Bridge {
     /// Explicit state machine scheduling deferred/off-rAF mirror flushes.
     a11y_seq: crate::machine::Seq,
     a11y_schedule: crate::runtime::web_a11y::schedule::ScheduleState,
-    /// The slot families the mirror's text was last set in.
+    /// The slot families and resolved lists the mirror's text was last set in.
     families: (String, String),
+    families_sent: (String, String),
+    families_epoch: u64,
     /// Whether `bridge.js` currently forwards and prevents default on media keys.
     media_keys: bool, autoscroll: bool, pub(super) preserve_host_focus: bool, rune_focused: bool,
     pub(super) click_through: web_math::click_through::ClickThroughSync,
@@ -184,6 +193,42 @@ pub(super) fn pasted_image_promise(handle: &JsValue) -> js_sys::Promise {
     pasted_image(handle, crate::clipboard::MAX_IMAGE_BYTES as u32)
 }
 
+/// Extracts text, HTML, and web-file handles from a DOM bridge `paste` event.
+pub(super) fn take_paste_content(event: &mut rune_json::Value) -> crate::ClipboardContent {
+    let text = match event.get_mut("text") {
+        Some(rune_json::Value::String(s)) => std::mem::take(s),
+        _ => String::new(),
+    };
+    let mut content = crate::ClipboardContent::new(text);
+    if let Some(rune_json::Value::String(html)) = event.get_mut("html") && !html.is_empty() {
+        content = content.with_html(std::mem::take(html));
+    }
+    // Claim the page's file handles now, so dropping the paste releases them.
+    content.with_web_files(crate::clipboard::web_file::from_event(&event["files"]))
+}
+
+impl Running {
+    /// Routes a DOM `paste` event to the focused in-canvas window.
+    ///
+    /// In-canvas slots do not own a separate `clipboard::Client` reply queue yet, so text, HTML,
+    /// and file payloads are delivered synchronously without spawning an async PNG decode that
+    /// would drain into the primary runtime; image-only pastes are consumed without replacing text.
+    pub(super) fn in_canvas_paste(&mut self, event: &mut rune_json::Value) -> bool {
+        let content = take_paste_content(event);
+        if event["image"].as_bool() == Some(true) && content.is_empty() {
+            return false;
+        }
+        let clipboard = &self.clipboard;
+        self.in_canvas
+            .manager
+            .with_focused_driver(|rt, app, _| {
+                clipboard.paste_event_core(rt, content, None::<fn() -> js_sys::Promise>);
+                let _ = rt.frame(app, 0.0);
+            })
+            .is_some()
+    }
+}
+
 impl Bridge {
     pub(super) fn new(canvas: &web_sys::HtmlCanvasElement,
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
@@ -207,13 +252,13 @@ impl Bridge {
                 fast_window.request_redraw();
             }
         });
-        let callback = Closure::new(move |event: String| {
-            if super::panic_hook::is_panicked() { return; }
-            let Some(running) = running.upgrade() else { return };
+        let callback = Closure::<dyn FnMut(String) -> bool>::new(move |event: String| {
+            if super::panic_hook::is_panicked() { return true; }
+            let Some(running) = running.upgrade() else { return true };
             let event = rune_core::zeroize::Zeroizing::new(event);
             if let Some(vp) = dom::parse_fast_viewport(&event) {
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();
-                let Ok(mut running) = running.try_borrow_mut() else { return };
+                let Ok(mut running) = running.try_borrow_mut() else { return false };
                 if let Some(r) = &mut *running
                     && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
                         r.apply_fast_viewport(vp, &window)
@@ -221,13 +266,15 @@ impl Bridge {
                 {
                     window.request_redraw();
                 }
-                return;
+                return true;
             }
             if let Ok(mut event) = rune_json::parse_owned(&event) {
-                // A DOM event fired synchronously by page JavaScript Rune called mid-frame (a
-                // same-tab router tearing the route down) is dropped rather than re-entering.
+                // A DOM event fired synchronously by page JavaScript Rune called mid-frame (for
+                // example `activate()` -> `field.focus()` into an iframe firing `window` `focus`,
+                // or a same-tab router tearing the route down) is not re-entered; returning
+                // `false` lets callers like `platform.js` retry state-sync events in a microtask.
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();
-                let Ok(mut running) = running.try_borrow_mut() else { return };
+                let Ok(mut running) = running.try_borrow_mut() else { return false };
                 if let Some(r) = &mut *running
                     && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
                         r.input_event(&mut event, &window)
@@ -236,6 +283,7 @@ impl Bridge {
                     window.request_redraw();
                 }
             }
+            true
         });
         // A page's canvas is sized by its style and reports no safe area: the page lays out
         // around the notch itself.
@@ -249,17 +297,23 @@ impl Bridge {
             cleanup_viewport.call0(&JsValue::NULL).ok();
             destroy(&cleanup_handle);
         });
-        Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
+        Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), wheel_line_px: None, control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(),
             device_scale,
             pinch_scale: web_math::viewport_keyboard::sanitize_pinch_scale(platform::visual_viewport_scale()),
             announced: 0,
-            a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
+            a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), families_sent: Default::default(), families_epoch: u64::MAX, media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
             touch_selection: Default::default(),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             warmup_waiter: None }
+    }
+
+    /// Resolves CSS pixels per `DOM_DELTA_LINE` unit, caching the measured browser default line
+    /// height lazily on the first `LineDelta` when no `App::wheel_line` override is set.
+    pub(super) fn wheel_line_points(&mut self, explicit: Option<f32>, is_line: bool) -> f32 {
+        web_math::resolve_web_wheel_line(explicit, is_line, &mut self.wheel_line_px, || wheel_line_height())
     }
 
     /// The first frame is on screen: a page swaps its static export for the live mirror, and
@@ -282,7 +336,7 @@ impl Bridge {
     pub(super) fn sync_mirror(&self) {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
-        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime, m.enter_key_hint.map_or("", crate::EnterKeyHint::as_html), m.autocapitalize.map_or("", crate::Autocapitalize::as_html), m.autocorrect.map_or("", |on| if on { "on" } else { "off" }));
+        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime, m.enter_key_hint.map_or("", crate::EnterKeyHint::as_html), m.autocapitalize.map_or("", crate::Autocapitalize::as_html), m.autocorrect.map_or("", |on| if on { "on" } else { "off" }), m.is_clamped());
     }
     pub(super) fn invalidate_copy_stamp(&mut self) {
         self.copy_stamp = CopyStamp::Unchecked;
@@ -317,11 +371,18 @@ impl Running {
     }
     pub(super) fn sync_touch_handles(&mut self, touch_select_active: bool) {
         let was_dragging = self.input.touch_selection.is_dragging();
-        let (snapshot, hide_during_hold_drag) = {
-            let rt = self.app.rt();
-            (rt.touch_selection_snapshot(), rt.touch_in_select_drag())
+        let next = if !self.input.touch_selection.needs_snapshot(touch_select_active) {
+            self.input.touch_selection.sync_hidden()
+        } else {
+            let hide_during_hold_drag = self.app.rt().touch_in_select_drag();
+            if hide_during_hold_drag {
+                let kind = self.app.rt().touch_selection_kind_and_rev().map(|(k, _)| k);
+                self.input.touch_selection.sync_kind_hidden(kind, touch_select_active)
+            } else {
+                let snapshot = self.app.rt().touch_selection_handles();
+                self.input.touch_selection.sync(snapshot, touch_select_active, false)
+            }
         };
-        let next = self.input.touch_selection.sync(snapshot, touch_select_active, hide_during_hold_drag);
         if was_dragging && !self.input.touch_selection.is_dragging() {
             self.app.touch_handle_release();
         }
@@ -420,7 +481,7 @@ impl Running {
         let autoscroll = rt.autoscroll_active();
         if self.input.autoscroll != autoscroll { self.input.autoscroll = autoscroll; sync_autoscroll(&self.input.handle, autoscroll); }
         let bridge_visual = self.input.visual_viewport.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
-        let app_handles_keyboard = rt.keyboard_inset_read();
+        let app_handles_keyboard = rt.app_handles_keyboard();
         if bridge_visual != self.input.visual_viewport_sent
             || self.input.app_handles_keyboard_sent != app_handles_keyboard
         {
@@ -429,10 +490,27 @@ impl Running {
             let ([top, bottom, layout_h], displaced) = bridge_visual.unwrap_or(([0.0; 3], false));
             sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard, displaced);
         }
-        let (sans, mono) = rt.font_families();
-        if !self.input.document && (self.input.families.0 != sans || self.input.families.1 != mono) {
-            self.input.families = (sans.to_owned(), mono.to_owned());
-            sync_families(&self.input.handle, sans, mono);
+        if !self.input.document {
+            let (sans, mono) = rt.font_families();
+            let font_epoch = rt.text.text_epoch();
+            if self.input.families.0 != sans || self.input.families.1 != mono || self.input.families_epoch != font_epoch {
+                fn prepend(list: &str, resolved: Option<String>) -> std::borrow::Cow<'_, str> {
+                    let Some(name) = resolved else { return std::borrow::Cow::Borrowed(list); };
+                    let name = name.trim();
+                    let first = list.split(',').next().unwrap_or("").trim().trim_matches(['"', '\'']);
+                    if name.is_empty() || first.eq_ignore_ascii_case(name) { std::borrow::Cow::Borrowed(list) }
+                    else if list.trim().is_empty() { std::borrow::Cow::Owned(name.to_owned()) }
+                    else { std::borrow::Cow::Owned(format!("{name}, {list}")) }
+                }
+                let eff_sans = prepend(sans, rt.text.resolved_family(crate::tok::Family::Sans));
+                let eff_mono = prepend(mono, rt.text.resolved_family(crate::tok::Family::Mono));
+                self.input.families = (sans.to_owned(), mono.to_owned());
+                self.input.families_epoch = font_epoch;
+                if self.input.families_sent.0 != eff_sans.as_ref() || self.input.families_sent.1 != eff_mono.as_ref() {
+                    self.input.families_sent = (eff_sans.into_owned(), eff_mono.into_owned());
+                    sync_families(&self.input.handle, &self.input.families_sent.0, &self.input.families_sent.1);
+                }
+            }
         }
         // Defer mirror builds while scrolling and flush off rAF in app mode; document mode keeps
         // synchronous first-frame and commit updates with incremental patches.

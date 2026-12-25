@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{
     Color, Cx, El, Env, Icon, ImageFilter, Key, KeyEvent, LoopSpec, Pixels, Runtime, Shape,
@@ -25,9 +27,7 @@ fn solid_pixels(w: u32, h: u32, rgba: [u8; 4]) -> Pixels {
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -138,16 +138,16 @@ fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
     let (mut strict, mut copy, mut fresh) = (make(), make(), make());
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     let dt = 1.0 / 60.0;
     for rt in [&mut strict, &mut copy, &mut fresh] {
         rt.frame(0.0);
     }
 
-    let toolbar_epoch0 = strict.core().tree.nodes[idx_of(&strict, "toolbar")].epoch;
-    let status_epoch0 = strict.core().tree.nodes[idx_of(&strict, "status")].epoch;
-    let counter_epoch0 = strict.core().tree.nodes[idx_of(&strict, "counter_text")].epoch;
+    let toolbar_epoch0 = strict.core().tree.node(idx_of(&strict, "toolbar")).epoch;
+    let status_epoch0 = strict.core().tree.node(idx_of(&strict, "status")).epoch;
+    let counter_epoch0 = strict.core().tree.node(idx_of(&strict, "counter_text")).epoch;
 
 
     // Trigger a full view rebuild by mutating only `counter`.
@@ -160,45 +160,45 @@ fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
     let commits_before = strict.stats.commits;
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
 
     assert_eq!(strict.stats.commits, commits_before + 1, "view must have rebuilt");
-    assert!(strict.core().paint.keep.on, "PaintKeep must be active on rebuild frame");
+    assert!(strict.core().paint.keep.or_init().on, "PaintKeep must be active on rebuild frame");
     #[cfg(debug_assertions)]
-    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "strict debug check must pass with zero mismatches");
+    assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "strict debug check must pass with zero mismatches");
 
     // Unchanged rebuilt subtrees must keep their epochs and be clean & copied.
     assert_eq!(
-        strict.core().tree.nodes[idx_of(&strict, "toolbar")].epoch,
+        strict.core().tree.node(idx_of(&strict, "toolbar")).epoch,
         toolbar_epoch0,
         "rebuilt unchanged toolbar must preserve its epoch",
     );
     assert_eq!(
-        strict.core().tree.nodes[idx_of(&strict, "status")].epoch,
+        strict.core().tree.node(idx_of(&strict, "status")).epoch,
         status_epoch0,
         "rebuilt unchanged status bar must preserve its epoch",
     );
     assert_ne!(
-        strict.core().tree.nodes[idx_of(&strict, "counter_text")].epoch,
+        strict.core().tree.node(idx_of(&strict, "counter_text")).epoch,
         counter_epoch0,
         "changed counter text must get a new epoch",
     );
 
     for k in ["toolbar", "btn_save", "btn_icon", "btn_label", "thumb", "trunc_title", "status", "status_text"] {
         let i = idx_of(&strict, k);
-        assert!(strict.core().paint.keep.scan_flag(i, SCAN_CLEAN), "rebuilt unchanged node {k:?} must be clean");
+        assert!(strict.core().paint.keep.or_init().scan_flag(i, SCAN_CLEAN), "rebuilt unchanged node {k:?} must be clean");
     }
-    assert!(!strict.core().paint.keep.scan_flag(idx_of(&strict, "badge_shape"), SCAN_CLEAN), "freshly allocated Shape must repaint");
-    assert!(!strict.core().paint.keep.scan_flag(idx_of(&strict, "counter_text"), SCAN_CLEAN), "changed counter_text must repaint");
-    assert!(!strict.core().paint.keep.scan_flag(idx_of(&strict, "body"), SCAN_CLEAN), "parent of changed node must repaint");
+    assert!(!strict.core().paint.keep.or_init().scan_flag(idx_of(&strict, "badge_shape"), SCAN_CLEAN), "freshly allocated Shape must repaint");
+    assert!(!strict.core().paint.keep.or_init().scan_flag(idx_of(&strict, "counter_text"), SCAN_CLEAN), "changed counter_text must repaint");
+    assert!(!strict.core().paint.keep.or_init().scan_flag(idx_of(&strict, "body"), SCAN_CLEAN), "parent of changed node must repaint");
 
     let toolbar_i = idx_of(&strict, "toolbar");
-    let toolbar_len = strict.core().paint.keep.end[toolbar_i] as usize - toolbar_i;
+    let toolbar_len = strict.core().paint.keep.or_init().subtree_len[toolbar_i] as usize;
     let status_i = idx_of(&strict, "status");
-    let status_len = strict.core().paint.keep.end[status_i] as usize - status_i;
+    let status_len = strict.core().paint.keep.or_init().subtree_len[status_i] as usize;
     assert_eq!(
-        copy.core().paint.keep.last_kept,
+        copy.core().paint.keep.or_init().last_kept,
         toolbar_len + status_len,
         "toolbar and status subtrees must both be copied without repainting",
     );
@@ -384,7 +384,7 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
     let (mut strict, mut copy, mut fresh) = (make(), make(), make());
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     let dt = 1.0 / 60.0;
     for rt in [&mut strict, &mut copy, &mut fresh] {
@@ -400,20 +400,20 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
         }
         strict.frame(dt);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
 
         #[cfg(debug_assertions)]
-        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "{label}: strict check mismatch");
+        assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "{label}: strict check mismatch");
         assert_paint_matches(&copy, &fresh, label);
-        if strict.core().paint.keep.on {
+        if strict.core().paint.keep.or_init().on {
             assert!(
-                !strict.core().paint.keep.scan_flag(idx_of(&strict, changed_key), SCAN_CLEAN),
+                !strict.core().paint.keep.or_init().scan_flag(idx_of(&strict, changed_key), SCAN_CLEAN),
                 "{label}: changed node {changed_key:?} must repaint",
             );
             if expect_anchor_clean {
                 assert!(
-                    strict.core().paint.keep.scan_flag(idx_of(&strict, "steady_anchor"), SCAN_CLEAN),
+                    strict.core().paint.keep.or_init().scan_flag(idx_of(&strict, "steady_anchor"), SCAN_CLEAN),
                     "{label}: untouched steady_anchor must stay clean",
                 );
             }
@@ -463,10 +463,10 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
     }
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     #[cfg(debug_assertions)]
-    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "in-place pixels: strict check mismatch");
+    assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "in-place pixels: strict check mismatch");
     assert_paint_matches(&copy, &fresh, "in-place pixels");
 
     // Pointer hover + press on `btn` must repaint `btn` while keeping `steady_anchor` clean.
@@ -477,10 +477,10 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
     }
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     #[cfg(debug_assertions)]
-    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "pointer hover: strict check mismatch");
+    assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "pointer hover: strict check mismatch");
     assert_paint_matches(&copy, &fresh, "pointer hover");
 
     for rt in [&mut strict, &mut copy, &mut fresh] {
@@ -488,10 +488,10 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
     }
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     #[cfg(debug_assertions)]
-    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "pointer press: strict check mismatch");
+    assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "pointer press: strict check mismatch");
     assert_paint_matches(&copy, &fresh, "pointer press");
 
     // Keyboard focus change must repaint cleanly.
@@ -500,10 +500,10 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
     }
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     #[cfg(debug_assertions)]
-    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "keyboard focus: strict check mismatch");
+    assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "keyboard focus: strict check mismatch");
     assert_paint_matches(&copy, &fresh, "keyboard focus");
 
     // Window resize keeps PaintKeep active and repaints cleanly with bit-exact parity.
@@ -512,13 +512,13 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
     }
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
-    assert!(strict.core().paint.keep.on, "PaintKeep must stay on across resize");
+    assert!(strict.core().paint.keep.or_init().on, "PaintKeep must stay on across resize");
     #[cfg(debug_assertions)]
     {
-        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "resize: strict check mismatch");
-        assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "resize: strict verify mismatch");
+        assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "resize: strict check mismatch");
+        assert_eq!(strict.core().paint.keep.or_init().verify_mismatches, 0, "resize: strict verify mismatch");
     }
     assert_paint_matches(&copy, &fresh, "resize");
 }
@@ -587,7 +587,7 @@ fn scoped_focus_invalidation_keeps_unrelated_subtrees_and_repaints_all_focus_dep
     let mut strict = Runtime::new(init.clone(), view, (320.0, 220.0), Env::new(true, 1.0));
     let mut copy = Runtime::new(init.clone(), view, (320.0, 220.0), Env::new(true, 1.0));
     let mut fresh = Runtime::new(init, view, (320.0, 220.0), Env::new(true, 1.0));
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for rt in [&mut strict, &mut copy, &mut fresh] {
         rt.frame(0.0);
         rt.frame(dt);
@@ -596,13 +596,13 @@ fn scoped_focus_invalidation_keeps_unrelated_subtrees_and_repaints_all_focus_dep
     let check_step = |strict: &mut Runtime<State>, copy: &mut Runtime<State>, fresh: &mut Runtime<State>, label: &str| {
         strict.frame(dt);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
         let side_i = idx_of(strict, "sidebar");
-        assert!(strict.core().paint.keep.on, "{label}: PaintKeep must stay enabled across focus change");
-        assert!(strict.core().paint.keep.scan_flag(side_i, SCAN_CLEAN), "{label}: unrelated sidebar subtree must stay clean");
+        assert!(strict.core().paint.keep.or_init().on, "{label}: PaintKeep must stay enabled across focus change");
+        assert!(strict.core().paint.keep.or_init().scan_flag(side_i, SCAN_CLEAN), "{label}: unrelated sidebar subtree must stay clean");
         #[cfg(debug_assertions)]
-        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "{label}: strict check mismatch");
+        assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "{label}: strict check mismatch");
         assert_paint_matches(copy, fresh, label);
     };
 
@@ -672,7 +672,7 @@ fn paint_keep_repaints_children_inside_rotated_layer_and_preserves_unturned_draw
     let (mut strict, mut copy, mut fresh) = (make(), make(), make());
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for rt in [&mut strict, &mut copy, &mut fresh] {
         rt.frame(0.0);
     }
@@ -698,11 +698,11 @@ fn paint_keep_repaints_children_inside_rotated_layer_and_preserves_unturned_draw
         }
         strict.frame(dt);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
 
         #[cfg(debug_assertions)]
-        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "{label}: strict mismatch");
+        assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "{label}: strict mismatch");
         assert_paint_matches(&copy, &fresh, label);
         assert_eq!(
             copy.core().paint.unturned_drawn,
@@ -710,12 +710,12 @@ fn paint_keep_repaints_children_inside_rotated_layer_and_preserves_unturned_draw
             "{label}: unturned_drawn differs",
         );
         let dot = idx_of(&copy, "dot");
-        assert_eq!(copy.core().paint.keep.recs[dot].keep(), angle == 0.0, "{label}: dot keep flag");
+        assert_eq!(copy.core().paint.keep.or_init().recs[dot].keep(), angle == 0.0, "{label}: dot keep flag");
         if angle != 0.0 {
             assert_ne!(copy.core().paint.unturned_drawn[dot].0, [0.0; 4], "{label}: dot unturned_drawn zeroed");
         }
     }
-    assert!(copy.core().paint.keep.last_kept >= 3, "upright bar, dot, and aside should be kept again");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 3, "upright bar, dot, and aside should be kept again");
 }
 
 #[test]
@@ -807,8 +807,8 @@ fn viewport_resize_keeps_interior_and_repaints_edge_straddling_and_offscreen_scr
     let assert_full_parity = |copy: &Runtime<State>, fresh: &Runtime<State>, label: &str| {
         assert_paint_matches(copy, fresh, label);
         assert_eq!(copy.core().paint.seen, fresh.core().paint.seen, "{label}: seen differs");
-        let n = copy.core().tree.nodes.len();
-        assert_eq!(n, fresh.core().tree.nodes.len(), "{label}: node count differs");
+        let n = copy.core().tree.live_len();
+        assert_eq!(n, fresh.core().tree.live_len(), "{label}: node count differs");
         for idx in 0..n {
             let ch = &copy.core().paint.inh_scratch[idx];
             let fh = &fresh.core().paint.inh_scratch[idx];
@@ -826,7 +826,7 @@ fn viewport_resize_keeps_interior_and_repaints_edge_straddling_and_offscreen_scr
         let (mut strict, mut copy, mut fresh) = (make(), make(), make());
         #[cfg(debug_assertions)]
         strict.set_paint_keep_strict(true);
-        copy.core_mut().paint.keep.force_copy = true;
+        copy.core_mut().paint.keep.or_insert().force_copy = true;
         for rt in [&mut strict, &mut copy, &mut fresh] {
             rt.frame(0.0);
         }
@@ -852,19 +852,19 @@ fn viewport_resize_keeps_interior_and_repaints_edge_straddling_and_offscreen_scr
             }
             strict.frame(dt);
             copy.frame(dt);
-            fresh.core_mut().paint.keep.off_once = true;
+            fresh.core_mut().paint.keep.or_insert().off_once = true;
             fresh.frame(dt);
 
-            assert!(strict.core().paint.keep.on, "{label}: PaintKeep must stay active across resize");
-            assert!(copy.core().paint.keep.on, "{label}: copy PaintKeep must stay active across resize");
+            assert!(strict.core().paint.keep.or_init().on, "{label}: PaintKeep must stay active across resize");
+            assert!(copy.core().paint.keep.or_init().on, "{label}: copy PaintKeep must stay active across resize");
             #[cfg(debug_assertions)]
             {
-                assert_eq!(strict.core().paint.keep.check_mismatches, 0, "{label}: check mismatch");
-                assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "{label}: verify mismatch");
+                assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "{label}: check mismatch");
+                assert_eq!(strict.core().paint.keep.or_init().verify_mismatches, 0, "{label}: verify mismatch");
             }
             assert_full_parity(&copy, &fresh, &label);
             if step != 2 {
-                assert!(copy.core().paint.keep.last_kept > 0, "{label}: interior/offscreen subtrees must reuse PaintKeep");
+                assert!(copy.core().paint.keep.or_init().last_kept > 0, "{label}: interior/offscreen subtrees must reuse PaintKeep");
             }
         }
 
@@ -874,12 +874,12 @@ fn viewport_resize_keeps_interior_and_repaints_edge_straddling_and_offscreen_scr
         }
         strict.frame(dt);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
         #[cfg(debug_assertions)]
         {
-            assert_eq!(strict.core().paint.keep.check_mismatches, 0, "scale={scale} post-resize scroll check mismatch");
-            assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "scale={scale} post-resize scroll verify mismatch");
+            assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "scale={scale} post-resize scroll check mismatch");
+            assert_eq!(strict.core().paint.keep.or_init().verify_mismatches, 0, "scale={scale} post-resize scroll verify mismatch");
         }
         assert_full_parity(&copy, &fresh, &format!("scale={scale} post-resize scroll"));
     }
@@ -896,7 +896,7 @@ fn fractional_scale_1_8x_shifted_copy_preserves_bit_exact_drawn_width_on_resize(
     let (mut strict, mut copy, mut fresh) = (make(), make(), make());
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for rt in [&mut strict, &mut copy, &mut fresh] { rt.frame(0.0); }
 
     // Scroll horizontally by -10 pt while widening viewport on the same frame at 1.8x:
@@ -907,61 +907,13 @@ fn fractional_scale_1_8x_shifted_copy_preserves_bit_exact_drawn_width_on_resize(
     }
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
-    assert!(strict.core().paint.keep.on);
+    assert!(strict.core().paint.keep.or_init().on);
     #[cfg(debug_assertions)]
     {
-        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "1.8x resize shift check mismatch");
-        assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "1.8x resize shift verify mismatch");
+        assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "1.8x resize shift check mismatch");
+        assert_eq!(strict.core().paint.keep.or_init().verify_mismatches, 0, "1.8x resize shift verify mismatch");
     }
     assert_paint_matches(&copy, &fresh, "1.8x horizontal shift across viewport resize");
-}
-
-#[test]
-fn retained_dot_cycle_in_overscan_wakes_on_viewport_widen() {
-    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
-    use crate::{Cycle, DotCycle, DotCycleDot, ScrollSpec};
-
-    const STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.5, 0.2), (1.0, 1.0)];
-    static DOTS: [DotCycleDot; 2] = [
-        DotCycleDot { x: 2.0, y: 2.0, size: 4.0, radius: 0.5, still: 0.5, cycle: Some(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: 30.0 }) },
-        DotCycleDot { x: 10.0, y: 2.0, size: 4.0, radius: 0.5, still: 0.5, cycle: Some(Cycle { period: 1.0, phase: 0.5, stops: STOPS, still: 0.5, fps: 30.0 }) },
-    ];
-    const BG: Color = Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 };
-
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        let spec = RetainedLayerSpec::new(RetainedLayerId(72))
-            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0));
-        let dot_row = row().key("dot-row").size(200.0, 28.0).fill(BG).child(
-            el().key("dot-spinner").size(16.0, 16.0).pixel_snap(false)
-                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: &DOTS, essential: true }),
-        );
-        let list = col().key("dot-list").w_full()
-            .child(el().key("top-spacer").size(200.0, 180.0).fill(BG))
-            .child(dot_row)
-            .child(el().key("bot-spacer").size(200.0, 220.0).fill(BG));
-        el().w_full().h_full().fill(BG).child(
-            col().key("dot-scroller").absolute(0.0, 0.0).size(240.0, 260.0).fill(BG)
-                .scroll(ScrollSpec { stick_bottom: false }).child(list).retained_layer(spec),
-        )
-    }
-
-    let make = || { let mut rt = Runtime::new((), view, (260.0, 140.0), Env::new(true, 1.0)); rt.set_system_reduced_motion(false); rt };
-    let (mut copy, mut fresh) = (make(), make());
-    copy.core_mut().paint.keep.force_copy = true;
-    copy.frame(0.0);
-    fresh.frame(0.0);
-    assert_eq!(copy.core().paint.keep.cycles.dot_cycle_count, 0, "overscan dot-cycle below window vp starts asleep");
-
-    // Growing window height reveals `dot-row` (at y=180..208) inside the fixed 260 pt retained scrollport:
-    // retained copy must reject `dot-row` so it repaints fresh and arms its wake.
-    for rt in [&mut copy, &mut fresh] { rt.set_viewport((260.0, 300.0), 1.0); }
-    copy.frame(1.0 / 30.0);
-    fresh.core_mut().paint.keep.off_once = true;
-    fresh.frame(1.0 / 30.0);
-    assert!(copy.core().paint.keep.on);
-    assert_eq!(copy.core().paint.keep.cycles.dot_cycle_count, fresh.core().paint.keep.cycles.dot_cycle_count);
-    assert!(copy.core().paint.keep.cycles.dot_cycle_count > 0, "revealed retained dot-cycle must wake on viewport resize");
-    assert_paint_matches(&copy, &fresh, "retained dot-cycle wake on viewport resize");
 }

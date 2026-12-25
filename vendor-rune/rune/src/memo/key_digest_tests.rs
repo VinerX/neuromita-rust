@@ -19,7 +19,7 @@ fn enter_cache(cache: MemoCache) -> Guard {
         [0; 6],
         (200.0, 200.0),
         crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
-        false,
+        false, false,
         None,
         LayoutRects::default(),
     )
@@ -51,7 +51,7 @@ fn el_key_el_and_node_sizes_stay_pinned_and_flatten_shares_rc_key() {
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
         assert_eq!(std::mem::size_of::<Option<El>>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104);
     }
 
     // Passing `Rc<str>` to `El::key` and flattening into `Node::key` moves/shares the exact `Rc`.
@@ -74,8 +74,7 @@ fn el_key_el_and_node_sizes_stay_pinned_and_flatten_shares_rc_key() {
     rt.frame(0.0);
     let node = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared-node-key"))
         .expect("flattened node");
     assert!(

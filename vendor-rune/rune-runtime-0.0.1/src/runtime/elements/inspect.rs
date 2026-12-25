@@ -1,6 +1,6 @@
 use rune_layout::prelude::{CompactLength, CoreStyle, Display, FlexboxContainerStyle};
 #[cfg(feature = "media")] use super::super::HashMap;
-use super::super::{Color, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore, group_paint_lit, over, paint, paint_tracks, premul, step_up, types};
+use super::super::{Color, HashSet, LayoutEngine, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore, anchor, group_paint_lit, over, paint, paint_tracks, premul, types};
 pub use rune_el::runtime::elements::inspect::{FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage};
 #[doc(hidden)] pub use rune_el::runtime::elements::inspect::LastDamage;
 
@@ -19,13 +19,13 @@ fn resolve_compact(raw: CompactLength, basis: f32) -> f32 {
     style: &rune_layout::CompactStyle,
     node: &Node,
     parent: Option<&Node>,
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     viewport_w: f32,
 ) -> ([f32; 4], Option<FlexInfo>) {
     let margin_basis = parent
         .map_or(viewport_w, |p| {
-            let pins = tables.node_inset(p);
-            p.local.w - pins[0] - pins[2]
+            let pins = geom.inset(p);
+            geom.w(p) - pins[0] - pins[2]
         })
         .max(0.0);
     let m = CoreStyle::margin(style);
@@ -42,9 +42,10 @@ fn resolve_compact(raw: CompactLength, basis: f32) -> f32 {
     }
     let layout = (style.display() == Display::Flex).then(|| {
         let g = style.gap();
-        let nins = tables.node_inset(node);
-        let inner_w = (node.local.w - nins[0] - nins[2]).max(0.0);
-        let inner_h = (node.local.h - nins[1] - nins[3]).max(0.0);
+        let nins = geom.inset(node);
+        let (nw, nh) = geom.size(node);
+        let inner_w = (nw - nins[0] - nins[2]).max(0.0);
+        let inner_h = (nh - nins[1] - nins[3]).max(0.0);
         FlexInfo {
             direction: style.flex_direction().into(),
             wrap: style.flex_wrap().into(),
@@ -62,19 +63,20 @@ fn resolve_compact(raw: CompactLength, basis: f32) -> f32 {
     (margin, layout)
 }
 
-/// Walks up from `nodes[i]` to find the innermost enclosing `memo` / `region` `(path, version)`.
-#[doc(hidden)] pub fn innermost_memo(nodes: &[Node], i: usize) -> Option<(String, u64)> {
+/// Walks up from `tree.node(i)` to find the innermost enclosing `memo` / `region` `(path, version)`.
+#[doc(hidden)] pub fn innermost_memo(tree: &types::TreeState, i: usize) -> Option<(String, u64)> {
     let mut cur = i;
     let mut steps = 0usize;
+    let limit = tree.live_len();
     loop {
-        if let Some((id, version)) = nodes[cur].cold.get().and_then(|c| c.memo.as_ref()) {
+        if let Some((id, version)) = tree.node(cur).cold.get().and_then(|c| c.memo.as_ref()) {
             return Some((id.to_string(), *version));
         }
         steps += 1;
-        if steps >= nodes.len() {
+        if steps >= limit {
             return None;
         }
-        cur = step_up(nodes, cur)?;
+        cur = anchor::step_up_tree(tree, cur)?;
     }
 }
 
@@ -83,11 +85,11 @@ impl RuntimeCore {
     /// Snapshot of the last commit's rebuilt/repainted element paths and the last presented
     /// frame's damage rectangles (in logical window points).
     pub fn frame_damage(&self) -> FrameDamage {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut rebuilt = Vec::new();
         let mut repainted = Vec::new();
         if self.commit.commits > 0 {
-            for n in &self.tree.nodes[..present_len] {
+            for i in self.tree.walk_present() {
+                let n = self.tree.node(i);
                 if n.rebuilt() {
                     rebuilt.push(n.path.to_string());
                     if n.repainted() {
@@ -141,15 +143,18 @@ impl RuntimeCore {
 impl types::TreeState {
     /// Authored geometry goals, before scroll and spring sampling, in parent space.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
-        self.nodes.iter().map(|n| {
+    #[doc(hidden)] pub fn trace_goals<'a>(&'a self, layout: &'a LayoutEngine) -> impl Iterator<Item = (&'a str, [f32; 7])> {
+        let geom = self.geom(layout);
+        let slots = self.slots_slice();
+        self.walk_nodes().map(move |(i, n)| {
+            let l = geom.local(slots, i);
             (
                 n.path.as_str(),
                 [
-                    n.local.x,
-                    n.local.y,
-                    n.local.w,
-                    n.local.h,
+                    l.x,
+                    l.y,
+                    l.w,
+                    l.h,
                     n.vis.offset[0],
                     n.vis.offset[1],
                     n.static_scale,
@@ -163,16 +168,14 @@ impl types::TreeState {
     /// them come, go or move.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn blank_leaves(&self) -> HashSet<&str> {
-        let mut parents = vec![false; self.nodes.len()];
-        for n in &self.nodes {
+        let mut parents = vec![false; self.slot_cap()];
+        for n in self.iter_nodes() {
             if let Some(p) = n.parent() {
                 parents[p] = true;
             }
         }
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter(|&(i, n)| {
+        self.iter_slot_nodes()
+            .filter(move |&(i, n)| {
                 let v = &n.vis;
                 !parents[i]
                     && n.text().is_none()
@@ -184,6 +187,7 @@ impl types::TreeState {
                     && (v.border_width() == 0.0
                         || v.border().a == 0.0
                             && v.border_bottom.is_none_or(|c| c.a == 0.0)
+                            && v.border_linear.as_deref().is_none_or(|rg| rg.stops.iter().all(|&(_, c)| c.a == 0.0))
                             && n.focus.border.is_none_or(|c| c.a == 0.0))
                     && v.shadows.is_empty()
                     && !v.has_surface()
@@ -206,7 +210,7 @@ impl types::TreeState {
     /// Video elements' playback state by element path, for `--tree`.
     #[cfg(feature = "media")]
     #[doc(hidden)] pub fn videos(&self) -> HashMap<String, crate::native_surface::Snapshot> {
-        crate::runtime::hooks::inspect_videos(&self.nodes)
+        crate::runtime::hooks::inspect_videos(self.slots_slice())
     }
 
     /// Whether node `i` in `nodes` is secure itself or lies inside a secure ancestor (or a
@@ -241,14 +245,26 @@ impl types::TreeState {
     /// by one), matching accessibility subtree suppression.
     #[inline]
     #[doc(hidden)] pub fn node_is_secure(&self, i: usize) -> bool {
-        if self.input_indices.is_fresh(self.nodes_gen(), &self.nodes) {
+        if self.fresh_input_indices().is_some() {
             return self.has_secure_nodes
-                && self
-                    .nodes
-                    .get(i)
-                    .is_some_and(|n| n.in_secure() || n.is_secure());
+                && self.get_node(i).is_some_and(|n| n.in_secure() || n.is_secure());
         }
-        Self::node_is_secure_in(&self.nodes, i)
+        self.node_is_secure_slow(i)
+    }
+
+    #[inline(never)]
+    fn node_is_secure_slow(&self, i: usize) -> bool {
+        let Some(first) = self.get_node(i) else { return false };
+        if first.in_secure() || first.is_secure() { return true; }
+        let (limit, mut cur, mut steps) = (self.live_len(), first.parent(), 1usize);
+        while let Some(j) = cur {
+            if steps >= limit { break; }
+            let Some(n) = self.get_node(j) else { break };
+            if n.in_secure() || n.is_secure() { return true; }
+            cur = n.parent();
+            steps += 1;
+        }
+        false
     }
 
     /// Whether an element path is secure itself or lies inside a secure ancestor, hidden or
@@ -269,8 +285,8 @@ impl types::TreeState {
     /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
     /// multiplied by every ancestor's, clamped to `0.0..=1.0`.
     #[doc(hidden)] pub fn effective_layer_opacity(&self, i: usize) -> f32 {
-        std::iter::successors(Some(i), |&j| self.nodes[j].parent())
-            .map(|j| self.nodes[j].vis.layer_opacity)
+        std::iter::successors(Some(i), |&j| self.node(j).parent())
+            .map(|j| self.node(j).vis.layer_opacity)
             .product::<f32>()
             .clamp(0.0, 1.0)
     }
@@ -282,23 +298,21 @@ impl RuntimeCore {
     /// `focus_fill` / `hover` / `press` overlays, prior to element opacity. Returns `None` when
     /// transparent (`alpha <= 0.0005`).
     #[doc(hidden)] pub fn effective_surface_fill(&self, i: usize) -> Option<Color> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let node_id = n.id;
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         let store = self.scene.store();
         let hov_v = if !focus_flat
             && (n.vis.tracks_hover_paint() || store.is_animating(node_id, P_HOVER_C))
         {
-            self.scene
-                .get(node_id, P_HOVER)
+            self.scene_get_at(i, node_id, P_HOVER)
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0)
         } else {
             0.0
         };
         let prs_v = if n.vis.tracks_press() || store.is_animating(node_id, P_PRESS_C) {
-            self.scene
-                .get(node_id, P_PRESS)
+            self.scene_get_at(i, node_id, P_PRESS)
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0)
         } else {

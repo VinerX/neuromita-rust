@@ -473,15 +473,11 @@ fn cold_layout_seen_trim_unused_rest_and_clear_memo_evict_as_specified() {
         .stamp_pending_cold(stamped_s + 10.0);
 
     // Just below COLD_MAX_AGE_SECS: stays warm.
-    rt.core_mut()
-        .commit
-        .trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS - 0.001);
+    { let core = rt.core_mut(); core.commit.trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS - 0.001, &mut core.tree, &mut core.scene); }
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
 
     // At COLD_MAX_AGE_SECS: cold entry expires while live `panel-b` stays intact.
-    rt.core_mut()
-        .commit
-        .trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS);
+    { let core = rt.core_mut(); core.commit.trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS, &mut core.tree, &mut core.scene); }
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
     assert_eq!(
         super::seen_rect(&rt.core().commit.layout_seen.rects, "panel-b"),
@@ -499,7 +495,7 @@ fn cold_layout_seen_trim_unused_rest_and_clear_memo_evict_as_specified() {
 
     // Verify `CommitState::rest()` flushes cold entries while keeping live `panel-a`.
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
-    rt.core_mut().commit.rest();
+    { let core = rt.core_mut(); core.commit.rest(&mut core.tree, &mut core.scene); }
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
     assert_eq!(
         super::seen_rect(&rt.core().commit.layout_seen.rects, "panel-a"),
@@ -513,7 +509,7 @@ fn cold_layout_seen_trim_unused_rest_and_clear_memo_evict_as_specified() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
-    rt.core_mut().commit.clear_memo();
+    { let core = rt.core_mut(); core.commit.clear_memo(&mut core.tree, &mut core.scene); }
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
 }
 #[test]
@@ -642,4 +638,303 @@ fn layout_seed_exports_live_entries_only_excluding_cold_tabs() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 2);
     assert_eq!(rt.core().layout_seed(), None);
+}
+
+#[test]
+fn same_id_topo_rebuild_skips_unchanged_observer_gates_and_fires_on_move() {
+    use crate::{Color, Cx, El, RetainedRegion};
+
+    struct TopoState {
+        tick: u32,
+        ret_tick: u32,
+        obs_y: f32,
+        region: RetainedRegion,
+        layouts: Vec<f32>,
+        screens: usize,
+        drawns: Vec<f32>,
+        visibles: Vec<bool>,
+    }
+
+    fn view(s: &TopoState, _: &mut Cx<TopoState>) -> El {
+        let obs = el()
+            .key("obs")
+            .absolute(10.0, s.obs_y)
+            .size(80.0, 20.0)
+            .fill(Color::WHITE)
+            .on_layout(|st: &mut TopoState, r| st.layouts.push(r[1]))
+            .on_screen_layout(|st: &mut TopoState, _| st.screens += 1)
+            .on_drawn_layout(|st: &mut TopoState, r| st.drawns.push(r[1]))
+            .on_visible(|st: &mut TopoState, on, _| st.visibles.push(on));
+        let label = el()
+            .key("label")
+            .size(80.0, 20.0)
+            .fill(if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK });
+        let ret_pane = s
+            .region
+            .view("ret-pane", |s: &TopoState, _| {
+                let c = if s.ret_tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
+                el().key("ret-inner").size(80.0, 20.0).fill(c)
+            })
+            .size(80.0, 20.0);
+        col()
+            .key("root")
+            .size(280.0, 220.0)
+            .child(obs)
+            .child(label)
+            .child(ret_pane)
+    }
+
+    let mut rt = Runtime::new(
+        TopoState {
+            tick: 0,
+            ret_tick: 0,
+            obs_y: 10.0,
+            region: RetainedRegion::new(),
+            layouts: Vec::new(),
+            screens: 0,
+            drawns: Vec::new(),
+            visibles: Vec::new(),
+        },
+        view,
+        (280.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.layouts, vec![10.0]);
+    assert_eq!(rt.state.drawns, vec![10.0]);
+    assert_eq!(rt.state.visibles, vec![true]);
+
+    let passes = |rt: &Runtime<TopoState>| {
+        let g = &rt.core().tree.report_gates;
+        (g.layout_passes, g.screen_layout_passes, g.drawn_passes, g.visible_passes)
+    };
+
+    // 1. Retained splice after `obs` skips both observer passes and VisibleMeta rebuilds.
+    let p0 = passes(&rt);
+    let m0 = rt.core().tree.report_gates.visible.meta_rebuilds;
+    rt.update_retained(|s, tx| {
+        s.ret_tick = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(passes(&rt), p0);
+    assert_eq!(rt.core().tree.report_gates.visible.meta_rebuilds, m0);
+
+    // 2. Full same_id_topo Rebuild leaving `obs` unchanged skips all 4 observer gate rebuilds.
+    let commits0 = rt.core().commit.commits;
+    rt.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.commits, commits0 + 1);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(passes(&rt), p0);
+    assert_eq!(rt.state.layouts, vec![10.0]);
+    assert_eq!(rt.state.screens, 1);
+    assert_eq!(rt.state.drawns, vec![10.0]);
+    assert_eq!(rt.state.visibles, vec![true]);
+
+    // 3. Full same_id_topo Rebuild that moves `obs` off-screen delivers layout, drawn, and visible.
+    rt.update(|s, tx| {
+        s.obs_y = 400.0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.layouts.last(), Some(&400.0));
+    assert_eq!(rt.state.drawns.last(), Some(&400.0));
+    assert_eq!(rt.state.visibles.last(), Some(&false));
+
+    // 4. Moving `obs` back into view delivers the restored rect and visibility.
+    rt.update(|s, tx| {
+        s.obs_y = 10.0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.layouts.last(), Some(&10.0));
+    assert_eq!(rt.state.visibles.last(), Some(&true));
+}
+
+#[test]
+fn same_id_topo_rebuild_fires_layout_and_screen_callbacks_on_sticky_removal() {
+    use crate::el::ScrollSpec;
+    use crate::{Color, Cx, El};
+
+    struct StickyState {
+        sticky: bool,
+        tick: u32,
+        layouts: Vec<f32>,
+        screens: Vec<f32>,
+    }
+
+    fn view(s: &StickyState, _: &mut Cx<StickyState>) -> El {
+        let mut hdr = col().key("hdr").w_full().h(30.0);
+        if s.sticky {
+            hdr = hdr.sticky_top(8.0);
+        }
+        let obs = el()
+            .key("obs")
+            .size(40.0, 20.0)
+            .fill(Color::WHITE)
+            .on_layout(|st: &mut StickyState, r| st.layouts.push(r[1]))
+            .on_screen_layout(|st: &mut StickyState, r| st.screens.push(r[1]));
+        let body_fill = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
+        col()
+            .key("scroll")
+            .size(200.0, 120.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .w_full()
+                    .child(el().key("lead").w_full().h(20.0))
+                    .child(
+                        col()
+                            .key("sec")
+                            .w_full()
+                            .pb(10.0)
+                            .child(hdr.child(obs))
+                            .child(el().key("body").w_full().h(200.0).fill(body_fill)),
+                    )
+                    .child(el().key("tail").w_full().h(400.0)),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        StickyState { sticky: true, tick: 0, layouts: Vec::new(), screens: Vec::new() },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.scroll_to_instant("scroll", 0.0, 100.0);
+        tx.instant();
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.layouts.last().copied(), Some(8.0));
+    assert_eq!(rt.state.screens.last().copied(), Some(8.0));
+
+    let commits0 = rt.core().commit.commits;
+    let same_topo0 = rt.core().tree.report_gates.same_topo_rebuilds();
+    let g_before = (
+        rt.core().tree.report_gates.layout_passes,
+        rt.core().tree.report_gates.screen_layout_passes,
+    );
+    rt.update(|s, tx| {
+        s.sticky = false;
+        tx.instant();
+    });
+    // Measure the removal commit before draining queued layout callbacks, whose `ran_layout`
+    // feedback triggers a follow-up commit on the next frame.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.commits, commits0 + 1);
+    assert_eq!(rt.core().tree.report_gates.same_topo_rebuilds(), same_topo0 + 1);
+    assert!(!rt.core().tree.has_sticky);
+    assert_eq!(
+        (
+            rt.core().tree.report_gates.layout_passes,
+            rt.core().tree.report_gates.screen_layout_passes,
+        ),
+        (g_before.0 + 1, g_before.1 + 1)
+    );
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.layouts.last().copied(), Some(-80.0));
+    assert_eq!(rt.state.screens.last().copied(), Some(-80.0));
+
+    // Once sticky is gone and the gate is refreshed, an unrelated sibling fill rebuild skips again.
+    let g0 = (
+        rt.core().tree.report_gates.layout_passes,
+        rt.core().tree.report_gates.screen_layout_passes,
+    );
+    let commits1 = rt.core().commit.commits;
+    let same_topo1 = rt.core().tree.report_gates.same_topo_rebuilds();
+    rt.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.core().commit.commits, commits1 + 1);
+    assert_eq!(rt.core().tree.report_gates.same_topo_rebuilds(), same_topo1 + 1);
+    assert_eq!(
+        (
+            rt.core().tree.report_gates.layout_passes,
+            rt.core().tree.report_gates.screen_layout_passes,
+        ),
+        g0
+    );
+}
+
+#[test]
+fn queued_layout_and_screen_reports_request_delivery_frame_and_settle() {
+    use std::cell::Cell;
+    use crate::runtime::input::action::Action;
+    #[derive(Default)]
+    struct IdleS { local: Vec<[f32; 4]>, screen: Vec<[f32; 4]>, opened: bool, done: Cell<bool> }
+    fn idle_view(s: &IdleS, _: &mut crate::Cx<IdleS>) -> crate::El {
+        s.done.set(s.opened);
+        col().w_full().h_full().padding(10.0).child(
+            el().key("card").w(100.0).h(40.0)
+                .on_layout(|s: &mut IdleS, r| { s.local.push(r); s.opened = r[2] >= 100.0; })
+                .on_screen_layout(|s: &mut IdleS, r| s.screen.push(r)),
+        )
+    }
+    let mut rt = Runtime::new(IdleS::default(), idle_view, (300.0, 200.0), Env::new(true, 1.0));
+    assert!(!rt.set_window_origin((400.0, 250.0)), "nothing laid out yet");
+    assert!(rt.frame(0.0), "queued layout reports must request a delivery frame");
+    let commits0 = rt.stats.commits;
+    assert!(rt.core().frame.queue.iter().any(|a| matches!(a, Action::Layout(..))));
+    assert!(rt.core().frame.queue.iter().any(|a| matches!(a, Action::ScreenLayout(..))));
+    let mut steps = 0;
+    while rt.frame(1.0 / 60.0) { steps += 1; assert!(steps <= 16, "observer did not settle"); }
+    assert_eq!(rt.state.local, [[10.0, 10.0, 100.0, 40.0]]);
+    assert_eq!(rt.state.screen, [[410.0, 260.0, 100.0, 40.0]]);
+    assert!(rt.state.done.get(), "derived state committed on delivery");
+    assert!(rt.stats.commits > commits0);
+    assert!(!rt.frame(1.0 / 60.0) && !rt.core().animating);
+}
+
+#[test]
+fn settled_layout_observer_requests_no_extra_frames() {
+    let mut rt = Runtime::new(S::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+    assert!(rt.frame(0.0));
+    let mut steps = 0;
+    while rt.frame(1.0 / 60.0) { steps += 1; assert!(steps <= 16); }
+    assert_eq!((rt.state.local.len(), rt.state.screen.len()), (1, 1));
+    for _ in 0..4 {
+        assert!(!rt.frame(1.0 / 60.0) && !rt.core().animating, "settled observer stays idle");
+    }
+    assert_eq!((rt.state.local.len(), rt.state.screen.len()), (1, 1));
+}
+
+#[test]
+fn oscillating_layout_handler_stops_at_feedback_echo_budget() {
+    #[derive(Default)]
+    struct OscS { wide: bool, calls: usize }
+    fn osc_view(s: &OscS, _: &mut crate::Cx<OscS>) -> crate::El {
+        col().w_full().h_full().child(
+            el().key("card").w(if s.wide { 120.0 } else { 80.0 }).h(40.0).on_layout_tx(
+                |s: &mut OscS, _, tx| { s.wide = !s.wide; s.calls += 1; tx.instant(); },
+            ),
+        )
+    }
+    let mut rt = Runtime::new(OscS::default(), osc_view, (300.0, 200.0), Env::new(true, 1.0));
+    assert!(rt.frame(0.0), "initial layout report requests a delivery frame");
+    let mut steps = 0;
+    while rt.frame(1.0 / 60.0) { steps += 1; assert!(steps <= 16, "echo budget must stop"); }
+    assert!(!rt.core().layout_feedback_open(), "4-echo feedback budget closed");
+    assert_eq!(rt.state.calls, 4, "echo budget caps oscillating callbacks");
+    assert!(!rt.frame(1.0 / 60.0) && !rt.core().animating);
+    assert_eq!(rt.state.calls, 4);
 }

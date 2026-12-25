@@ -1,10 +1,13 @@
 //! Deterministic parity and fail-closed unit tests for 2D `(ddx, ddy)` and pure vertical
 //! `(0, ddy)` rigid layout-translation `PaintKeep` reuse across `1.0x`, `1.25x`, `1.5x`, and `2.0x`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::super::layout_shift_tests::{assert_triple_parity, make_triple, rgb, step_triple};
+use super::offscreen::take_offscreen_subtree_skip_ranges;
 use crate::{
-    Color, Cx, El, Icon, Runtime, ScrollSpec, Span, Spring, TextStyle, col, el, icon, memo, rich,
-    row, text,
+    Color, Cx, El, Icon, Link, Runtime, ScrollSpec, Span, Spring, TextStyle, col, el, icon, memo,
+    rich, row, text,
 };
 
 static CARD_ICON: Icon = Icon {
@@ -17,9 +20,7 @@ const SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -27,8 +28,8 @@ fn assert_xy_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
     assert_triple_parity(rts, label);
     #[cfg(debug_assertions)]
     {
-        assert_eq!(rts[0].paint.keep.check_mismatches, 0, "{label}: check_mismatches");
-        assert_eq!(rts[0].paint.keep.verify_mismatches, 0, "{label}: verify_mismatches");
+        assert_eq!(rts[0].paint.keep.or_init().check_mismatches, 0, "{label}: check_mismatches");
+        assert_eq!(rts[0].paint.keep.or_init().verify_mismatches, 0, "{label}: verify_mismatches");
     }
     assert_eq!(
         rts[1].scroll.sticky_frame, rts[2].scroll.sticky_frame,
@@ -114,11 +115,11 @@ fn pure_vertical_bottom_docked_composer_with_shadow_bleed_parity() {
         );
         let comp_idx = node_idx(&rts[1], "composer");
         assert!(
-            rts[1].paint.keep.shift[comp_idx].cull[0] < 0.0,
+            rts[1].paint.keep.or_init().shift[comp_idx].cull[0] < 0.0,
             "scale={scale}: full-width x=0 shadowed composer must have negative cull[0]"
         );
         for step in 1..=3 {
-            let before = rts[1].paint.keep.stats.shifted_hits;
+            let before = rts[1].paint.keep.or_init().stats.shifted_hits;
             for r in &mut rts {
                 r.update(|s, tx| {
                     tx.instant();
@@ -129,7 +130,7 @@ fn pure_vertical_bottom_docked_composer_with_shadow_bleed_parity() {
             let label = format!("composer-flow scale={scale} step={step}");
             assert_xy_parity(&rts, &label);
             assert!(
-                rts[1].paint.keep.stats.shifted_hits > before,
+                rts[1].paint.keep.or_init().stats.shifted_hits > before,
                 "{label}: pure vertical (0, ddy) shift must reuse despite cull[0] < 0"
             );
         }
@@ -164,7 +165,7 @@ fn pure_vertical_bottom_docked_composer_with_shadow_bleed_parity() {
     for scale in SCALES {
         let mut rts = make_triple((), pinned_footer_view, (600.0, 600.0), scale, false);
         let pow2 = scale == 1.0 || scale == 2.0;
-        let before = rts[1].paint.keep.stats.shifted_hits;
+        let before = rts[1].paint.keep.or_init().stats.shifted_hits;
         for r in &mut rts {
             r.set_viewport((600.0, 648.0), scale);
         }
@@ -173,7 +174,7 @@ fn pure_vertical_bottom_docked_composer_with_shadow_bleed_parity() {
         assert_xy_parity(&rts, &label);
         if pow2 {
             assert!(
-                rts[1].paint.keep.stats.shifted_hits > before,
+                rts[1].paint.keep.or_init().stats.shifted_hits > before,
                 "{label}: bottom-pinned footer must reuse on pow2 viewport height resize"
             );
         }
@@ -244,7 +245,7 @@ fn width_drag_paragraph_wrap_pushes_50_sibling_cards_vertically() {
         );
         let first_idx = node_idx(&rts[1], "card-00");
         let y_before = rts[1].paint.drawn[first_idx][1];
-        let shifted_before = rts[1].paint.keep.stats.shifted_hits;
+        let shifted_before = rts[1].paint.keep.or_init().stats.shifted_hits;
         for r in &mut rts {
             r.update(|s, tx| {
                 tx.instant();
@@ -263,12 +264,12 @@ fn width_drag_paragraph_wrap_pushes_50_sibling_cards_vertically() {
             "{label}: lh(20.0) wrap delta must land on whole device pixels (got {ddy_px})"
         );
         assert!(
-            rts[1].paint.keep.frame_hits as usize >= CARD_COUNT,
+            rts[1].paint.keep.or_init().frame_hits as usize >= CARD_COUNT,
             "{label}: frame_hits ({}) must cover all {CARD_COUNT} sibling cards",
-            rts[1].paint.keep.frame_hits
+            rts[1].paint.keep.or_init().frame_hits
         );
         assert!(
-            rts[1].paint.keep.stats.shifted_hits >= shifted_before + CARD_COUNT as u64,
+            rts[1].paint.keep.or_init().stats.shifted_hits >= shifted_before + CARD_COUNT as u64,
             "{label}: expected shifted_hits delta >= {CARD_COUNT}"
         );
         click_node(&mut rts, "card-49", &label);
@@ -382,7 +383,7 @@ fn diagonal_corner_resize_nested_clips_rounds_layers_hover_sticky_parity() {
         );
         let pow2 = scale == 1.0 || scale == 2.0;
         for (step, (w, h)) in [(0, (864.0, 648.0)), (1, (784.0, 568.0))] {
-            let before = rts[1].paint.keep.stats.shifted_hits;
+            let before = rts[1].paint.keep.or_init().stats.shifted_hits;
             for r in &mut rts {
                 r.set_viewport((w, h), scale);
             }
@@ -391,7 +392,7 @@ fn diagonal_corner_resize_nested_clips_rounds_layers_hover_sticky_parity() {
             assert_xy_parity(&rts, &label);
             if pow2 {
                 assert!(
-                    rts[1].paint.keep.stats.shifted_hits > before,
+                    rts[1].paint.keep.or_init().stats.shifted_hits > before,
                     "{label}: diagonal corner resize must reuse pinned card at pow2 scale"
                 );
             }
@@ -417,7 +418,7 @@ fn diagonal_corner_resize_nested_clips_rounds_layers_hover_sticky_parity() {
             false,
         );
         for (step, (px, py)) in [(0, (56.0, 60.0)), (1, (48.0, 52.0))] {
-            let before = rts[1].paint.keep.stats.shifted_hits;
+            let before = rts[1].paint.keep.or_init().stats.shifted_hits;
             for r in &mut rts {
                 r.update(|s, tx| {
                     tx.instant();
@@ -429,7 +430,7 @@ fn diagonal_corner_resize_nested_clips_rounds_layers_hover_sticky_parity() {
             let label = format!("diag-pad scale={scale} step={step}");
             assert_xy_parity(&rts, &label);
             assert!(
-                rts[1].paint.keep.stats.shifted_hits > before,
+                rts[1].paint.keep.or_init().stats.shifted_hits > before,
                 "{label}: diagonal integer-pixel shift must reuse at all scales"
             );
         }
@@ -480,7 +481,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
             scale,
             false,
         );
-        let before = rts[1].paint.keep.stats.shifted_hits;
+        let before = rts[1].paint.keep.or_init().stats.shifted_hits;
         for r in &mut rts {
             r.update(|s, tx| {
                 tx.instant();
@@ -491,7 +492,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
         let label = format!("frac-y scale={scale}");
         assert_xy_parity(&rts, &label);
         assert_eq!(
-            rts[1].paint.keep.stats.shifted_hits, before,
+            rts[1].paint.keep.or_init().stats.shifted_hits, before,
             "{label}: fractional subpixel ddy_px must fail closed"
         );
     }
@@ -508,11 +509,11 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
         r.update(|s, _| s.y = 200.0);
     }
     let card_idx = node_idx(&rts[1], "y-card");
-    let card_id = rts[1].tree.nodes[card_idx].id;
+    let card_id = rts[1].tree.node(card_idx).id;
     let mut gliding_steps = 0usize;
     for step in 1..=30 {
         let prev_y = rts[1].paint.drawn[card_idx][1];
-        let before = rts[1].paint.keep.stats.shifted_hits;
+        let before = rts[1].paint.keep.or_init().stats.shifted_hits;
         step_triple(&mut rts, 1.0 / 60.0);
         let label = format!("spring-y step={step}");
         assert_xy_parity(&rts, &label);
@@ -520,7 +521,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
         if ddy != 0.0 && rts[1].scene.rest(card_id).is_some() {
             gliding_steps += 1;
             assert_eq!(
-                rts[1].paint.keep.stats.shifted_hits, before,
+                rts[1].paint.keep.or_init().stats.shifted_hits, before,
                 "{label}: active Y-spring glide must fail closed"
             );
         }
@@ -559,5 +560,218 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
     step_triple(&mut oc, 1.0 / 60.0);
     assert_xy_parity(&oc, "offcenter-y-snap-parent");
     assert_eq!(oc[1].instances.last().unwrap().rect[3], 40.0);
-    assert_eq!(oc[1].paint.keep.stats.shifted_hits, 0);
+    assert_eq!(oc[1].paint.keep.or_init().stats.shifted_hits, 0);
+}
+
+fn assert_contain_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
+    assert_xy_parity(rts, label);
+    let [_, copied, fresh] = rts;
+    for idx in 0..copied.paint.inh_scratch.len() {
+        let (h1, h2) = (copied.paint.inh_scratch[idx], fresh.paint.inh_scratch[idx]);
+        assert_eq!(h1.rigid.map(f32::to_bits), h2.rigid.map(f32::to_bits), "{label}: rigid[{idx}]");
+        let (c1, c2) = (copied.paint.inh_cold_of(&h1), fresh.paint.inh_cold_of(&h2));
+        assert_eq!(
+            c1.snap_steady.map(f32::to_bits), c2.snap_steady.map(f32::to_bits),
+            "{label}: snap_steady[{idx}]"
+        );
+        assert_eq!(
+            c1.snap_contain.map(f32::to_bits), c2.snap_contain.map(f32::to_bits),
+            "{label}: snap_contain[{idx}]"
+        );
+    }
+}
+
+#[test]
+fn paint_contained_constant_origin_integer_px_shifts_including_ulp_27px() {
+    #[derive(Clone)]
+    struct State { spacer_w: f32, clicks: usize }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let card = memo("card", (), || {
+            col()
+                .key("card")
+                .w(320.0)
+                .padding(12.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(rgb(0.14, 0.17, 0.22))
+                .border(1.0, rgb(0.30, 0.36, 0.46))
+                .child(text("Contained rigid shift").font(TextStyle::new(14.0, 500.0)).color(Color::WHITE))
+                .child(
+                    row().gap(8.0).center_y()
+                        .child(icon(&CARD_ICON, 16.0).color(rgb(0.65, 0.78, 0.96)))
+                        .child(text("Badge").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE)),
+                )
+                .child(
+                    row().key("action-btn").size(140.0, 32.0).radius(6.0).center()
+                        .fill(rgb(0.22, 0.46, 0.86))
+                        .on_press(|st: &mut State| st.clicks += 1)
+                        .child(text("Run").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE)),
+                )
+        });
+        row().w_full().h_full().paint_contained([44.0, 36.0])
+            .child(el().key("spacer").w(s.spacer_w).h(240.0))
+            .child(card)
+    }
+    let grid = rune_motion::snap::grid;
+    for scale in [1.0_f32, 1.5, 1.0520834] {
+        let mut rts = make_triple(State { spacer_w: grid(100.0 / scale, scale), clicks: 0 }, view, (1000.0, 480.0), scale, false);
+        for target_px in [127.0_f32, 143.0, 116.0] {
+            let before = rts[1].paint.keep.or_init().stats.shifted_hits;
+            let next_w = grid(target_px / scale, scale);
+            for r in &mut rts { r.update(|s, tx| { tx.instant(); s.spacer_w = next_w; }); }
+            step_triple(&mut rts, 1.0 / 60.0);
+            let label = format!("contained-const scale={scale} target_px={target_px}");
+            assert_contain_parity(&rts, &label);
+            assert!(rts[1].paint.keep.or_init().stats.shifted_hits > before, "{label}: expected shifted_hits > {before}");
+        }
+        click_node(&mut rts, "action-btn", &format!("contained-const scale={scale}"));
+        for rt in &rts { assert_eq!(rt.state.clicks, 1, "scale={scale}: shifted button hit missed"); }
+    }
+}
+
+#[test]
+fn paint_contained_centered_hover_hidden_and_selectable_link_at_nonpow2() {
+    #[derive(Clone)]
+    struct State { main_w: f32, card_w: f32, clicks: usize }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let cw = s.card_w;
+        let row_card = memo("row-card", cw.to_bits(), move || {
+            row().key("row-card").size(cw, 64.0).px(12.0).gap(8.0).center_y().hover_group()
+                .fill(rgb(0.15, 0.18, 0.24)).border(1.0, rgb(0.28, 0.32, 0.40))
+                .child(
+                    text("Open docs now").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE)
+                        .selectable(true).link(Link::new(5..9, "https://example.com")),
+                )
+                .child(
+                    row().key("hover-act").size(28.0, 24.0).center().group_opacity(0.0, 1.0)
+                        .fill(rgb(0.30, 0.50, 0.85)).on_press(|st: &mut State| st.clicks += 1)
+                        .child(text("X").font(TextStyle::new(11.0, 500.0)).color(Color::WHITE)),
+                )
+        });
+        col().size(1000.0, 400.0).child(col().w(s.main_w).h(300.0).center().paint_contained([44.0, 36.0]).child(row_card))
+    }
+    let scale = 1.0520834_f32;
+    let grid = rune_motion::snap::grid;
+    let card_w = grid(300.0 / scale, scale);
+    let mut rts = make_triple(State { main_w: grid(700.0 / scale, scale), card_w, clicks: 0 }, view, (1000.0, 400.0), scale, false);
+    let before = rts[1].paint.keep.or_init().stats.shifted_hits;
+    let next_w = grid(646.0 / scale, scale);
+    for r in &mut rts { r.update(|s, tx| { tx.instant(); s.main_w = next_w; }); }
+    step_triple(&mut rts, 1.0 / 60.0);
+    assert_contain_parity(&rts, "centered-hover-hidden-link-27px");
+    assert!(rts[1].paint.keep.or_init().stats.shifted_hits > before, "expected shifted_hits > {before} for centered row");
+    assert_eq!(rts[1].state.clicks, 0);
+}
+
+#[test]
+fn paint_contained_self_rigid_horizontal_shift_parity() {
+    #[derive(Clone)]
+    struct State { x: f32, y: f32, tint: bool, dirty_parent: bool }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let make_child = || {
+            memo("side-child", (), || {
+                col().key("side-child").size(160.0, 80.0).padding(8.0).gap(6.0)
+                    .fill(rgb(0.20, 0.25, 0.34)).border(1.0, rgb(0.36, 0.42, 0.54))
+                    .child(text("Inside self origin").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
+                    .child(el().size(24.0, 12.0).fill(rgb(0.45, 0.78, 0.55)))
+            })
+        };
+        let bg = if s.tint { rgb(0.24, 0.18, 0.22) } else { rgb(0.14, 0.16, 0.21) };
+        let pane = if s.dirty_parent {
+            col().key("side-col").size(200.0, 120.0).padding(12.0).fill(bg).paint_contained_self().child(make_child())
+        } else {
+            memo("side-col", (), move || {
+                col().key("side-col").size(200.0, 120.0).padding(12.0).fill(bg).paint_contained_self().child(make_child())
+            })
+        };
+        col().w_full().h_full().paint_contained([44.0, 36.0])
+            .child(el().key("top-pad").w_full().h(s.y))
+            .child(row().w_full().h(200.0).child(el().key("left-pad").w(s.x).h(200.0).fill(if s.y > 40.0 { rgb(0.08, 0.08, 0.09) } else { rgb(0.06, 0.06, 0.07) })).child(pane))
+    }
+    let grid = rune_motion::snap::grid;
+    for scale in [1.0_f32, 1.5, 1.0520834] {
+        for dirty_parent in [false, true] {
+            let mut rts = make_triple(
+                State { x: grid(100.0 / scale, scale), y: 36.0, tint: false, dirty_parent },
+                view, (800.0, 360.0), scale, false,
+            );
+            for (step, target_px) in [127.0_f32, 111.0].into_iter().enumerate() {
+                let before = rts[1].paint.keep.or_init().stats.shifted_hits;
+                let nx = grid(target_px / scale, scale);
+                for r in &mut rts {
+                    r.update(|s, tx| { tx.instant(); s.x = nx; if s.dirty_parent { s.tint = !s.tint; } });
+                }
+                step_triple(&mut rts, 1.0 / 60.0);
+                let label = format!("self-origin scale={scale} dirty={dirty_parent} step={step}");
+                assert_contain_parity(&rts, &label);
+                assert!(rts[1].paint.keep.or_init().stats.shifted_hits > before, "{label}: expected shifted_hits > {before}");
+            }
+            if !dirty_parent {
+                let before = rts[1].paint.keep.or_init().stats.shifted_hits;
+                for r in &mut rts { r.update(|s, tx| { tx.instant(); s.y += 16.0; }); }
+                step_triple(&mut rts, 1.0 / 60.0);
+                assert_contain_parity(&rts, &format!("self-origin-y-bail scale={scale}"));
+                assert_eq!(rts[1].paint.keep.or_init().stats.shifted_hits, before, "vertical SelfOrigin shift must fail closed");
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_nonpow2_shift_fails_closed_and_offscreen_contained_skips() {
+    #[derive(Clone)]
+    struct FracState { x: f32 }
+    fn frac_view(s: &FracState, _: &mut Cx<FracState>) -> El {
+        let card = memo("fc", (), || {
+            col().key("fc").size(200.0, 60.0).padding(8.0).fill(rgb(0.16, 0.20, 0.26))
+                .child(text("No frac shift").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE))
+        });
+        row().w_full().h_full().paint_contained([44.0, 36.0]).child(el().w(s.x).h(100.0)).child(card)
+    }
+    let s = 1.0520834_f32;
+    let mut fr = make_triple(FracState { x: rune_motion::snap::grid(100.0 / s, s) }, frac_view, (600.0, 200.0), s, false);
+    for r in &mut fr { r.update(|st, tx| { tx.instant(); st.x += 3.7; }); }
+    step_triple(&mut fr, 1.0 / 60.0);
+    assert_contain_parity(&fr, "frac-3.7pt-nonpow2");
+    assert_eq!(fr[1].paint.keep.or_init().stats.shifted_hits, 0, "fractional +3.7 pt shift must fail closed");
+
+    fn thin_view(st: &FracState, _: &mut Cx<FracState>) -> El {
+        let thin = memo("thin", (), || el().key("thin").size(0.25, 20.0).fill(Color::WHITE));
+        row().w_full().h_full().paint_contained([44.0, 36.0]).child(el().w(st.x).h(40.0)).child(thin)
+    }
+    let mut th = make_triple(FracState { x: rune_motion::snap::grid(27.0 / s, s) }, thin_view, (200.0, 80.0), s, false);
+    for r in &mut th { r.update(|st, tx| { tx.instant(); st.x = rune_motion::snap::grid(54.0 / s, s); }); }
+    step_triple(&mut th, 1.0 / 60.0);
+    assert_contain_parity(&th, "sub-half-px-ulp-bail");
+    assert_eq!(th[1].paint.keep.or_init().stats.shifted_hits, 0, "sub-half-px ULP wobble must fail closed");
+
+    #[derive(Clone)]
+    struct OffState { tick: u32 }
+    fn off_view(st: &OffState, _: &mut Cx<OffState>) -> El {
+        let bg = if st.tick % 2 == 1 { rgb(0.28, 0.20, 0.24) } else { rgb(0.14, 0.16, 0.20) };
+        col().w_full().h_full().paint_contained([44.0, 36.0]).child(
+            col().key("vp").size(320.0, 120.0).scroll(ScrollSpec::default()).child(
+                col().w_full()
+                    .child(el().w_full().h(400.0).fill(rgb(0.08, 0.09, 0.11)))
+                    .child(col().key("off-row").w_full().h(30.0).fill(bg).child(el().key("off-leaf").size(20.0, 10.0).fill(Color::WHITE))),
+            ),
+        )
+    }
+    for scale in [1.0_f32, 1.0520834] {
+        let mut rts = make_triple(OffState { tick: 0 }, off_view, (400.0, 200.0), scale, false);
+        let (off_row, off_leaf) = (node_idx(&rts[1], "off-row"), node_idx(&rts[1], "off-leaf"));
+        for r in &mut rts { r.update(|st, tx| { tx.instant(); st.tick = 1; }); }
+        rts[0].frame(1.0 / 60.0);
+        let _ = take_offscreen_subtree_skip_ranges();
+        rts[1].frame(1.0 / 60.0);
+        let skips = take_offscreen_subtree_skip_ranges();
+        rts[2].paint.keep.or_insert().off_once = true;
+        rts[2].frame(1.0 / 60.0);
+        assert!(skips.iter().any(|&(a, b)| a == off_row && b == off_leaf + 1), "scale={scale}: offscreen contained subtree must skip; got {skips:?}");
+        assert_contain_parity(&rts, &format!("offscreen-contained-skip scale={scale}"));
+        for r in &mut rts { r.update(|_, tx| { tx.instant(); tx.scroll_to_instant("vp", 0.0, 360.0); }); }
+        step_triple(&mut rts, 1.0 / 60.0);
+        assert!(rts[1].paint.seen[off_row], "scale={scale}: off-row should be visible after scroll");
+        assert_contain_parity(&rts, &format!("offscreen-contained-reveal scale={scale}"));
+    }
 }

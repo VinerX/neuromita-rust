@@ -5,9 +5,14 @@
 #![forbid(unsafe_code)]
 
 use crate::ColorGamut;
-use crate::icc::math::{D50_XYZ, D65_XY, bradford_adapt, mat3_mul, mat3_vec, rgb_to_xyz_d50, xy_to_xyz, xyz_d50_to_lab};
+use crate::icc::math::{
+    D50_XYZ, D65_XY, bradford_adapt, colorants_to_xyz_d50, mat3_mul, mat3_to_f32, mat3_vec,
+    rgb_to_xyz_d50, xy_to_xyz, xyz_d50_to_display_p3, xyz_d50_to_lab, xyz_d50_to_srgb,
+};
 use crate::icc::parse::{Intent, ToneCurve, parse_profile};
-use crate::icc::transform::{CompiledTransform, F32Transform, GrayTransform, TargetSpace};
+use crate::icc::transform::{
+    CompiledTransform, F32Transform, GrayTransform, TargetSpace, build_inverse_trc_lut,
+};
 use crate::icc::{RgbaColorAction, Transform, classify_rgba};
 use crate::test_fixtures::{
     assemble_icc, assemble_icc_v2, encode_chad_tag, encode_curv_gamma_tag,
@@ -529,4 +534,282 @@ fn standard_65_cubed_rgb_clut_parses_and_transforms_cleanly() {
         px[0].abs_diff(213) <= 1 && px[1].abs_diff(115) <= 1 && px[2].abs_diff(42) <= 1 && px[3] == 255,
         "65^3 CLUT Display P3 [200,120,60] -> {px:?}",
     );
+}
+
+fn ref_inverse_trc_lut(curve: &ToneCurve) -> Vec<f32> {
+    const N: usize = 4096;
+    let mut inv = Vec::with_capacity(N);
+    let ascending = curve.eval(1.0) >= curve.eval(0.0);
+    for i in 0..N {
+        let target = i as f64 / (N - 1) as f64;
+        let mut lo = 0.0f64;
+        let mut hi = 1.0f64;
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            if (curve.eval(mid) < target) == ascending {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        inv.push((0.5 * (lo + hi)) as f32);
+    }
+    inv
+}
+
+#[test]
+fn inverse_trc_lut_matches_bisection_and_deduplicates_rgb_channels() {
+    let srgb_lut: Vec<f32> = (0..256)
+        .map(|i| rune_core::color::srgb_decode(i as f32 / 255.0))
+        .collect();
+    let curves = [
+        ToneCurve::Identity,
+        ToneCurve::Gamma(1.0),
+        ToneCurve::Gamma(1.8),
+        ToneCurve::Gamma(2.2),
+        ToneCurve::Gamma(0.5),
+        ToneCurve::Gamma(1.0 / 256.0),
+        ToneCurve::Gamma(65535.0 / 256.0),
+        ToneCurve::Gamma(1e-9),
+        ToneCurve::Gamma(1e9),
+        ToneCurve::Gamma(1e-12),
+        ToneCurve::Gamma(1e-18),
+        ToneCurve::Gamma(f64::MIN_POSITIVE),
+        ToneCurve::Gamma(f64::from_bits(1)),
+        ToneCurve::Gamma(1e308),
+        ToneCurve::Gamma(0.0),
+        ToneCurve::Gamma(-0.0),
+        ToneCurve::Gamma(-2.2),
+        ToneCurve::Gamma(f64::INFINITY),
+        ToneCurve::Gamma(f64::NAN),
+        ToneCurve::Lut(vec![]),
+        ToneCurve::Lut(vec![0.35]),
+        ToneCurve::Lut(srgb_lut),
+        ToneCurve::Lut(vec![0.0, 0.0, 0.4, 0.4, 0.4, 1.0]),
+        ToneCurve::Lut(vec![1.0, 0.6, 0.2, 0.0]),
+        ToneCurve::Lut(vec![0.5, 0.5, 0.5, 0.5]),
+        ToneCurve::Lut(vec![0.0, 0.8, 0.2, 1.0]),
+        ToneCurve::Lut(vec![0.0, f32::NAN, 1.0]),
+        ToneCurve::Lut(vec![-0.5, 0.5, 1.5]),
+        ToneCurve::Parametric { kind: 0, params: [2.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ToneCurve::Parametric { kind: 1, params: [2.0, 0.9, 0.1, 0.0, 0.0, 0.0, 0.0] },
+        ToneCurve::Parametric { kind: 2, params: [2.0, 0.8, 0.1, 0.05, 0.0, 0.0, 0.0] },
+        ToneCurve::Parametric {
+            kind: 3,
+            params: [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0],
+        },
+        ToneCurve::Parametric {
+            kind: 3,
+            params: [1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099, 1.0 / 4.5, 0.081, 0.0, 0.0],
+        },
+        ToneCurve::Parametric { kind: 4, params: [2.0, 0.9, 0.05, 0.2, 0.1, 0.02, 0.01] },
+        ToneCurve::Parametric { kind: 4, params: [2.0, 0.9, 0.05, 0.2, 0.1, 0.0, 0.2] },
+        ToneCurve::Parametric { kind: 4, params: [2.0, 1.0, 0.0, 1.0, -0.1, 0.0, 0.0] },
+        ToneCurve::Parametric { kind: 4, params: [2.0, 1.0, 0.0, 0.8, 1.2, 0.0, 0.05] },
+        ToneCurve::Parametric { kind: 99, params: [1.0; 7] },
+    ];
+    for (idx, curve) in curves.iter().enumerate() {
+        let got = build_inverse_trc_lut(curve);
+        let expected = ref_inverse_trc_lut(curve);
+        assert_eq!(got.len(), 4096);
+        for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!((g - e).abs() < 1e-6, "curve[{idx}]={curve:?} i={i} got={g} expected={e}");
+        }
+    }
+    let id_inv = build_inverse_trc_lut(&ToneCurve::Identity);
+    assert_eq!((id_inv[0], id_inv[4095]), (0.0, 1.0));
+    let g22_inv = build_inverse_trc_lut(&ToneCurve::Gamma(2.2));
+    assert_eq!((g22_inv[0], g22_inv[4095]), (0.0, 1.0));
+    let g_tiny = ToneCurve::Gamma(1e-12);
+    let g_tiny_inv = build_inverse_trc_lut(&g_tiny);
+    let g_tiny_ref = ref_inverse_trc_lut(&g_tiny);
+    assert_eq!(g_tiny_inv[0].to_bits(), 0x3300_0000);
+    assert!(
+        g_tiny_inv.iter().zip(g_tiny_ref.iter()).all(|(g, e)| g.to_bits() == e.to_bits()),
+        "under-resolved Gamma(1e-12) must match 24-step bisection bit-for-bit",
+    );
+
+    // Bitwise `same_curve` distinguishes `-0.0` vs `+0.0`, distinct NaN payloads, and variants.
+    assert!(ToneCurve::Identity.same_curve(&ToneCurve::Identity));
+    assert!(!ToneCurve::Identity.same_curve(&ToneCurve::Gamma(1.0)));
+    assert!(!ToneCurve::Gamma(-0.0).same_curve(&ToneCurve::Gamma(0.0)));
+    let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+    let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+    assert!(ToneCurve::Gamma(nan_a).same_curve(&ToneCurve::Gamma(nan_a)));
+    assert!(!ToneCurve::Gamma(nan_a).same_curve(&ToneCurve::Gamma(nan_b)));
+    assert!(!ToneCurve::Lut(vec![-0.0]).same_curve(&ToneCurve::Lut(vec![0.0])));
+    let nan32 = f32::from_bits(0x7fc0_0001);
+    assert!(ToneCurve::Lut(vec![nan32]).same_curve(&ToneCurve::Lut(vec![nan32])));
+    assert!(!ToneCurve::Lut(vec![0.0]).same_curve(&ToneCurve::Lut(vec![0.0, 0.0])));
+    let p_pos = ToneCurve::Parametric { kind: 0, params: [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+    let p_neg = ToneCurve::Parametric { kind: 0, params: [2.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+    assert!(!p_pos.same_curve(&p_neg));
+    let p_nan = ToneCurve::Parametric { kind: 0, params: [2.0, nan_a, 0.0, 0.0, 0.0, 0.0, 0.0] };
+    assert!(p_nan.same_curve(&p_nan));
+
+    // Exercise all RGB TRC dedup partitions (`r==g==b`, `r!=g==b`, `r==g!=b`, `r==b!=g`, distinct).
+    let m = rgb_to_xyz_d50((0.64, 0.33), (0.30, 0.60), (0.15, 0.06), D65_XY).unwrap();
+    let r_xyz = encode_xyz_tag([m[0][0], m[1][0], m[2][0]]);
+    let g_xyz = encode_xyz_tag([m[0][1], m[1][1], m[2][1]]);
+    let b_xyz = encode_xyz_tag([m[0][2], m[1][2], m[2][2]]);
+    let wp = encode_xyz_tag(D50_XYZ);
+    let id = encode_curv_identity_tag();
+    let g2 = encode_curv_gamma_tag(2.0);
+    let g4 = encode_curv_gamma_tag(4.0);
+    let build = |tr: &[u8], tg: &[u8], tb: &[u8]| {
+        assemble_icc(
+            b"RGB ",
+            b"XYZ ",
+            &[
+                (b"wtpt", &wp),
+                (b"rXYZ", &r_xyz),
+                (b"gXYZ", &g_xyz),
+                (b"bXYZ", &b_xyz),
+                (b"rTRC", tr),
+                (b"gTRC", tg),
+                (b"bTRC", tb),
+            ],
+        )
+    };
+    let src = parse_profile(&build(&id, &id, &id)).unwrap();
+    let partitions: [(&[u8], &[u8], &[u8], [f32; 3]); 5] = [
+        (&g2, &g2, &g2, [0.5, 0.5, 0.5]),
+        (&id, &g2, &g2, [0.25, 0.5, 0.5]),
+        (&g2, &g2, &id, [0.5, 0.5, 0.25]),
+        (&g2, &id, &g2, [0.5, 0.25, 0.5]),
+        (&id, &g2, &g4, [0.25, 0.5, std::f32::consts::FRAC_1_SQRT_2]),
+    ];
+    for (tr, tg, tb, expected) in partitions {
+        let dst = parse_profile(&build(tr, tg, tb)).unwrap();
+        let tf = F32Transform::compile(&src, &dst, Intent::RelativeColorimetric).unwrap();
+        let mut out = [0.0f32; 3];
+        tf.eval_pixel(&[0.25, 0.25, 0.25], &mut out);
+        for ch in 0..3 {
+            assert!((out[ch] - expected[ch]).abs() < 1e-3, "ch={ch} out={out:?} expected={expected:?}");
+        }
+    }
+
+    // Batched `mft1` and `mft2` decoding keeps exact `f32` bits and rejects truncated tags.
+    let mut mft1 = vec![0u8; 48];
+    mft1[0..4].copy_from_slice(b"mft1");
+    mft1[8..11].copy_from_slice(&[3, 3, 2]);
+    for i in 0..(3 * 256 + 24 + 3 * 256) {
+        mft1.push((i % 256) as u8);
+    }
+    let p1 = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft1)])).unwrap();
+    let c1 = p1.a2b0.unwrap().clut.unwrap().data;
+    assert_eq!(c1.len(), 24);
+    assert_eq!(c1[13].to_bits(), (13.0f32 * (1.0 / 255.0)).to_bits());
+    let p1_trunc = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft1[..mft1.len() - 1])])).unwrap();
+    assert!(p1_trunc.a2b0.is_none());
+
+    let mut mft2 = vec![0u8; 52];
+    mft2[0..4].copy_from_slice(b"mft2");
+    mft2[8..11].copy_from_slice(&[3, 3, 2]);
+    mft2[48..50].copy_from_slice(&3u16.to_be_bytes());
+    mft2[50..52].copy_from_slice(&4u16.to_be_bytes());
+    for i in 0u16..(3 * 3 + 24 + 3 * 4) {
+        let sample = if i == 9 { 257 } else { i.wrapping_mul(1031) };
+        mft2.extend_from_slice(&sample.to_be_bytes());
+    }
+    let p2 = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft2)])).unwrap();
+    let a2b2 = p2.a2b0.unwrap();
+    let c2 = a2b2.clut.as_ref().unwrap().data.as_slice();
+    assert_eq!(c2.len(), 24);
+    assert_eq!(c2[0].to_bits(), 0x3b80_8080);
+    assert_eq!(c2[5].to_bits(), (f32::from(14u16.wrapping_mul(1031)) * (1.0 / 65535.0)).to_bits());
+    assert!(matches!(&a2b2.b_curves.as_ref().unwrap()[0], ToneCurve::Lut(v) if v.len() == 4));
+    let p2_trunc = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft2[..mft2.len() - 1])])).unwrap();
+    assert!(p2_trunc.a2b0.is_none());
+}
+
+#[test]
+fn matrix_shaper_column_luts_match_reference_and_edge_cases() {
+    assert!(std::mem::size_of::<CompiledTransform>() <= 512);
+
+    // `encode_linear_clamped` maps NaN/-Inf/<=0.0 to 0 and >=1.0/+Inf to 255;
+    // `srgb_encode_linear` matches on finite values and NaN/-Inf while mapping +Inf to 0.
+    let srgb = crate::mips::srgb_table();
+    for v in [f32::NAN, f32::NEG_INFINITY, -1.0, -0.0, 0.0, 0.0f32.next_up(), f32::MIN_POSITIVE] {
+        assert_eq!(srgb.encode_linear_clamped(v), 0, "clamped({v:?})");
+        assert_eq!(crate::mips::srgb_encode_linear(v), 0, "linear({v:?})");
+    }
+    for v in [1.0f32.next_down(), 1.0, 1.5, f32::MAX] {
+        assert_eq!(srgb.encode_linear_clamped(v), 255, "clamped({v:?})");
+        assert_eq!(crate::mips::srgb_encode_linear(v), 255, "linear({v:?})");
+    }
+    assert_eq!(srgb.encode_linear_clamped(f32::INFINITY), 255);
+    assert_eq!(crate::mips::srgb_encode_linear(f32::INFINITY), 0);
+    for i in 0..=4096u32 {
+        let base = i as f32 / 4096.0;
+        for v in [base.next_down(), base, base.next_up()] {
+            let ref_u8 = crate::mips::srgb_encode_straight(v);
+            assert_eq!(srgb.encode_linear_clamped(v), ref_u8, "clamped({v:?})");
+            assert_eq!(crate::mips::srgb_encode_linear(v), ref_u8, "linear({v:?})");
+        }
+    }
+
+    let mut samples: Vec<[u8; 3]> = Vec::with_capacity(256 * 4 + 4096);
+    for v in 0..=u8::MAX {
+        samples.push([v, 0, 0]);
+        samples.push([0, v, 0]);
+        samples.push([0, 0, v]);
+        samples.push([v, v, v]);
+    }
+    for ri in 0..16u8 {
+        for gi in 0..16u8 {
+            for bi in 0..16u8 {
+                samples.push([ri * 17, gi * 17, bi * 17]);
+            }
+        }
+    }
+
+    for bytes in [icc_display_p3(), icc_prophoto()] {
+        let profile = parse_profile(&bytes).expect("valid matrix profile");
+        let rm = profile.rgb_matrix.as_ref().expect("rgb_matrix");
+        let src_to_xyz =
+            colorants_to_xyz_d50(rm.r_xyz, rm.g_xyz, rm.b_xyz, profile.wtpt, profile.chad).unwrap();
+        let m = mat3_to_f32(mat3_mul(xyz_d50_to_srgb(), src_to_xyz));
+        assert!(m[0][0] > 1.0 && m[1][0] < 0.0, "expected out-of-gamut matrix coefficients");
+        let lut_r: [f32; 256] = std::array::from_fn(|i| rm.r_trc.eval(i as f64 / 255.0) as f32);
+        let lut_g: [f32; 256] = std::array::from_fn(|i| rm.g_trc.eval(i as f64 / 255.0) as f32);
+        let lut_b: [f32; 256] = std::array::from_fn(|i| rm.b_trc.eval(i as f64 / 255.0) as f32);
+        let compiled = CompiledTransform::compile_rgb(&profile, TargetSpace::Srgb).unwrap();
+
+        let mut rgb = Vec::with_capacity(samples.len() * 3);
+        let mut rgba = Vec::with_capacity(samples.len() * 4 + 2);
+        let mut expected = Vec::with_capacity(samples.len() * 3);
+        for (idx, &[r, g, b]) in samples.iter().enumerate() {
+            rgb.extend_from_slice(&[r, g, b]);
+            rgba.extend_from_slice(&[r, g, b, (idx.wrapping_mul(37).wrapping_add(13) & 0xFF) as u8]);
+            let (lr, lg, lb) = (lut_r[r as usize], lut_g[g as usize], lut_b[b as usize]);
+            expected.push(crate::mips::srgb_encode_straight(m[0][0] * lr + m[0][1] * lg + m[0][2] * lb));
+            expected.push(crate::mips::srgb_encode_straight(m[1][0] * lr + m[1][1] * lg + m[1][2] * lb));
+            expected.push(crate::mips::srgb_encode_straight(m[2][0] * lr + m[2][1] * lg + m[2][2] * lb));
+        }
+        rgba.extend_from_slice(&[0xAA, 0x55]);
+
+        compiled.apply_rgb_in_place(&mut rgb);
+        compiled.apply_rgba_in_place(&mut rgba);
+        assert_eq!(rgb, expected, "apply_rgb_in_place must match reference with 0 LSB drift");
+        for idx in 0..samples.len() {
+            assert_eq!(&rgba[idx * 4..idx * 4 + 3], &expected[idx * 3..idx * 3 + 3]);
+            assert_eq!(rgba[idx * 4 + 3], (idx.wrapping_mul(37).wrapping_add(13) & 0xFF) as u8);
+        }
+        assert_eq!(&rgba[samples.len() * 4..], &[0xAA, 0x55]);
+
+        let mp = mat3_to_f32(mat3_mul(xyz_d50_to_display_p3(), src_to_xyz));
+        let mut retarget: Vec<u8> = (0..=u8::MAX).flat_map(|v| [v, 255 - v, v / 2]).collect();
+        assert!(compiled.apply_rgb_retargeted(&profile, TargetSpace::DisplayP3, &mut retarget));
+        for v in 0..=u8::MAX {
+            let (lr, lg, lb) = (lut_r[v as usize], lut_g[(255 - v) as usize], lut_b[(v / 2) as usize]);
+            let want = [
+                crate::mips::srgb_encode_straight(mp[0][0] * lr + mp[0][1] * lg + mp[0][2] * lb),
+                crate::mips::srgb_encode_straight(mp[1][0] * lr + mp[1][1] * lg + mp[1][2] * lb),
+                crate::mips::srgb_encode_straight(mp[2][0] * lr + mp[2][1] * lg + mp[2][2] * lb),
+            ];
+            let off = v as usize * 3;
+            assert_eq!(&retarget[off..off + 3], &want, "retargeted mismatch at {v}");
+        }
+    }
 }

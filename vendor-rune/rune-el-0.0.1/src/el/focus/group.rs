@@ -75,6 +75,49 @@ impl El {
         self
     }
 
+    /// Remembers the last focused item of this [`El::focus_group`] so `Tab` returning into the
+    /// group lands back on that item when it is still focusable and neither `focused` nor
+    /// [`Self::focus_group_active`] overrides it (`false` by default).
+    #[inline]
+    pub fn focus_group_memory(mut self, remember: bool) -> Self {
+        self.update_focus_extra(|f| f.group_memory = remember);
+        self
+    }
+
+    /// Nominates the item with [`El::key`] (or full node path) `key` as this [`El::focus_group`]'s
+    /// single `Tab` entry stop without altering `aria-selected` or `aria-checked` (unlike
+    /// [`El::focus_selected`]). Falls through to remembered/selected/first when missing or disabled.
+    #[inline]
+    pub fn focus_group_active(mut self, key: impl Into<String>) -> Self {
+        let s = key.into();
+        let val = (!s.is_empty()).then(|| std::sync::Arc::<str>::from(s));
+        self.update_focus_extra(|f| f.group_active = val);
+        self
+    }
+
+    /// Enables or disables wrap-around at the outer edge of an [`El::directional_focus`] container
+    /// (`false` by default, leaving edge presses to bubble to enclosing containers or handlers).
+    #[inline]
+    pub fn directional_focus_wrap(mut self, wrap: bool) -> Self {
+        self.update_focus_extra(|f| f.directional_wrap = wrap);
+        self
+    }
+
+    /// Controls whether this focusable element participates as a roving item of an enclosing
+    /// [`El::focus_group`] (`true` by default).
+    ///
+    /// Pass `false` for auxiliary sibling controls inside a focus-group container (such as a
+    /// sibling close button beside a `role="tab"` inside a `role="none"` wrapper) so they stay
+    /// independent `Tab` stops instead of joining the roving arrow-key group.
+    #[inline]
+    pub fn focus_group_item(mut self, member: bool) -> Self {
+        let opt_out = !member;
+        if opt_out || !self.cold.focus.is_empty() {
+            self.cold_mut().focus.group_opt_out = opt_out;
+        }
+        self
+    }
+
     /// Runs `f` with the newly focused item's [`FocusGroupMove`] whenever roving navigation moves
     /// focus inside this [`El::focus_group`] (arrows, `Home`, `End`, `PageUp`/`PageDown`, and
     /// type-select), across both eager and virtual focus groups.

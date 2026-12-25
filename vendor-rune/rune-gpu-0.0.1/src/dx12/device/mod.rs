@@ -1,404 +1,37 @@
-//! Zero-device DXGI adapter enumeration (`Dx12Instance`, `Dx12Adapter`) and concrete
-//! zero-vtable `Dx12Device` entry points.
+//! Concrete zero-vtable `Dx12Device` entry points, plus re-exported `Dx12Instance` and
+//! `Dx12Adapter`.
 
 #![allow(unsafe_code)]
 
+mod adapter;
 mod loader;
 
+pub use adapter::{Dx12Adapter, Dx12Instance};
 pub use loader::{CommandSignatures, D3d12Lib, DeviceKey, supports_d3d12_placed_suballocation};
 
-use std::ptr;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-use rune_win32::Win32::Foundation::{HWND, LUID};
+use rune_win32::Win32::Foundation::LUID;
 
-use crate::win_com::d3d12::*;
-use crate::win_com::dxgi::*;
-use crate::win_com::{
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
-    DxWrapper,
-};
+use crate::win_com::d3d12::{D3D12_RESOURCE_STATES, ID3D12Device, ID3D12Resource};
 
 pub(crate) use loader::{Dx12Counters, Dx12Live};
-use loader::{decode_adapter_name, query_allow_tearing, query_driver_version};
-use crate::error_hub::{DeviceLostCallback, ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 use crate::dx12::command::{Dx12CommandEncoder, Dx12QuerySet};
 use crate::dx12::descriptor_heap::{DescriptorHeapStats, DescriptorHeaps};
 use crate::dx12::pipeline::{
     Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupLayout, Dx12ComputePipeline,
-    Dx12ComputePipelineDescriptor, Dx12PipelineLayout, Dx12PipelineLayoutDescriptor,
-    Dx12RenderPipeline, Dx12RenderPipelineDescriptor,
+    Dx12ComputePipelineDescriptor, Dx12ComputePipelineRef, Dx12PipelineCache, Dx12PipelineLayout,
+    Dx12PipelineLayoutDescriptor, Dx12RenderPipeline, Dx12RenderPipelineDescriptor,
+    Dx12RenderPipelineRef, PipelineCacheIdentity, RootSignatureCache,
 };
 use crate::dx12::shader::{Dx12ShaderModule, ShaderError};
-use crate::dx12::swapchain::Dx12Surface;
-use crate::dx12::sync::{Dx12Queue, Dx12SyncState};
+use crate::dx12::sync::Dx12SyncState;
 use crate::dx12::upload::{
-    Dx12Buffer, Dx12MemoryAllocator, Dx12Sampler, Dx12Texture, MemoryStats, UploadRing,
-    UploadRingStats,
+    Dx12Buffer, Dx12MemoryAllocator, Dx12Sampler, Dx12Texture, MemoryStats, UploadRingStats,
 };
-use crate::dx12::{Dx12Error, set_debug_name};
+use crate::dx12::Dx12Error;
+use crate::error_hub::{DeviceLostCallback, ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types;
-
-/// Top-level direct DX12 instance owning the DXGI factory and System32 DLL handles.
-#[derive(Clone)]
-pub struct Dx12Instance {
-    pub(crate) lib: Arc<D3d12Lib>,
-    pub(crate) factory: IDXGIFactory4,
-    pub(crate) allow_tearing: bool,
-    pub(crate) waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
-}
-
-impl Dx12Instance {
-    /// Creates a DX12 instance using System32 `d3d12.dll` and `dxgi.dll` (zero compiler DLLs)
-    /// with the default `Wait` frame-latency waitable-object policy.
-    pub fn new(flags: types::InstanceFlags) -> Result<Self, Dx12Error> {
-        Self::new_inner(flags, types::Dx12UseFrameLatencyWaitableObject::Wait)
-    }
-
-    /// Creates a DX12 instance honoring `options` (applying environment overrides to instance
-    /// flags and the frame-latency waitable-object policy).
-    pub fn new_with_options(
-        flags: types::InstanceFlags,
-        options: &types::Dx12BackendOptions,
-    ) -> Result<Self, Dx12Error> {
-        let flags = flags.with_env();
-        let waitable_mode = options.latency_waitable_object.clone().with_env();
-        Self::new_inner(flags, waitable_mode)
-    }
-
-    fn new_inner(
-        flags: types::InstanceFlags,
-        waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
-    ) -> Result<Self, Dx12Error> {
-        let lib = D3d12Lib::load()?;
-        let validation = flags.intersects(
-            types::InstanceFlags::VALIDATION | types::InstanceFlags::GPU_BASED_VALIDATION,
-        );
-        if validation {
-            lib.enable_debug_layer();
-        }
-        let factory = lib.create_factory4(validation)?;
-        let allow_tearing = query_allow_tearing(&factory);
-        Ok(Self {
-            lib,
-            factory,
-            allow_tearing,
-            waitable_mode,
-        })
-    }
-
-    pub fn supports_allow_tearing(&self) -> bool {
-        self.allow_tearing
-    }
-
-    pub fn raw_factory(&self) -> &IDXGIFactory4 {
-        &self.factory
-    }
-
-    /// Returns whether this DXGI factory is still current (no display/adapter topology change).
-    pub fn is_current(&self) -> bool {
-        // SAFETY: `IsCurrent` is a read-only query on a live `IDXGIFactory4`.
-        unsafe { self.factory.IsCurrent() }
-    }
-
-    /// Zero-device DXGI adapter enumeration: reads ONLY `IDXGIAdapter1::GetDesc1()` without ever
-    /// calling `D3D12CreateDevice` (never wakes sleeping dGPUs or initializes WARP).
-    pub fn enumerate_adapters(&self) -> Vec<Dx12Adapter> {
-        let mut out = Vec::new();
-        for i in 0.. {
-            // SAFETY: `self.factory` is a live `IDXGIFactory4`; out-of-range returns `DXGI_ERROR_NOT_FOUND`.
-            let Ok(raw) = (unsafe { self.factory.EnumAdapters1(i) }) else {
-                break;
-            };
-            // SAFETY: `raw` is a live `IDXGIAdapter1`.
-            let Ok(desc) = (unsafe { raw.GetDesc1() }) else {
-                continue;
-            };
-            out.push(self.wrap_adapter(raw, desc));
-        }
-        out
-    }
-
-    /// Selects a single adapter matching `options` using zero-device DXGI enumeration.
-    pub fn request_adapter(
-        &self,
-        options: &types::RequestAdapterOptions<&Dx12Surface>,
-    ) -> Result<Dx12Adapter, Dx12Error> {
-        if options.force_fallback_adapter {
-            return self.request_warp_adapter();
-        }
-        if let Ok(factory6) = self.factory.cast::<IDXGIFactory6>() {
-            let pref = match options.power_preference {
-                types::PowerPreference::HighPerformance => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                types::PowerPreference::LowPower => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-                types::PowerPreference::None => DXGI_GPU_PREFERENCE_UNSPECIFIED,
-            };
-            for i in 0.. {
-                // SAFETY: `factory6` is a live `IDXGIFactory6`; out-of-range terminates the loop.
-                let Ok(raw) = (unsafe { factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, pref) })
-                else {
-                    break;
-                };
-                // SAFETY: `raw` is a live `IDXGIAdapter1`.
-                let Ok(desc) = (unsafe { raw.GetDesc1() }) else {
-                    continue;
-                };
-                let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
-                    || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C);
-                if !is_sw {
-                    return Ok(self.wrap_adapter(raw, desc));
-                }
-            }
-        }
-        let all = self.enumerate_adapters();
-        if let Some(hw) = all.iter().find(|a| !a.is_software) {
-            return Ok(hw.clone());
-        }
-        all.into_iter()
-            .next()
-            .ok_or(Dx12Error::MissingLibrary("no DXGI adapter available"))
-    }
-
-    /// Directly selects Microsoft's WARP software rasterizer via `EnumWarpAdapter` without
-    /// touching or waking any hardware adapter.
-    pub fn request_warp_adapter(&self) -> Result<Dx12Adapter, Dx12Error> {
-        // SAFETY: `EnumWarpAdapter` returns the system WARP `IDXGIAdapter1` without waking dGPUs.
-        let raw: IDXGIAdapter1 = unsafe { self.factory.EnumWarpAdapter() }
-            .map_err(|e| Dx12Error::from_win("EnumWarpAdapter", &e))?;
-        // SAFETY: `raw` is a live `IDXGIAdapter1`.
-        let desc = unsafe { raw.GetDesc1() }.map_err(|e| Dx12Error::from_win("GetDesc1(WARP)", &e))?;
-        Ok(self.wrap_adapter(raw, desc))
-    }
-
-    /// Creates a DX12 presentation surface targeting a Win32 `HWND`.
-    ///
-    /// # Safety
-    /// `hwnd` must be a valid Win32 window handle that outlives the returned [`Dx12Surface`].
-    pub unsafe fn create_surface_for_hwnd(
-        &self,
-        hwnd: HWND,
-    ) -> Dx12Surface {
-        Dx12Surface::for_hwnd(self.factory.clone(), self.allow_tearing, hwnd)
-            .with_waitable_mode(self.waitable_mode.clone())
-    }
-
-    /// Wraps a live `IDXGIAdapter1` enumerated from this instance's DXGI factory without creating
-    /// a D3D12 device.
-    pub fn wrap_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Option<Dx12Adapter> {
-        // SAFETY: `raw` is a live `IDXGIAdapter1`.
-        let desc = unsafe { raw.GetDesc1() }.ok()?;
-        Some(self.wrap_adapter(raw, desc))
-    }
-
-    fn wrap_adapter(&self, raw: IDXGIAdapter1, desc: DXGI_ADAPTER_DESC1) -> Dx12Adapter {
-        let name = decode_adapter_name(&desc);
-        let is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
-            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C);
-        let device_type = if is_software {
-            types::DeviceType::Cpu
-        } else if desc.DedicatedVideoMemory > 512 * 1024 * 1024 {
-            types::DeviceType::DiscreteGpu
-        } else {
-            types::DeviceType::IntegratedGpu
-        };
-        let mut info = types::AdapterInfo::new(device_type, types::Backend::Dx12);
-        info.name = name;
-        info.vendor = desc.VendorId;
-        info.device = desc.DeviceId;
-        if let Some([a, b, c, d]) = query_driver_version(&raw) {
-            info.driver_info = format!("{a}.{b}.{c}.{d}");
-        }
-        Dx12Adapter {
-            raw,
-            desc,
-            info,
-            is_software,
-            lib: Arc::clone(&self.lib),
-        }
-    }
-}
-
-/// Concrete DXGI adapter selected via zero-device enumeration.
-#[derive(Clone)]
-pub struct Dx12Adapter {
-    pub(crate) raw: IDXGIAdapter1,
-    pub(crate) desc: DXGI_ADAPTER_DESC1,
-    pub(crate) info: types::AdapterInfo,
-    pub(crate) is_software: bool,
-    pub(crate) lib: Arc<D3d12Lib>,
-}
-
-impl Dx12Adapter {
-    pub fn info(&self) -> &types::AdapterInfo {
-        &self.info
-    }
-
-    pub fn is_software(&self) -> bool {
-        self.is_software
-    }
-
-    pub fn luid(&self) -> LUID {
-        self.desc.AdapterLuid
-    }
-
-    pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 {
-        &self.raw
-    }
-
-    #[must_use]
-    pub fn get_info(&self) -> types::AdapterInfo {
-        self.info.clone()
-    }
-
-    #[must_use]
-    pub fn features(&self) -> types::Features {
-        types::Features::DUAL_SOURCE_BLENDING
-            | types::Features::TEXTURE_COMPRESSION_BC
-            | types::Features::TIMESTAMP_QUERY
-            | types::Features::IMMEDIATES
-    }
-
-    #[must_use]
-    pub fn limits(&self) -> types::Limits {
-        types::Limits::default()
-    }
-
-    #[must_use]
-    pub fn is_surface_supported(&self, _surface: &Dx12Surface) -> bool {
-        true
-    }
-
-    #[must_use]
-    pub fn get_texture_format_features(&self, format: types::TextureFormat) -> types::TextureFormatFeatures {
-        format.guaranteed_format_features(self.features())
-    }
-
-    #[must_use]
-    pub fn get_presentation_timestamp(&self) -> types::PresentationTimestamp {
-        types::PresentationTimestamp::INVALID_TIMESTAMP
-    }
-
-    /// Creates the `ID3D12Device` on THIS winning adapter only, initializes heaps, memory
-    /// allocator, upload ring, and queue. Does NOT create indirect `CommandSignatures` eagerly.
-    pub fn request_device(
-        &self,
-        desc: &types::DeviceDescriptor<types::Label<'_>>,
-    ) -> Result<(Dx12Device, Dx12Queue), Dx12Error> {
-        let levels = [
-            D3D_FEATURE_LEVEL_12_1,
-            D3D_FEATURE_LEVEL_12_0,
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-        ];
-        let mut last_err = None;
-        let mut raw_device = None;
-        for level in levels {
-            match self.lib.create_device(&self.raw, level) {
-                Ok(dev) => {
-                    raw_device = Some(dev);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let raw = raw_device
-            .ok_or_else(|| last_err.unwrap_or(Dx12Error::MissingLibrary("D3D12CreateDevice failed")))?;
-        set_debug_name(&raw, desc.label);
-
-        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-        // SAFETY: `arch` matches `D3D12_FEATURE_ARCHITECTURE`.
-        let is_uma = unsafe {
-            raw.CheckFeatureSupport(
-                D3D12_FEATURE_ARCHITECTURE,
-                ptr::from_mut(&mut arch).cast(),
-                size_of_val(&arch) as u32,
-            )
-        }
-        .is_ok()
-            && arch.UMA != 0;
-
-        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-        // SAFETY: `opts` matches `D3D12_FEATURE_D3D12_OPTIONS`.
-        unsafe {
-            raw.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS,
-                ptr::from_mut(&mut opts).cast(),
-                size_of_val(&opts) as u32,
-            )
-        }
-        .ok();
-        let driver_ver = query_driver_version(&self.raw);
-        let placed_suballoc_safe = supports_d3d12_placed_suballocation(
-            self.desc.VendorId,
-            self.desc.DeviceId,
-            is_uma,
-            opts.ResourceHeapTier,
-            driver_ver,
-            &self.info.name,
-        );
-
-        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
-            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
-            NodeMask: 0,
-        };
-        // SAFETY: creating the primary direct command queue on `raw`.
-        let queue_raw: ID3D12CommandQueue = unsafe { raw.CreateCommandQueue(&queue_desc) }
-            .map_err(|e| Dx12Error::from_win("CreateCommandQueue", &e))?;
-
-        let removed = Arc::new(AtomicBool::new(false));
-        let heaps = Arc::new(DescriptorHeaps::new(&raw)?);
-        let allocator = Dx12MemoryAllocator::new(placed_suballoc_safe);
-        let upload_ring = UploadRing::new();
-        let sync = Arc::new(Dx12SyncState::new(
-            raw.clone(),
-            queue_raw,
-            self.is_software,
-            upload_ring,
-            Arc::clone(&removed),
-        )?);
-
-        // SAFETY: `GetAdapterLuid` is a plain query on a live `ID3D12Device`.
-        let adapter_luid = unsafe { raw.GetAdapterLuid() };
-        let mut info = self.info.clone();
-        if !self.is_software {
-            info.device_type = if is_uma {
-                types::DeviceType::IntegratedGpu
-            } else {
-                types::DeviceType::DiscreteGpu
-            };
-        }
-        let features = types::Features::DUAL_SOURCE_BLENDING
-            | types::Features::TEXTURE_COMPRESSION_BC
-            | types::Features::TIMESTAMP_QUERY
-            | types::Features::IMMEDIATES
-            | desc.required_features;
-
-        let device = Dx12Device {
-            key: DeviceKey::next(),
-            raw,
-            adapter_luid,
-            vendor_id: self.desc.VendorId,
-            is_software: self.is_software,
-            is_uma,
-            info,
-            features,
-            limits: types::Limits::default(),
-            lib: Arc::clone(&self.lib),
-            heaps,
-            allocator,
-            sync: Arc::clone(&sync),
-            cmd_sigs: Arc::new(OnceLock::new()),
-            error_hub: ErrorHub::new(),
-            counters: Arc::new(Dx12Counters::default()),
-        };
-        let queue = Dx12Queue { sync };
-        Ok((device, queue))
-    }
-}
-
 
 /// Concrete zero-vtable DX12 GPU device.
 #[derive(Clone)]
@@ -407,7 +40,10 @@ pub struct Dx12Device {
     pub(crate) raw: ID3D12Device,
     pub(crate) adapter_luid: LUID,
     pub(crate) vendor_id: u32,
+    pub(crate) sub_sys_id: u32,
+    pub(crate) revision: u32,
     pub(crate) is_software: bool,
+    pub(crate) supports_pipeline_library: bool,
     pub(crate) is_uma: bool,
     pub(crate) info: types::AdapterInfo,
     pub(crate) features: types::Features,
@@ -417,6 +53,7 @@ pub struct Dx12Device {
     pub(crate) allocator: Arc<Dx12MemoryAllocator>,
     pub(crate) sync: Arc<Dx12SyncState>,
     pub(crate) cmd_sigs: Arc<OnceLock<CommandSignatures>>,
+    pub(crate) root_signatures: Arc<RootSignatureCache>,
     pub(crate) error_hub: Arc<ErrorHub>,
     pub(crate) counters: Arc<Dx12Counters>,
 }
@@ -462,7 +99,16 @@ impl Dx12Device {
     }
 
     pub fn destroy(&self) {
+        self.sync.trim_unused();
+        self.root_signatures.trim_unused();
         self.error_hub.destroy();
+    }
+
+    /// Drops idle pooled command allocators, closed command lists, excess recycled upload slabs,
+    /// and expired cached root-signature entries without touching in-flight GPU submissions.
+    pub fn trim_unused(&self) {
+        self.sync.trim_unused();
+        self.root_signatures.trim_unused();
     }
 
     pub fn record_error(&self, err: types::Error) {
@@ -648,21 +294,98 @@ impl Dx12Device {
         &self,
         desc: &Dx12PipelineLayoutDescriptor<'_>,
     ) -> Result<Dx12PipelineLayout, Dx12Error> {
-        Dx12PipelineLayout::new(&self.raw, &self.lib, desc)
+        Dx12PipelineLayout::new(&self.raw, &self.lib, &self.root_signatures, desc)
+    }
+
+    /// Stable adapter and driver identity encoded inside `RUNEDXC1` pipeline cache headers.
+    #[must_use]
+    pub fn pipeline_cache_identity(&self) -> PipelineCacheIdentity {
+        PipelineCacheIdentity::new(
+            self.vendor_id,
+            self.info.device,
+            self.sub_sys_id,
+            self.revision,
+            &self.info.driver_info,
+            &self.info.name,
+        )
+    }
+
+    /// Creates an `ID3D12PipelineLibrary`-backed cache, returning `(cache, rejected_initial_data)`.
+    #[must_use]
+    pub fn create_pipeline_cache(
+        &self,
+        label: types::Label<'_>,
+        initial_data: Option<&[u8]>,
+    ) -> (Dx12PipelineCache, bool) {
+        Dx12PipelineCache::new(
+            &self.raw,
+            self.key,
+            self.pipeline_cache_identity(),
+            self.supports_pipeline_library,
+            initial_data,
+            label,
+        )
+    }
+
+    fn check_pipeline_cache_device(&self, cache: Option<&Dx12PipelineCache>) -> Result<(), Dx12Error> {
+        if let Some(cache) = cache
+            && cache.device_key() != self.key
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "cross-device DX12 pipeline cache".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn create_render_pipeline(
         &self,
         desc: &Dx12RenderPipelineDescriptor<'_>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
-        Dx12RenderPipeline::new(&self.raw, desc)
+        self.create_render_pipeline_cached(desc, None)
+    }
+
+    pub fn create_render_pipeline_cached(
+        &self,
+        desc: &Dx12RenderPipelineDescriptor<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12RenderPipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12RenderPipeline::new_with_cache(&self.raw, desc, cache)
+    }
+
+    pub(crate) fn create_render_pipeline_cached_ref(
+        &self,
+        desc: &Dx12RenderPipelineRef<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12RenderPipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12RenderPipeline::new_with_cache_ref(&self.raw, desc, cache)
     }
 
     pub fn create_compute_pipeline(
         &self,
         desc: &Dx12ComputePipelineDescriptor<'_>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
-        Dx12ComputePipeline::new(&self.raw, desc)
+        self.create_compute_pipeline_cached(desc, None)
+    }
+
+    pub fn create_compute_pipeline_cached(
+        &self,
+        desc: &Dx12ComputePipelineDescriptor<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12ComputePipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12ComputePipeline::new_with_cache(&self.raw, desc, cache)
+    }
+
+    pub(crate) fn create_compute_pipeline_cached_ref(
+        &self,
+        desc: &Dx12ComputePipelineRef<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12ComputePipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12ComputePipeline::new_with_cache_ref(&self.raw, desc, cache)
     }
 
     pub fn create_command_encoder(
@@ -683,6 +406,7 @@ impl Dx12Device {
     /// completed buffer-map and work-done callbacks strictly OUTSIDE all internal locks.
     pub fn poll(&self, poll_type: types::PollType) -> Result<types::PollStatus, types::PollError> {
         self.error_hub.fire_pending_destroy_on_poll();
+        let published_before = self.sync.published_serial();
         let last_submitted = self.sync.fence.last_submitted();
         let wait_target = match &poll_type {
             types::PollType::Poll => None,
@@ -692,7 +416,7 @@ impl Dx12Device {
             } => {
                 let target = submission_index
                     .as_ref()
-                    .map_or(last_submitted, |s| s.index);
+                    .map_or(published_before, |s| s.index);
                 if target > last_submitted {
                     return Err(types::PollError::WrongSubmissionIndex(target, last_submitted));
                 }
@@ -722,14 +446,16 @@ impl Dx12Device {
             return Ok(types::PollStatus::Poll);
         };
 
-        self.sync.reap_and_run_callbacks(completed);
-        if let Some((target, _)) = wait_target
-            && target > 0
-            && !self.sync.wait_active_callbacks(target, deadline)
+        let Some((completed, published)) =
+            self.sync.drain_for_poll(completed, wait_target.map(|(t, _)| t), deadline)?
+        else {
+            return Ok(types::PollStatus::Poll);
+        };
+        if completed >= last_submitted
+            && published >= last_submitted
+            && !self.sync.has_pending_or_active_callbacks_le(last_submitted)
         {
-            return Err(types::PollError::Timeout);
-        }
-        if completed >= last_submitted {
+            self.sync.finish_pending_trim();
             Ok(types::PollStatus::QueueEmpty)
         } else if wait_target.is_some() {
             Ok(types::PollStatus::WaitSucceeded)

@@ -17,31 +17,31 @@ impl RuntimeCore {
     /// top-level virtual lists). Skips over virtual list subtrees in O(1) so large lists never
     /// allocate per-row entries.
     fn host_segments(&self, host: usize, order: &[usize]) -> Vec<Segment> {
-        let host_end = self.tree.subtree_end(host);
         let lists = self.top_level_virtual_lists(host);
         let mut out = Vec::new();
         let mut li = 0usize;
-        let mut j = host + 1;
         let mut last_mounted: Option<usize> = None;
 
         // If `host` itself is a virtual list, it is the sole segment.
         if let Some((ln, lp)) = lists.first()
             && *ln == host
         {
-            if let Some(len) = self.commit.virtuals.get(lp).map(|v| v.keys.len()).filter(|&n| n > 0) {
+            if let Some(len) = self.commit.virtuals.get(lp).map(|v| v.logical_item_count()).filter(|&n| n > 0) {
                 out.push(Segment::Virtual { list_node: *ln, list_path: lp.clone(), len });
             }
             return out;
         }
 
-        while j <= host_end {
+        let mut cur = self.tree.walk_preorder_skip(host);
+        cur.next();
+        while let Some(j) = cur.next() {
             if li < lists.len() && j == lists[li].0 {
                 let (ln, ref lp) = lists[li];
-                if let Some(len) = self.commit.virtuals.get(lp).map(|v| v.keys.len()).filter(|&n| n > 0) {
+                if let Some(len) = self.commit.virtuals.get(lp).map(|v| v.logical_item_count()).filter(|&n| n > 0) {
                     out.push(Segment::Virtual { list_node: ln, list_path: lp.clone(), len });
                     last_mounted = None;
                 }
-                j = self.tree.subtree_end(ln) + 1;
+                cur.skip_subtree(ln);
                 li += 1;
                 continue;
             }
@@ -52,10 +52,9 @@ impl RuntimeCore {
             {
                 out.push(Segment::Mounted(owner));
                 last_mounted = Some(owner);
-                j = self.tree.subtree_end(owner) + 1;
+                cur.skip_subtree(owner);
                 continue;
             }
-            j += 1;
         }
         out
     }
@@ -132,7 +131,7 @@ impl RuntimeCore {
             let cur = self.edit.selectable.pending_move.target().cloned()?;
             let host_valid = self
                 .live(&cur.host_path)
-                .is_some_and(|h| self.is_caret_row_stops_host(&self.tree.nodes[h]) && self.can_focus(h) && !self.node_disabled(h));
+                .is_some_and(|h| self.is_caret_row_stops_host(self.tree.node(h)) && self.can_focus(h) && !self.node_disabled(h));
             let current_index = self
                 .commit
                 .virtuals
@@ -273,6 +272,14 @@ impl RuntimeCore {
                     }
                 }
                 Some(Segment::Virtual { list_path, .. }) => {
+                    if self
+                        .commit
+                        .virtuals
+                        .get(&list_path)
+                        .is_some_and(|v| v.has_unhydrated_prefix() && vrow >= v.keys.len())
+                    {
+                        self.hydrate_virtual_prefix_to(app, &list_path, vrow.saturating_add(1));
+                    }
                     let row_key = self
                         .commit
                         .virtuals
@@ -327,7 +334,7 @@ impl RuntimeCore {
                     if self.enter_mounted_row(app, host, row_node, back, &order, ctx, tx) {
                         return true;
                     }
-                    let cur_len = self.commit.virtuals.get(&list_path).map_or(0, |v| v.keys.len());
+                    let cur_len = self.commit.virtuals.get(&list_path).map_or(0, |v| v.logical_item_count());
                     if back {
                         if let Some(prev) = vrow.checked_sub(1) {
                             vrow = prev.min(cur_len.saturating_sub(1));

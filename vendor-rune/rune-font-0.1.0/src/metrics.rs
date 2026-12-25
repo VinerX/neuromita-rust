@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::be::{
     F2Dot14, Fixed, GlyphId, i16_at, i32_at, slice_at, tags, tail_at, u8_at, u16_at, u32_at,
 };
@@ -8,6 +10,7 @@ use crate::var::has_non_zero_coords;
 
 const POST_V1: u32 = 0x0001_0000;
 const POST_V2: u32 = 0x0002_0000;
+const DEFAULT_GLYPH_NAME_COUNT: usize = 258;
 
 /// Parsed `head` (font header) table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,16 +320,12 @@ impl<'a> Post<'a> {
 
     /// Returns the lowest glyph ID carrying PostScript `name` in `post` formats 1.0 and 2.0.
     pub fn glyph_id_by_name(&self, name: &str) -> Option<u16> {
-        if !name.is_ascii() {
-            return None;
-        }
-        let std_idx = DEFAULT_GLYPH_NAMES
-            .iter()
-            .position(|&n| n == name)
-            .map(|i| i as u16);
+        if !name.is_ascii() { return None; }
+        let needle = name.as_bytes();
+        let std_idx = lookup_default_glyph_id(needle);
         match self.version {
             POST_V1 => std_idx,
-            POST_V2 => post_v2_glyph_id(self.data, std_idx, name.as_bytes()),
+            POST_V2 => post_v2_glyph_id(self.data, std_idx, needle),
             _ => None,
         }
     }
@@ -681,25 +680,15 @@ pub(crate) fn scaled_metrics(
 }
 
 fn post_v2_glyph_id(data: &[u8], std_idx: Option<u16>, needle: &[u8]) -> Option<u16> {
-    let num_glyphs = u16_at(data, 32)? as usize;
-    let indices_len = num_glyphs.checked_mul(2)?;
-    let indices = slice_at(data, 34, indices_len)?;
-    let strings = tail_at(data, 34 + indices_len)?;
-    let (mut first_extra, mut has_dup_extra) = (None, false);
-    let (mut pos, mut extra) = (0usize, 0usize);
-    while let Some(len) = u8_at(strings, pos).map(usize::from) {
-        let Some(raw) = slice_at(strings, pos + 1, len) else {
-            break;
-        };
-        let Ok(name_idx) = u16::try_from(DEFAULT_GLYPH_NAMES.len() + extra) else {
-            break;
-        };
-        if raw == needle {
-            if first_extra.is_none() {
-                first_extra = Some(name_idx);
-            } else {
-                has_dup_extra = true;
-            }
+    let indices = slice_at(data, 34, (u16_at(data, 32)? as usize).checked_mul(2)?)?;
+    let strings = tail_at(data, 34 + indices.len())?;
+    let (mut first_extra, mut dup_extras, mut pos, mut extra) = (None, Vec::new(), 0, 0);
+    while let Some(len) = u8_at(strings, pos).map(usize::from)
+        && let Some(raw) = slice_at(strings, pos + 1, len)
+        && let Ok(name_idx) = u16::try_from(DEFAULT_GLYPH_NAME_COUNT + extra)
+    {
+        if raw == needle && *first_extra.get_or_insert(name_idx) != name_idx {
+            dup_extras.push(name_idx);
         }
         pos += 1 + len;
         extra += 1;
@@ -707,63 +696,151 @@ fn post_v2_glyph_id(data: &[u8], std_idx: Option<u16>, needle: &[u8]) -> Option<
     if std_idx.is_none() && first_extra.is_none() {
         return None;
     }
-    for gid in 0..num_glyphs {
-        let idx = u16_at(indices, gid * 2)?;
-        if std_idx == Some(idx) || first_extra == Some(idx) {
-            return Some(gid as u16);
-        }
-        if has_dup_extra
-            && idx as usize >= DEFAULT_GLYPH_NAMES.len()
-            && post_extra_bytes(strings, idx as usize - DEFAULT_GLYPH_NAMES.len()) == Some(needle)
-        {
+    for (gid, pair) in indices.chunks_exact(2).enumerate() {
+        let idx = u16::from_be_bytes([pair[0], pair[1]]);
+        let dup = !dup_extras.is_empty() && dup_extras.binary_search(&idx).is_ok();
+        if std_idx == Some(idx) || first_extra == Some(idx) || dup {
             return Some(gid as u16);
         }
     }
     None
 }
 
-fn post_extra_bytes(strings: &[u8], target: usize) -> Option<&[u8]> {
-    let mut pos = 0usize;
-    for i in 0..=target {
-        let len = usize::from(u8_at(strings, pos)?);
-        let raw = slice_at(strings, pos + 1, len)?;
-        if i == target {
-            return Some(raw);
-        }
-        pos += 1 + len;
+/// Decodes `(shared_prefix, suffix_len, suffix_start)` from front-coded `hdr` at `pos`.
+#[inline] const fn decode_glyph_span(hdr: u8, s: &[u8], pos: usize) -> (usize, usize, usize) {
+    let (sh, lo) = ((hdr >> 4) as usize, (hdr & 0x0F) as usize);
+    if lo == 0x0F { (sh, s[pos] as usize, pos + 1) } else { (sh, lo + 1, pos) }
+}
+#[inline] fn glyph_block_head(b: usize) -> &'static [u8] {
+    let (_s, len, st) = decode_glyph_span(GLYPH_HEADERS[b * 16], &GLYPH_SUFFIXES, usize::from(GLYPH_BLOCK_OFFS[b]));
+    &GLYPH_SUFFIXES[st..st + len]
+}
+/// Looks up a standard Macintosh PostScript glyph name (`0..258`) in block-16 front-coded tables.
+fn lookup_default_glyph_id(needle: &[u8]) -> Option<u16> {
+    use core::cmp::Ordering::{Equal, Greater, Less};
+    if needle.is_empty() || needle.len() > 16 { return None; }
+    if needle == b"ccaron" { return Some(256); } if needle == b"dcroat" { return Some(257); }
+    let (mut lo, mut hi) = (0usize, 16usize);
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        match glyph_block_head(mid).cmp(needle) { Less => lo = mid + 1, Greater => hi = mid, Equal => return Some(u16::from(GLYPH_IDS[mid * 16])) }
+    }
+    if lo == 0 { return None; }
+    let (base, mut pos, mut buf) = ((lo - 1) * 16, usize::from(GLYPH_BLOCK_OFFS[lo - 1]), [0u8; 16]);
+    for idx in base..base + 16 {
+        let (sh, sl, st) = decode_glyph_span(GLYPH_HEADERS[idx], &GLYPH_SUFFIXES, pos);
+        let len = sh + sl; buf[sh..len].copy_from_slice(&GLYPH_SUFFIXES[st..st + sl]); pos = st + sl;
+        if idx == base { continue; }
+        match needle.cmp(&buf[..len]) { Less => return None, Equal => return Some(u16::from(GLYPH_IDS[idx])), Greater => {} }
     }
     None
 }
+#[rustfmt::skip] const GLYPH_BLOCK_OFFS_DATA: [u16; 16] = [0, 68, 144, 204, 261, 335, 416, 491, 575, 647, 737, 825, 919, 999, 1076, 1159];
+#[rustfmt::skip] const GLYPH_HEADERS_DATA: [u8; 256] = [6, 34, 0, 16, 20, 25, 23, 20, 19, 20, 0, 0, 20, 20, 37, 0, 4, 0, 20, 25, 23, 20, 17, 0, 0, 20, 0, 0, 20, 25, 23, 39, 5, 0, 0, 0, 20, 0, 0, 20, 0, 16, 20, 25, 23, 20, 19, 20, 5, 0, 0, 0, 0, 20, 37, 0, 19, 0, 20, 25, 23, 20, 0, 0, 0, 0, 20, 23, 0, 20, 0, 20, 25, 34, 23, 16, 20, 23, 19, 55, 4, 25, 84, 37,
+    16, 35, 0, 23, 32, 23, 84, 70, 116, 34, 38, 20, 0, 20, 34, 22, 21, 33, 24, 19, 34, 38, 22, 0, 20, 98, 20, 22, 5, 20, 38, 52, 0, 20, 25, 23, 20, 19, 22, 20, 20, 19, 17, 20, 9, 0, 16, 33, 16, 35, 18, 22, 49, 0, 20, 24, 19, 36, 116, 27, 13, 72, 148, 0, 26, 20, 0, 20, 25, 23, 20, 22, 37, 0, 0, 0, 3, 68, 24, 36, 20, 0, 20, 19, 16, 37, 0, 18, 30, 60, 37, 20,
+    9, 0, 20, 25, 23, 16, 20, 35, 17, 51, 54, 55, 25, 56, 20, 20, 0, 23, 53, 84, 55, 21, 50, 103, 55, 16, 18, 68, 21, 0, 22, 131, 7, 131, 131, 132, 83, 84, 88, 160, 0, 21, 24, 18, 0, 20, 37, 21, 8, 34, 17, 19, 19, 22, 23, 0, 19, 34, 87, 87, 19, 23, 17, 55, 0, 20, 25, 23, 20, 24, 0, 0, 0, 0, 20, 23, 17, 0, 20, 18];
+#[rustfmt::skip] const GLYPH_SUFFIXES_DATA: &[u8; 1225] = b".notdefullAEacutecircumflexdieresisgraveringtildeBCacutecaronedillaDDeltaEacutecircumflexdieresisgravethFGbreveHIacutecircumflexdieresisotaccentIgraveJKLslashMNtildeOEacutecircumflexdieresisgravemegaslashOtildePQRScaronedillaThornUacutecircumflexdieresisgraveVWXYacutedieres\
+    isZcaronaacutecircumflexutedieresisegravempersandppleroxequalaringsciicircumtildeterisktildebackslashrraceleftrightketleftrighteveokenbarulletcacuteroncedillaedillantircumflexolonmmapyrighturrencydaggerdblegreeieresisdivideollartaccentlessieacutecircumflexdieresisgraveightllipsismdashndashqualthxclamexclamdownfivelorinourraction\
+    ncgbreveermandblsraveeaterequaluillemotleftguillemotrightsinglleftrighthungarumlautypheniacutecircumflexdieresisgravenfinitytegraljkllessequalogicalnotzengeslashmacroninusultiplynineonbreakingspacemarkingreturntequaltildenumbersignoacutecircumflexdieresisegonekravenehalfquartersuperiorrdfemininemasculineslashtildeparagraphenleft\
+    righttialdiffercentiodcenteredthousandilusminusroductquestiondownquotedblbaseleftrightleftrightsinglbaseeradicalegisteredingscaronedillaectionsemicolonvenixlashpaceterlingummationthornreequarterssuperiorilderademarkwosuperioruacutecircumflexdieresisgravenderscorevwxyacutedieresisenzcaronero";
+#[rustfmt::skip] const GLYPH_IDS_DATA: [u8; 256] = [0, 1, 36, 144, 201, 199, 98, 173, 99, 174, 37, 38, 253, 255, 100, 39, 168, 40, 101, 200, 202, 203, 233, 41, 42, 248, 43, 44, 204, 205, 206, 250, 207, 45, 46, 47, 226, 48, 49, 102, 50, 176, 208, 209, 103, 211, 159, 145, 175, 51, 52, 53, 54, 228, 251, 55, 237, 56, 212, 213, 104, 214, 57, 58, 59, 60, 235, 187, 61, 230, 68, 105, 107, 141, 108, 160, 106, 9, 210, 167, 110, 65,
+    97, 13, 35, 109, 69, 63, 95, 94, 96, 62, 64, 219, 232, 135, 70, 254, 225, 111, 222, 132, 216, 29, 15, 139, 189, 71, 130, 194, 131, 142, 184, 7, 220, 215, 72, 112, 114, 115, 113, 27, 171, 179, 178, 32, 234, 4, 163, 73, 192, 24, 193, 166, 23, 188, 247, 74, 249, 137, 67, 33, 149, 169, 170, 190, 191, 75, 223, 16, 76, 116, 118, 119, 117, 146, 156, 77, 78, 79, 31, 148, 164, 185, 227, 80, 218, 239, 151, 240, 81, 28, 172, 2,
+    143, 120, 6, 82, 121, 123, 124, 177, 224, 122, 20, 244, 245, 241, 157, 158, 161, 125, 83, 136, 11, 12, 152, 8, 17, 195, 198, 155, 14, 147, 154, 84, 34, 162, 5, 197, 180, 181, 182, 183, 196, 10, 85, 165, 138, 221, 86, 229, 252, 134, 30, 26, 25, 18, 3, 133, 153, 87, 238, 22, 246, 243, 217, 140, 21, 242, 88, 126, 128, 129, 127, 66, 89, 90, 91, 92, 236, 186, 150, 93, 231, 19];
+static GLYPH_BLOCK_OFFS: [u16; 16] = GLYPH_BLOCK_OFFS_DATA;
+static GLYPH_HEADERS: [u8; 256] = GLYPH_HEADERS_DATA;
+static GLYPH_SUFFIXES: [u8; 1225] = *GLYPH_SUFFIXES_DATA;
+static GLYPH_IDS: [u8; 256] = GLYPH_IDS_DATA;
+const _: () = {
+    let (mut seen, mut prev, mut plen, mut pos, mut i) = ([false; 256], [0u8; 16], 0usize, 0usize, 0usize);
+    while i < 256 {
+        assert!(pos < GLYPH_SUFFIXES_DATA.len()); let (sh, sl, st) = decode_glyph_span(GLYPH_HEADERS_DATA[i], GLYPH_SUFFIXES_DATA, pos);
+        assert!(i % 16 != 0 || (sh == 0 && GLYPH_BLOCK_OFFS_DATA[i / 16] as usize == pos));
+        assert!(sh <= plen && sl >= 1 && sh + sl <= 16 && st + sl <= GLYPH_SUFFIXES_DATA.len());
+        let (mut cur, mut k, len) = (prev, 0usize, sh + sl);
+        while k < sl { let b = GLYPH_SUFFIXES_DATA[st + k]; assert!(b.is_ascii()); cur[sh + k] = b; k += 1; }
+        if i > 0 {
+            let (mut m, lim) = (0usize, if plen < len { plen } else { len }); while m < lim && prev[m] == cur[m] { m += 1; }
+            assert!(if m < lim { prev[m] < cur[m] } else { plen < len });
+        }
+        let gid = GLYPH_IDS_DATA[i] as usize; assert!(!seen[gid]); seen[gid] = true;
+        (prev, plen, pos, i) = (cur, len, st + sl, i + 1);
+    }
+    assert!(pos == GLYPH_SUFFIXES_DATA.len());
+};
 
-#[rustfmt::skip]
-const DEFAULT_GLYPH_NAMES: [&str; 258] = [
-    ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar",
-    "percent", "ampersand", "quotesingle", "parenleft", "parenright", "asterisk", "plus", "comma",
-    "hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six", "seven",
-    "eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B",
-    "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U",
-    "V", "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum",
-    "underscore", "grave", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n",
-    "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
-    "asciitilde", "Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis",
-    "aacute", "agrave", "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute",
-    "egrave", "ecircumflex", "edieresis", "iacute", "igrave", "icircumflex", "idieresis", "ntilde",
-    "oacute", "ograve", "ocircumflex", "odieresis", "otilde", "uacute", "ugrave", "ucircumflex",
-    "udieresis", "dagger", "degree", "cent", "sterling", "section", "bullet", "paragraph",
-    "germandbls", "registered", "copyright", "trademark", "acute", "dieresis", "notequal", "AE",
-    "Oslash", "infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu", "partialdiff",
-    "summation", "product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae",
-    "oslash", "questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal",
-    "Delta", "guillemotleft", "guillemotright", "ellipsis", "nonbreakingspace", "Agrave", "Atilde",
-    "Otilde", "OE", "oe", "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft",
-    "quoteright", "divide", "lozenge", "ydieresis", "Ydieresis", "fraction", "currency",
-    "guilsinglleft", "guilsinglright", "fi", "fl", "daggerdbl", "periodcentered", "quotesinglbase",
-    "quotedblbase", "perthousand", "Acircumflex", "Ecircumflex", "Aacute", "Edieresis", "Egrave",
-    "Iacute", "Icircumflex", "Idieresis", "Igrave", "Oacute", "Ocircumflex", "apple", "Ograve",
-    "Uacute", "Ucircumflex", "Ugrave", "dotlessi", "circumflex", "tilde", "macron", "breve",
-    "dotaccent", "ring", "cedilla", "hungarumlaut", "ogonek", "caron", "Lslash", "lslash",
-    "Scaron", "scaron", "Zcaron", "zcaron", "brokenbar", "Eth", "eth", "Yacute", "yacute", "Thorn",
-    "thorn", "minus", "multiply", "onesuperior", "twosuperior", "threesuperior", "onehalf",
-    "onequarter", "threequarters", "franc", "Gbreve", "gbreve", "Idotaccent", "Scedilla",
-    "scedilla", "Cacute", "cacute", "Ccaron", "ccaron", "dcroat",
-];
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::{DEFAULT_GLYPH_NAME_COUNT, POST_V1, POST_V2, Post, post_v2_glyph_id};
+
+    fn default_glyph_name(idx: usize) -> Option<&'static str> {
+        super::metrics_fast_tests::DEFAULT_GLYPH_NAMES.get(idx).copied()
+    }
+
+    fn make_post_v2(indices: &[u16], extra_names: &[&str], tail: &[u8]) -> Vec<u8> {
+        let mut data = vec![0u8; 32];
+        data[..4].copy_from_slice(&POST_V2.to_be_bytes());
+        data.extend_from_slice(&(indices.len() as u16).to_be_bytes());
+        for &idx in indices {
+            data.extend_from_slice(&idx.to_be_bytes());
+        }
+        for &name in extra_names {
+            data.push(name.len() as u8);
+            data.extend_from_slice(name.as_bytes());
+        }
+        data.extend_from_slice(tail);
+        data
+    }
+
+    #[test]
+    fn default_glyph_name_bounds_and_spots() {
+        assert_eq!(default_glyph_name(0), Some(".notdef"));
+        assert_eq!(default_glyph_name(2), Some("nonmarkingreturn"));
+        assert_eq!(default_glyph_name(36), Some("A"));
+        assert_eq!(default_glyph_name(257), Some("dcroat"));
+        assert_eq!(default_glyph_name(DEFAULT_GLYPH_NAME_COUNT), None);
+        assert_eq!(default_glyph_name(usize::MAX), None);
+        let mut v1 = [0u8; 32];
+        v1[..4].copy_from_slice(&POST_V1.to_be_bytes());
+        let post = Post::parse(&v1).unwrap();
+        for i in 0..DEFAULT_GLYPH_NAME_COUNT {
+            assert_eq!(post.glyph_id_by_name(default_glyph_name(i).unwrap()), Some(i as u16));
+        }
+        for miss in ["", ".notde", ".notdef0", "uni20AC", "zzzz"] {
+            assert_eq!(post.glyph_id_by_name(miss), None);
+        }
+    }
+
+    #[test]
+    fn post_v2_duplicate_extras_and_lowest_gid() {
+        let single = make_post_v2(&[0, 258], &["solo"], &[]);
+        assert_eq!(post_v2_glyph_id(&single, None, b"solo"), Some(1));
+        assert_eq!(post_v2_glyph_id(&single, None, b"nope"), None);
+
+        let extras = [
+            "x", "dup", "y", "dup", "z", "dup", "dup", "dup", "dup", "dup", "dup", "dup", "dup",
+        ];
+        let data = make_post_v2(&[0, 270, 261, 259], &extras, &[]);
+        assert_eq!(post_v2_glyph_id(&data, None, b"dup"), Some(1));
+        assert_eq!(post_v2_glyph_id(&data, None, b"x"), None);
+
+        // Lowest gid wins across std_idx, first_extra, and later duplicate extras.
+        let dup_std = make_post_v2(&[260, 36, 258, 259], &["A", "other", "A"], &[]);
+        assert_eq!(Post::parse(&dup_std).unwrap().glyph_id_by_name("A"), Some(0));
+        let std_first = make_post_v2(&[36, 260, 258], &["A", "other", "A"], &[]);
+        assert_eq!(Post::parse(&std_first).unwrap().glyph_id_by_name("A"), Some(0));
+        let first_wins = make_post_v2(&[1, 258, 36, 260], &["A", "other", "A"], &[]);
+        assert_eq!(Post::parse(&first_wins).unwrap().glyph_id_by_name("A"), Some(1));
+
+        // Out-of-range and truncated trailing Pascal strings are ignored.
+        let trunc = make_post_v2(&[999, 260, 259, 258], &["dup", "dup"], &[8, b'd', b'u', b'p']);
+        assert_eq!(post_v2_glyph_id(&trunc, None, b"dup"), Some(2));
+        let only_bad = make_post_v2(&[999, 260], &["dup", "dup"], &[8, b'd', b'u', b'p']);
+        assert_eq!(post_v2_glyph_id(&only_bad, None, b"dup"), None);
+    }
+}
+#[cfg(test)]
+#[path = "metrics_fast_tests.rs"]
+mod metrics_fast_tests;

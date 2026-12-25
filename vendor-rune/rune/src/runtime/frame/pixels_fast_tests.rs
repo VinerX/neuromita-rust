@@ -1,3 +1,4 @@
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -96,19 +97,19 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
     Presented::record(&mut presented, &rt, &cfg, false);
 
     let paint0 = rt.core().paint_count();
-    let total_nodes = rt.core().tree.nodes.len() as u32;
+    let total_nodes = rt.core().tree.live_len() as u32;
     let stream_inst = rt
         .core()
         .instances
         .iter()
-        .find(|q| q.params[1] == KIND_IMAGE && q.rect[0] == 40.0)
+        .find(|q| q.kind() == Some(crate::render::Kind::Image) && q.rect[0] == 40.0)
         .copied()
         .expect("stream KIND_IMAGE");
     let steady_inst = rt
         .core()
         .instances
         .iter()
-        .find(|q| q.params[1] == KIND_IMAGE && q.rect[0] == 200.0)
+        .find(|q| q.kind() == Some(crate::render::Kind::Image) && q.rect[0] == 200.0)
         .copied()
         .expect("steady KIND_IMAGE");
     let stream_slot = [
@@ -125,7 +126,7 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
     stream.set(16, 16, green.clone());
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(rt.core().paint_count(), paint0, "same-size Pixels::set must skip full build()");
-    assert_eq!(rt.core().paint.fast.pixels_build_skips, 1);
+    assert_eq!(rt.core().paint.fast.or_init().pixels_build_skips, 1);
     assert_eq!(
         (rt.core().cache_counts().paint_hits, rt.core().cache_counts().paint_misses),
         (total_nodes, 0),
@@ -162,7 +163,7 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
     stream.update_rects(16, 16, &fb, &[[4, 6, 4, 3]]);
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(rt.core().paint_count(), paint0, "update_rects must skip full build()");
-    assert_eq!(rt.core().paint.fast.pixels_build_skips, 2);
+    assert_eq!(rt.core().paint.fast.or_init().pixels_build_skips, 2);
     match rt.core().images.dirty_images() {
         DirtyImages::Rects(rects) => {
             assert_eq!(rects.len(), 1);
@@ -189,13 +190,13 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
         assert_eq!(uploads.len(), 1);
         assert_eq!(uploads[0].1, stream_slot);
     }
-    assert_eq!(rt.core().paint.fast.pixels_build_skips, 6);
+    assert_eq!(rt.core().paint.fast.or_init().pixels_build_skips, 6);
     // Steady sibling's instance and slot never moved.
     assert_eq!(
         rt.core()
             .instances
             .iter()
-            .find(|q| q.params[1] == KIND_IMAGE && q.rect[0] == 200.0)
+            .find(|q| q.kind() == Some(crate::render::Kind::Image) && q.rect[0] == 200.0)
             .map(bytemuck::bytes_of),
         Some(bytemuck::bytes_of(&steady_inst)),
     );
@@ -253,7 +254,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
     let prev = rt.core().instances.clone();
     let stream_idx = prev
         .iter()
-        .position(|q| q.params[1] == KIND_IMAGE && q.rect[0] == 40.0)
+        .position(|q| q.kind() == Some(crate::render::Kind::Image) && q.rect[0] == 40.0)
         .expect("stream instance index");
     let mut damage = Damage::default();
     let atlas = GlyphAtlas::of(&rt.core().text.atlas);

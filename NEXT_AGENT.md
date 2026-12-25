@@ -2654,3 +2654,11 @@ Separate Sandbox cancellation fixture still fails on TCP EOF. Three character ex
 Removed 14 unused Slint vendor packages. No tracked .slint files remain. Locked offline metadata and the default debug build succeeded. Windows exports sync the staged file and publish with MoveFileExW write-through without replacement. A race test confirms that a competing destination survives. The Sandbox cancellation fixture waits for the server to accept the retry before cancellation. All four prior failures passed in the full sequential run.
 
 Core 954 passed / 18 ignored, desktop 421 passed / 11 ignored, 28 integration targets 177 passed, architecture audit 10 passed. No live GUI or device checks in this pass. Earlier project-wide fmt and Clippy findings remain outside this verification.
+
+## 2026-12-25 — Rune dev fe9b5cfd5, Windows
+
+Updated 235496cf56d034f35b70ad5f64c49f50462deba6 to fe9b5cfd5409a32d66958d3ecad4645197ae2c75. Cargo generated 62 Git packages. All 10,213 files match their Cargo checksum manifests. No local PaintKeep exception. Rust 1.100.0, locked and offline, debug assertions enabled.
+
+- `cargo test --locked --offline --test rune_paintkeep_scroll -- --nocapture --test-threads=1` passed all three tests. Original strokes, repeated wheel and exact-offset round trips at 1x and 1.25x produced 16 comparisons. No failing fields, max deviation 0 device pixels, no drift across phases, no instance count changes.
+- Rune removed the explicit RetainedLayer API. Release feed and guide now use ScrollSpec directly. Tests compare strict painting to actual PaintKeep copies for wheel, interactions, feed replacement, resize and language changes. The gallery keeps its standard viewport. The old compositor pose and view-commit counters are no longer available. No equivalent native performance claim.
+- `cargo test --locked --offline --bin neuromita -- scroll_tests:: scroll_probe:: paintkeep_ sandbox_inspector_ --test-threads=1` selected GUI checks passed (14 passed, two opt-in diagnostics). CPU raster and headless checks do not establish native GPU or Unity Play Mode acceptance.

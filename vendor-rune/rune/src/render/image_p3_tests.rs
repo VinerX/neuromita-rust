@@ -4,8 +4,7 @@
 use std::sync::Arc;
 
 use crate::render::{
-    Gpu, KIND_IMAGE, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, cpu_boot,
-    instance::shader_consts as sc,
+    Gpu, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, cpu_boot, instance::shader_consts as sc,
 };
 use crate::{Color, ColorGamut, Env, ImageCache, ImageFilter, Pixels, PixelsWrap, Runtime, el, row};
 
@@ -87,7 +86,7 @@ fn display_p3_image_renders_unclamped_on_rgba16float_matching_color_p3() {
     rt.frame(0.0);
 
     // Verify paint emitted IMAGE_FLAG_PREMULTIPLIED | IMAGE_FLAG_DISPLAY_P3 on both image instances.
-    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
     assert_eq!(imgs.len(), 2);
     assert_eq!(
         imgs[0].params[2] as u32,
@@ -230,7 +229,7 @@ fn display_p3_image_srgb_blend_converts_in_linear_light_and_matches_cpu_boot() {
 
     // 2. Render on CPU (`cpu_boot::paint`, `srgb_blend = true`).
     let mut cpu_bgra = vec![0u8; (w * h * 4) as usize];
-    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).srgb_blend(true);
+    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None, "Display P3 images must stay CPU-boot paintable");
     cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_bgra, w, h), 1).unwrap();
 
@@ -378,7 +377,7 @@ fn display_p3_pixels_set_shared_and_set_gamut_render_matching_color_p3_and_png()
     rt.set_srgb_blend(false);
     rt.frame(0.0);
 
-    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
     assert_eq!(imgs.len(), 4);
     assert_eq!(imgs[0].params[2] as u32, sc::IMAGE_FLAG_NEAREST | sc::IMAGE_FLAG_DISPLAY_P3);
     assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_NEAREST | sc::IMAGE_FLAG_DISPLAY_P3);
@@ -465,7 +464,7 @@ fn display_p3_pixels_set_shared_and_set_gamut_render_matching_color_p3_and_png()
 
     let mut cpu_bgra = vec![0u8; (sw * sh * 4) as usize];
     let scene = cpu_boot::Scene::new(&rt_srgb.instances, &rt_srgb.text.atlas, &rt_srgb.images, (sw, sh), clear)
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt_srgb.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None);
     cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_bgra, sw, sh), 1).unwrap();
 

@@ -4,9 +4,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::present::{
-    PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
-};
 use crate::{
     App, AppSpec, CloseResponse, Color, Cx, Direction, El, Env, GesturePhase, GrowthSpec,
     QuitReason, QuitResponse, Runtime, ScrollPos, ScrollSource, ScrollSpec, TextEdit, TextStyle,
@@ -16,14 +13,14 @@ use crate::{
 fn scroll_y<S>(rt: &Runtime<S>, key: &str) -> f64 {
     let core = rt.core();
     let i = core.live_named(None, key).expect("live scroll viewport");
-    let id = core.tree.nodes[i].id;
+    let id = core.tree.node(i).id;
     core.semantic_view().scroll_state(id).map_or(0.0, |st| st.offset)
 }
 
 fn scroll_x<S>(rt: &Runtime<S>, key: &str) -> f64 {
     let core = rt.core();
     let i = core.live_named(None, key).expect("live scroll viewport");
-    let id = core.tree.nodes[i].id;
+    let id = core.tree.node(i).id;
     core.semantic_view().scroll_state(id).map_or(0.0, |st| st.x.offset)
 }
 
@@ -723,7 +720,7 @@ fn read_scroll_offset_none_for_missing_unmounted_exiting_and_runs_in_close_quit(
 
     // An exiting or unmounted descendant still present in tree.nodes must never resolve to its
     // surviving ancestor scroll viewport.
-    let body_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("body")).unwrap().id;
+    let body_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("body")).unwrap().id;
     rt.core_mut().scene.remove(body_id);
     assert_eq!(read_now(&mut rt, "body"), None);
     assert_eq!(read_now(&mut rt, "vp").map(|p| p.offset), Some([0.0, 80.0]));
@@ -778,92 +775,6 @@ fn read_scroll_offset_none_for_missing_unmounted_exiting_and_runs_in_close_quit(
     assert_eq!(rt_q.request_quit(QuitReason::Unknown), QuitResponse::Quit);
     assert_eq!(rt_q.state.on_quit.map(|p| p.offset), Some([0.0, 110.0]));
     assert_eq!(rt_q.state.on_close.map(|p| p.offset), Some([0.0, 110.0]));
-}
-
-#[test]
-fn read_scroll_offset_does_not_block_pose_only_scrolling() {
-    const BG: Color = Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 };
-    const ROW_A: Color = Color { r: 0.82, g: 0.24, b: 0.28, a: 1.0 };
-
-    #[derive(Default)]
-    struct PoseState {
-        with_observer: bool,
-        pos: Option<ScrollPos>,
-    }
-
-    fn pose_view(s: &PoseState, _: &mut Cx<PoseState>) -> El {
-        let rows = (0..12).map(|i| el().key(format!("r{i}")).size(120.0, 30.0).fill(ROW_A));
-        let spec = RetainedLayerSpec::new(RetainedLayerId(77)).with_scroll(
-            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 360.0), 0.0),
-        );
-        let mut vp = col()
-            .key("vp")
-            .absolute(0.0, 0.0)
-            .size(120.0, 120.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .children(rows)
-            .retained_layer(spec);
-        if s.with_observer {
-            vp = vp.on_scroll_offset(|_| {});
-        }
-        el().w_full().h_full().fill(BG).child(vp)
-    }
-
-    // Without on_scroll_offset: arm PoseOnly, run a headless PoseOnly wheel scroll step, read via
-    // update_if(..., false) + live_only without dirtying commit, and run another PoseOnly step.
-    let mut rt = Runtime::new(PoseState::default(), pose_view, (300.0, 200.0), Env::new(true, 1.0));
-    let _ = rt.frame(0.0);
-    {
-        let bridge = rt.core_mut().paint.present.as_deref_mut().expect("present bridge");
-        let frame = bridge.latest_frame().expect("latest frame");
-        let (armed, _) = bridge
-            .plan_arm_single_layer(&frame, [300, 200], 1, 1)
-            .expect("viewport without on_scroll_offset must arm PoseOnly");
-        let _ = bridge.commit_armed_pose(armed);
-    }
-    rt.wheel_event(
-        WheelEvent::new(0.0, -30.0).at(60.0, 60.0).phase(GesturePhase::Began).precise(true).notch(false),
-    );
-    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
-    let plan1 = rt.core_mut().step_retained_pose_only([300, 200], 1, 1).expect("PoseOnly step 1");
-    assert_eq!(plan1.projection, [0.0, 30.0, 0.0, 0.0]);
-    rt.core_mut().paint.present.as_deref_mut().unwrap().note_pose_submit_succeeded(plan1.encoded_frame_id);
-
-    let stale = rt.update_if(|_, tx| {
-        tx.read_scroll_offset("vp", |s: &mut PoseState, p, tx| {
-            s.pos = p;
-            tx.live_only();
-        });
-        false
-    });
-    assert!(!stale, "live_only read_scroll_offset in update_if(false) must not dirty commit");
-    assert_eq!(
-        rt.state.pos,
-        Some(ScrollPos::from_parts([0.0, 30.0], [0.0, 240.0], [120.0, 120.0], [120.0, 120.0], Direction::Ltr, ScrollSource::None))
-    );
-    rt.wheel_event(
-        WheelEvent::new(0.0, -24.0).at(60.0, 60.0).phase(GesturePhase::Moved).precise(true).notch(false),
-    );
-    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
-    let plan2 = rt.core_mut().step_retained_pose_only([300, 200], 1, 1).expect("PoseOnly step 2");
-    assert_eq!(plan2.projection, [0.0, 54.0, 0.0, 0.0]);
-    rt.core_mut().paint.present.as_deref_mut().unwrap().note_pose_submit_succeeded(plan2.encoded_frame_id);
-    assert_eq!(rt.present_pose_telemetry().pose_only_frames, 2);
-
-    // Contrast: attaching on_scroll_offset blocks PoseOnly with UnsupportedSubtree.
-    let mut rt_obs = Runtime::new(
-        PoseState { with_observer: true, pos: None },
-        pose_view,
-        (300.0, 200.0),
-        Env::new(true, 1.0),
-    );
-    let _ = rt_obs.frame(0.0);
-    let bridge = rt_obs.core().paint.present.as_deref().expect("present bridge");
-    let frame = bridge.latest_frame().expect("latest frame");
-    assert_eq!(
-        bridge.plan_arm_single_layer(&frame, [300, 200], 1, 1),
-        Err(PoseRejectReason::UnsupportedSubtree),
-    );
 }
 
 #[test]

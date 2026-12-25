@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Cursor, El, LiveRegion, Tx, el, text};
+use rune::{BoolHandler, Cursor, El, KeyHandler, LiveRegion, TxHandler, el, text};
 
 use super::geometry::rects_intersect;
+use super::groups::build_node_index;
 use super::look::NodeGraphLook;
 use super::navigation::KeyTarget;
 use super::state::NodeGraphState;
 use super::types::{GraphEdge, GraphEdgeId, GraphNodeId};
-use super::view::{EdgeLabelPressCallback, SharedCtx};
+use super::view::{NodeGraphEdgeLabelPressHandler, SharedCtx};
 
 /// Minimum scale factor at which midpoint edge label badges are rendered.
 pub(super) const EDGE_LABEL_MIN_SCALE: f32 = 0.45;
@@ -39,17 +40,24 @@ pub fn edge_el_key(graph_key: &str, edge_id: &GraphEdgeId) -> String {
 
 /// Resolves an edge's accessible name: its non-blank label when present, otherwise
 /// `"From {source title} to {target title}"` (falling back to node IDs for blank titles).
-fn edge_accessible_name(state: &NodeGraphState, edge: &GraphEdge) -> String {
+fn edge_accessible_name(
+    state: &NodeGraphState,
+    node_index: &HashMap<&GraphNodeId, usize>,
+    edge: &GraphEdge,
+) -> String {
     if let Some(label) = edge.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return label.to_owned();
     }
-    let from_name = state
-        .node(&edge.from.node)
+    let nodes = state.nodes();
+    let from_name = node_index
+        .get(&edge.from.node)
+        .and_then(|&i| nodes.get(i))
         .map(|n| n.title.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| edge.from.node.as_str());
-    let to_name = state
-        .node(&edge.to.node)
+    let to_name = node_index
+        .get(&edge.to.node)
+        .and_then(|&i| nodes.get(i))
         .map(|n| n.title.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| edge.to.node.as_str());
@@ -77,13 +85,13 @@ pub(super) fn default_headless_edge_label(
     pill
 }
 
-fn wire_edge_select_button<S: 'static>(
+fn wire_edge_select_button(
     base: El,
     edge_id: GraphEdgeId,
     name: String,
     selected: bool,
     reveal_rect: [f32; 4],
-    shared: &Rc<SharedCtx<S>>,
+    shared: &Rc<SharedCtx>,
     look: NodeGraphLook,
 ) -> El {
     let press_ctx = shared.clone();
@@ -100,43 +108,52 @@ fn wire_edge_select_button<S: 'static>(
         .focus_selected(selected)
         .press_on_return()
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
+        .on_press(TxHandler::from_erased(move |mut s, tx| {
             let change = {
-                let graph = (press_ctx.lens)(s);
-                graph.select_edge(&press_id, false).then(|| graph.selection_change())
+                let graph = (press_ctx.lens)(s.reborrow());
+                graph
+                    .select_edge(&press_id, false)
+                    .then(|| graph.selection_change())
             };
             tx.announce(format!("Selected {press_name}"), LiveRegion::Polite);
             if let Some(ch) = change {
-                press_ctx.emit(s, vec![ch], tx);
+                press_ctx.emit(&mut s, vec![ch], tx);
             }
-        })
-        .on_key(move |s: &mut S, ev, tx| key_ctx.handle_key(s, KeyTarget::Edge(&key_id), ev, tx));
+        }))
+        .on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+            key_ctx.handle_key(&mut s, KeyTarget::Edge(&key_id), ev, tx)
+        }));
     if shared.follow_focus {
         let focus_ctx = shared.clone();
-        btn = btn.on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+        btn = btn.on_focus_change_handler(BoolHandler::from_erased(move |s, focused, tx| {
             if focused && tx.focus_visible() {
                 (focus_ctx.lens)(s).reveal_rect(reveal_rect, tx);
             }
-        });
+        }));
     }
     btn.focus_ring(look.focus_ring_width, 1.0, look.focus_ring)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn push_edge_overlays<S: 'static>(
+pub(super) fn push_edge_overlays<'a>(
     out: &mut Vec<El>,
-    state: &NodeGraphState,
-    node_index: &HashMap<&GraphNodeId, usize>,
+    state: &'a NodeGraphState,
+    node_index: &HashMap<&'a GraphNodeId, usize>,
     eff_rects: &[[f32; 4]],
     visible_world: [f32; 4],
     scale: f32,
     show_labels: bool,
     focusable_edges: bool,
-    on_press: Option<&EdgeLabelPressCallback<S>>,
+    on_press: Option<&NodeGraphEdgeLabelPressHandler>,
     render_label: &dyn Fn(&GraphEdge, EdgeLabelCtx) -> El,
-    shared: &Rc<SharedCtx<S>>,
+    shared: &Rc<SharedCtx>,
     look: NodeGraphLook,
 ) {
+    // `node_index_map()` keeps the last index on duplicate IDs; rebuild a first-match table only
+    // when duplicates exist so accessible names match `state.node()` with zero cost otherwise.
+    let nodes = state.nodes();
+    let first_index = (node_index.len() != nodes.len()).then(|| build_node_index(nodes));
+    let name_index = first_index.as_ref().unwrap_or(node_index);
     for edge in state.edges() {
         let has_label = show_labels && edge.label.is_some();
         let make_edge_stop = focusable_edges && edge.selectable;
@@ -169,7 +186,7 @@ pub(super) fn push_edge_overlays<S: 'static>(
                 let press_ctx = shared.clone();
                 let key_ctx = shared.clone();
                 let key_id = edge.id.clone();
-                let accessible_name = edge_accessible_name(state, edge);
+                let accessible_name = edge_accessible_name(state, name_index, edge);
                 let mut pill = base
                     .role("button")
                     .role_description("edge label")
@@ -178,34 +195,36 @@ pub(super) fn push_edge_overlays<S: 'static>(
                     .focus_selected(selected)
                     .press_on_return()
                     .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(TxHandler::from_erased(move |mut s, tx| {
                         if make_edge_stop {
                             let change = {
-                                let graph = (press_ctx.lens)(s);
+                                let graph = (press_ctx.lens)(s.reborrow());
                                 graph
                                     .select_edge(&edge_id, false)
                                     .then(|| graph.selection_change())
                             };
                             if let Some(ch) = change {
-                                press_ctx.emit(s, vec![ch], tx);
+                                press_ctx.emit(&mut s, vec![ch], tx);
                             }
                         }
                         cb(s, edge_id.clone(), tx);
-                    })
-                    .on_key(move |s: &mut S, ev, tx| {
-                        key_ctx.handle_key(s, KeyTarget::Edge(&key_id), ev, tx)
-                    });
+                    }))
+                    .on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+                        key_ctx.handle_key(&mut s, KeyTarget::Edge(&key_id), ev, tx)
+                    }));
                 if shared.follow_focus {
                     let focus_ctx = shared.clone();
-                    pill = pill.on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
-                        if focused && tx.focus_visible() {
-                            (focus_ctx.lens)(s).reveal_rect(pill_rect, tx);
-                        }
-                    });
+                    pill = pill.on_focus_change_handler(BoolHandler::from_erased(
+                        move |s, focused, tx| {
+                            if focused && tx.focus_visible() {
+                                (focus_ctx.lens)(s).reveal_rect(pill_rect, tx);
+                            }
+                        },
+                    ));
                 }
                 out.push(pill.focus_ring(look.focus_ring_width, 1.0, look.focus_ring));
             } else if make_edge_stop {
-                let accessible_name = edge_accessible_name(state, edge);
+                let accessible_name = edge_accessible_name(state, name_index, edge);
                 out.push(wire_edge_select_button(
                     base,
                     edge.id.clone(),
@@ -231,7 +250,7 @@ pub(super) fn push_edge_overlays<S: 'static>(
                 .size(EDGE_STOP_SIZE, EDGE_STOP_SIZE)
                 .radius(EDGE_STOP_SIZE * 0.5)
                 .paint_order(4);
-            let accessible_name = edge_accessible_name(state, edge);
+            let accessible_name = edge_accessible_name(state, name_index, edge);
             out.push(wire_edge_select_button(
                 base,
                 edge.id.clone(),

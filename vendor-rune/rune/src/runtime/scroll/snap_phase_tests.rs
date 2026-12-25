@@ -1,5 +1,4 @@
 use super::*;
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Tx, col, el, row, text};
 
 fn edges(id: NodeId, top: f64, bottom: f64) -> Option<TailEdges> {
@@ -159,10 +158,10 @@ fn pinned_growth_stack_rows_and_text_stay_pixel_stable_across_reflow() {
         rt.frame(0.0);
         let r0_top = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r0")).unwrap().rect[1] * scale - 2.0;
         let row_glyph_ys = |rt: &Runtime<St>| -> Vec<f32> {
-            rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && i.rect[1] >= r0_top).map(|i| i.rect[1]).collect()
+            rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.rect[1] >= r0_top).map(|i| i.rect[1]).collect()
         };
         let row_rect_ys = |rt: &Runtime<St>| -> Vec<f32> {
-            rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0 && i.rect[1] >= r0_top).map(|i| i.rect[1]).collect()
+            rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0 && i.rect[1] >= r0_top).map(|i| i.rect[1]).collect()
         };
         let base_glyphs = row_glyph_ys(&rt);
         let base_rects = row_rect_ys(&rt);
@@ -182,6 +181,7 @@ fn pinned_growth_stack_rows_and_text_stay_pixel_stable_across_reflow() {
 
 #[test]
 fn non_growth_wrapped_column_stays_pixel_stable_across_reflow() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct St {
         pane_w: f32,
         next_w: f32,
@@ -230,7 +230,7 @@ fn non_growth_wrapped_column_stays_pixel_stable_across_reflow() {
         rt.frame(0.0);
         let r0_top = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r0")).unwrap().rect[1] * scale - 2.0;
         let ys = |rt: &Runtime<St>| -> Vec<f32> {
-            rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && i.rect[1] >= r0_top).map(|i| i.rect[1]).collect()
+            rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.rect[1] >= r0_top).map(|i| i.rect[1]).collect()
         };
         let base = ys(&rt);
         assert!(!base.is_empty());
@@ -302,7 +302,7 @@ fn sticky_top_header_stays_flush_with_viewport_top_after_reflow() {
         rt.frame(0.0);
         let want_top = (45.0 * scale + 0.5).floor();
         let header_top = |rt: &Runtime<St>| {
-            rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).unwrap().rect[1]
+            rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).unwrap().rect[1]
         };
         assert_eq!(header_top(&rt), want_top);
         for w in [180.0, 140.0, 260.0] {
@@ -447,7 +447,7 @@ fn detached_virtual_list_stays_pixel_stable_when_rows_above_reflow() {
         let scroll_off = |rt: &Runtime<St>| rt.core().scroll.scrolls.values().next().unwrap().offset;
         let off0 = scroll_off(&rt);
         let glyph_ys = |rt: &Runtime<St>| -> Vec<f32> {
-            rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).map(|i| i.rect[1]).collect()
+            rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).map(|i| i.rect[1]).collect()
         };
         let base = glyph_ys(&rt);
         assert!(!base.is_empty());
@@ -559,6 +559,7 @@ fn snap_phase_anchor_shift_telescopes_with_quantized_drawn_at_fractional_scales(
 
 #[test]
 fn pinned_virtual_growth_list_keeps_unchanged_glyph_pixel_y_across_incremental_updates() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // Regression test for anomalyco/rune#4256 (reported by @wanwanhhh): incremental spacer updates
     // above unchanged text in a bottom-pinned virtual growth list must not shift glyph device Y by
     // 1 px at fractional scales (especially 1.8x across 9 updates vs 1 update).
@@ -596,7 +597,7 @@ fn pinned_virtual_growth_list_keeps_unchanged_glyph_pixel_y_across_incremental_u
         assert!(fixed.visible[3] > 10.0);
         let y = fixed.rect[1];
         let glyph = r.instances.iter().find(|i| {
-            i.params[1] == KIND_GLYPH
+            i.kind() == Some(crate::render::Kind::Glyph)
                 && (y..y + fixed.rect[3]).contains(&((i.rect[1] + i.rect[3] / 2.0) / r.input_scale()))
         }).unwrap();
         (y, glyph.rect[1])
@@ -691,7 +692,7 @@ fn unchanged_suffix_in_last_virtual_row_keeps_its_glyph_positions() {
             let elements = rt.elements();
             let fixed = elements.iter().find(|e| e.key.as_deref() == Some("fixed")).unwrap();
             assert!(fixed.visible[3] > 10.);
-            let glyphs = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH)
+            let glyphs = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
                 .map(|i| i.rect).collect::<Vec<_>>();
             assert_eq!(glyphs.len(), 29);
             assert_eq!(rt.paint_keep_mismatches(), 0, "nested={nested}: PaintKeep mismatch");
@@ -847,7 +848,7 @@ fn pinned_fold_compare(
         let fixed = elements.iter().find(|e| e.key.as_deref() == Some("fixed")).unwrap();
         assert!(fixed.visible[3] > 10.);
         let glyphs: Vec<_> = rt.instances.iter()
-            .filter(|i| i.params[1] == KIND_GLYPH)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
             .map(|i| i.rect)
             .collect();
         assert_eq!(glyphs.len(), 15);
@@ -889,6 +890,7 @@ fn pinned_fold_compare(
 
 #[test]
 fn pinned_fold_shrink_only_and_mixed_tail_change_match_control() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // Regression test for anomalyco/rune#4267 (reported by @wanwanhhh):
     // 1. Shrink only: earlier row closes by 8.375 pt with no tail change.
     let (_, _, ctrl0, fold0) = pinned_fold_compare(8.375, 0.0, 0.0, 0.0, 1.8);

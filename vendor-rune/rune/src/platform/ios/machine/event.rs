@@ -24,11 +24,16 @@ pub(crate) enum Event {
     ResignActive,
     /// `UIApplicationDidBecomeActiveNotification`.
     BecomeActive,
-    /// `UIApplicationWillEnterForegroundNotification` (or explicit host resume).
+    /// `UIApplicationWillEnterForegroundNotification`.
     Foregrounded,
-    /// `UIApplicationDidEnterBackgroundNotification` (or explicit host pause).
+    /// `UIApplicationDidEnterBackgroundNotification`.
     /// Metal forbids acquiring drawables in the background.
     Backgrounded,
+    /// Explicit host pause (`rune_ios_view_pause` / `RuneViewHandle.pause()`), such as an
+    /// off-screen `RuneViewController` or backgrounded SwiftUI scene. Preserves app foreground state.
+    HostPaused,
+    /// Explicit host resume (`rune_ios_view_resume` / `RuneViewHandle.resume()`).
+    HostResumed,
     /// `UIApplicationDidReceiveMemoryWarningNotification` (or `didReceiveMemoryWarning`).
     MemoryWarning,
     /// `NSSystemTimeZoneDidChangeNotification`, `NSSystemClockDidChangeNotification`, or
@@ -56,6 +61,8 @@ pub(crate) enum Event {
     DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
     /// `Network.framework` `nw_path_monitor` reported a path reachability transition.
     NetworkStatusChanged(crate::NetworkStatus),
+    /// `Network.framework` reported a path change with the same canonical `NetworkStatus`.
+    NetworkPathChanged,
     /// `traitCollectionDidChange:` reported a resolved light/dark style.
     TraitDarkChanged(bool),
     /// `tintColorDidChange` or `traitCollectionDidChange:` resolved light/dark UIKit tint color.
@@ -188,6 +195,7 @@ pub(crate) enum Effect {
     },
     SetDisplayFeatures(Vec<crate::DisplayFeature>),
     SetNetworkStatus(crate::NetworkStatus),
+    NetworkPathChanged,
     SetVisible(bool),
     SetActive(bool),
     TrimMemory {

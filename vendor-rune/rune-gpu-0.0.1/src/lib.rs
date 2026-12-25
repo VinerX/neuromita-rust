@@ -11,6 +11,7 @@ pub mod backend;
 mod builtin_lib;
 pub mod builtin_dxbc;
 pub mod builtin_spv;
+mod bundle;
 mod compact_wide_color;
 pub mod configure;
 #[cfg(target_os = "windows")]
@@ -45,6 +46,8 @@ pub mod mipmap;
 mod msl_version;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod pace_state;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+pub(crate) mod present_gate;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
 pub mod power;
@@ -91,11 +94,16 @@ mod noop_interop;
 pub mod types;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod vulkan;
+#[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
+#[path = "vulkan/buffer_hazard.rs"]
+mod vulkan_buffer_hazard;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[doc(hidden)]
 pub use crate::vulkan::vk_ffi as vk;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub mod webgpu;
+#[cfg(test)]
+mod spv_stage_tests;
 pub mod wgsl_hooks;
 #[cfg(all(test, feature = "wgsl-compiler"))]
 mod wgsl_hooks_tests;
@@ -113,6 +121,10 @@ pub use builtin_spv::{
 pub use compact_wide_color::{
     CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
     texture_compact_wide_color,
+};
+pub use bundle::{
+    RenderBundle, RenderBundleDepthStencil, RenderBundleDescriptor, RenderBundleEncoder,
+    RenderBundleEncoderDescriptor,
 };
 pub use memory::GpuMemoryPolicy;
 pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
@@ -210,8 +222,8 @@ pub fn register_effects_metallib() {
 /// hook when compiled on Apple with `metal-backend` and `metal-wgsl-compiler`.
 ///
 /// Callers providing the first-party compiler must install `rune-wgsl` first via
-/// [`wgsl_hooks::install_wgsl_hooks`] (or call `rune_render::register_wgsl_compiler()` /
-/// `rune::wgpu::register_wgsl_compiler()`). `metal::instance()` does not register it
+/// [`wgsl_hooks::install_wgsl_hooks`] (or call `rune_wgsl_gpu::install()` /
+/// `rune_render_core::register_wgsl_compiler()` / `rune::wgpu::register_wgsl_compiler()`). `metal::instance()` does not register it
 /// automatically, so apps that render only precompiled built-in shaders never reference
 /// `rune-wgsl` and let Thin LTO dead-strip it. No-op on non-Apple targets, when
 /// `metal-wgsl-compiler` is disabled, or when no hook table is installed.
@@ -228,7 +240,8 @@ pub fn register_metal_wgsl_compiler() {
 /// Wires registered [`wgsl_hooks`] into the active native backend adapters (Metal on Apple, DX12
 /// on Windows, Vulkan on Linux/Android). Callers providing the first-party compiler install
 /// `rune-wgsl` first via [`wgsl_hooks::install_wgsl_hooks`] (or call
-/// `rune_render::register_wgsl_compiler()` / `rune::wgpu::register_wgsl_compiler()`).
+/// `rune_wgsl_gpu::install()` / `rune_render_core::register_wgsl_compiler()` /
+/// `rune::wgpu::register_wgsl_compiler()`).
 /// Lean apps using only precompiled built-in shaders never call this so Thin LTO strips
 /// `rune-wgsl`. No-op when `wgsl-compiler` is disabled or no hook table is installed.
 #[inline]
@@ -578,6 +591,21 @@ pub fn with_layer<R>(surface: &crate::Surface<'_>, f: impl FnOnce(&AnyObject) ->
     #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
     {
         Some(f(surface.layer()))
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))))]
+    {
+        None
+    }
+}
+
+/// Runs `f` on the `CAMetalDrawable` backing `texture` (conforming to `MTLDrawable`), or `None`
+/// on non-Metal surfaces or after the drawable has been consumed.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))), allow(unused_variables))]
+pub fn with_drawable<R>(texture: &crate::SurfaceTexture, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
+    {
+        texture.drawable().map(f)
     }
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))))]
     {

@@ -284,10 +284,10 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn scroll_viewport(&self, key: &str) -> Option<usize> {
         let mut i = self.find_named_node(key, |i| !self.subtree_exiting(i))?;
         loop {
-            if self.tree.nodes[i].scroll.is_some() && self.tree.nodes[i].scroll_axes.y() {
+            if self.tree.node(i).scroll.is_some() && self.tree.node(i).scroll_axes.y() {
                 return Some(i);
             }
-            i = self.tree.nodes[i].parent()?;
+            i = self.tree.node(i).parent()?;
         }
     }
 
@@ -314,12 +314,12 @@ impl RuntimeCore {
                 continue;
             };
             let (id, sticky, view_h) = (
-                self.tree.nodes[i].id,
-                self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom),
-                f64::from(self.tree.nodes[i].local.h),
+                self.tree.node(i).id,
+                self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom),
+                f64::from(self.node_h(self.tree.node(i))),
             );
             self.cancel_glide_reveal_for(id);
-            let active_stop = self.tree.nodes[i]
+            let active_stop = self.tree.node(i)
                 .stick_bottom_stop
                 .as_ref()
                 .map(|(k, _)| std::rc::Rc::clone(k));
@@ -366,19 +366,17 @@ impl RuntimeCore {
                 }
             }
         }
-        let mut restored = Vec::with_capacity(targets.len());
+        let (mut restored, mut instant_moved) = (Vec::with_capacity(targets.len()), false);
         for t in targets {
             let snap_end = (!t.sticky)
-                .then(|| self.tree.node_index.get(&t.id).copied())
+                .then(|| self.tree.slot_of_id(t.id))
                 .flatten()
                 .filter(|&vi| self.snap_axis_active(vi, false))
                 .map(|vi| {
                     let max = self.scroll.scrolls.get(&t.id).map_or(0.0, |st| st.max);
                     self.snap_offset_target(vi, false, max, max)
                 });
-            let Some(st) = self.scroll.scrolls.get_mut(&t.id) else {
-                continue;
-            };
+            let Some(st) = self.scroll.scrolls.get_mut(&t.id) else { continue; };
             st.clear_fling_axis(1);
             let end = snap_end.unwrap_or(st.max);
             let needs_glide = if snap_end.is_some() {
@@ -400,16 +398,15 @@ impl RuntimeCore {
             } else {
                 if (end - t.start).abs() > 1e-6 {
                     st.note_source(crate::ScrollSource::Programmatic);
+                    st.frame_scroll_motion = true;
+                    instant_moved = true;
                 }
                 st.offset = end;
-                if t.sticky {
-                    st.pin()
-                } else {
-                    st.mode = st.mode.to_rest()
-                }
+                if t.sticky { st.pin() } else { st.mode = st.mode.to_rest() }
             }
             restored.push((t.id, t.prev_disarmed));
         }
+        if instant_moved { let fid = self.frame.last_outer_frame_id(); if fid != 0 { self.scroll.scroll_motion_frame = fid; } }
         if self.virtual_window_changed() {
             self.commit_virtual_scroll(app, &Tx::default());
             self.step_scroll(0.0);
@@ -418,7 +415,7 @@ impl RuntimeCore {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.stop.restore(prev_disarmed);
             }
-            if let Some(&i) = self.tree.node_index.get(&id) {
+            if let Some(i) = self.tree.slot_of_id(id) {
                 self.disarm_stop_if_past(i);
             }
         }
@@ -462,7 +459,7 @@ impl RuntimeCore {
 
     /// A held offset can be negative even at rest. Return the presentation lag separately.
     #[doc(hidden)] pub fn stuck_offset_with_lag(&self, i: usize, bottom: f32) -> Option<(f64, f64)> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let st = self.scroll.scrolls.get(&n.id).filter(|st| st.pinned())?;
         if !n.scroll.is_some_and(|s| s.stick_bottom) {
             return None;
@@ -485,16 +482,16 @@ impl RuntimeCore {
                 let pad = self
                     .motion
                     .stacks
-                    .get(&self.tree.nodes[k].id)
+                    .get(&self.tree.node(k).id)
                     .map_or(0.0, |s| {
-                        (s.pad_bottom - self.tree.tables.node_inset(&self.tree.nodes[k])[3])
+                        (s.pad_bottom - self.node_inset(self.tree.node(k))[3])
                             .max(0.0)
                     });
-                f64::from(self.tree.nodes[k].target[3] - pad)
+                f64::from(self.node_target(k)[3] - pad)
                     + self.virtual_omitted_under(k, vp_path)
             })
             .reduce(f64::max)?;
-        let short = f64::from(n.target[3] - self.scroll_end_inset_y(i)) - content_bottom;
+        let short = f64::from(self.node_target(i)[3] - self.scroll_end_inset_y(i)) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
         let stack_growing = st.laid().is_some() && self.viewport_growing(i);
         let end = st
@@ -522,26 +519,24 @@ impl RuntimeCore {
 
     /// Scroll viewport `i`'s present direct children.
     #[doc(hidden)] pub fn scroll_children(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
-        (i + 1..self.tree.nodes.len())
-            .take_while(move |&j| self.tree.nodes[j].parent() >= Some(i))
-            .filter(move |&j| {
-                self.tree.nodes[j].parent() == Some(i)
-                    && !self.is_exiting(self.tree.nodes[j].id)
-                    && self.scene.contains(self.tree.nodes[j].id)
-            })
+        let parent_present = self.tree.is_present(i);
+        self.tree.children(i).filter(move |&j| {
+            let id = self.tree.node(j).id;
+            !(parent_present && self.tree.is_exiting(j)) && !self.is_exiting(id) && self.scene_contains_at(j, id)
+        })
     }
 
     /// Scroll viewport `i`'s growth-stack child, or the child that supplies its content end.
     #[doc(hidden)] pub fn scroll_content(&self, i: usize) -> Option<usize> {
-        let view = self.tree.nodes[i].target;
+        let view = self.node_target(i);
         self.scroll_stack(i).or_else(|| {
             self.scroll_children(i).max_by(|&a, &b| {
                 let end = |c: usize| {
-                    let n = &self.tree.nodes[c];
-                    f64::from(n.target[1] - view[1])
+                    let nt = self.node_target(c);
+                    f64::from(nt[1] - view[1])
                         + self
                             .stack_extent(c)
-                            .unwrap_or(f64::from(n.target[3] - n.target[1]))
+                            .unwrap_or(f64::from(nt[3] - nt[1]))
                 };
                 end(a).total_cmp(&end(b))
             })
@@ -551,7 +546,7 @@ impl RuntimeCore {
     /// Scroll viewport `i`'s growth-stack child, if any.
     #[doc(hidden)] pub fn scroll_stack(&self, i: usize) -> Option<usize> {
         self.scroll_children(i)
-            .find(|&c| self.tree.nodes[c].growth.is_some())
+            .find(|&c| self.tree.node(c).growth.is_some())
     }
 
     /// Whether any growth stack inside vertical scroll viewport `s` (without crossing a nested
@@ -562,7 +557,7 @@ impl RuntimeCore {
         }
         if self
             .scroll_stack(s)
-            .and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id))
+            .and_then(|c| self.motion.stacks.get(&self.tree.node(c).id))
             .is_some_and(|st| st.growing)
         {
             return true;
@@ -571,9 +566,7 @@ impl RuntimeCore {
             st.growing
                 && self
                     .tree
-                    .node_index
-                    .get(id)
-                    .copied()
+                    .slot_of_id(*id)
                     .is_some_and(|c| self.viewport_of(c) == Some(s))
         })
     }
@@ -586,7 +579,7 @@ impl RuntimeCore {
         }
         if self
             .scroll_stack(s)
-            .and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id))
+            .and_then(|c| self.motion.stacks.get(&self.tree.node(c).id))
             .is_some_and(|st| st.moving || st.growing || st.slides.shifts().next().is_some())
         {
             return true;
@@ -595,9 +588,7 @@ impl RuntimeCore {
             (st.moving || st.growing || st.slides.shifts().next().is_some())
                 && self
                     .tree
-                    .node_index
-                    .get(id)
-                    .copied()
+                    .slot_of_id(*id)
                     .is_some_and(|c| self.viewport_of(c) == Some(s))
         })
     }
@@ -605,9 +596,9 @@ impl RuntimeCore {
     /// How much further content `c` of viewport `i` has to travel to its layout than the
     /// viewport's presented bottom `bottom` has.
     fn stuck_lag(&self, i: usize, c: usize, bottom: f32) -> Option<f64> {
-        let top = self.scene.presented(self.tree.nodes[c].id)?.rect.edges()[1];
+        let top = self.scene_presented_at(c, self.tree.node(c).id)?.rect.edges()[1];
         Some(f64::from(
-            (top - self.tree.nodes[c].target[1]) - (bottom - self.tree.nodes[i].target[3]),
+            (top - self.node_target(c)[1]) - (bottom - self.node_target(i)[3]),
         ))
     }
 
@@ -626,10 +617,10 @@ impl RuntimeCore {
             let Some(at) = st.slack.hold_wake_at().filter(|&at| at > self.t) else {
                 continue;
             };
-            let Some(&i) = self.tree.node_index.get(&id) else {
+            let Some(i) = self.tree.slot_of_id(id) else {
                 continue;
             };
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(sp) = n.scroll else { continue };
             if !sp.stick_bottom
                 || !n.scroll_axes.y()
@@ -648,10 +639,10 @@ impl RuntimeCore {
             let Some(c) = self.scroll_content(i) else {
                 continue;
             };
-            if self.tree.nodes[c].instant_changes()
-                || self.tree.nodes[c].growth.is_none()
-                || !self.motion.stacks.contains_key(&self.tree.nodes[c].id)
-                || self.scene.presented(id).is_none()
+            if self.tree.node(c).instant_changes()
+                || self.tree.node(c).growth.is_none()
+                || !self.motion.stacks.contains_key(&self.tree.node(c).id)
+                || self.scene_presented_at(i, id).is_none()
             {
                 continue;
             }
@@ -662,7 +653,7 @@ impl RuntimeCore {
 
     /// Steps stick-to-bottom viewport `i`'s `Slack` after its offset. Returns whether any is left.
     #[doc(hidden)] pub fn step_slack(&mut self, i: usize, dt: f32) -> bool {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         if self
             .scroll
             .scrolls
@@ -685,14 +676,14 @@ impl RuntimeCore {
             return false;
         };
         let instant = self.reduced_motion
-            || self.tree.nodes[i].instant_changes()
-            || self.tree.nodes[c].instant_changes();
-        let stack = self.tree.nodes[c]
+            || self.tree.node(i).instant_changes()
+            || self.tree.node(c).instant_changes();
+        let stack = self.tree.node(c)
             .growth
             .as_deref()
             .copied()
-            .and_then(|spec| Some((spec, self.motion.stacks.get_mut(&self.tree.nodes[c].id)?)));
-        let view = self.scene.presented(id).map(|p| p.rect.edges());
+            .and_then(|spec| Some((spec, self.motion.stacks.get_mut(&self.tree.node(c).id)?)));
+        let view = scene_access::presented_at(scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene), i, id).map(|p| p.rect.edges());
         let (Some((spec, stack)), Some(view), false) = (stack, view, instant) else {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.slack = Slack::landed(st.slack.window);
@@ -701,16 +692,15 @@ impl RuntimeCore {
         };
         let grown = std::mem::take(&mut stack.grown);
         let growing = stack.growing;
-        let pad = (stack.pad_bottom - self.tree.tables.node_inset(&self.tree.nodes[c])[3]).max(0.0);
+        let stack_pad_bottom = stack.pad_bottom;
+        let pad = (stack_pad_bottom - self.node_inset(self.tree.node(c))[3]).max(0.0);
         let vp_pad = self.scroll_end_inset_y(i);
-        let short = self.tree.nodes[i].target[3] - vp_pad - (self.tree.nodes[c].target[3] - pad);
-        let top_c = self
-            .scene
-            .presented(self.tree.nodes[c].id)
+        let (target, ct) = (self.node_target(i), self.node_target(c));
+        let short = target[3] - vp_pad - (ct[3] - pad);
+        let top_c = self.scene_presented_at(c, self.tree.node(c).id)
             .map_or(view[1], |p| p.rect.edges()[1]);
-        let limit = top_c + (self.tree.nodes[c].target[3] - self.tree.nodes[c].target[1] - pad) + vp_pad;
+        let limit = top_c + (ct[3] - ct[1] - pad) + vp_pad;
         let now = self.t;
-        let target = self.tree.nodes[i].target;
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             return false;
         };

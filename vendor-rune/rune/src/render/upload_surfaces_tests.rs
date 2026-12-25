@@ -1,5 +1,5 @@
-use rune_render::damaged;
-use rune_render::upload::surfaces::SurfaceDamagePlan;
+use rune_render_core::damaged;
+use rune_render_core::upload::surfaces::SurfaceDamagePlan;
 
 use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
 use crate::pixels::ImageAtlas;
@@ -11,7 +11,7 @@ use crate::text::Atlas;
 
 struct LiveHostHooks;
 
-impl rune_render::HostDeviceHooks for LiveHostHooks {
+impl rune_render_core::HostDeviceHooks for LiveHostHooks {
     fn is_lost(&self) -> bool {
         false
     }
@@ -86,7 +86,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
     let Some((device, queue)) = test_gpu() else {
         return;
     };
-    rune_render::layers::register_layer_effects();
+    rune_render_fx::layers::register_layer_effects();
     let size = (128u32, 64u32);
     let mut atlas = Atlas::new();
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
@@ -134,7 +134,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
         "stationary layer with custom fade_stops must keep unchanged layer plan"
     );
     assert!(
-        renderer.layers.targets[0]
+        renderer.layers_fx().targets[0]
             .as_ref()
             .unwrap()
             .rendered_sig
@@ -148,7 +148,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
         .unwrap();
     renderer.prepare_surfaces(&device, &queue, &draws, size);
     assert!(
-        renderer.layers.targets[0]
+        renderer.layers_fx().targets[0]
             .as_ref()
             .unwrap()
             .rendered_sig
@@ -157,7 +157,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
     );
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
     assert!(
-        renderer.layers.targets[0].as_ref().unwrap().skip_render,
+        renderer.layers_fx().targets[0].as_ref().unwrap().skip_render,
         "unrelated Layer 0 must skip re-encoding its offscreen pass"
     );
     let passes_before = renderer
@@ -370,7 +370,7 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
     let Some((device, queue)) = test_gpu() else {
         return;
     };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (128u32, 64u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let mut atlas = Atlas::new();
@@ -639,7 +639,7 @@ fn give_back_and_trim_unused_trim_surfaces_and_retire_idle_completion() {
         "2-slot ByteRing should expose an evictable standby slot before trim"
     );
 
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
     let images = ImageAtlas::default();
     renderer.trim_unused(&mut resident, &images);
     assert_eq!(

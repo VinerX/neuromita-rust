@@ -37,10 +37,9 @@ pub(crate) struct GridLayoutCache {
 
 impl GridLayoutCache {
     pub(crate) fn with_tracker(tracker: LayoutTrackerHandle) -> Self {
-        Self {
-            inner: Cache::with_tracker(tracker),
-            clock: 0,
-        }
+        let mut inner = Cache::with_tracker(tracker);
+        inner.disable_prob_ring();
+        Self { inner, clock: 0 }
     }
 
     #[inline]
@@ -166,6 +165,11 @@ impl GridLayoutCache {
     pub(crate) fn clear(&mut self) {
         self.inner.clear();
         self.clock = 0;
+    }
+
+    #[inline]
+    pub(crate) fn note_stage2_delta(&mut self, layout: &Rc<BrokenParagraph>, delta: isize) -> bool {
+        self.inner.note_stage2_delta(layout, delta)
     }
 
     #[inline]

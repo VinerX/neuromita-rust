@@ -53,6 +53,7 @@ default-features = true
 
 [dev-dependencies.serde_json]
 version = "1"
+features = ["unbounded_depth"]
 
 [lints.clippy]
 assertions_on_constants = "allow"

@@ -1,6 +1,8 @@
 //! Deterministic unit, `cpu_boot` pixel-parity, `wgpu::BlendState` preset, `PaintKeep`
 //! invalidation, and headless GPU offscreen tests for [`BlendMode`] and [`El::blend_mode`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::f32::consts::FRAC_PI_2;
 use std::mem::{align_of, size_of};
 
@@ -8,8 +10,8 @@ use crate::color::srgb_decode;
 use crate::el::Visual;
 use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
-    Blend, BlendMode, Gpu, Instance, KIND_LAYER, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen,
-    Renderer, blend_mode_state, blend_state,
+    Blend, BlendMode, Gpu, Instance, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
+    blend_mode_state, blend_state,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, Runtime, Tx, el};
@@ -20,7 +22,7 @@ fn srgb_rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> {
     let mut bgra = vec![0u8; (w * h * 4) as usize];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None, "BlendMode must render natively on cpu_boot without NeedsGpu");
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1)
         .expect("cpu_boot paints BlendMode layers");
@@ -49,13 +51,13 @@ fn assert_rgba_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
 fn enable_strict_keep<S: 'static>(_rt: &mut Runtime<S>) {
     #[cfg(debug_assertions)]
     {
-        _rt.core_mut().paint.keep.strict_check = true;
+        _rt.core_mut().paint.keep.or_insert().strict_check = true;
     }
 }
 
 fn assert_no_keep_mismatches<S: 'static>(_rt: &Runtime<S>) {
     #[cfg(debug_assertions)]
-    assert_eq!(_rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(_rt.core().paint.keep.or_init().check_mismatches, 0);
 }
 
 /// Evaluates a fixed-function [`wgpu::BlendComponent`] on a channel, verifying algebra against
@@ -110,7 +112,7 @@ fn size_invariants_preserved() {
     assert_eq!(size_of::<El>(), 160, "El must remain strictly 160 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert_eq!(size_of::<Visual>(), 32, "Visual must remain strictly 32 bytes");
     assert_eq!(size_of::<LayerSpec>(), 16, "LayerSpec ABI must remain 16 bytes");
     assert_eq!(size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
@@ -140,7 +142,7 @@ fn normal_blend_mode_has_zero_cold_alloc_and_zero_layer_overhead() {
     );
     rt.frame(0.0);
     assert!(
-        rt.instances.iter().all(|i| i.params[1] != KIND_LAYER),
+        rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)),
         "BlendMode::Normal must emit zero KIND_LAYER markers"
     );
 
@@ -289,7 +291,7 @@ fn cpu_boot_nested_layer_dissolve_and_quarter_turn_parity() {
     let dissolve_layer = rt_dissolve
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.layer_blend_mode() == BlendMode::Screen)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.layer_blend_mode() == BlendMode::Screen)
         .expect("dissolve + blend_mode layer");
     assert_eq!(dissolve_layer.layer_blend(), Blend::PlusLighter);
     let dissolve_bgra = render_cpu(&rt_dissolve, 32, 32, [0.0, 0.0, 0.0, 0.0]);
@@ -390,7 +392,7 @@ fn paint_keep_same_visual_and_snapshot_invalidation() {
         let layer_modes: Vec<BlendMode> = rt
             .instances
             .iter()
-            .filter(|i| i.params[1] == KIND_LAYER)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Layer))
             .map(Instance::layer_blend_mode)
             .collect();
         if mode.is_normal() {
@@ -458,7 +460,7 @@ fn gpu_offscreen_and_cpu_boot_parity_across_all_blend_modes() {
 
 #[test]
 fn clear_color_derives_from_first_opaque_ground_rect_and_skips_in_ground_range() {
-    use rune_render::draw::ground::{PassTarget, cleared_ground_range, ground_of};
+    use rune_render_core::draw::ground::{PassTarget, cleared_ground_range, ground_of};
     use rune_gpu::TextureFormat as F;
 
     let bg = Color { r: 0.08, g: 0.12, b: 0.18, a: 1.0 };

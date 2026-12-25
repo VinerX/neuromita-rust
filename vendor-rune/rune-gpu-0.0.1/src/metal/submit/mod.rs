@@ -25,6 +25,8 @@ use super::pool::{SubmitPool, SubmitSlots};
 use super::resource::ViewRaw;
 use super::{Obj, Shared};
 
+#[cfg(test)]
+pub(super) use self::encoders::MAX_IN_FLIGHT_CHUNK_CBS;
 pub(super) use self::encoders::blit_encoders_created;
 pub(super) use self::pace::{DrainOutcome, FrameEntry, IN_FLIGHT, PaceWake};
 pub(super) use self::retire::shared_texture_waits;
@@ -674,6 +676,7 @@ impl Drop for Shared {
     /// releasing their resources and the device's own buffers, since command buffers don't
     /// retain what they use.
     fn drop(&mut self) {
+        self.trim.unregister();
         let waiter = {
             let mut st = self.lock();
             self.flush_pre_submit(&mut st);

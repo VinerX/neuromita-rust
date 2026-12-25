@@ -823,3 +823,158 @@ fn mixed_sibling_and_root_promotion_preserves_eager_bfs_order() {
     assert_scene_eq(&lazy, &eager, &roots_all, "mixed-roots-out-of-order-promote");
     assert_eq!(lazy.mutation_gen(), eager.mutation_gen());
 }
+
+
+#[test]
+fn presented_stationary_top_down_preserves_f64_active_origin_and_fails_closed() {
+    let delta = 2.0_f64.powi(-15);
+    let child_off: f32 = -1023.0 - 127.0 / 128.0;
+    let build = |ox: f64| {
+        let mut s = Scene::new();
+        s.set_pixel_scale(1.0);
+        s.insert(NodeId(1), NodeSpec::new(Rect::new(0.0, 0.0, 100.0, 100.0)), Mount::Initial);
+        s.insert_lazy_resting(
+            NodeId(2),
+            Some(NodeId(1)),
+            None,
+            Rect::new(child_off, 0.0, 20.0, 10.0),
+            1.0,
+            Corners::ZERO,
+            Color::TRANSPARENT,
+            None,
+            false,
+            0.0,
+        );
+        s.frame_at(0.0);
+        let a = s.active_or_promote(NodeId(1)).expect("active parent");
+        assert!(s.is_resting(NodeId(2)), "child must stay in resting tier");
+        s.nodes[a].origin.x = ox as f32;
+        s.rests[a].origin_x = ox;
+        s.rests[a].rest_x = ox;
+        s.rests[a].moving = false;
+        (s, a)
+    };
+
+    let (mut s_hi, a_hi) = build(1024.0 + delta);
+    let (s_lo, _) = build(1024.0 - delta);
+    // Both f64 origins round to the exact same f32 bit pattern, yet remain distinct in f64.
+    assert_eq!((1024.0 + delta) as f32, (1024.0 - delta) as f32);
+    let (_, orig_hi, sz_hi) =
+        s_hi.presented_stationary_top_down(NodeId(1), None, [0.0, 0.0]).expect("active hi");
+    let (_, orig_lo, _) =
+        s_lo.presented_stationary_top_down(NodeId(1), None, [0.0, 0.0]).expect("active lo");
+    assert_ne!(orig_hi[0].to_bits(), orig_lo[0].to_bits(), "f64 active origin must not round through f32");
+    assert_eq!(sz_hi, [100.0, 100.0]);
+
+    let (p_hi, c_hi, c_sz) =
+        s_hi.presented_stationary_top_down(NodeId(2), Some(NodeId(1)), orig_hi).expect("child hi");
+    let (p_lo, c_lo, _) =
+        s_lo.presented_stationary_top_down(NodeId(2), Some(NodeId(1)), orig_lo).expect("child lo");
+    assert_ne!(c_hi[0].to_bits(), c_lo[0].to_bits());
+    assert_ne!(p_hi.rect.x.to_bits(), p_lo.rect.x.to_bits());
+    assert_eq!(c_sz, [20.0, 10.0]);
+
+    // Mismatched parent returns None immediately without walking ancestors.
+    assert!(s_hi.presented_stationary_top_down(NodeId(2), Some(NodeId(99)), orig_hi).is_none());
+    assert!(s_hi.presented_stationary_top_down(NodeId(1), Some(NodeId(99)), [0.0, 0.0]).is_none());
+
+    // Sub-snap rest != origin (even with moving == false) must fail closed.
+    s_hi.rests[a_hi].rest_x = s_hi.rests[a_hi].origin_x + 1e-6;
+    assert!(s_hi.presented_stationary_top_down(NodeId(1), None, [0.0, 0.0]).is_none());
+    assert!(s_hi.presented_stationary_top_down(NodeId(2), Some(NodeId(1)), orig_hi).is_none());
+    s_hi.rests[a_hi].rest_x = s_hi.rests[a_hi].origin_x;
+
+    // Active `moving == true` must fail closed.
+    s_hi.rests[a_hi].moving = true;
+    assert!(s_hi.presented_stationary_top_down(NodeId(1), None, [0.0, 0.0]).is_none());
+    assert!(s_hi.presented_stationary_top_down(NodeId(2), Some(NodeId(1)), orig_hi).is_none());
+}
+
+#[test]
+fn presented_with_parent_origin_matches_presented_across_active_prefixes_and_gaps() {
+    for scale in [1.0_f32, 1.052_083_4, 1.25, 2.0] {
+        let mut s = Scene::new();
+        s.set_pixel_scale(scale);
+        let count = 72usize; // exceeds 64-entry ancestor stack
+        let mut prev = None;
+        for idx in 0..count {
+            let id = NodeId(idx as u64 + 1);
+            let parent = (idx > 0).then_some(NodeId(idx as u64));
+            let frame = if idx == 0 {
+                Rect::new(-0.0, -0.0, 900.0, 700.0)
+            } else {
+                Rect::new((idx as f32) * 0.37 + 0.1, (idx as f32) * 0.19, 200.5, 40.25)
+            };
+            let op = if idx == 4 { 0.7 } else { 1.0 };
+            let c = Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 };
+            prev = Some(s.insert_lazy_resting(id, parent, prev, frame, op, Corners::ZERO, c, None, false, 0.0));
+        }
+        assert!(s.presented_with_parent_origin(NodeId(1), None, [0.0; 2], 0).is_none());
+        assert!(s.presented_with_parent_origin(NodeId(99_999), None, [0.0; 2], 0).is_none());
+
+        s.frame_at(0.0);
+        let (_, r_orig, _) = s.presented_with_parent_origin(NodeId(1), None, [0.0; 2], 0).unwrap();
+        assert_eq!(r_orig[0].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(r_orig[1].to_bits(), 0.0_f64.to_bits());
+
+        // Promote a 2-node active prefix with nonzero cascaded intent while NodeId(3..) stay resting.
+        let a2 = s.active_or_promote(NodeId(2)).expect("active prefix");
+        assert!(s.is_resting(NodeId(3)));
+        s.rests[a2].origin_x = 1024.0 + 3e-5;
+        s.nodes[a2].last = LastPose::from_presented_resting(1.0, 0x05u32 << 8);
+        for k in 3u64..=7 {
+            if let Some(SlotRef::Resting(rk)) = s.slot_ref(NodeId(k)) {
+                s.resting.nodes[rk].set_ancestor_presented(k != 5);
+                if k == 4 {
+                    s.resting.nodes[rk].set_edge_frame(true);
+                }
+            }
+        }
+        assert_eq!(s.presented(NodeId(4)).unwrap().flags, flags::ANCESTOR_ANIMATED | (0x05 << 16));
+        assert_eq!(s.presented(NodeId(6)).unwrap().flags, flags::ANCESTOR_ANIMATED);
+        s.land_frame(NodeId(6), Rect::new(50.0, 60.0, 100.0, 20.0));
+
+        // Walk top-down with a 64-entry stack (forcing a gap + re-seed at depth 65).
+        let mut stack = [(NodeId(0), [0.0_f64; 2], 0u32); 64];
+        let mut len = 0usize;
+        for idx in 0..count {
+            let id = NodeId(idx as u64 + 1);
+            let want_parent = (idx > 0).then_some(NodeId(idx as u64));
+            let (pid, porig, pint) = match want_parent {
+                Some(wp) => {
+                    while len > 0 && stack[len - 1].0 != wp {
+                        len -= 1;
+                    }
+                    if len > 0 {
+                        (Some(stack[len - 1].0), stack[len - 1].1, stack[len - 1].2)
+                    } else {
+                        (None, [0.0; 2], 0)
+                    }
+                }
+                None => {
+                    len = 0;
+                    (None, [0.0; 2], 0)
+                }
+            };
+            let (actual, orig, cint) = s.presented_with_parent_origin(id, pid, porig, pint).expect("node");
+            let expected = s.presented(id).expect("expected");
+            assert_presented_bits_eq(&actual, &expected, &format!("s={scale} idx={idx}"));
+            assert_eq!(orig[0].to_bits(), s.exact_x_f64(id).unwrap().to_bits());
+            assert_eq!(orig[1].to_bits(), s.exact_y_f64(id).unwrap().to_bits());
+            if idx + 1 < count && len < stack.len() {
+                stack[len] = (id, orig, cint);
+                len += 1;
+            }
+        }
+        // Mismatched parent_id with bogus origin falls back cleanly.
+        let (fb, forig, _) =
+            s.presented_with_parent_origin(NodeId(6), Some(NodeId(70)), [9999.0, -9999.0], 0xff).unwrap();
+        assert_presented_bits_eq(&fb, &s.presented(NodeId(6)).unwrap(), "mismatch");
+        assert_eq!(forig[0].to_bits(), s.exact_x_f64(NodeId(6)).unwrap().to_bits());
+        // Unpresented active parent returns None for resting child; unmounted node returns None.
+        s.nodes[a2].last = LastPose::NONE;
+        assert!(s.presented_with_parent_origin(NodeId(3), Some(NodeId(2)), [0.0; 2], 0).is_none());
+        s.unmount(NodeId(count as u64));
+        assert!(s.presented_with_parent_origin(NodeId(count as u64), None, [0.0; 2], 0).is_none());
+    }
+}

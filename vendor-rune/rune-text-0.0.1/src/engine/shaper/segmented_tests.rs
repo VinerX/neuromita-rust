@@ -89,13 +89,13 @@ fn assert_shaped_0ulp(expected: &ShapedParagraph, actual: &ShapedParagraph, labe
         assert_eq!(eg.advance.to_bits(), ag.advance.to_bits(), "{label}: glyph {i} advance");
     }
     assert_eq!(expected.run_style_indices, actual.run_style_indices, "{label}: run_style_indices");
-    assert_eq!(expected.cluster_style_indices, actual.cluster_style_indices, "{label}: cluster_style_indices");
-    assert_eq!(expected.ligature_advances.len(), actual.ligature_advances.len(), "{label}: ligature_advances len");
-    for (i, (el, al)) in expected.ligature_advances.iter().zip(actual.ligature_advances.iter()).enumerate() {
+    assert_eq!(expected.cluster_style_indices(), actual.cluster_style_indices(), "{label}: cluster_style_indices");
+    assert_eq!(expected.ligature_advances().len(), actual.ligature_advances().len(), "{label}: ligature_advances len");
+    for (i, (el, al)) in expected.ligature_advances().iter().zip(actual.ligature_advances().iter()).enumerate() {
         assert_eq!(el.0, al.0, "{label}: ligature {i} cluster");
         assert_eq!(el.1.to_bits(), al.1.to_bits(), "{label}: ligature {i} advance");
     }
-    assert_eq!(expected.l1_resettable_clusters, actual.l1_resettable_clusters, "{label}: l1_resettable");
+    assert_eq!(expected.l1_resettable_clusters(), actual.l1_resettable_clusters(), "{label}: l1_resettable");
     assert_eq!(expected.isolate_events, actual.isolate_events, "{label}: isolate_events");
     assert_eq!(expected.normalized_coords, actual.normalized_coords, "{label}: normalized_coords");
 }
@@ -253,7 +253,7 @@ fn mixed_16_step_seam_kerning_ligatures_styles_crlf_spacing_and_context_parity()
     text.insert_str(gap7_mid, "c->d ");
     let _ = de.check_inter(&text, "step 7 second arrow");
 
-    let gap8_mid = text.find("[000008] ").unwrap() + 9 + 70;
+    let gap8_mid = text.find("[000008] ").unwrap() + 9 + 71;
     text.insert_str(gap8_mid, "[999999] ");
     let _ = de.check_inter(&text, "step 8 insert bracket span");
 
@@ -310,8 +310,8 @@ fn mixed_16_step_seam_kerning_ligatures_styles_crlf_spacing_and_context_parity()
     let (hm, _, _, _, shaped_multi) = de.check_span(&multi_text, &base_span, &[ov], "multi-span ligature");
     assert_eq!(hm, 1, "multi-span segmented ASCII run must hit segmented path");
     assert!(shaped_multi.runs.iter().any(|r| r.has_multi_span()), "RUN_FLAG_HAS_MULTI_SPAN must be set");
-    assert!(!shaped_multi.cluster_style_indices.is_empty(), "cluster_style_indices must populate");
-    assert!(shaped_multi.cluster_style_indices.contains(&1), "override style index must propagate");
+    assert!(!shaped_multi.cluster_style_indices().is_empty(), "cluster_style_indices must populate");
+    assert!(shaped_multi.cluster_style_indices().contains(&1), "override style index must propagate");
 
     // 3. CRLF / LF / CR mixed with dirty spans.
     let crlf_text = format!(
@@ -664,4 +664,159 @@ fn large_ascii_edit_headroom_avoids_doubling_cliff_and_keeps_small_and_secret_ze
     drop(de);
     sync_shaper_gauge();
     assert!(SHAPER_GAUGE.get() >= 0);
+}
+
+#[test]
+fn single_span_numbered_lines_reuse_across_old_16_byte_clean_threshold() {
+    // 66-byte prefix + 3-digit suffix = 69 bytes; under `Inter-Regular`, the single merged dirty
+    // span is `1..59` (58 bytes), so 69- and 73-byte rows have 11 and 15 clean bytes (previously
+    // rejected by the 16-byte threshold), while 74-byte rows have 16 clean bytes.
+    let prefix = "fn example(x: u32) -> u32 { let y = x * 2 + 1; y } // pasted code ";
+    let mut expected_bytes = None;
+    for extra in [0_usize, 4, 5] {
+        let mut de = DualEngine::new();
+        de.warm_inter();
+        let pad = "a".repeat(extra);
+        let (mut calls, mut reused, mut bytes) = (0_usize, 0_usize, 0_usize);
+        for i in 0..8 {
+            let line = format!("{prefix}{pad}{:03}", (i * 137) % 1000);
+            let (hits, c, r, b) = de.check_inter(&line, &line);
+            assert_eq!(
+                hits,
+                1,
+                "expected segmented ASCII hit for len {}",
+                line.len()
+            );
+            calls += c;
+            reused += r;
+            bytes += b;
+        }
+        assert_eq!(
+            (calls, reused),
+            (1, 7),
+            "extra={extra}: expected 1 segmented call and 7 reused spans",
+        );
+        let first = *expected_bytes.get_or_insert(bytes);
+        assert_eq!(
+            bytes, first,
+            "extra={extra}: expected identical single-span byte count",
+        );
+        assert!(
+            bytes > 0 && bytes < prefix.len() + 3,
+            "expected partial dirty span, got {bytes}",
+        );
+
+        // Editing inside the dirty span must reshape instead of reusing, keeping 0-ULP parity.
+        let edited = format!("{}{pad}999", prefix.replacen("2 + 1", "2 + 2", 1));
+        let (hits, c, r, b) = de.check_inter(&edited, "edited dirty span");
+        assert_eq!((hits, c, r, b), (1, 1, 0, first));
+    }
+}
+
+const INTER_MED: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Medium.ttf");
+const INTER_VAR: &[u8] = include_bytes!("../../../../../themes/opencode/assets/fonts/InterVariable.ttf");
+
+#[test]
+fn closed_span_cache_collapses_headings_and_preserves_0ulp_parity_across_fonts() {
+    let mut de = DualEngine::new();
+    de.col.register_fonts(FontBlob::from_static(INTER_MED), None);
+    let mut semi = SpanInput::plain(FamilyStack::from_slice(&[de.inter]), 14.0);
+    semi.weight = FontWeight::new(600.0);
+    let mut med = SpanInput::plain(FamilyStack::from_slice(&[de.inter]), 14.0);
+    med.weight = FontWeight::new(500.0);
+    let reg = SpanInput::plain(FamilyStack::from_slice(&[de.inter]), 14.0);
+    let mono = SpanInput::plain(FamilyStack::from_slice(&[de.mono]), 14.0);
+    for sp in [&reg, &med, &semi, &mono] {
+        for _ in 0..4 {
+            let _ = de.warm.shape_paragraph(
+                "warmup plain ascii run", sp, &[], &[], &[],
+                BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), true, &de.col,
+            );
+        }
+    }
+
+    let calls_before = de.warm.shaper.ascii_segmented_harf_calls();
+    for sec in 1..=600 {
+        let heading = format!("## Section {sec}: Subsystem Design and Invariants");
+        let (h, _, _, _, _) = de.check_span(&heading, &semi, &[], &heading);
+        assert_eq!(h, 1, "heading {sec} must stay on segmented ASCII fast path");
+    }
+    let heading_calls = de.warm.shaper.ascii_segmented_harf_calls() - calls_before;
+    assert!(heading_calls <= 10, "600 headings must collapse into <= 10 closed-span shapes, got {heading_calls}");
+    assert!(de.warm.shaper.retained_bytes() > 0);
+    assert_eq!(de.warm.shaper.last_reported_bytes, de.warm.shaper.retained_bytes());
+
+    // Distinct features / sizes / fonts must not collide and must stay 0-ULP identical.
+    let calt_off = [Feature::new(*b"calt", 0)];
+    let mut no_calt = semi.clone();
+    no_calt.features = &calt_off;
+    let mut semi_18 = semi.clone();
+    semi_18.font_size = 18.0;
+    let edges = [
+        "Item 1.a: validate invariants across subsystems",
+        "Item 42.a: validate invariants across subsystems",
+        "10:30",
+        "A: b",
+        "A:  B",
+        "A:   c",
+        "A:   C",
+        "(123: S)",
+        "foo(123456: S)",
+        "amber lantern ): quiet harbor copper meadow",
+        "amber lantern foo(123456: S) quiet harbor copper meadow",
+        "Section 7: A:  B and A:   c and 10:30 quiet harbor",
+        "amber lantern Section 9: Subsystem Design and quiet",
+    ];
+    for sp in [&reg, &med, &semi, &semi_18, &no_calt, &mono] {
+        for s in edges {
+            let _ = de.check_span(s, sp, &[], s);
+        }
+    }
+
+    // Deterministic pseudo-random printable ASCII parity across Inter-SemiBold and InterVariable.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut vcol = FontCollection::new();
+    vcol.register_fonts(FontBlob::from_static(INTER_VAR), None);
+    let vinter = vcol.family_id("Inter").expect("InterVariable");
+    vcol.set_generic_families(GenericFamily::SansSerif, [vinter]);
+    let mut vref = EngineScratch::new();
+    vref.shaper.ascii_fast_path = false;
+    let mut vfast = EngineScratch::new();
+    let vspan = SpanInput::plain(FamilyStack::from_slice(&[vinter]), 14.0);
+    for _ in 0..4 {
+        let _ = vfast.shape_paragraph(
+            "warmup plain ascii run", &vspan, &[], &[], &[],
+            BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), true, &vcol,
+        );
+    }
+    let alphabet = b"abcdeABCDE01239 :()-[]{}*+<>=";
+    for case in 0..120 {
+        let len = 12 + (next_u64() as usize % 64);
+        let mut s = String::with_capacity(len);
+        for _ in 0..len {
+            let idx = (next_u64() as usize) % alphabet.len();
+            s.push(char::from(alphabet[idx]));
+        }
+        let label = format!("rand-{case}");
+        let _ = de.check_span(&s, &semi, &[], &label);
+        let exp = vref.shape_paragraph(
+            &s, &vspan, &[], &[], &[], BaseDirection::Ltr,
+            AnalysisMode::default(), LineBreakConfig::default(), true, &vcol,
+        );
+        let got = vfast.shape_paragraph(
+            &s, &vspan, &[], &[], &[], BaseDirection::Ltr,
+            AnalysisMode::default(), LineBreakConfig::default(), true, &vcol,
+        );
+        assert_shaped_0ulp(&exp, &got, &format!("ivar-{label}"));
+    }
+
+    de.warm.clear_caches();
+    assert_eq!(de.warm.shaper.retained_bytes(), 0);
+    assert_eq!(de.warm.shaper.last_reported_bytes, 0);
 }

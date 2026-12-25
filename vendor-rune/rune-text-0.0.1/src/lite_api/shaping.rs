@@ -35,7 +35,9 @@ impl TextSystem {
             let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
             if text.is_empty() {
                 let mut bp = BrokenParagraph::empty();
-                bp.height = (style.line_px() * scale).max(0.0);
+                let h = (style.line_px() * scale).max(0.0);
+                bp.height = h;
+                bp.height_f64 = f64::from(h);
                 bp.alignment = align;
                 bp.max_width = max_width;
                 return Rc::new(bp);
@@ -50,10 +52,10 @@ impl TextSystem {
             let size_px = sys_style.size_px;
             let fallback_lh = (style.line_px() * scale).max(size_px);
             let mut lines = Vec::with_capacity(shaped_lines.len());
-            let mut line_byte_ranges = Vec::with_capacity(shaped_lines.len());
             let mut line_extras = Vec::new();
             let mut sys_lines = Vec::with_capacity(shaped_lines.len());
             let mut y = 0.0f32;
+            let mut y_f64 = 0.0f64;
             let mut max_w = 0.0f32;
             let mut prev_end = 0u32;
             let text_len = text.len().min(u32::MAX as usize) as u32;
@@ -75,6 +77,7 @@ impl TextSystem {
                 let baseline = y + leading * 0.5 + ascent;
                 let bottom = y + lh;
                 y = bottom;
+                y_f64 += f64::from(lh);
                 max_w = max_w.max(sl.width);
 
                 let offset = match (align, align_w) {
@@ -115,20 +118,23 @@ impl TextSystem {
                         .min(text_len)
                 };
                 prev_end = byte_end;
-                line_byte_ranges.push((byte_start, byte_end));
-                lines.push(LineRecord::new(0, 0, BreakReason::None, top, baseline, bottom, sl.width));
+                lines.push(
+                    LineRecord::new(0, 0, BreakReason::None, top, baseline, bottom, sl.width)
+                        .with_byte_range(byte_start, byte_end),
+                );
                 sys_lines.push(SysLine { shaped: sl, font_size_px: size_px });
             }
 
             self.shaped = self.shaped.wrapping_add(1);
+            let height_f64 = y_f64.max(f64::from(fallback_lh));
             Rc::new(BrokenParagraph {
                 shaped: ShapedParagraph::with_text_len(text.len()),
                 lines,
-                line_byte_ranges,
                 line_extras,
                 width: max_w,
                 full_width: max_w,
-                height: y.max(fallback_lh),
+                height: height_f64 as f32,
+                height_f64,
                 alignment: align,
                 max_width,
                 sys_lines,
@@ -236,6 +242,16 @@ impl TextSystem {
         align: Alignment,
     ) -> Rc<BrokenParagraph> {
         self.shape_broken(spec.content, spec.style, scale, max_width, align)
+    }
+
+    #[doc(hidden)]
+    pub fn try_measure_min_content_width_only(
+        &mut self,
+        _spec: &TextInput<'_>,
+        _scale: f32,
+        _predicted_width: Option<f32>,
+    ) -> Option<f32> {
+        None
     }
 
     pub fn layout_live_spec(
@@ -346,6 +362,25 @@ impl TextSystem {
 
     #[allow(clippy::too_many_arguments)]
     pub fn layout_cut_live_rich(
+        &mut self,
+        spec: &TextInput<'_>,
+        text: &str,
+        _spans: &[Span],
+        _pills: &[PillChip],
+        _span_boxes: &[SpanBoxRun],
+        _inline_boxes: &[InlineBoxRun],
+        _no_wrap_ranges: &[(u32, u32)],
+        _span_styles: &[SpanStyle],
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> Rc<BrokenParagraph> {
+        self.shape_broken(text, spec.style, scale, max_width, align)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn layout_cut_probe_rich(
         &mut self,
         spec: &TextInput<'_>,
         text: &str,

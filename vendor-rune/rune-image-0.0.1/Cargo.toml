@@ -122,6 +122,14 @@ webp = [
 name = "rune_image"
 path = "src/lib.rs"
 
+[[test]]
+name = "scaled_indexed_png"
+path = "tests/scaled_indexed_png.rs"
+
+[[test]]
+name = "svg_cache_text"
+path = "tests/svg_cache_text.rs"
+
 [dependencies.procwatch]
 path = '..\procwatch'
 

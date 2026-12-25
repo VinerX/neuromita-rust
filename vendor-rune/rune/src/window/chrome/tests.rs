@@ -15,7 +15,7 @@ fn walk_rs_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 
 #[test]
 fn no_direct_window_chrome_actions_bypassing_win_panel_guard() {
-    let host_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window/host");
+    let host_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-host/src/window/host");
     let forbidden = [
         "titlebar_double_click(&",
         "toggle_maximized(&",
@@ -70,7 +70,7 @@ fn adopted_panel_titlebar_target_drags_panel_and_ignores_double_click() {
 #[test]
 fn no_user_close_path_calls_programmatic_close_directly() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dirs = ["../rune-runtime/src/runtime/input", "src/window/titlebar", "src/native_menu"];
+    let dirs = ["../rune-runtime/src/runtime/input", "../rune-host/src/window/titlebar", "src/native_menu"];
     let mut bad = Vec::new();
     let mut saw_nested_input = false;
     for rel in dirs {
@@ -101,7 +101,7 @@ fn no_user_close_path_calls_programmatic_close_directly() {
     );
 
     // Native WindowEvent::CloseRequested must route through Host::close_requested, not Host::close.
-    let events_src = std::fs::read_to_string(manifest.join("src/window/host/events/window/mod.rs")).unwrap();
+    let events_src = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/events/window/mod.rs")).unwrap();
     let mut in_close_req = false;
     let mut brace_depth = 0usize;
     let mut saw_close_requested = false;
@@ -152,7 +152,7 @@ fn window_menu_trigger_matches_platform_protocol_requirements() {
 fn gpu_window_create_prepares_renderer_backdrop_placement_and_panel_before_announcing() {
     let create_src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/host/create/mod.rs"
+        "/../rune-host/src/window/host/create/mod.rs"
     ))
     .expect("read src/window/host/create/mod.rs");
 
@@ -255,10 +255,10 @@ fn linux_caption_follows_x11_ewmh_actions_tiled_edges_and_controls() {
 fn sync_chrome_core_reads_wm_state_before_caption_and_x11_paint_skips_unconditional_sync() {
     let chrome_src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/chrome.rs"
+        "/../rune-host/src/window/chrome.rs"
     ))
     .expect("read src/window/chrome.rs");
-    let sync_start = chrome_src.find("pub(in crate::window) fn sync_chrome_core(").expect("sync_chrome_core");
+    let sync_start = chrome_src.find("pub fn sync_chrome_core(").expect("sync_chrome_core");
     let sync_body = &chrome_src[sync_start..sync_start + 350];
     let wm_idx = sync_body.find("sync_wm_state_core(").expect("sync_wm_state_core in sync_chrome_core");
     let inner_idx = sync_body.find("sync_chrome_with_wm_state(").expect("sync_chrome_with_wm_state in sync_chrome_core");
@@ -273,7 +273,7 @@ fn sync_chrome_core_reads_wm_state_before_caption_and_x11_paint_skips_unconditio
 
     let paint_src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/host/events/paint.rs"
+        "/../rune-host/src/window/host/events/paint.rs"
     ))
     .expect("read src/window/host/events/paint.rs");
     assert!(
@@ -319,4 +319,80 @@ fn can_maximize_window_requires_both_resizable_and_maximize_button() {
     assert!(!can_maximize_window(false, WindowButtons::all()), "Wayland fixed-size window must not maximize");
     assert!(!can_maximize_window(true, WindowButtons::all() - WindowButtons::MAXIMIZE));
     assert!(!can_maximize_window(false, WindowButtons::CLOSE));
+}
+
+#[test]
+fn wayland_client_decoration_fallback_mounts_chrome_unless_borderless_or_forced_native() {
+    use super::{linux_caption, linux_system_caption, linux_uses_own_frame};
+    use crate::titlebar::CaptionButton::{Close, Maximize, Minimize};
+    use crate::titlebar::linux::{
+        ButtonLayout, SYSTEM_HEADERBAR_HEIGHT, Sides, WindowState, server_resize_edges,
+    };
+    use crate::{DecorationMode, ResizeEdges, Titlebar, WindowManagerState};
+
+    let floating = WindowState {
+        maximized: false,
+        full_screen: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        tiled: Sides::NONE,
+    };
+
+    // Wayland compositor advertised zxdg_decoration_manager_v1 (own_frame = false at creation).
+    let unknown_own = linux_uses_own_frame(false, false, true, false, DecorationMode::Unknown);
+    assert!(!unknown_own);
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Always, true, DecorationMode::Unknown, true, false, unknown_own, floating),
+        None,
+    );
+
+    let server_own = linux_uses_own_frame(false, false, true, false, DecorationMode::Server);
+    assert!(!server_own);
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Auto, true, DecorationMode::Server, true, false, server_own, floating),
+        Some(Sides::ALL),
+    );
+
+    // Compositor replies Client (e.g. KWin with no decoration plugin or COSMIC):
+    // custom_frame activates, caption mounts for both custom and default titlebars, and
+    // server-side resize edges step aside so interior CSD edges take over cleanly.
+    let client_own = linux_uses_own_frame(false, false, true, false, DecorationMode::Client);
+    assert!(client_own);
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Always, true, DecorationMode::Client, true, false, client_own, floating),
+        None,
+    );
+    let wm_client = WindowManagerState::default().with_decoration_mode(DecorationMode::Client);
+    let custom = linux_caption(Titlebar::new(40.0), ButtonLayout::default(), false, false, true, wm_client);
+    assert!(!custom.system_bar && custom.height == 40.0);
+    assert_eq!(custom.buttons().to_vec(), [Minimize, Maximize, Close]);
+    assert_eq!(custom.edges, Sides::ALL);
+    let system = linux_system_caption(ButtonLayout::default(), false, false, true, wm_client);
+    assert!(system.system_bar && system.height == SYSTEM_HEADERBAR_HEIGHT);
+    assert_eq!(system.buttons().to_vec(), [Minimize, Maximize, Close]);
+    assert_eq!(system.edges, Sides::ALL);
+
+    // Returning to Server drops own_frame so no double titlebar appears.
+    assert!(!linux_uses_own_frame(false, false, true, false, DecorationMode::Server));
+
+    // Borderless windows never mount Rune's own frame or server resize edges, even on Client.
+    for own_frame in [false, true] {
+        for mode in [DecorationMode::Unknown, DecorationMode::Server, DecorationMode::Client] {
+            assert!(!linux_uses_own_frame(own_frame, false, true, true, mode));
+            assert_eq!(
+                server_resize_edges(ResizeEdges::Always, true, mode, true, true, own_frame, floating),
+                None,
+            );
+        }
+    }
+
+    // Confirmed Wayland Server overrides creation-time own_frame (no double titlebar),
+    // whereas X11 preserves creation-time own_frame regardless of reported DecorationMode.
+    assert!(!linux_uses_own_frame(true, false, true, false, DecorationMode::Server));
+    assert!(linux_uses_own_frame(true, false, false, false, DecorationMode::Server));
+
+    // RUNE_LINUX_FRAME=0 and X11 tiling WMs reporting Client stay off the Wayland fallback.
+    assert!(!linux_uses_own_frame(false, true, true, false, DecorationMode::Client));
+    assert!(!linux_uses_own_frame(false, false, false, false, DecorationMode::Client));
 }

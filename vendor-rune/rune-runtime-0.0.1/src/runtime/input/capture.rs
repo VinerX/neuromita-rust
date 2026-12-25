@@ -11,12 +11,13 @@ use rune_motion::NodeId;
 #[doc(hidden)] pub mod stamp;
 #[doc(hidden)] pub use stamp::InteractionStamp;
 #[doc(hidden)] pub mod press;
+mod pressing;
 #[doc(hidden)] pub use press::{FirstClick, Held, Hit, HitEvent, Press};
 
 use crate::PointerButton;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::el::Drag;
-use crate::runtime::types::TreeState;
+use crate::runtime::types::{NodePath, TreeState};
 
 #[doc(hidden)] pub mod buttons;
 #[doc(hidden)] pub use buttons::{Secondary, SecondaryLink, Tint};
@@ -32,7 +33,7 @@ use crate::runtime::types::TreeState;
     Idle,
     /// Handler at `path` accepted `Began` and receives `Moved` and `Ended` in its own local
     /// coordinates even if the midpoint or cursor leaves its bounds.
-    Owned(String),
+    Owned(NodePath),
     /// `Began` had no accepting handler (or the owning handler disappeared or declined); later
     /// `Moved` and `Ended` of this gesture are ignored until `Ended` returns to `Idle`.
     Declined,
@@ -90,7 +91,7 @@ impl GestureOwners {
 /// Currently hovered link reported to a text node's [`crate::El::on_link_hover`] handler.
 #[derive(Clone)]
 #[doc(hidden)] pub struct HoveredLink {
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub node_id: crate::NodeId,
     #[doc(hidden)] pub link_index: usize,
     #[doc(hidden)] pub link_id: String,
@@ -101,7 +102,7 @@ impl GestureOwners {
 #[derive(Clone)]
 #[doc(hidden)] pub struct PressingObserver {
     #[doc(hidden)] pub id: u64,
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub handler: crate::el::WindowFocusFn,
     #[doc(hidden)] pub activation: Option<crate::PressActivation>,
     #[doc(hidden)] pub delivered: bool,
@@ -111,7 +112,7 @@ impl GestureOwners {
 #[derive(Clone)]
 #[doc(hidden)] pub struct PressingGone {
     #[doc(hidden)] pub id: u64,
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub handler: crate::el::WindowFocusFn,
     #[doc(hidden)] pub delivered: bool,
 }
@@ -126,10 +127,12 @@ impl GestureOwners {
     #[doc(hidden)] pub hover_paused: bool,
     /// The host starts OS drags, so `drag_out` elements start one (headless tools act as one).
     #[doc(hidden)] pub os_drag: bool,
+    /// Whether built-in text drag-and-drop for `text_input` fields is enabled (default `true`).
+    #[doc(hidden)] pub text_drag_and_drop: bool,
     /// Distinct bits for currently held named mouse buttons (Primary..Forward), for
     /// `PointerEvent::pressing` and `El::on_any_press` chord suppression.
     buttons_down: u8,
-    #[doc(hidden)] pub hovered: Option<String>,
+    #[doc(hidden)] pub hovered: Option<NodePath>,
     /// Elements with `on_hover_change` that the pointer is inside.
     #[doc(hidden)] pub hover_within: Vec<String>,
     /// Hover waiting out layout motion under a still pointer.
@@ -144,11 +147,11 @@ impl GestureOwners {
     /// Elements with `hover_delays`: which heard the enter, and which wait out a delay.
     #[doc(hidden)] pub hover_delays: crate::runtime::hover_delay::HoverDelays,
     /// `on_hover_change` handlers of elements that left the tree, owed their queued leave.
-    hover_gone: Vec<(String, crate::el::WindowFocusFn)>,
+    hover_gone: Vec<(NodePath, crate::el::WindowFocusFn)>,
     /// Currently hovered link reported to a text node's `on_link_hover` handler.
     #[doc(hidden)] pub link_hover: Option<Box<HoveredLink>>,
     /// `on_link_hover` handlers of elements whose leave was queued when they left or switched.
-    link_hover_gone: Vec<(String, crate::el::LinkHoverFn)>,
+    link_hover_gone: Vec<(NodePath, crate::el::LinkHoverFn)>,
     #[doc(hidden)] pub text_hover: crate::runtime::hover::TextHoverState,
     /// Monotonic identifier pairing each `PressingChange(_, true, id)` with its `false` transition.
     next_pressing_id: u64,
@@ -156,6 +159,8 @@ impl GestureOwners {
     #[doc(hidden)] pub pressing_observer: Option<Box<PressingObserver>>,
     /// `on_pressing_change` handlers whose `false` transition was queued when ownership ended.
     pressing_gone: Vec<PressingGone>,
+    pressing_bounds: Option<(u64, bool)>,
+    pressing_pending: Vec<(u64, u32)>,
     /// `on_drag` handlers of cancelled drags, kept so the queued cancelled `Up` still reaches them.
     drag_gone: Vec<(String, crate::el::DragFn)>,
     /// The presses counted into `Drag::clicks` and `Tx::press_clicks`.
@@ -167,6 +172,8 @@ impl GestureOwners {
     drag_data_rect: [f32; 4],
     /// The middle button's autoscroll (`runtime/input/autoscroll.rs`).
     #[doc(hidden)] pub autoscroll: crate::runtime::autoscroll::Autoscroll,
+    /// Mouse/pen drag-to-scroll gesture state (`runtime/input/pointer/scroll_drag.rs`).
+    #[doc(hidden)] pub scroll_drag: super::pointer::scroll_drag::MouseScrollDragState,
     /// The finger that is down and the viewport a touch holds (`runtime/input/touch.rs`).
     #[doc(hidden)] pub touch: crate::runtime::touch_input::Touch,
     #[doc(hidden)] pub long_press: super::long_press::LongPressState,
@@ -195,7 +202,7 @@ impl GestureOwners {
     /// `flush_cancel_pointer`, consumed when pruning the detached pending action batch.
     #[doc(hidden)] pub cancelled_gesture_owners: Option<Box<GestureOwners>>,
     /// Path of the topmost live hover hit (`top_hover_hit`), held across `HoverHold`.
-    #[doc(hidden)] pub hover_hit: Option<String>,
+    #[doc(hidden)] pub hover_hit: Option<NodePath>,
     /// Marked when pointer/capture/hover state mutates before `update_interaction` runs.
     #[doc(hidden)] pub hover_dirty: bool,
     /// Inputs observed at the last completed `update_interaction` pass.
@@ -215,6 +222,7 @@ impl PointerState {
         shrink_vec(&mut self.link_hover_gone, 8);
         self.text_hover.rest();
         shrink_vec(&mut self.pressing_gone, 8);
+        shrink_vec(&mut self.pressing_pending, 8);
         shrink_vec(&mut self.other_buttons_down, 8);
         self.hover_hold.rest();
     }
@@ -234,6 +242,7 @@ impl PointerState {
             drag_data_xy: [0.0; 2],
             drag_data_rect: [0.0; 4],
             autoscroll: Default::default(),
+            scroll_drag: Default::default(),
             touch: Default::default(),
             long_press: Default::default(),
             hovered: None,
@@ -245,6 +254,8 @@ impl PointerState {
             next_pressing_id: 0,
             pressing_observer: None,
             pressing_gone: Vec::new(),
+            pressing_bounds: None,
+            pressing_pending: Vec::new(),
             drag_gone: Vec::new(),
             hover_delays: Default::default(),
             hover_paused: false,
@@ -253,6 +264,7 @@ impl PointerState {
             file_drag: Default::default(),
             app_drag: crate::runtime::app_drag::AppDragState::new(),
             os_drag: true,
+            text_drag_and_drop: true,
             buttons_down: 0,
             drag_out_request: None,
             drag_ends: Default::default(),
@@ -369,6 +381,7 @@ impl PointerState {
             || self.tint.path().is_some()
             || self.app_drag.owns_active()
             || self.long_press.has_active_drag()
+            || self.scroll_drag.is_active()
             || self.gesture_arena.has_mouse_contact()
     }
 
@@ -429,6 +442,7 @@ impl PointerState {
                 Secondary::Held { left: true, .. } | Secondary::DismissRepost { left: true, .. }
             )
             || self.long_press.active_left()
+            || self.scroll_drag.left()
     }
 
     /// The pointer left the window (`true`) or came back (`false`) while a press holds it.
@@ -438,6 +452,7 @@ impl PointerState {
             held.left = out;
         }
         self.long_press.set_active_left(out);
+        self.scroll_drag.set_left(out);
         match &mut self.secondary {
             Secondary::Held { left, .. } | Secondary::DismissRepost { left, .. } => *left = out,
             Secondary::Up | Secondary::Dismissed => {}
@@ -455,6 +470,7 @@ impl PointerState {
             held.at = (held.at.0 - dx, held.at.1 - dy);
         }
         self.long_press.window_moved(dx, dy);
+        self.scroll_drag.window_moved(dx, dy);
         self.gesture_arena.window_moved(dx, dy);
         if let Secondary::DismissRepost { down, .. } = &mut self.secondary {
             *down = (down.0 - dx, down.1 - dy);
@@ -551,7 +567,7 @@ impl PointerState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn push_hover_gone(&mut self, path: String, f: crate::el::WindowFocusFn) {
+    #[doc(hidden)] pub fn push_hover_gone(&mut self, path: NodePath, f: crate::el::WindowFocusFn) {
         self.hover_gone.push((path, f));
     }
 
@@ -566,7 +582,7 @@ impl PointerState {
     #[inline]
     #[doc(hidden)] pub fn push_link_hover_gone(
         &mut self,
-        path: String,
+        path: NodePath,
         f: crate::el::LinkHoverFn,
     ) {
         self.link_hover_gone.push((path, f));
@@ -582,73 +598,6 @@ impl PointerState {
             .iter()
             .position(|g| g.0 == path)
             .map(|i| self.link_hover_gone.remove(i).1)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn next_pressing_id(&mut self) -> u64 {
-        self.next_pressing_id = self.next_pressing_id.wrapping_add(1);
-        self.next_pressing_id
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn push_pressing_gone(&mut self, gone: PressingGone) {
-        self.pressing_gone.push(gone);
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_pressing_gone(&mut self, id: u64) -> Option<PressingGone> {
-        self.pressing_gone
-            .iter()
-            .position(|g| g.id == id)
-            .map(|i| self.pressing_gone.remove(i))
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_all_pressing_gone(&mut self) -> Vec<PressingGone> {
-        std::mem::take(&mut self.pressing_gone)
-    }
-
-    /// Current path for queued `PressingChange` `id` (following any `rebind_press_path` shift).
-    #[inline]
-    #[doc(hidden)] pub fn pressing_path_for(&self, id: u64) -> Option<&str> {
-        if let Some(obs) = self.pressing_observer.as_deref()
-            && obs.id == id
-        {
-            return Some(obs.path.as_str());
-        }
-        self.pressing_gone
-            .iter()
-            .find(|g| g.id == id)
-            .map(|g| g.path.as_str())
-    }
-
-    /// Marks `id` as having delivered `true` to its `on_pressing_change` handler.
-    #[inline]
-    #[doc(hidden)] pub fn mark_pressing_delivered(&mut self, id: u64) {
-        if let Some(obs) = self.pressing_observer.as_deref_mut()
-            && obs.id == id
-        {
-            obs.delivered = true;
-            return;
-        }
-        if let Some(g) = self.pressing_gone.iter_mut().find(|g| g.id == id) {
-            g.delivered = true;
-        }
-    }
-
-    /// Drops observer state for `id` when its queued `true` transition could not be delivered.
-    #[inline]
-    #[doc(hidden)] pub fn discard_pressing_id(&mut self, id: u64) {
-        if self
-            .pressing_observer
-            .as_deref()
-            .is_some_and(|o| o.id == id)
-        {
-            self.pressing_observer = None;
-        }
-        if let Some(i) = self.pressing_gone.iter().position(|g| g.id == id) {
-            self.pressing_gone.remove(i);
-        }
     }
 
     #[inline]
@@ -687,7 +636,7 @@ impl PointerState {
             let rebound_obs = if let Some(obs) = self.pressing_observer.as_deref_mut()
                 && obs.path == old
             {
-                obs.path = next.to_owned();
+                obs.path = NodePath::from(next);
                 Some(obs.id)
             } else {
                 None
@@ -742,6 +691,8 @@ impl PointerState {
         self.press = Press::default();
         self.pressing_observer = None;
         self.pressing_gone.clear();
+        self.pressing_bounds = None;
+        self.pressing_pending.clear();
         self.end_press_repeat();
         self.secondary = Secondary::Up;
         self.clear_buttons_down();
@@ -773,16 +724,15 @@ impl PointerState {
         self.long_press.cancel_if_inside(tree, id);
         let path = self.press.path()?;
         let i = tree.find_path(path, |_| true)?;
-        let nodes = &tree.nodes;
-        let inside = std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
-            .any(|p| nodes[p].id == id);
+        let inside = std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p))
+            .any(|p| tree.node(p).id == id);
         if inside
-            && nodes[i].handlers.on_drag.is_none()
+            && tree.node(i).handlers.on_drag.is_none()
             && let Some(held) = self.press.held_mut()
         {
             held.hit = held.hit.step(HitEvent::Cancel);
             self.hover_dirty = true;
-            return held.touch.then_some(nodes[i].id);
+            return held.touch.then_some(tree.node(i).id);
         }
         None
     }

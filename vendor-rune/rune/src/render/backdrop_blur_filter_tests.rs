@@ -59,7 +59,7 @@ fn render_gpu_rt<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, w: u32, h: u32, cle
 fn core_type_sizes_remain_within_budget() {
     assert_eq!(size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
 }
 
@@ -304,7 +304,7 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
     assert!(!luma_u.preserves_alpha());
 
     // Validate WGSL and assert exact struct sizes & std140/WGSL field offsets.
-    let source = rune_render::backdrop_blur::filter_composite_wgsl();
+    let source = rune_render_fx::backdrop_blur::filter_composite_wgsl();
     let module = parse_and_validate(&source)
         .unwrap_or_else(|e| panic!("filter_composite_wgsl validation failed: {e}"));
 
@@ -362,6 +362,7 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
 fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop() {
     use crate::render::OFFSCREEN_FORMAT;
     let Some(gpu) = Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
     let renderer_a = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let cache = crate::render::pipelines::cache::for_device(&gpu.device)
         .expect("headless GPU must register DevicePipelineCache");

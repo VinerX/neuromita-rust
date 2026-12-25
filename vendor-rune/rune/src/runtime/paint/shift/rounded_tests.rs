@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, el, row, text};
 
@@ -7,9 +9,7 @@ fn rgb(r: f32, g: f32, b: f32) -> Color {
 
 fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -49,6 +49,7 @@ fn assert_bit_exact<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &str
 
 #[test]
 fn rounded_sheet_scroll_below_top_corners_trims_rounded_and_reuses_wrap_chips() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let mut chips = row().key("chips").w(380.0).flex_wrap().gap(6.0).px(8.0).py(8.0);
         for i in 0..48 {
@@ -117,7 +118,7 @@ fn rounded_sheet_scroll_below_top_corners_trims_rounded_and_reuses_wrap_chips() 
             "scale={scale}: scrollport below top corners must trim next_cold.rounded to None"
         );
 
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
         let mut max_kept = 0usize;
         #[cfg(debug_assertions)]
         let mut saw_visible_trunc_chip = false;
@@ -133,17 +134,17 @@ fn rounded_sheet_scroll_below_top_corners_trims_rounded_and_reuses_wrap_chips() 
             }
             strict.frame(1.0 / 120.0);
             copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
 
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}: verify mismatch");
             assert_bit_exact(&copy, &fresh, &format!("rounded_sheet_wrap scale={scale} step={step}"));
-            max_kept = max_kept.max(copy.paint.keep.last_kept);
+            max_kept = max_kept.max(copy.paint.keep.or_init().last_kept);
 
             #[cfg(debug_assertions)]
             for i in 0..48 {
                 let idx = node_idx_by_key(&strict, &format!("chip-{i}"));
-                if let Some(plan) = strict.paint.keep.verify_shift[idx] {
+                if let Some(plan) = strict.paint.keep.or_init().verify_shift[idx] {
                     if i % 2 == 0 && plan.mode == ShiftMode::Visible {
                         saw_visible_trunc_chip = true;
                     }
@@ -165,6 +166,7 @@ fn rounded_sheet_scroll_below_top_corners_trims_rounded_and_reuses_wrap_chips() 
 
 #[test]
 fn corner_clear_inner_clip_and_rounded_chips_bail_on_active_rounded_corner_arc() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         accent: bool,
     }
@@ -258,7 +260,7 @@ fn corner_clear_inner_clip_and_rounded_chips_bail_on_active_rounded_corner_arc()
             "scale={scale}: viewport must keep active rounded corners"
         );
 
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
         let mut max_kept = 0usize;
         #[cfg(debug_assertions)]
         let mut saw_interior_wrap_shift = false;
@@ -274,12 +276,12 @@ fn corner_clear_inner_clip_and_rounded_chips_bail_on_active_rounded_corner_arc()
             }
             strict.frame(1.0 / 120.0);
             copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
 
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}: verify mismatch");
             assert_bit_exact(&copy, &fresh, &format!("active_corner_arc scale={scale} step={step}"));
-            max_kept = max_kept.max(copy.paint.keep.last_kept);
+            max_kept = max_kept.max(copy.paint.keep.or_init().last_kept);
 
             #[cfg(debug_assertions)]
             {
@@ -288,17 +290,17 @@ fn corner_clear_inner_clip_and_rounded_chips_bail_on_active_rounded_corner_arc()
                 for corner_key in ["chip-1", "chip-9"] {
                     let idx = node_idx_by_key(&strict, corner_key);
                     assert!(
-                        strict.paint.keep.verify_shift[idx].is_none(),
+                        strict.paint.keep.or_init().verify_shift[idx].is_none(),
                         "scale={scale} step={step}: {corner_key} crossing active r=20 corner arc must bail"
                     );
                 }
                 let wrap4 = node_idx_by_key(&strict, "wrap-4");
-                if strict.paint.keep.verify_shift[wrap4].is_some_and(|p| p.mode == ShiftMode::Visible) {
+                if strict.paint.keep.or_init().verify_shift[wrap4].is_some_and(|p| p.mode == ShiftMode::Visible) {
                     saw_interior_wrap_shift = true;
                 }
                 if (15..20).step_by(2).any(|i| {
                     let idx = node_idx_by_key(&strict, &format!("chip-{i}"));
-                    strict.paint.keep.verify_shift[idx].is_some_and(|p| p.mode == ShiftMode::Offscreen)
+                    strict.paint.keep.or_init().verify_shift[idx].is_some_and(|p| p.mode == ShiftMode::Offscreen)
                 }) {
                     saw_offscreen_round_chip = true;
                 }
@@ -316,7 +318,7 @@ fn corner_clear_inner_clip_and_rounded_chips_bail_on_active_rounded_corner_arc()
         copy.update(|s, _| s.accent = true);
         copy.frame(1.0 / 120.0);
         fresh.update(|s, _| s.accent = true);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
         assert_bit_exact(&copy, &fresh, &format!("active_corner_dirty_child scale={scale}"));
     }

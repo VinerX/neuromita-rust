@@ -23,6 +23,16 @@ description = "Zero-external-dependency, pure-Rust SFNT/TTC/TrueType/CFF/CFF2 re
 readme = false
 license = "MIT"
 
+[features]
+aat = []
+autohint = []
+default = [
+    "autohint",
+    "tt-hinting",
+    "aat",
+]
+tt-hinting = []
+
 [lib]
 name = "rune_font"
 path = "src/lib.rs"
@@ -40,6 +50,10 @@ name = "cff_and_color"
 path = "tests/cff_and_color.rs"
 
 [[test]]
+name = "cmap_fast_lookup_tests"
+path = "tests/cmap_fast_lookup_tests.rs"
+
+[[test]]
 name = "complex_and_bitmaps"
 path = "tests/complex_and_bitmaps.rs"
 
@@ -48,8 +62,16 @@ name = "conformance"
 path = "tests/conformance.rs"
 
 [[test]]
+name = "feature_gates"
+path = "tests/feature_gates.rs"
+
+[[test]]
 name = "metrics_and_names"
 path = "tests/metrics_and_names.rs"
+
+[[test]]
+name = "name_fast_decode"
+path = "tests/name_fast_decode.rs"
 
 [[test]]
 name = "p2_review_regressions"
@@ -84,6 +106,10 @@ name = "synthetic"
 path = "tests/synthetic.rs"
 
 [[test]]
+name = "tamil_indic_shaping"
+path = "tests/tamil_indic_shaping.rs"
+
+[[test]]
 name = "tt_hinting"
 path = "tests/tt_hinting.rs"
 
@@ -94,6 +120,9 @@ path = "tests/tt_hinting_hardening.rs"
 [[test]]
 name = "use_shaper"
 path = "tests/use_shaper.rs"
+
+[dependencies.rune-alloc]
+path = '..\rune-alloc'
 
 [dependencies.rune-unicode]
 path = '..\rune-unicode'

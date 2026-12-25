@@ -1,4 +1,4 @@
-//! macOS `NSTextInputClient` protocol implementation and explicit IME state machines on `RuneView`.
+//! macOS `NSTextInputClient` protocol implementation on `RuneView`.
 
 #![allow(unsafe_code)]
 
@@ -26,303 +26,9 @@ use super::view::RuneView;
 use crate::event::{Ime, WindowEvent};
 use crate::keyboard::SmolStr;
 use crate::platform::macos::MacosImeDocument;
+use crate::window::ImePurpose;
 
-/// Per-view IME lifecycle state.
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
-pub(crate) enum ImeState {
-    #[default]
-    Disabled,
-    Ground,
-    Preedit,
-    Committed,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
-enum KeyDownPhase {
-    #[default]
-    Idle,
-    Active,
-    Committed,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
-enum MouseDownPhase {
-    #[default]
-    Idle,
-    Active,
-    Committed,
-}
-
-/// Decision returned by [`MacosIme::finish_mouse_down`].
-#[derive(Debug, Eq, PartialEq, Clone, Copy)]
-pub(crate) enum MouseDownAction {
-    None,
-    ClearOnly,
-    CommitUnmarked,
-    ClearAndCommit,
-}
-
-/// Decision returned by [`MacosIme::insert_text`].
-#[derive(Debug, Eq, PartialEq, Clone, Copy)]
-pub(crate) enum InsertTextAction {
-    CommitMarked,
-    CommitDirect,
-    None,
-}
-
-/// Lifecycle state of `RuneView`'s lazy `NSTextInputContext`.
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
-pub(crate) enum InputContextState {
-    #[default]
-    Uncreated,
-    Created,
-}
-
-/// Side effect for `RuneView::set_ime_allowed` to perform on its `NSTextInputContext`.
-#[derive(Debug, Eq, PartialEq, Clone, Copy)]
-pub(crate) enum InputContextAction {
-    None,
-    Activate,
-    DeactivateIfCurrent,
-}
-
-/// Explicit state machine gating lazy `NSTextInputContext` creation and activation.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LazyInputContext {
-    state: InputContextState,
-}
-
-impl LazyInputContext {
-    pub(crate) fn is_created(&self) -> bool {
-        self.state == InputContextState::Created
-    }
-
-    pub(crate) fn mark_created(&mut self) {
-        self.state = InputContextState::Created;
-    }
-
-    pub(crate) fn should_expose(&self, ime_allowed: bool, has_marked_text: bool) -> bool {
-        ime_allowed || has_marked_text
-    }
-
-    pub(crate) fn on_ime_allowed_changed(
-        &self,
-        ime_allowed: bool,
-        is_active_first_responder: bool,
-    ) -> InputContextAction {
-        if ime_allowed {
-            if is_active_first_responder {
-                InputContextAction::Activate
-            } else {
-                InputContextAction::None
-            }
-        } else if self.is_created() {
-            InputContextAction::DeactivateIfCurrent
-        } else {
-            InputContextAction::None
-        }
-    }
-}
-
-/// Explicit macOS `NSTextInputClient` / `keyDown:` IME state machine.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct MacosIme {
-    state: ImeState,
-    key_down_phase: KeyDownPhase,
-    mouse_down_phase: MouseDownPhase,
-    forward_key_to_app: bool,
-}
-
-/// Allows `\n`/`\r` only alongside non-whitespace content; rejects all other control scalars.
-fn is_text_insertion(text: &str) -> bool {
-    let mut has_break = false;
-    let mut has_content = false;
-    for ch in text.chars() {
-        if matches!(ch, '\n' | '\r') {
-            has_break = true;
-        } else if ch.is_control() {
-            return false;
-        } else if !ch.is_whitespace() {
-            has_content = true;
-        }
-    }
-    !has_break || has_content
-}
-
-impl MacosIme {
-    pub(crate) fn state(&self) -> ImeState {
-        self.state
-    }
-
-    pub(crate) fn is_enabled(&self) -> bool {
-        !matches!(self.state, ImeState::Disabled)
-    }
-
-    pub(crate) fn disable(&mut self) -> bool {
-        let was_enabled = self.is_enabled();
-        self.state = ImeState::Disabled;
-        self.key_down_phase = KeyDownPhase::Idle;
-        self.mouse_down_phase = MouseDownPhase::Idle;
-        self.forward_key_to_app = false;
-        was_enabled
-    }
-
-    pub(crate) fn on_input_source_changed(&mut self, has_marked_text: bool) -> bool {
-        if self.is_enabled() && !has_marked_text {
-            self.disable();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn begin_key_down(&mut self) -> ImeState {
-        self.key_down_phase = KeyDownPhase::Active;
-        self.forward_key_to_app = false;
-        self.state
-    }
-
-    pub(crate) fn set_marked_text(&mut self, has_marked_text: bool) -> bool {
-        let emit_enabled = self.state == ImeState::Disabled;
-        if has_marked_text {
-            self.state = ImeState::Preedit;
-            self.forward_key_to_app = false;
-        } else {
-            self.state = ImeState::Ground;
-        }
-        emit_enabled
-    }
-
-    pub(crate) fn unmark_text(&mut self) -> bool {
-        if self.is_enabled() {
-            self.state = ImeState::Ground;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn insert_text(&mut self, has_marked_text: bool, text: &str) -> InsertTextAction {
-        let has_control = text.chars().any(char::is_control);
-        let insertable = is_text_insertion(text);
-
-        if has_marked_text && self.is_enabled() && insertable {
-            if self.key_down_phase == KeyDownPhase::Idle {
-                self.state = ImeState::Ground;
-            } else {
-                self.state = ImeState::Committed;
-                self.key_down_phase = KeyDownPhase::Committed;
-            }
-            if self.mouse_down_phase == MouseDownPhase::Active {
-                self.mouse_down_phase = MouseDownPhase::Committed;
-            }
-            return InsertTextAction::CommitMarked;
-        }
-
-        if self.key_down_phase == KeyDownPhase::Idle
-            && !has_marked_text
-            && !text.is_empty()
-            && insertable
-        {
-            if self.state == ImeState::Committed {
-                self.state = ImeState::Ground;
-            }
-            if self.mouse_down_phase == MouseDownPhase::Active {
-                self.mouse_down_phase = MouseDownPhase::Committed;
-            }
-            return InsertTextAction::CommitDirect;
-        }
-
-        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !has_control {
-            self.forward_key_to_app = true;
-        }
-
-        InsertTextAction::None
-    }
-
-    pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) -> bool {
-        if self.key_down_phase == KeyDownPhase::Committed && is_noop {
-            return false;
-        }
-
-        let record = !is_noop && self.key_down_phase != KeyDownPhase::Idle;
-        if self.key_down_phase != KeyDownPhase::Idle {
-            self.forward_key_to_app = true;
-        }
-
-        if has_marked_text && self.state == ImeState::Preedit {
-            self.state = ImeState::Ground;
-        }
-        record
-    }
-
-    pub(crate) fn finish_key_down(&mut self, old_state: ImeState) -> bool {
-        let committed_in_key_down = self.key_down_phase == KeyDownPhase::Committed;
-        self.key_down_phase = KeyDownPhase::Idle;
-        let forward = self.forward_key_to_app;
-        self.forward_key_to_app = false;
-
-        let had_ime_input = match self.state {
-            ImeState::Committed => {
-                self.state = ImeState::Ground;
-                true
-            }
-            ImeState::Preedit => true,
-            _ => committed_in_key_down || old_state != self.state,
-        };
-
-        !had_ime_input || forward
-    }
-
-    pub(crate) fn begin_mouse_down(&mut self, has_marked_text: bool) -> bool {
-        if !has_marked_text {
-            self.mouse_down_phase = MouseDownPhase::Idle;
-            return false;
-        }
-        self.mouse_down_phase = MouseDownPhase::Active;
-        true
-    }
-
-    pub(crate) fn finish_mouse_down(
-        &mut self,
-        has_marked_text: bool,
-        text: &str,
-    ) -> MouseDownAction {
-        let phase = self.mouse_down_phase;
-        self.mouse_down_phase = MouseDownPhase::Idle;
-        if phase == MouseDownPhase::Idle {
-            return MouseDownAction::None;
-        }
-        let committable = !text.is_empty() && is_text_insertion(text);
-        if phase == MouseDownPhase::Committed {
-            if has_marked_text {
-                if self.is_enabled() {
-                    self.state = ImeState::Ground;
-                }
-                return MouseDownAction::ClearOnly;
-            }
-            return MouseDownAction::None;
-        }
-        if has_marked_text {
-            if self.is_enabled() {
-                self.state = ImeState::Ground;
-            }
-            if committable {
-                MouseDownAction::ClearAndCommit
-            } else {
-                MouseDownAction::ClearOnly
-            }
-        } else if committable {
-            MouseDownAction::CommitUnmarked
-        } else {
-            MouseDownAction::None
-        }
-    }
-
-    pub(crate) fn should_emit_key_up(&self) -> bool {
-        matches!(self.state, ImeState::Ground | ImeState::Disabled)
-    }
-}
+pub(crate) use super::ime::*;
 
 /// Converts UTF-16 code unit offset `utf16` into a UTF-8 byte offset within `text`.
 pub(crate) fn byte_of(text: &str, utf16: usize) -> usize {
@@ -341,6 +47,40 @@ pub(crate) fn byte_of(text: &str, utf16: usize) -> usize {
 pub(crate) fn utf16_of(text: &str, byte: usize) -> usize {
     let clamped = text.floor_char_boundary(byte.min(text.len()));
     text[..clamped].encode_utf16().count()
+}
+
+pub(crate) fn compute_marked_origin(existing: Option<usize>, rep: NSRange, doc: Option<&MacosImeDocument>) -> usize {
+    if rep.location != NSNotFound as NSUInteger { rep.location }
+    else if let Some(origin) = existing { origin }
+    else if let Some(doc) = doc { utf16_of(&doc.text, doc.selection.start) }
+    else { 0 }
+}
+
+pub(crate) fn compute_marked_range(origin: Option<usize>, len: usize) -> NSRange {
+    if len > 0 { NSRange::new(origin.unwrap_or(0), len) } else { NSRange::new(NSNotFound as NSUInteger, 0) }
+}
+
+pub(crate) fn compute_selected_range(
+    marked_len: usize, origin: Option<usize>, marked_sel: NSRange, doc: Option<&MacosImeDocument>, ime_allowed: bool,
+) -> NSRange {
+    if marked_len > 0 {
+        let loc = marked_sel.location.min(marked_len);
+        return NSRange::new(origin.unwrap_or(0).saturating_add(loc), marked_sel.length.min(marked_len - loc));
+    }
+    if let Some(doc) = doc {
+        let start = utf16_of(&doc.text, doc.selection.start);
+        return NSRange::new(start, utf16_of(&doc.text, doc.selection.end).saturating_sub(start));
+    }
+    NSRange::new(if ime_allowed { 0 } else { NSNotFound as NSUInteger }, 0)
+}
+
+/// Resolves an active direct commit's paired replacement (without falling back to `shared` when
+/// the active direct commit explicitly carried `None`), else consumes `shared`.
+pub(crate) fn select_ime_replacement(
+    active: Option<Option<Range<usize>>>,
+    shared: impl FnOnce() -> Option<Range<usize>>,
+) -> Option<Range<usize>> {
+    active.unwrap_or_else(shared)
 }
 
 /// Extracts marked-text clause byte ranges and target-clause flags from an `NSAttributedString`.
@@ -381,17 +121,21 @@ impl RuneView {
         self.ivars().marked_text.borrow().length() > 0
     }
 
+    fn clear_marked_text_state(&self) {
+        *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+        self.ivars().marked_origin.set(None);
+        self.ivars().marked_selection.set(NSRange::new(0, 0));
+    }
+
     pub(crate) fn ime_marked_range(&self) -> NSRange {
-        let length = self.ivars().marked_text.borrow().length();
-        if length > 0 {
-            NSRange::new(0, length)
-        } else {
-            NSRange::new(NSNotFound as NSUInteger, 0)
-        }
+        compute_marked_range(self.ivars().marked_origin.get(), self.ivars().marked_text.borrow().length())
     }
 
     pub(crate) fn set_ime_document(&self, doc: Option<MacosImeDocument>) {
         if doc.is_none() {
+            if self.ime_has_marked_text() {
+                return;
+            }
             self.ivars().ime_replacement.set(None);
         }
         *self.ivars().ime_document.borrow_mut() = doc;
@@ -406,7 +150,8 @@ impl RuneView {
     }
 
     pub(crate) fn take_ime_replacement(&self) -> Option<Range<usize>> {
-        self.ivars().ime_replacement.take()
+        let active = self.ivars().key_meta.borrow_mut().take_direct_commit_replacement();
+        select_ime_replacement(active, || self.ivars().ime_replacement.take())
     }
 
     pub(crate) fn take_direct_commit(&self) -> Option<String> {
@@ -420,6 +165,9 @@ impl RuneView {
     pub(crate) fn discard_marked_text(&self) -> bool {
         *self.ivars().ime_clauses.borrow_mut() = None;
         self.ivars().ime_replacement.set(None);
+        *self.ivars().ime_document.borrow_mut() = None;
+        self.ivars().marked_origin.set(None);
+        self.ivars().marked_selection.set(NSRange::new(0, 0));
         if !self.ime_has_marked_text() {
             return false;
         }
@@ -431,33 +179,31 @@ impl RuneView {
         }
     }
 
-    fn record_ime_replacement(&self, replacement_range: NSRange) {
+    fn resolve_ime_replacement(&self, replacement_range: NSRange) -> Option<Range<usize>> {
         if replacement_range.location == NSNotFound as NSUInteger {
-            return;
+            return None;
         }
-        if let Some(doc) = self.ivars().ime_document.borrow().as_ref() {
-            let a = byte_of(&doc.text, replacement_range.location);
-            let b = byte_of(
-                &doc.text,
-                replacement_range.location.saturating_add(replacement_range.length),
-            );
-            if let (Some(start), Some(end)) =
-                (doc.start_offset.checked_add(a), doc.start_offset.checked_add(b))
-            {
-                self.ivars().ime_replacement.set(Some(start..end));
-            }
+        let doc = self.ivars().ime_document.borrow();
+        let doc = doc.as_ref()?;
+        let a = byte_of(&doc.text, replacement_range.location);
+        let b = byte_of(&doc.text, replacement_range.location.saturating_add(replacement_range.length));
+        Some(doc.start_offset.checked_add(a)?..doc.start_offset.checked_add(b)?)
+    }
+
+    fn record_ime_replacement(&self, replacement_range: NSRange) {
+        if let Some(range) = self.resolve_ime_replacement(replacement_range) {
+            self.ivars().ime_replacement.set(Some(range));
         }
     }
 
     pub(crate) fn ime_selected_range(&self) -> NSRange {
-        if self.ivars().marked_text.borrow().length() == 0
-            && let Some(doc) = self.ivars().ime_document.borrow().as_ref()
-        {
-            let start = utf16_of(&doc.text, doc.selection.start);
-            let end = utf16_of(&doc.text, doc.selection.end);
-            return NSRange::new(start, end.saturating_sub(start));
-        }
-        NSRange::new(NSNotFound as NSUInteger, 0)
+        compute_selected_range(
+            self.ivars().marked_text.borrow().length(),
+            self.ivars().marked_origin.get(),
+            self.ivars().marked_selection.get(),
+            self.ivars().ime_document.borrow().as_ref(),
+            self.ivars().ime_allowed.get(),
+        )
     }
 
     pub(crate) fn ime_set_marked_text(
@@ -485,9 +231,20 @@ impl RuneView {
                 return;
             };
 
+        let existing_origin = self.ime_has_marked_text().then(|| self.ivars().marked_origin.get()).flatten();
+        let marked_len = marked_text.length();
         *self.ivars().marked_text.borrow_mut() = marked_text;
 
-        let has_marked = self.ime_has_marked_text();
+        let has_marked = marked_len > 0;
+        if has_marked {
+            let origin = compute_marked_origin(existing_origin, replacement_range, self.ivars().ime_document.borrow().as_ref());
+            let sel_loc = selected_range.location.min(marked_len);
+            self.ivars().marked_origin.set(Some(origin));
+            self.ivars().marked_selection.set(NSRange::new(sel_loc, selected_range.length.min(marked_len - sel_loc)));
+        } else {
+            self.ivars().marked_origin.set(None);
+            self.ivars().marked_selection.set(NSRange::new(0, 0));
+        }
         if self.with_ime(|ime| ime.set_marked_text(has_marked)) {
             let source = self.current_input_source();
             *self.ivars().input_source.borrow_mut() = source;
@@ -508,9 +265,10 @@ impl RuneView {
     }
 
     pub(crate) fn ime_unmark_text(&self) {
-        *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+        self.clear_marked_text_state();
         *self.ivars().ime_clauses.borrow_mut() = None;
         self.ivars().ime_replacement.set(None);
+        *self.ivars().ime_document.borrow_mut() = None;
         if let Some(ctx) = self.existing_input_context() {
             ctx.discard_marked_text();
         }
@@ -577,7 +335,7 @@ impl RuneView {
 
         match action {
             InsertTextAction::CommitMarked => {
-                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                self.clear_marked_text_state();
                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
                 self.queue_event(WindowEvent::Ime(Ime::Commit(text_str)));
             }
@@ -586,22 +344,21 @@ impl RuneView {
             }
             InsertTextAction::None => {
                 if !has_marked {
-                    let recorded = {
-                        let mut stack = self.ivars().active_key_down.borrow_mut();
-                        if let Some(active) = stack.last_mut()
-                            && should_direct_commit(active, false, &text_str)
-                        {
+                    let has_replacement = replacement_range.location != NSNotFound as NSUInteger;
+                    let should_record = self.ivars().active_key_down.borrow().last().is_some_and(
+                        |active| should_direct_commit(active, false, &text_str, has_replacement),
+                    );
+                    if should_record {
+                        let resolved = self.resolve_ime_replacement(replacement_range);
+                        if let Some(active) = self.ivars().active_key_down.borrow_mut().last_mut() {
                             match &mut active.commit {
                                 Some(existing) => existing.push_str(&text_str),
                                 None => active.commit = Some(text_str),
                             }
-                            true
-                        } else {
-                            false
+                            if resolved.is_some() {
+                                active.replacement = resolved;
+                            }
                         }
-                    };
-                    if recorded {
-                        self.record_ime_replacement(replacement_range);
                     }
                 }
             }
@@ -633,11 +390,36 @@ impl RuneView {
             }
         }
 
-        let old_ime_state = self.with_ime(MacosIme::begin_key_down);
-        self.ivars().key_commands.borrow_mut().clear();
+        struct KeyDownGuard<'a> {
+            view: &'a RuneView,
+            pushed_direct: bool,
+            frame: Option<KeyDownFrame>,
+            prev_commands: Option<Vec<String>>,
+        }
+        impl Drop for KeyDownGuard<'_> {
+            fn drop(&mut self) {
+                if self.pushed_direct {
+                    self.view.ivars().active_key_down.borrow_mut().pop();
+                }
+                if let Some(frame) = self.frame.take() {
+                    self.view.with_ime(|ime| ime.restore_key_down(frame));
+                }
+                if let Some(prev) = self.prev_commands.take() {
+                    *self.view.ivars().key_commands.borrow_mut() = prev;
+                }
+            }
+        }
+        let key_down_frame = self.with_ime(MacosIme::begin_key_down);
+        let prev_commands = std::mem::take(&mut *self.ivars().key_commands.borrow_mut());
+        let mut guard = KeyDownGuard {
+            view: self,
+            pushed_direct: false,
+            frame: Some(key_down_frame),
+            prev_commands: Some(prev_commands),
+        };
 
         let ns_to_smol = |s: NSString| SmolStr::new(s.to_string_utf8());
-        let pushed_direct = if event.event_type() == NSEventType::KeyDown {
+        if event.event_type() == NSEventType::KeyDown {
             let flags = event.modifier_flags();
             let alt = flags.contains(NSEventModifierFlags::Option);
             self.ivars().active_key_down.borrow_mut().push(ActiveDirectKeyDown {
@@ -648,49 +430,54 @@ impl RuneView {
                 alt,
                 option_as_alt: option_as_alt_matches(self.option_as_alt(), alt, flags.bits()),
                 commit: None,
+                replacement: None,
             });
-            true
-        } else {
-            false
-        };
-
-        struct DirectKeyDownGuard<'a>(&'a RuneView, bool);
-        impl Drop for DirectKeyDownGuard<'_> {
-            fn drop(&mut self) {
-                if self.1 {
-                    self.0.ivars().active_key_down.borrow_mut().pop();
-                }
-            }
+            guard.pushed_direct = true;
         }
-        let _direct_guard = DirectKeyDownGuard(self, pushed_direct);
 
         let event = replace_event(event, self.option_as_alt());
-        if self.ivars().ime_allowed.get() {
-            let ptrs = [event.as_objc_ptr().cast_const()];
-            // SAFETY: `event` stays alive across `NSArray::from_ptrs` and `interpretKeyEvents:`.
-            unsafe {
-                let events_for_nsview = NSArray::from_ptrs(&ptrs);
-                let (): () = msg_send![self, interpretKeyEvents: events_for_nsview.as_ptr()];
+        let mut handled_by_ime = false;
+        if self.ivars().ime.get().should_route_key_down_to_ime(
+            self.ivars().ime_allowed.get(),
+            event.is_a_repeat(),
+            self.ime_has_marked_text(),
+        ) {
+            if let Some(ctx) = self.input_context() {
+                handled_by_ime = ctx.handle_event(&event);
+            } else {
+                let ptrs = [event.as_objc_ptr().cast_const()];
+                // SAFETY: `event` stays alive across `NSArray::from_ptrs` and `interpretKeyEvents:`.
+                unsafe {
+                    let events_for_nsview = NSArray::from_ptrs(&ptrs);
+                    let (): () = msg_send![self, interpretKeyEvents: events_for_nsview.as_ptr()];
+                }
             }
             if self.ivars().ime.get().state() == ImeState::Committed {
-                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                self.clear_marked_text_state();
             }
         }
 
-        let direct_commit = if pushed_direct {
-            self.ivars()
-                .active_key_down
-                .borrow_mut()
-                .last_mut()
-                .and_then(|active| active.commit.take())
+        let (direct_commit, direct_commit_replacement) = if guard.pushed_direct {
+            self.ivars().active_key_down.borrow_mut().last_mut().map_or((None, None), |active| {
+                let commit = active.commit.take();
+                let rep = active.replacement.take();
+                let paired = commit.as_ref().map(|_| rep);
+                (commit, paired)
+            })
         } else {
-            None
+            (None, None)
         };
 
         self.update_modifiers(&event, false);
 
-        let key_commands = std::mem::take(&mut *self.ivars().key_commands.borrow_mut());
-        if self.with_ime(|ime| ime.finish_key_down(old_ime_state)) {
+        let saved_commands = guard.prev_commands.take().unwrap_or_default();
+        let key_commands = std::mem::replace(&mut *self.ivars().key_commands.borrow_mut(), saved_commands);
+        if guard.pushed_direct {
+            guard.pushed_direct = false;
+            self.ivars().active_key_down.borrow_mut().pop();
+        }
+        let frame = guard.frame.take().unwrap_or(key_down_frame);
+        if self.with_ime(|ime| ime.finish_key_down(frame, handled_by_ime)) {
             let key_event = create_key_event(&event, true, event.is_a_repeat());
             self.dispatch_keyboard_event(
                 WindowEvent::KeyboardInput {
@@ -698,7 +485,7 @@ impl RuneView {
                     event: key_event,
                     is_synthetic: false,
                 },
-                KeyEventMetadata { key_commands, direct_commit },
+                KeyEventMetadata { key_commands, direct_commit, direct_commit_replacement },
             );
         }
     }
@@ -713,6 +500,10 @@ impl RuneView {
                 is_synthetic: false,
             });
         }
+    }
+
+    pub(crate) fn ime_set_purpose(&self, purpose: ImePurpose) {
+        self.with_ime(|ime| ime.set_purpose(purpose));
     }
 
     pub(crate) fn ime_set_allowed(&self, ime_allowed: bool) {
@@ -738,9 +529,10 @@ impl RuneView {
             return;
         }
 
-        *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+        self.clear_marked_text_state();
         *self.ivars().ime_clauses.borrow_mut() = None;
         self.ivars().ime_replacement.set(None);
+        *self.ivars().ime_document.borrow_mut() = None;
         if self.with_ime(MacosIme::disable) {
             self.queue_event(WindowEvent::Ime(Ime::Disabled));
         }
@@ -787,14 +579,14 @@ impl RuneView {
         match self.with_ime(|ime| ime.finish_mouse_down(still_marked, &fallback)) {
             MouseDownAction::None => {}
             MouseDownAction::ClearOnly => {
-                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                self.clear_marked_text_state();
                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
             }
             MouseDownAction::CommitUnmarked => {
                 self.queue_event(WindowEvent::Ime(Ime::Commit(fallback)));
             }
             MouseDownAction::ClearAndCommit => {
-                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                self.clear_marked_text_state();
                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
                 self.queue_event(WindowEvent::Ime(Ime::Commit(fallback)));
             }

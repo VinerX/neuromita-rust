@@ -61,6 +61,9 @@ impl Default for HandoverState {
 pub(crate) enum HandoverEvent {
     /// The initial empty-queue `onSubmittedWorkDone` after `Renderer::try_new` resolved.
     Built { checking_gpu: bool },
+    /// The initial empty-queue GPU barrier exhausted `FINISH_LIMIT` without resolving (active
+    /// animation-frame polling on WebGL2, or browser timeout timer on WebGPU).
+    BuildTimeout,
     /// An async browser error-scope check (`uber_check` or feature breaker) resolved.
     ChecksSettled { still_checking: bool },
     /// A frame is about to run `step_runtime` while handing over. On `ReadyToFlip` (when no
@@ -120,6 +123,19 @@ impl HandoverState {
         matches!(self, Self::WaitingDone { .. } | Self::WaitingFlipDone { .. })
     }
 
+    /// Returns the active in-flight hand-over attempt once its `FINISH_LIMIT` deadline has elapsed.
+    pub(crate) fn expired_gpu_attempt(self, now: Instant) -> Option<Attempt> {
+        match self {
+            Self::WaitingDone { attempt, deadline }
+            | Self::WaitingFlipDone { attempt, deadline }
+                if now >= deadline =>
+            {
+                Some(attempt)
+            }
+            _ => None,
+        }
+    }
+
     /// Advances the hand-over state machine on `event`, returning the effects to execute.
     pub(crate) fn step(&mut self, seq: &mut Seq, event: HandoverEvent) -> Effects<HandoverEffect> {
         match (*self, event) {
@@ -130,6 +146,10 @@ impl HandoverState {
             (Self::Building { built: false }, HandoverEvent::Built { checking_gpu: false }) => {
                 *self = Self::Building { built: true };
                 Effects::one(HandoverEffect::RequestRedraw)
+            }
+            (Self::Building { built: false }, HandoverEvent::BuildTimeout) => {
+                *self = Self::Failed;
+                Effects::one(HandoverEffect::FailTimeout)
             }
             (Self::WaitingChecks, HandoverEvent::ChecksSettled { still_checking: false }) => {
                 *self = Self::Building { built: true };
@@ -218,17 +238,54 @@ impl HandoverState {
     }
 }
 
+/// Action taken when `gpu::acquire_texture` misses while `Draw::HandingOver` is preparing a
+/// GPU verification or flip frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandoverMissAction {
+    /// Transient miss (`Timeout`): keep painting on CPU and retry hand-over next rAF.
+    RetryNextFrame,
+    /// Fatal acquisition miss (`Missed::Unconfigured`) without scheduled recovery: fail hand-over
+    /// closed so the page transitions to `Draw::Cpu` (`InitFailed`) instead of stalling.
+    FailHandover,
+    /// Covered/occluded or suppressed pre-present miss with scheduled recovery: wait quietly.
+    Wait,
+}
+
+/// Classifies a missed GPU texture acquisition during `Draw::HandingOver`.
+#[inline]
+pub(crate) fn handover_miss_action(
+    missed: crate::window::Missed,
+    presented: bool,
+    covered: bool,
+    recovery_scheduled: bool,
+) -> HandoverMissAction {
+    match super::web_miss_action(missed) {
+        super::WebMissAction::RetryNextFrame => HandoverMissAction::RetryNextFrame,
+        super::WebMissAction::Fatal
+            if !super::should_suppress_fatal_web_miss(presented, covered, recovery_scheduled) =>
+        {
+            HandoverMissAction::FailHandover
+        }
+        super::WebMissAction::Fatal | super::WebMissAction::CoveredOnly => HandoverMissAction::Wait,
+    }
+}
+
 /// Explicit state machine driving non-blocking WebGL2 `Device::poll(PollType::Poll)` on
 /// `requestAnimationFrame` turns until an async wgpu callback (`on_submitted_work_done` or
-/// `map_async`) completes, fails, is cancelled, or reaches `deadline`.
+/// `map_async`) completes, fails, is cancelled, or exhausts its polling budget.
 ///
 /// Always waits for at least one `requestAnimationFrame` before the first poll because WebGL2
 /// sync objects only transition to `SIGNALED` across browser turns, and polling on rAF keeps
 /// handover completion phase-locked to display vsync instead of drifting on a fixed timer.
+/// The deadline is anchored on the first delivered animation frame (rather than at `Start`), and
+/// every delivered animation frame polls before checking the deadline, so a pause in animation
+/// frames (such as a background tab) cannot terminate polling before observing an
+/// already-completed barrier or giving the resumed tab its active polling budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum GlSyncPoll {
     #[default]
     Idle,
+    WaitingFirstFrame { attempt: Attempt, timeout: Duration },
     WaitingFrame { attempt: Attempt, deadline: Instant },
     Polling { attempt: Attempt, deadline: Instant },
     Done,
@@ -237,8 +294,9 @@ pub(crate) enum GlSyncPoll {
 /// Inputs that advance [`GlSyncPoll`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GlSyncPollEvent {
-    /// Arm rAF-driven polling for a newly submitted WebGL2 callback until `deadline`.
-    Start { deadline: Instant },
+    /// Arm rAF-driven polling for a newly submitted WebGL2 callback with a `timeout` budget
+    /// measured from the first delivered animation frame.
+    Start { timeout: Duration },
     /// The scheduled `requestAnimationFrame` callback for `attempt` ran at `now`.
     AnimationFrame { attempt: Attempt, now: Instant },
     /// `device.poll(wgpu::PollType::Poll)` finished for `attempt` at `now`.
@@ -254,41 +312,53 @@ pub(crate) enum GlSyncPollEffect {
     RequestAnimationFrame { attempt: Attempt },
     /// Run one non-blocking `device.poll(wgpu::PollType::Poll)` and feed `Polled` back in.
     PollDevice { attempt: Attempt },
+    /// Polling reached its deadline without observing completion or a device error.
+    TimedOut,
 }
 
 impl GlSyncPoll {
     /// Advances the WebGL2 sync polling state machine on `event`.
     pub(crate) fn step(&mut self, seq: &mut Seq, event: GlSyncPollEvent) -> Effects<GlSyncPollEffect> {
         match (*self, event) {
-            (Self::Idle, GlSyncPollEvent::Start { deadline }) => {
+            (Self::Idle, GlSyncPollEvent::Start { timeout }) => {
                 let attempt = seq.next();
-                *self = Self::WaitingFrame { attempt, deadline };
+                *self = Self::WaitingFirstFrame { attempt, timeout };
                 Effects::one(GlSyncPollEffect::RequestAnimationFrame { attempt })
             }
-            (Self::WaitingFrame { attempt: expected, deadline }, GlSyncPollEvent::AnimationFrame { attempt, now })
-                if attempt == expected =>
-            {
-                if now >= deadline {
-                    *self = Self::Done;
-                    Effects::none()
-                } else {
-                    *self = Self::Polling { attempt, deadline };
-                    Effects::one(GlSyncPollEffect::PollDevice { attempt })
-                }
+            (
+                Self::WaitingFirstFrame { attempt: expected, timeout },
+                GlSyncPollEvent::AnimationFrame { attempt, now },
+            ) if attempt == expected => {
+                *self = Self::Polling { attempt, deadline: now + timeout };
+                Effects::one(GlSyncPollEffect::PollDevice { attempt })
             }
-            (Self::Polling { attempt: expected, deadline }, GlSyncPollEvent::Polled { attempt, completed, device_error, now })
-                if attempt == expected =>
-            {
-                if completed || device_error || now >= deadline {
+            (
+                Self::WaitingFrame { attempt: expected, deadline },
+                GlSyncPollEvent::AnimationFrame { attempt, .. },
+            ) if attempt == expected => {
+                *self = Self::Polling { attempt, deadline };
+                Effects::one(GlSyncPollEffect::PollDevice { attempt })
+            }
+            (
+                Self::Polling { attempt: expected, deadline },
+                GlSyncPollEvent::Polled { attempt, completed, device_error, now },
+            ) if attempt == expected => {
+                if completed || device_error {
                     *self = Self::Done;
                     Effects::none()
+                } else if now >= deadline {
+                    *self = Self::Done;
+                    Effects::one(GlSyncPollEffect::TimedOut)
                 } else {
                     let next = seq.next();
                     *self = Self::WaitingFrame { attempt: next, deadline };
                     Effects::one(GlSyncPollEffect::RequestAnimationFrame { attempt: next })
                 }
             }
-            (Self::WaitingFrame { .. } | Self::Polling { .. }, GlSyncPollEvent::Cancel) => {
+            (
+                Self::WaitingFirstFrame { .. } | Self::WaitingFrame { .. } | Self::Polling { .. },
+                GlSyncPollEvent::Cancel,
+            ) => {
                 *self = Self::Done;
                 Effects::none()
             }
@@ -322,6 +392,40 @@ pub(crate) const fn should_redraw_after_gpu_check(
     has_last_presented: bool,
 ) -> bool {
     !checking_gpu && (breaker_settled || !has_last_presented)
+}
+
+/// How `readback::when_done_with_timeout` waits for a GPU queue completion barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarrierWaitKind {
+    /// Wait passively for the browser promise callback (WebGPU with no timeout requested).
+    None,
+    /// Poll `Device::poll(PollType::Poll)` on rAF until completion or `FINISH_LIMIT` (WebGL2).
+    DevicePoll,
+    /// Arm a cancellable `FINISH_LIMIT` browser timer alongside the WebGPU promise callback.
+    Timer,
+}
+
+/// Chooses the wait mechanism for a queue completion barrier on `backend`.
+#[inline]
+pub(crate) fn barrier_wait_kind(backend: rune_gpu::Backend, has_timeout: bool) -> BarrierWaitKind {
+    if super::needs_device_poll(backend) {
+        BarrierWaitKind::DevicePoll
+    } else if has_timeout {
+        BarrierWaitKind::Timer
+    } else {
+        BarrierWaitKind::None
+    }
+}
+
+/// Whether a submitted GPU handover frame is the clean flip frame whose sampled native surfaces
+/// belong to this `FrameEncoded` (rather than a hidden probe or a flip deferred to CPU fallback).
+#[inline]
+pub(crate) const fn handover_gpu_flip_samples_presented(
+    flipping: bool,
+    checking_gpu: bool,
+    cpu_drawn: bool,
+) -> bool {
+    flipping && !checking_gpu && !cpu_drawn
 }
 
 #[cfg(test)]

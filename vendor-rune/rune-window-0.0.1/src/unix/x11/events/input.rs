@@ -1,16 +1,19 @@
 //! X11 keyboard, XInput2 pointer/scroll/focus/touch, and raw device event handlers.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Weak;
 
+use rune_core::{FxHashMap, FxHashSet};
 use rune_x11::{xinput, xproto};
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{
-    DeviceEvent, DeviceId, ElementState, Modifiers, MouseScrollDelta, Touch, TouchPhase,
+    DeviceEvent, DeviceId, ElementState, Modifiers, MouseScrollDelta, MouseScrollSource, Touch,
+    TouchPhase,
     WindowEvent,
 };
+use crate::keyboard::ModifiersState;
 use crate::unix::EventSink;
+use crate::unix::xkb::KeyboardContext;
 
 use super::super::input::{
     DeviceValuators, ScrollAxis, fp1616_to_f64, fp3232_to_f64, ignores_xinput2_focus,
@@ -25,7 +28,7 @@ impl X11EventProcessor {
         &mut self,
         ev: &xproto::KeyPressEvent,
         pressed: bool,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if !windows.contains_key(&ev.event) {
@@ -35,30 +38,24 @@ impl X11EventProcessor {
             return;
         }
         if ev.detail != 0 && !self.composing_windows.contains(&ev.event) {
-            if let Some(win_ev) = self.build_xkb_key_event(u32::from(ev.detail), pressed) {
-                self.events_sink.push_window_event(win_ev, make_window_id(ev.event));
-            }
+            push_xkb_key_event_with_state(
+                &mut self.xkb,
+                &mut self.pressed_keys,
+                self.active_window,
+                &mut self.events_sink,
+                ev.event,
+                u32::from(ev.detail),
+                pressed,
+                u16::from(ev.state),
+            );
         }
-    }
-
-    pub(super) fn build_xkb_key_event(&mut self, keycode: u32, pressed: bool) -> Option<WindowEvent> {
-        let repeat = if pressed {
-            !self.pressed_keys.insert(keycode)
-        } else {
-            self.pressed_keys.remove(&keycode);
-            false
-        };
-        let state = if pressed { ElementState::Pressed } else { ElementState::Released };
-        let mut ctx = self.xkb.key_context()?;
-        let event = ctx.process_key_event(keycode, state, repeat);
-        Some(WindowEvent::KeyboardInput { device_id: DeviceId(1), event, is_synthetic: false })
     }
 
     pub(super) fn on_xi_button(
         &mut self,
         ev: &xinput::ButtonPressEvent,
         pressed: bool,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if ev.flags.contains(xinput::PointerEventFlags::POINTER_EMULATED)
@@ -88,6 +85,7 @@ impl X11EventProcessor {
                     device_id: DeviceId(u64::from(ev.deviceid)),
                     delta: MouseScrollDelta::LineDelta(dx, dy),
                     phase: TouchPhase::Moved,
+                    source: MouseScrollSource::Wheel,
                 },
                 make_window_id(ev.event),
             );
@@ -97,7 +95,7 @@ impl X11EventProcessor {
     pub(super) fn on_xi_motion(
         &mut self,
         ev: &xinput::MotionEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if ev.flags.contains(xinput::PointerEventFlags::POINTER_EMULATED)
@@ -128,6 +126,7 @@ impl X11EventProcessor {
                     device_id,
                     delta: MouseScrollDelta::LineDelta(scroll_x, scroll_y),
                     phase: TouchPhase::Moved,
+                    source: self.valuators.source_of(ev.sourceid),
                 },
                 wid,
             );
@@ -156,7 +155,7 @@ impl X11EventProcessor {
     pub(super) fn on_xi_focus_in(
         &mut self,
         ev: &xinput::FocusInEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if ignores_xinput2_focus(ev.mode, ev.detail) {
@@ -197,7 +196,7 @@ impl X11EventProcessor {
     pub(super) fn on_xi_focus_out(
         &mut self,
         ev: &xinput::FocusOutEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if ignores_xinput2_focus(ev.mode, ev.detail) || !windows.contains_key(&ev.event) {
@@ -220,7 +219,7 @@ impl X11EventProcessor {
         &mut self,
         ev: &xinput::TouchBeginEvent,
         phase: TouchPhase,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if !windows.contains_key(&ev.event) {
@@ -254,6 +253,101 @@ impl X11EventProcessor {
     }
 }
 
+fn build_xkb_key_event_inner(
+    xkb: &mut KeyboardContext,
+    pressed_keys: &mut FxHashSet<u32>,
+    keycode: u32,
+    pressed: bool,
+) -> Option<WindowEvent> {
+    let repeat = if pressed {
+        !pressed_keys.insert(keycode)
+    } else {
+        pressed_keys.remove(&keycode);
+        false
+    };
+    let state = if pressed { ElementState::Pressed } else { ElementState::Released };
+    let mut ctx = xkb.key_context()?;
+    let event = ctx.process_key_event(keycode, state, repeat);
+    Some(WindowEvent::KeyboardInput { device_id: DeviceId(1), event, is_synthetic: false })
+}
+
+/// Decodes `keycode` under `ev_state`'s effective 8-bit X11 modifier mask when it diverges from
+/// `xkb`'s live state, and brackets the emitted `KeyboardInput` with `ModifiersChanged` whenever
+/// the event's modifiers differ from what `window` is currently assumed to hold (`live_mods` while
+/// `active_window == Some(window)`, otherwise `ModifiersState::empty()`). Restores `xkb`'s exact
+/// depressed/latched/locked masks and layout groups immediately after decoding.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_xkb_key_event_with_state(
+    xkb: &mut KeyboardContext,
+    pressed_keys: &mut FxHashSet<u32>,
+    active_window: Option<u32>,
+    window: u32,
+    keycode: u32,
+    pressed: bool,
+    ev_state: u16,
+    mut emit: impl FnMut(crate::window::WindowId, WindowEvent),
+) {
+    let Some(st) = xkb.state_mut() else {
+        return;
+    };
+    let live_mods = st.modifiers();
+    let snapshot = st.snapshot_and_apply_x11_state(ev_state);
+    let event_mods = st.modifiers();
+    let win_ev = build_xkb_key_event_inner(xkb, pressed_keys, keycode, pressed);
+    if let (Some(snap), Some(st)) = (snapshot, xkb.state_mut()) {
+        st.restore_x11_state(snap);
+    }
+    let Some(win_ev) = win_ev else {
+        return;
+    };
+    let wid = make_window_id(window);
+    let assumed_host_mods =
+        if active_window == Some(window) { live_mods } else { ModifiersState::empty() };
+    if event_mods != assumed_host_mods {
+        emit(wid, WindowEvent::ModifiersChanged(Modifiers::from(event_mods)));
+        emit(wid, win_ev);
+        emit(wid, WindowEvent::ModifiersChanged(Modifiers::from(assumed_host_mods)));
+    } else {
+        emit(wid, win_ev);
+    }
+}
+
+/// Pushes the key event (and any bracketing `ModifiersChanged`) produced by
+/// [`emit_xkb_key_event_with_state`] into `events_sink`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_xkb_key_event_with_state(
+    xkb: &mut KeyboardContext,
+    pressed_keys: &mut FxHashSet<u32>,
+    active_window: Option<u32>,
+    events_sink: &mut EventSink,
+    window: u32,
+    keycode: u32,
+    pressed: bool,
+    ev_state: u16,
+) {
+    emit_xkb_key_event_with_state(
+        xkb, pressed_keys, active_window, window, keycode, pressed, ev_state,
+        |wid, ev| events_sink.push_window_event(ev, wid),
+    );
+}
+
+/// Emits `ModifiersChanged` for `active_window` matching `xkb`'s current state (or empty if `xkb`
+/// has no active state), keeping the host synchronized after a keymap reload replaces `XkbState`.
+pub(super) fn sync_active_window_modifiers(
+    xkb: &mut KeyboardContext,
+    active_window: Option<u32>,
+    events_sink: &mut EventSink,
+) {
+    let Some(active) = active_window else {
+        return;
+    };
+    let mods = xkb.state_mut().map_or(ModifiersState::empty(), |st| st.modifiers());
+    events_sink.push_window_event(
+        WindowEvent::ModifiersChanged(Modifiers::from(mods)),
+        make_window_id(active),
+    );
+}
+
 /// Outcome of applying an X11 `FocusIn` transition onto `active_window`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FocusHandoff {
@@ -269,8 +363,8 @@ pub(super) struct FocusHandoff {
 /// `WindowEvent::Focused(true)`.
 pub(super) fn apply_focus_in(
     active_window: &mut Option<u32>,
-    pressed_keys: &mut HashSet<u32>,
-    composing_windows: &mut HashSet<u32>,
+    pressed_keys: &mut FxHashSet<u32>,
+    composing_windows: &mut FxHashSet<u32>,
     events_sink: &mut EventSink,
     new_win: u32,
 ) -> FocusHandoff {
@@ -291,7 +385,7 @@ pub(super) fn apply_focus_in(
 /// `WindowEvent::Focused(false)` when `window` is currently active.
 pub(super) fn apply_focus_out(
     active_window: &mut Option<u32>,
-    pressed_keys: &mut HashSet<u32>,
+    pressed_keys: &mut FxHashSet<u32>,
     events_sink: &mut EventSink,
     window: u32,
 ) -> bool {
@@ -310,8 +404,8 @@ pub(super) fn apply_focus_out(
 /// `xwin` is currently focused.
 pub(super) fn clear_destroyed_window_focus(
     active_window: &mut Option<u32>,
-    pressed_keys: &mut HashSet<u32>,
-    composing_windows: &mut HashSet<u32>,
+    pressed_keys: &mut FxHashSet<u32>,
+    composing_windows: &mut FxHashSet<u32>,
     xwin: u32,
 ) -> bool {
     composing_windows.remove(&xwin);
