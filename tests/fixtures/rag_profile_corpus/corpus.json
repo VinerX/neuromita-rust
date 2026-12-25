@@ -1,0 +1,52 @@
+{
+  "query": "cafe",
+  "synthetic_query_vector": [1, 0],
+  "max_results": 5,
+  "two_stage_fallback_union": true,
+  "documents": [
+    {"id":"M1","source":"Memory",  "text":"cafe atlas",                                "synthetic_vector":[4,3],"synthetic_ce":0.60,"expected_after_ce":0.488,"keyword":1,   "fts":1,   "vector":2},
+    {"id":"M2","source":"Memory",  "text":"closed café listed in an obsolete directory", "synthetic_vector":[3,4],"synthetic_ce":0.05,"expected_after_ce":0.034,"keyword":null,"fts":2,   "vector":3},
+    {"id":"M3","source":"Memory",  "text":"coffeehouse near the station",                "synthetic_vector":[1,0],"synthetic_ce":0.10,"expected_after_ce":0.388,"keyword":null,"fts":null,"vector":1},
+    {"id":"H1","source":"History", "text":"cafe amber",                                 "synthetic_vector":[3,4],"synthetic_ce":0.99,"expected_after_ce":0.6732,"keyword":1,   "fts":1,   "vector":3},
+    {"id":"H2","source":"History", "text":"the café across the square opens tomorrow",  "synthetic_vector":[1,0],"synthetic_ce":0.30,"expected_after_ce":0.524,"keyword":null,"fts":2,   "vector":1},
+    {"id":"H3","source":"History", "text":"meet at the espresso bar",                    "synthetic_vector":[4,3],"synthetic_ce":0.90,"expected_after_ce":0.692,"keyword":null,"fts":null,"vector":2}
+  ],
+  "graph_hit": ["cafe","near","BlueBeacon"],
+  "graph_miss": ["library","near","RedBeacon"],
+  "foreign_memory": "cafe ForeignNotebook",
+  "foreign_history": "cafe ForeignDialogue",
+  "profiles": [
+    {
+      "name":"Keyword+FTS only",
+      "keyword":true,"fts":true,"vector":false,"graph":false,"inline":false,"rrf":false,
+      "combine_mode":"union","rerank":null,
+      "expected_initial":["M1","H1","M2","H2"],
+      "expected_final":["M1","H1","M2","H2"],
+      "python_top":null
+    },
+    {
+      "name":"Keyword+FTS+Inline Graph",
+      "keyword":true,"fts":true,"vector":false,"graph":true,"inline":true,"rrf":false,
+      "combine_mode":"union","rerank":null,
+      "expected_initial":["M1","H1","M2","H2"],
+      "expected_final":["M1","H1","M2","H2"],
+      "python_top":null
+    },
+    {
+      "name":"Vector+FTS (Qwen3 0.6B)",
+      "keyword":true,"fts":true,"vector":true,"graph":false,"inline":false,"rrf":false,
+      "combine_mode":"union","rerank":null,
+      "expected_initial":["M1","H1","H2","M3","M2"],
+      "expected_final":["M1","H1","H2","M3","M2"],
+      "python_top":null
+    },
+    {
+      "name":"Vector+FTS+Reranker (Qwen3)",
+      "keyword":true,"fts":true,"vector":true,"graph":false,"inline":false,"rrf":false,
+      "combine_mode":"two_stage","rerank":{"top_k":75,"alpha":0.68},
+      "expected_initial":["M3","H2","M1","H3","M2","H1"],
+      "expected_final":["H3","H1","H2","M1","M3"],
+      "python_top":null
+    }
+  ]
+}
