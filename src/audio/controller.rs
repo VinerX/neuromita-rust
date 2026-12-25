@@ -134,30 +134,63 @@ pub struct SpeechCaptureConfig {
     pub backend: CaptureBackend,
     pub device: String,
     pub threshold: VoiceThreshold,
-    pub segment: SegmentConfig,
-    pub radio_mode: bool,
-    pub(crate) one_shot_hold: bool,
-    pub(crate) game_owned: bool,
+    segment: SegmentConfig<CaptureMode>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureMode {
+    Continuous,
+    Radio,
+    PushToTalk,
+    GameContinuous,
+    GameHold,
+}
+
+impl CaptureMode {
+    fn segmentation(self) -> SpeechMode {
+        match self {
+            Self::Continuous | Self::GameContinuous => SpeechMode::Automatic,
+            Self::Radio | Self::PushToTalk | Self::GameHold => SpeechMode::PushToTalk,
+        }
+    }
+
+    pub fn game_owned(self) -> bool {
+        matches!(self, Self::GameContinuous | Self::GameHold)
+    }
+
+    fn initial_hold(self, hold: Option<uuid::Uuid>) -> Result<HoldOwner, SpeechCaptureError> {
+        match (self, hold) {
+            (Self::Radio, None) => Ok(HoldOwner::Unscoped),
+            (Self::PushToTalk | Self::GameHold, Some(id)) => Ok(HoldOwner::Scoped(id)),
+            (Self::PushToTalk | Self::Continuous | Self::GameContinuous, None) => {
+                Ok(HoldOwner::Released)
+            }
+            _ => Err(SpeechCaptureError::HoldConflict),
+        }
+    }
 }
 
 impl SpeechCaptureConfig {
+    pub fn mode(&self) -> CaptureMode {
+        self.segment.mode
+    }
+
+    pub fn segment_config(&self) -> SegmentConfig {
+        self.segment.map_mode(CaptureMode::segmentation)
+    }
+
     pub(crate) fn with_voice_activity(mut self) -> Self {
-        self.segment.mode = SpeechMode::Automatic;
-        self.radio_mode = false;
+        self.segment.mode = CaptureMode::Continuous;
         self
     }
 
-    pub(crate) fn with_game_voice_activity(self) -> Self {
-        let mut config = self.with_voice_activity();
-        config.game_owned = true;
-        config
+    pub(crate) fn with_game_voice_activity(mut self) -> Self {
+        self.segment.mode = CaptureMode::GameContinuous;
+        self
     }
 
     pub(crate) fn with_one_shot_hold(mut self) -> Self {
-        self.segment.mode = SpeechMode::PushToTalk;
-        self.radio_mode = false;
-        self.one_shot_hold = true;
-        self.game_owned = true;
+        self.segment.mode = CaptureMode::GameHold;
         self
     }
 
@@ -169,8 +202,9 @@ impl SpeechCaptureConfig {
         let backend = CaptureBackend::from_name(&preferences.audio_backend)
             .map_err(|error| SpeechCaptureError::Invalid(error.to_string()))?;
         let mode = match preferences.input_mode.as_str() {
-            "continuous" => SpeechMode::Automatic,
-            "radio" | "push_to_talk" => SpeechMode::PushToTalk,
+            "continuous" => CaptureMode::Continuous,
+            "radio" => CaptureMode::Radio,
+            "push_to_talk" => CaptureMode::PushToTalk,
             other => {
                 return Err(SpeechCaptureError::Invalid(format!(
                     "unsupported input mode: {other}"
@@ -225,9 +259,6 @@ impl SpeechCaptureConfig {
             device: preferences.device_id.clone(),
             threshold,
             segment,
-            radio_mode: preferences.input_mode == "radio",
-            one_shot_hold: false,
-            game_owned: false,
         })
     }
 }
@@ -361,18 +392,14 @@ impl SpeechSessionController {
                 "application is shutting down".into(),
             ));
         }
-        if (hold.is_some() && (config.segment.mode != SpeechMode::PushToTalk || config.radio_mode))
-            || (config.one_shot_hold && hold.is_none())
-        {
-            return Err(SpeechCaptureError::HoldConflict);
-        }
+        let mode = config.mode();
+        let initial_hold = mode.initial_hold(hold)?;
         self.epoch = uuid::Uuid::new_v4();
         self.publish(SpeechSessionSnapshot {
             phase: SpeechSessionPhase::Starting,
             last_error: None,
         });
         let capture_session_id = self.epoch;
-        let mode = config.segment.mode;
         let native_capture = config.native_host.is_some();
         let started = std::time::Instant::now();
         let restart = SuspendedCapture {
@@ -384,7 +411,7 @@ impl SpeechSessionController {
         let setup = (|| {
             let capture = setup_capture(&config)?;
             let segmenter =
-                SpeechSegmenter::new(EarshotVad::new(config.threshold), config.segment)?;
+                SpeechSegmenter::new(EarshotVad::new(config.threshold), config.segment_config())?;
             Ok::<_, SpeechSessionError>((capture, segmenter))
         })();
         let (capture, segmenter) = match setup {
@@ -400,7 +427,7 @@ impl SpeechSessionController {
             }
         };
         let (control, receive) = mpsc::channel(8);
-        if config.radio_mode || hold.is_some() {
+        if initial_hold != HoldOwner::Released {
             control
                 .try_send(SpeechControl::PushToTalk(true))
                 .map_err(|error| SpeechCaptureError::Invalid(error.to_string()))?;
@@ -411,9 +438,7 @@ impl SpeechSessionController {
                 phase: SpeechSessionPhase::Listening,
                 last_error: None,
             },
-            manual_hold: mode == SpeechMode::PushToTalk
-                && !config.radio_mode
-                && !config.one_shot_hold,
+            manual_hold: mode == CaptureMode::PushToTalk,
         });
         let sender = self.sender.clone();
         let run_stop = stop.child_token();
@@ -463,11 +488,7 @@ impl SpeechSessionController {
             stop: session_stop,
             control,
             task,
-            hold: if config.radio_mode {
-                HoldOwner::Unscoped
-            } else {
-                hold.map_or(HoldOwner::Released, HoldOwner::Scoped)
-            },
+            hold: initial_hold,
         });
         Ok(())
     }
@@ -475,7 +496,7 @@ impl SpeechSessionController {
     pub async fn press(&mut self, pressed: bool) -> Result<(), SpeechCaptureError> {
         self.reap().await;
         let active = self.active.as_mut().ok_or(SpeechCaptureError::NotRunning)?;
-        if active.restart.config.one_shot_hold {
+        if active.restart.config.mode() == CaptureMode::GameHold {
             return Err(SpeechCaptureError::HoldConflict);
         }
         active
@@ -501,10 +522,7 @@ impl SpeechSessionController {
             return Err(SpeechCaptureError::HoldConflict);
         }
         let active = self.active.as_mut().ok_or(SpeechCaptureError::NotRunning)?;
-        if active.restart.config.segment.mode != SpeechMode::PushToTalk
-            || active.restart.config.radio_mode
-            || active.restart.config.one_shot_hold
-        {
+        if active.restart.config.mode() != CaptureMode::PushToTalk {
             return Err(SpeechCaptureError::HoldConflict);
         }
         if active.hold == HoldOwner::Scoped(hold) {
@@ -525,7 +543,8 @@ impl SpeechSessionController {
     pub(crate) async fn end_hold(&mut self, hold: uuid::Uuid) {
         self.reap().await;
         if let Some(active) = self.active.as_mut().filter(|active| {
-            active.hold == HoldOwner::Scoped(hold) && !active.restart.config.one_shot_hold
+            active.hold == HoldOwner::Scoped(hold)
+                && active.restart.config.mode() == CaptureMode::PushToTalk
         }) {
             active.hold = HoldOwner::Released;
             let _ = active.control.send(SpeechControl::PushToTalk(false)).await;
@@ -538,7 +557,8 @@ impl SpeechSessionController {
             .active
             .as_mut()
             .filter(|active| {
-                active.hold == HoldOwner::Scoped(hold) && active.restart.config.one_shot_hold
+                active.hold == HoldOwner::Scoped(hold)
+                    && active.restart.config.mode() == CaptureMode::GameHold
             })
             .ok_or(SpeechCaptureError::HoldConflict)?;
         active
@@ -561,7 +581,7 @@ impl SpeechSessionController {
         self.reap().await;
         let mut restart = self.active.as_ref()?.restart.clone();
         self.stop().await;
-        if restart.config.game_owned {
+        if restart.config.mode().game_owned() {
             return None;
         }
         restart.epoch = self.epoch;
@@ -688,6 +708,57 @@ mod tests {
             Arc::new(UnusedSpeech),
             Arc::new(super::super::device::SilentPlayback),
         )
+    }
+
+    #[test]
+    fn capture_mode_controls_initial_hold_segmentation_and_ownership() {
+        let id = uuid::Uuid::new_v4();
+        for (mode, segment, game, unheld, held) in [
+            (
+                CaptureMode::Continuous,
+                SpeechMode::Automatic,
+                false,
+                Some(HoldOwner::Released),
+                None,
+            ),
+            (
+                CaptureMode::GameContinuous,
+                SpeechMode::Automatic,
+                true,
+                Some(HoldOwner::Released),
+                None,
+            ),
+            (
+                CaptureMode::Radio,
+                SpeechMode::PushToTalk,
+                false,
+                Some(HoldOwner::Unscoped),
+                None,
+            ),
+            (
+                CaptureMode::PushToTalk,
+                SpeechMode::PushToTalk,
+                false,
+                Some(HoldOwner::Released),
+                Some(HoldOwner::Scoped(id)),
+            ),
+            (
+                CaptureMode::GameHold,
+                SpeechMode::PushToTalk,
+                true,
+                None,
+                Some(HoldOwner::Scoped(id)),
+            ),
+        ] {
+            assert_eq!(mode.segmentation(), segment);
+            assert_eq!(mode.game_owned(), game);
+            assert_eq!(mode.initial_hold(None).ok(), unheld);
+            assert_eq!(mode.initial_hold(Some(id)).ok(), held);
+        }
+        let config = fixture_config().with_one_shot_hold().with_voice_activity();
+        assert_eq!(config.mode(), CaptureMode::Continuous);
+        assert!(config.mode().initial_hold(None).is_ok());
+        assert!(!config.mode().game_owned());
     }
 
     fn fixture_config() -> SpeechCaptureConfig {
@@ -970,7 +1041,7 @@ mod tests {
         let automatic =
             SpeechCaptureConfig::from_preferences(&settings, binary.clone(), binary.clone())
                 .unwrap();
-        assert_eq!(automatic.segment.mode, SpeechMode::Automatic);
+        assert_eq!(automatic.segment_config().mode, SpeechMode::Automatic);
         assert_eq!(
             automatic.segment.max_segment_frames,
             (settings.max_speech_ms as usize).div_ceil(FRAME_MS)
@@ -979,22 +1050,24 @@ mod tests {
         let long = SpeechCaptureConfig::from_preferences(&settings, binary.clone(), binary.clone())
             .unwrap();
         assert_eq!(long.segment.max_segment_frames, 37_500);
-        assert!(SpeechSegmenter::new(EarshotVad::new(long.threshold), long.segment).is_ok());
+        assert!(
+            SpeechSegmenter::new(EarshotVad::new(long.threshold), long.segment_config()).is_ok()
+        );
         assert_eq!(automatic.segment.pre_roll_frames, 25);
         settings.input_mode = "radio".into();
         let radio =
             SpeechCaptureConfig::from_preferences(&settings, binary.clone(), binary.clone())
                 .unwrap();
-        assert!(radio.radio_mode);
-        assert_eq!(radio.segment.mode, SpeechMode::PushToTalk);
+        assert_eq!(radio.mode(), CaptureMode::Radio);
+        assert_eq!(radio.segment_config().mode, SpeechMode::PushToTalk);
         let automatic = radio.with_voice_activity();
-        assert_eq!(automatic.segment.mode, SpeechMode::Automatic);
-        assert!(!automatic.radio_mode);
+        assert_eq!(automatic.segment_config().mode, SpeechMode::Automatic);
+        assert_eq!(automatic.mode(), CaptureMode::Continuous);
         settings.input_mode = "push_to_talk".into();
         let held = SpeechCaptureConfig::from_preferences(&settings, binary.clone(), binary.clone())
             .unwrap();
-        assert!(!held.radio_mode);
-        assert_eq!(held.segment.mode, SpeechMode::PushToTalk);
+        assert_eq!(held.mode(), CaptureMode::PushToTalk);
+        assert_eq!(held.segment_config().mode, SpeechMode::PushToTalk);
         settings.audio_backend = "unsupported".into();
         assert!(SpeechCaptureConfig::from_preferences(&settings, binary.clone(), binary).is_err());
     }

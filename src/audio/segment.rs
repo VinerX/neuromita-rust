@@ -21,13 +21,26 @@ pub enum SpeechMode {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct SegmentConfig {
-    pub mode: SpeechMode,
+pub struct SegmentConfig<M = SpeechMode> {
+    pub mode: M,
     pub pre_roll_frames: usize,
     pub start_voice_frames: usize,
     pub end_silence_frames: usize,
     pub min_segment_frames: usize,
     pub max_segment_frames: usize,
+}
+
+impl<M> SegmentConfig<M> {
+    pub(super) fn map_mode<T>(self, map: impl FnOnce(M) -> T) -> SegmentConfig<T> {
+        SegmentConfig {
+            mode: map(self.mode),
+            pre_roll_frames: self.pre_roll_frames,
+            start_voice_frames: self.start_voice_frames,
+            end_silence_frames: self.end_silence_frames,
+            min_segment_frames: self.min_segment_frames,
+            max_segment_frames: self.max_segment_frames,
+        }
+    }
 }
 
 impl Default for SegmentConfig {

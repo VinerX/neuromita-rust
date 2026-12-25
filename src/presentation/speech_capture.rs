@@ -144,15 +144,16 @@ impl SharedSpeechCapture {
             ffplay,
         )
         .map_err(|error| error.to_string())?;
+        use crate::audio::controller::CaptureMode;
         let config = match trigger {
             CaptureTrigger::GameHold => {
-                if !matches!(preferences.input_mode.as_str(), "radio" | "push_to_talk") {
+                if !matches!(config.mode(), CaptureMode::Radio | CaptureMode::PushToTalk) {
                     return Err("manual game capture requires push-to-talk or radio mode".into());
                 }
                 config.with_one_shot_hold()
             }
             CaptureTrigger::GameVoiceActivity => {
-                if preferences.input_mode != "continuous" {
+                if config.mode() != CaptureMode::Continuous {
                     return Err("continuous game capture requires VAD mode".into());
                 }
                 config.with_game_voice_activity()

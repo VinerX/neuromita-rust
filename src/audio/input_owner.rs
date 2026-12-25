@@ -195,7 +195,8 @@ impl AudioInputOwner {
             capture.require_stamp(expected).await?;
         }
         let monitor_running = self.updates.borrow().running;
-        if config.game_owned && (monitor_running || self.suspended.lock().await.is_some()) {
+        if config.mode().game_owned() && (monitor_running || self.suspended.lock().await.is_some())
+        {
             return Err(SpeechCaptureError::AlreadyRunning);
         }
         self.stop_watcher().await;
