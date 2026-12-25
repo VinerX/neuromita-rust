@@ -1,5 +1,6 @@
 use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
+use super::background_jobs::BackgroundJobs;
 #[cfg(feature = "rune-ui")]
 use super::contracts::*;
 #[cfg(not(feature = "rune-ui"))]
@@ -191,6 +192,8 @@ impl DesktopRuntime {
                         runtime.block_on(run(directory, model, capture, receive, stopped, publish, thread_started,
                             link_address,
                         ));
+                        // Runtime drop otherwise waits indefinitely for detached blocking I/O.
+                        runtime.shutdown_timeout(JOB_SHUTDOWN_GRACE);
                         tracing::info!(target: "neuromita::diagnostics::desktop", "desktop runtime thread finished");
                     }
                     Err(error) => publish(Update::Error(error.to_string())),
@@ -262,6 +265,8 @@ async fn run(
             publish(Update::Error(error));
             publish(Update::Stopped);
             receive.models.close();
+            #[cfg(feature = "rune-ui")]
+            receive.inspector.close();
             serve_offline_guide(&directory, &mut receive.input, &stop, &publish).await;
             return;
         }
@@ -431,6 +436,7 @@ impl StartupTimings {
 }
 
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(5);
+const JOB_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 async fn observe(
     app: &ApplicationLifecycle,
@@ -449,10 +455,20 @@ async fn observe(
         owner: native_owner.clone(),
         settings: administration.settings.clone(),
     };
-    // Only the input loop owns shutdown of updates, indexing and dataset jobs.
-    // Closing both senders must not race that cleanup.
+    // The input loop owns job shutdown even when the command channels close together.
+    let input = observe_input(
+        app,
+        directory,
+        &mut inboxes.input,
+        #[cfg(feature = "rune-ui")]
+        &mut inboxes.inspector,
+        stop,
+        publish,
+        startup,
+        native_owner,
+    );
     tokio::select! {
-        result = observe_input(app,directory,&mut inboxes.input,stop,publish,startup,native_owner) => result,
+        result = input => result,
         Err(error) = serve_models(
             &mut inboxes.models,
             async |cmd| control.execute(cmd,publish).await,
@@ -466,6 +482,7 @@ async fn observe_input(
     app: &ApplicationLifecycle,
     directory: &std::path::Path,
     receive: &mut mpsc::Receiver<Command>,
+    #[cfg(feature = "rune-ui")] inspector_inbox: &mut mpsc::Receiver<Command>,
     stop: &CancellationToken,
     publish: &impl Fn(Update),
     startup: StartupTimings,
@@ -479,6 +496,8 @@ async fn observe_input(
     let mut media = MediaTasks::new(administration);
     use super::character_reads::{CharacterReads, ReadTicket};
     let mut character_reads = CharacterReads::new();
+    #[cfg(feature = "rune-ui")]
+    let mut inspector = super::inspector_jobs::InspectorJobs::new(inspector_inbox);
     let mut preset_checks = PresetJobs::new(administration.presets.clone());
     let mut update_jobs = UpdaterJobs::new(administration.updater.clone(), stop);
     let mut dataset_jobs = DatasetJobs::new(directory);
@@ -554,7 +573,7 @@ async fn observe_input(
     let mut speech_model_tasks = SpeechTasks::new();
     #[cfg(feature = "rune-ui")]
     let mut personal = super::personal_tasks::PersonalTasks::default();
-    let mut background_jobs = tokio::task::JoinSet::new();
+    let mut background_jobs = BackgroundJobs::default();
     let mut core_views = CoreViews::default();
     let mut demand = ViewDemand::default();
     let mut speech_receipt = None;
@@ -645,6 +664,10 @@ async fn observe_input(
             publish(update);
         }
         native_jobs.drive();
+        #[cfg(feature = "rune-ui")]
+        let next_command = inspector.recv(receive, publish);
+        #[cfg(not(feature = "rune-ui"))]
+        let next_command = receive.recv();
         tokio::select! {
             biased;
             _ = stop.cancelled() => {
@@ -656,13 +679,7 @@ async fn observe_input(
                 #[cfg(not(feature = "rune-ui"))]
                 { std::future::pending::<Option<Update>>().await }
             } => publish(update),
-            result = background_jobs.join_next(), if !background_jobs.is_empty() => {
-                match result {
-                    Some(Ok(update)) => publish(update),
-                    Some(Err(error)) => publish(Update::Error(error.to_string())),
-                    None => {}
-                }
-            },
+            Some(update) = background_jobs.next() => publish(update),
             changed = mcp_status.changed(), if !mcp_watch_closed => {
                 if changed.is_ok() { publish(Update::Mcp(mcp_status.borrow_and_update().clone())); }
                 else { mcp_watch_closed = true; }
@@ -701,18 +718,15 @@ async fn observe_input(
             result = dataset_jobs.complete(), if dataset_jobs.busy() => {
                 if let Some(update) = result { publish(update); }
             }
-            command = receive.recv() => {
+            command = next_command => {
                 match command {
                 Some(Command::Native(_)) => return Err("Model operation on desktop input queue".into()),
                 Some(Command::GlobalMaintenance(ticket, intent)) => {
                     let owner = presenter.clone();
                     let root = directory.to_owned();
-                    background_jobs.spawn(async move {
-                        let outcome = tokio::task::spawn_blocking(move || match intent {
-                            GlobalIntent::Preview(action) => owner.review_global(action).map(GlobalReceipt::Preview),
-                            GlobalIntent::Confirm(review) => owner.confirm_global(review, &root).map(GlobalReceipt::Applied),
-                        }).await.unwrap_or_else(|e| Err(e.to_string()));
-                        Update::GlobalMaintenance(ticket, outcome)
+                    background_jobs.global_maintenance(ticket, move || match intent {
+                        GlobalIntent::Preview(action) => owner.review_global(action).map(GlobalReceipt::Preview),
+                        GlobalIntent::Confirm(review) => owner.confirm_global(review, &root).map(GlobalReceipt::Applied),
                     });
                 },
                 Some(Command::Profile(ticket, action)) => {
@@ -720,9 +734,8 @@ async fn observe_input(
                     let native = native_owner.clone();
                     let presets = administration.presets.clone();
                     let remote = administration.remote_voice.clone();
-                    background_jobs.spawn(async move {
-                        let outcome = profile_action(action, &settings, &native, presets, remote).await;
-                        Update::Profile(ticket, outcome)
+                    background_jobs.profile(ticket, async move {
+                        profile_action(action, &settings, &native, presets, remote).await
                     });
                 },
                 #[cfg(feature = "rune-ui")]
@@ -929,7 +942,7 @@ async fn observe_input(
                     let owner = presenter.clone();
                     let read = matches!(&action, InspectorAction::Read | InspectorAction::Events(_) | InspectorAction::Image(..));
                     let job = async move {
-                        let result = match action {
+                        match action {
                             InspectorAction::Caption(fence, image, manual) => owner
                                 .set_character_image_caption(character, fence, image, manual.as_deref())
                                 .await.map(|()| InspectorOutcome::CaptionSaved),
@@ -937,13 +950,14 @@ async fn observe_input(
                             InspectorAction::Events(target) => owner.inspect_character_events(character, target).await.map(|s| InspectorOutcome::Snapshot(Box::new(s))).map_err(|e|e.to_string()),
                             InspectorAction::Image(fence, image) => owner.read_character_image(character, fence, image).await.map(InspectorOutcome::Image),
                             InspectorAction::Export(path, bytes) => super::administration::publish_export(path, bytes, neuromita::presentation::character_inspector::EXPORT_LIMIT).await.map(InspectorOutcome::Exported),
-                        };
-                        Update::CharacterInspector(ticket, character, result)
+                        }
                     };
                     if read {
-                        character_reads.start(ReadTicket::Inspector(ticket, character), *selection.borrow(), job);
-                    } else {
-                        publish(job.await);
+                        character_reads.start(ReadTicket::Inspector(ticket, character), *selection.borrow(), async move {
+                            Update::CharacterInspector(ticket, character, job.await)
+                        });
+                    } else if let Some(update) = inspector.start_write(ticket, character, job) {
+                        publish(update);
                     }
                 },
                 Some(Command::ReadCharacterHistory(ticket, character, fence, offset)) => {
@@ -988,7 +1002,9 @@ async fn observe_input(
                 #[cfg(feature = "rune-ui")]
                 Some(Command::ReadReplyText(ticket, selection, event, request, compact)) => {
                     let history = administration.conversation.clone();
-                    background_jobs.spawn_blocking(move || Update::ReplyText(ticket, event, history.archived_reply_text(selection, event, request, compact)));
+                    background_jobs.reply_text(ticket, event, move || {
+                        history.archived_reply_text(selection, event, request, compact)
+                    });
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => conversation.read_message_image(origin, fence, event, part, ticket, publish).await,
@@ -997,8 +1013,8 @@ async fn observe_input(
                 #[cfg(feature = "rune-ui")]
                 Some(Command::RemoveArchiveCopy(ticket,copy)) => {
                     let chat = administration.chat.clone();
-                    background_jobs.spawn(async move {
-                        Update::ArchiveCopyRemoved(ticket, chat.remove_archive_copy(copy).await.is_ok())
+                    background_jobs.remove_archive_copy(ticket, async move {
+                        chat.remove_archive_copy(copy).await.is_ok()
                     });
                 },
                 Some(Command::DiagnosticView(origin, ticket, request)) => conversation.diagnostic_view(origin, ticket, request, publish),
@@ -1102,6 +1118,30 @@ async fn observe_input(
             },
         }
     } }.await;
+    receive.close();
+    character_reads.shutdown(publish);
+    let background = background_jobs.shutdown(JOB_SHUTDOWN_GRACE, publish);
+    #[cfg(feature = "rune-ui")]
+    tokio::join!(inspector.shutdown(JOB_SHUTDOWN_GRACE, publish), background);
+    #[cfg(not(feature = "rune-ui"))]
+    background.await;
+    // A held microphone release permit must not keep shutdown waiting.
+    while let Ok(command) = receive.try_recv() {
+        match command {
+            Command::ReadCharacterHistory(ticket, character, ..) => {
+                publish(Update::CharacterHistory(
+                    ticket,
+                    character,
+                    Err("Desktop stopped".into()),
+                ));
+            }
+            other => {
+                if let Some(update) = BackgroundJobs::reject_queued(other) {
+                    publish(update);
+                }
+            }
+        }
+    }
     update_jobs.shutdown().await;
     beat_jobs.shutdown().await;
     dataset_jobs.shutdown().await;

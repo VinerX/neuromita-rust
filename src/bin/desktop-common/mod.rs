@@ -1,4 +1,5 @@
 pub mod administration;
+mod background_jobs;
 mod beat_jobs;
 pub mod capture;
 mod character_reads;
@@ -12,6 +13,8 @@ pub mod dataset;
 #[cfg(feature = "rune-ui")]
 mod game_generation;
 mod game_tasks;
+#[cfg(feature = "rune-ui")]
+mod inspector_jobs;
 mod inventory_jobs;
 pub mod launcher_config;
 mod media_tasks;

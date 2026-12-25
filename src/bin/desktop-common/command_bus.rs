@@ -1,4 +1,4 @@
-//! Model lifecycle commands have their own bounded inbox. The input queue
+//! Models and the Rune inspector have separate bounded inboxes. The input queue
 //! keeps its existing FIFO and its reserved push-to-talk release permits.
 use super::contracts::{Command, NativeCommand};
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -9,22 +9,35 @@ const CAPACITY: usize = 32;
 pub(crate) struct DesktopCommands {
     input: mpsc::Sender<Command>,
     models: mpsc::Sender<Command>,
+    #[cfg(feature = "rune-ui")]
+    inspector: mpsc::Sender<Command>,
 }
 
 pub(super) struct Inboxes {
     pub input: mpsc::Receiver<Command>,
     pub models: mpsc::Receiver<Command>,
+    #[cfg(feature = "rune-ui")]
+    pub inspector: mpsc::Receiver<Command>,
 }
 
 impl DesktopCommands {
     pub(super) fn split() -> (Self, Inboxes) {
         let (input, main) = mpsc::channel(CAPACITY);
         let (models, native) = mpsc::channel(CAPACITY);
+        #[cfg(feature = "rune-ui")]
+        let (inspector, inspector_commands) = mpsc::channel(CAPACITY);
         (
-            Self { input, models },
+            Self {
+                input,
+                models,
+                #[cfg(feature = "rune-ui")]
+                inspector,
+            },
             Inboxes {
                 input: main,
                 models: native,
+                #[cfg(feature = "rune-ui")]
+                inspector: inspector_commands,
             },
         )
     }
@@ -35,6 +48,8 @@ impl DesktopCommands {
         (
             Self {
                 models: input.clone(),
+                #[cfg(feature = "rune-ui")]
+                inspector: input.clone(),
                 input,
             },
             receiver,
@@ -48,6 +63,8 @@ impl DesktopCommands {
     fn destination(&self, command: &Command) -> &mpsc::Sender<Command> {
         match command {
             Command::Native(_) => &self.models,
+            #[cfg(feature = "rune-ui")]
+            Command::CharacterInspector(..) => &self.inspector,
             _ => &self.input,
         }
     }

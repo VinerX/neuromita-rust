@@ -58,6 +58,14 @@ impl CharacterReads {
         slot.start((ticket, selection), work);
     }
 
+    pub(super) fn shutdown(&mut self, publish: &impl Fn(Update)) {
+        for slot in [&mut self.history, &mut self.inspector] {
+            if let Some(update) = slot.stop() {
+                publish(update);
+            }
+        }
+    }
+
     pub(super) async fn next(
         &mut self,
         current: &tokio::sync::watch::Receiver<TimelineSelection>,
@@ -106,6 +114,7 @@ mod tests {
         assert!(
             matches!(jobs.next(&current).await, Some(Update::CharacterInspector(ticket, CharacterId::Crazy, Ok(_))) if ticket == id)
         );
+        jobs.start(inspector, selection, std::future::pending());
         change.send_replace(TimelineSelection {
             generation: 2,
             ..selection
@@ -114,5 +123,13 @@ mod tests {
         assert!(
             matches!(jobs.next(&current).await, Some(Update::CharacterHistory(42, CharacterId::Kind, Err(e))) if e == ConversationError::StalePreview.to_string())
         );
+        let stopped = std::cell::RefCell::new(Vec::new());
+        let publish = |update| stopped.borrow_mut().push(update);
+        jobs.shutdown(&publish);
+        jobs.shutdown(&publish);
+        assert!(matches!(
+            stopped.borrow().as_slice(),
+            [Update::CharacterInspector(ticket, CharacterId::Crazy, Err(_))] if *ticket == id
+        ));
     }
 }

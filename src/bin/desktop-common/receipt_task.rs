@@ -41,6 +41,8 @@ impl VoiceSetOperation {
     }
 }
 
+pub(super) const UNKNOWN_OUTCOME: &str = "Desktop shutdown timed out. Operation outcome unknown";
+
 pub(super) trait ReceiptKey: Copy + Eq {
     fn failed(self, error: String) -> Update;
 }
@@ -170,6 +172,12 @@ impl<K: ReceiptKey> LatestTask<K> {
 
     pub(super) async fn complete(&mut self) -> Option<Update> {
         self.complete_with_key().await.map(|(_, update)| update)
+    }
+
+    pub(super) fn stop(&mut self) -> Option<Update> {
+        self.tasks.abort_all();
+        let (key, _) = self.active.take()?;
+        Some(key.failed("Desktop stopped".into()))
     }
 
     pub(super) async fn complete_with_key(&mut self) -> Option<(K, Update)> {
@@ -362,7 +370,21 @@ impl<K, T: Send + 'static> TicketTasks<K, T> {
         work: impl Future<Output = Result<T, String>> + Send + 'static,
     ) {
         let id = self.tasks.spawn(work).id();
+        self.register(id, key);
+    }
+    pub(super) fn start_blocking(
+        &mut self,
+        key: K,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) {
+        let id = self.tasks.spawn_blocking(work).id();
+        self.register(id, key);
+    }
+    fn register(&mut self, id: tokio::task::Id, key: K) {
         assert!(self.keys.insert(id, key).is_none(), "live task ID reused");
+    }
+    pub(super) fn abort_all(&mut self) {
+        self.tasks.abort_all();
     }
     pub(super) async fn complete(&mut self) -> Option<(K, Result<T, String>)> {
         let (id, result) = match self.tasks.join_next_with_id().await? {
