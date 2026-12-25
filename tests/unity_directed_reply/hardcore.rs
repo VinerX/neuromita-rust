@@ -1205,11 +1205,22 @@ async fn exact_actor_aftermath_reaches_gemini_without_borrowing_sibling_effects(
     let (id, call) = game.begin(&frame).await;
     let payload = super::local_gemini_payload(call.context).await;
     let system = payload["systemInstruction"].to_string();
-    assert_eq!(system.matches("OwnMarker").count(), 1);
-    assert_eq!(system.matches("[Recent Effect Aftermath]").count(), 1);
+    let contents = payload["contents"].to_string();
+    let input = contents
+        .rfind("synthetic turn")
+        .expect("current player input");
+    for marker in ["[Recent Effect Aftermath]", "OwnMarker", "EndedMarker"] {
+        assert!(
+            !system.contains(marker),
+            "dynamic effect in static prompt: {marker}"
+        );
+        assert_eq!(contents.matches(marker).count(), 1, "{marker}");
+        assert!(
+            contents[..input].contains(marker),
+            "effect after input: {marker}"
+        );
+    }
     assert!(!payload.to_string().contains("SiblingMarker"));
-    assert!(payload["contents"].to_string().contains("EndedMarker"));
-    assert!(!payload["contents"].to_string().contains("OwnMarker"));
     call.reply
         .send(std::sync::Arc::from("synthetic response"))
         .unwrap();
