@@ -1,12 +1,16 @@
 use super::{assets::Assets, options::Options, strings};
 use crate::desktop_common::contracts::{ChatOrigin, Command, Update};
 use crate::desktop_common::runtime::DesktopRuntime;
+#[cfg(test)]
 use neuromita::{
     ai_runtime::{native_worker_package::IndexedCatalog, runtime_status::RuntimeSnapshot},
+    presentation::{ConversationSnapshot, SpeechDraftSnapshot},
+};
+use neuromita::{
     launcher::{LauncherCommand, LauncherController, LauncherUpdate, OwnedProcessState},
     localization::{FallbackPolicy, LocaleId, LocalizedText, Localizer},
     onboarding::{self, GuideChange, StartupState},
-    presentation::{ChatSelection, ConversationSnapshot, ReleasesSnapshot, SpeechDraftSnapshot},
+    presentation::{ChatSelection, ReleasesSnapshot},
     settings::{Language, SettingsSnapshot},
 };
 use rune::AppHandle;

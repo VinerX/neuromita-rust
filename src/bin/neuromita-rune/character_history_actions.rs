@@ -4,7 +4,7 @@ use super::{
         HistoryEditor, HistoryEpoch, HistoryIntent, HistoryReceipt, HistoryRequest,
     },
     settings_kit as sk,
-    state::{Page, State},
+    state::State,
     strings as tr,
     theme::*,
 };
@@ -370,7 +370,10 @@ pub(super) fn view(s: &State) -> El {
 
 #[cfg(test)]
 mod scope_tests {
-    use super::super::{settings_state::Tab, state::Connection};
+    use super::super::{
+        settings_state::Tab,
+        state::{Connection, Page},
+    };
     use super::*;
 
     #[test]

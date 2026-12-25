@@ -3,6 +3,7 @@ use super::{
     contracts::{ChatOrigin, Update, capture::Action},
 };
 use neuromita::presentation::{ChatSelection, GuiPresenter};
+#[cfg(not(feature = "rune-ui"))]
 use std::path::PathBuf;
 use uuid::Uuid;
 

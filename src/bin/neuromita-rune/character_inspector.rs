@@ -4,7 +4,7 @@ use super::{
     features::inspector::{Effect, InspectorData, InspectorEpoch, Intent, PAGE, Pending, Receipt},
     image_policy::{physical_side, static_limits},
     settings_kit as sk,
-    state::{Page, State},
+    state::State,
     theme::*,
 };
 use crate::desktop_common::contracts::{Command, InspectorAction, InspectorOutcome};
@@ -12,7 +12,7 @@ use neuromita::localization::i18n;
 use neuromita::timeline::domain::inspection::{EventCatalog, EventTarget};
 use neuromita::{
     character::{CharacterId, character_definition},
-    presentation::character_inspector::{InspectorKind, InspectorSnapshot},
+    presentation::character_inspector::InspectorKind,
     settings::SettingsArea,
 };
 use rune::{
@@ -104,7 +104,9 @@ impl InspectorUi {
         self.data.ready()
     }
     #[cfg(test)]
-    pub fn snapshot(&self) -> Option<&InspectorSnapshot> {
+    pub fn snapshot(
+        &self,
+    ) -> Option<&neuromita::presentation::character_inspector::InspectorSnapshot> {
         self.data.snapshot()
     }
     #[cfg(test)]
@@ -1387,7 +1389,10 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
 
 #[cfg(test)]
 mod scope_tests {
-    use super::super::{settings_state::Tab as SettingsTab, state::Connection};
+    use super::super::{
+        settings_state::Tab as SettingsTab,
+        state::{Connection, Page},
+    };
     use super::*;
 
     #[test]
