@@ -2758,7 +2758,9 @@ impl SessionTimeline {
             ));
         }
         let head = self.store.branch(branch)?.head_sequence;
-        let facts = self.store.read(branch, 0, None, i64::MAX as usize, None)?;
+        let facts = self
+            .store
+            .read(branch, 0, Some(head), i64::MAX as usize, None)?;
         Ok((head, facts))
     }
 
@@ -2796,16 +2798,16 @@ impl SessionTimeline {
     pub(crate) fn append_reminder_facts(
         &mut self,
         expected: TimelineSelection,
+        expected_head: u64,
         key: &str,
         drafts: Vec<domain::EventDraft>,
     ) -> Result<Vec<domain::TimelineFact>, domain::TimelineError> {
         if self.selection() != expected {
             return Err(domain::TimelineError::ConcurrentWrite);
         }
-        let anchor = self.anchor();
         self.store.append_guarded(
             self.branch,
-            anchor.through,
+            expected_head,
             key,
             json!({}),
             drafts,

@@ -235,7 +235,36 @@ async fn tool_add_uses_fixture_schema_persists_due_and_stays_private_from_neighb
     let first = request(CharacterId::Crazy, "поставь напоминание");
     let call = server.next().await;
     assert!(call.path.contains(":generateContent?key=test-key "));
-    let schema = &call.body["generationConfig"]["responseSchema"]["properties"];
+    assert!(
+        call.body["tools"][0]["functionDeclarations"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    assert!(
+        call.body["generationConfig"]
+            .get("responseSchema")
+            .is_none()
+    );
+    let schemas: Vec<Value> = call.body["systemInstruction"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| {
+            part["text"]
+                .as_str()?
+                .strip_prefix("Return only JSON conforming to this response schema:\n")
+        })
+        .map(|schema| serde_json::from_str(schema).unwrap())
+        .collect();
+    assert_eq!(schemas.len(), 1);
+    let schema = &schemas[0]["properties"];
+    assert!(
+        schema["tool_call"]["properties"]["name"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "reminder")
+    );
     for field in ["reminder_add", "timer_add", "reminder_delete", "tool_call"] {
         assert!(schema.get(field).is_some(), "missing schema field {field}");
     }

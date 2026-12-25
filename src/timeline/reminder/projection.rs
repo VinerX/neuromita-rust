@@ -39,6 +39,63 @@ pub(crate) struct ReminderProjection {
     next_number: u64,
 }
 
+/// Only the live scheduler owns this index. Historical requests still replay
+/// their own cutoff. Finalized delivery states must not feed back into replay.
+#[derive(Default)]
+pub(crate) struct ReminderIndex {
+    prefix: Option<crate::timeline::prefix::CommittedPrefix>,
+    raw: BTreeMap<CharacterId, ReminderProjection>,
+    views: BTreeMap<CharacterId, ReminderProjection>,
+    #[cfg(test)]
+    pub(crate) replayed: usize,
+}
+
+impl ReminderIndex {
+    pub(crate) fn refresh(
+        &mut self,
+        timeline: &crate::timeline::SessionTimeline,
+    ) -> Result<(u64, &BTreeMap<CharacterId, ReminderProjection>), ReminderError> {
+        let selection = timeline.selection();
+        let storage =
+            |e: crate::timeline::domain::TimelineError| ReminderError::Storage(e.to_string());
+        timeline.assert_selection(selection).map_err(storage)?;
+        let at = timeline.anchor();
+        let read = timeline
+            .read_projection_prefix(at, self.prefix)
+            .map_err(storage)?;
+        if !read.extends {
+            self.raw = CharacterId::ALL
+                .into_iter()
+                .map(|id| (id, ReminderProjection::empty(selection.branch_id, id)))
+                .collect();
+            self.views = self.raw.clone();
+        }
+        // If decoding fails, the next attempt must rebuild without a partial suffix.
+        self.prefix = None;
+        #[cfg(test)]
+        {
+            self.replayed = read.facts.len();
+        }
+        let mut dirty = HashSet::new();
+        for fact in &read.facts {
+            for id in &fact.draft.observers {
+                if let Some(projection) = self.raw.get_mut(id)
+                    && projection.apply_fact(fact)?
+                {
+                    dirty.insert(*id);
+                }
+            }
+        }
+        for id in dirty {
+            let mut view = self.raw[&id].clone();
+            view.finalize_deliveries();
+            self.views.insert(id, view);
+        }
+        self.prefix = Some(read.prefix);
+        Ok((at.through, &self.views))
+    }
+}
+
 impl ReminderProjection {
     pub(crate) fn empty(_branch: BranchId, character: CharacterId) -> Self {
         Self {
@@ -63,9 +120,9 @@ impl ReminderProjection {
         Ok(projection)
     }
 
-    fn apply_fact(&mut self, fact: &TimelineFact) -> Result<(), ReminderError> {
+    fn apply_fact(&mut self, fact: &TimelineFact) -> Result<bool, ReminderError> {
         if !fact.draft.observers.contains(&self.character) {
-            return Ok(());
+            return Ok(false);
         }
         match fact.draft.kind {
             EventKind::ReminderScheduled | EventKind::ReminderUpdated => {
@@ -157,15 +214,17 @@ impl ReminderProjection {
                 }
             }
             EventKind::CharacterMessage => {
+                let mut changed = false;
                 for link in &fact.draft.links {
                     if link.relation == CausalRelation::ReactTo {
-                        self.delivered_replies.insert(link.event_id);
+                        changed |= self.delivered_replies.insert(link.event_id);
                     }
                 }
+                return Ok(changed);
             }
-            _ => {}
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 
     fn finalize_deliveries(&mut self) {
