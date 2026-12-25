@@ -49,6 +49,20 @@ pub(crate) struct GlobalBatch {
 }
 
 impl SessionTimeline {
+    fn assert_global_maintenance(&self) -> Result<(), TimelineError> {
+        self.assert_sandbox_write()?;
+        // The independent Sandbox stays writable while Unity owns Hardcore.
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository
+            && repository.is_sandbox_view()
+        {
+            return Err(TimelineError::Invalid(
+                "global maintenance requires the main Sandbox timeline",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn review_global(
         &self,
         action: GlobalAction,
@@ -78,7 +92,7 @@ impl SessionTimeline {
         action: GlobalAction,
         prepare: bool,
     ) -> Result<GlobalBatch, TimelineError> {
-        self.assert_sandbox_write()?;
+        self.assert_global_maintenance()?;
         let fence = TimelineFence {
             at: self.anchor(),
             selection: self.selection(),
@@ -194,7 +208,7 @@ impl GlobalBatch {
     }
 
     fn validate(&self, timeline: &SessionTimeline) -> Result<(), TimelineError> {
-        timeline.assert_sandbox_write()?;
+        timeline.assert_global_maintenance()?;
         let fence = self.review.fence;
         timeline.assert_selection(fence.selection)?;
         if timeline.anchor() != fence.at {

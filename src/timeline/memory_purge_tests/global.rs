@@ -89,6 +89,71 @@ fn global_reset_and_backup_first_purge_are_fenced_and_preserve_protected_records
 }
 
 #[cfg(feature = "sqlite-system")]
+fn prepare_hardcore(timeline: &mut SessionTimeline) -> uuid::Uuid {
+    let snapshot = |sha: &str| {
+        json!({"version":1,"snapshot_id":uuid::Uuid::new_v4(),
+        "sha256":sha.repeat(64),"scene":"KindHouse"})
+    };
+    let operation = uuid::Uuid::new_v4();
+    let branch = timeline.selection().branch_id;
+    timeline
+        .unity_session_command(
+            "prepare",
+            json!({
+                "kind":"hardcore_new","operation_id":operation,"expected_branch_id":branch.0,
+                "snapshot":snapshot("a"),"initial_world":snapshot("b")
+            }),
+        )
+        .unwrap();
+    operation
+}
+
+#[cfg(feature = "sqlite-system")]
+#[test]
+fn hardcore_blocks_global_maintenance_on_writable_sandbox_view() {
+    use crate::timeline::{GlobalAction, TimelineConfig};
+    let folder = path("hardcore-sandbox-view");
+    std::fs::create_dir(&folder).unwrap();
+    let mut main = SessionTimeline::from_config(TimelineConfig::Persistent {
+        database: folder.join("timeline.sqlite3"),
+    })
+    .unwrap();
+    let branch = main.selection().branch_id;
+    for state in [MemoryState::Active, MemoryState::Deleted] {
+        memory(&mut main, MemoryId::new(), "private", state, false);
+    }
+    let batches = [GlobalAction::ResetHistories, GlobalAction::PurgeDeleted].map(|action| {
+        let review = main.review_global(action).unwrap();
+        assert_eq!(review.memories(), 1);
+        (action, main.prepare_global(review).unwrap())
+    });
+    let operation = prepare_hardcore(&mut main);
+    for name in ["commit", "ack"] {
+        main.unity_session_command(name, json!({"operation_id":operation}))
+            .unwrap();
+    }
+    assert!(main.hardcore_selected().unwrap());
+    main.assert_gameplay_ready().unwrap();
+    let sandbox = main.sandbox_view().unwrap();
+    assert_eq!(sandbox.selection().branch_id, branch);
+    sandbox.assert_sandbox_write().unwrap();
+    let before = sandbox.store.world(branch).unwrap();
+    let at = main.anchor();
+    let owner = std::sync::Mutex::new(sandbox);
+    for (action, batch) in batches {
+        let error = owner.lock().unwrap().review_global(action).unwrap_err();
+        assert!(matches!(error, TimelineError::Invalid(_)));
+        assert_eq!(batch.apply(&owner, &folder), Err(error.to_string()));
+    }
+    assert!(!folder.join("Backups").exists());
+    assert_eq!(main.anchor(), at);
+    assert_eq!(main.store.world(branch).unwrap(), before);
+    drop(owner);
+    drop(main);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[cfg(feature = "sqlite-system")]
 #[test]
 fn hardcore_rejects_global_and_individual_maintenance_before_backup() {
     use crate::timeline::{GlobalAction, TimelineConfig};
@@ -111,27 +176,16 @@ fn hardcore_rejects_global_and_individual_maintenance_before_backup() {
     let purge = timeline
         .preview_memory_purge(timeline.selection(), CharacterId::Crazy, &[id])
         .unwrap();
-    let snapshot = |sha: &str| {
-        json!({"version":1,"snapshot_id":uuid::Uuid::new_v4(),
-        "sha256":sha.repeat(64),"scene":"KindHouse"})
-    };
-    let operation = uuid::Uuid::new_v4();
-    let branch = timeline.selection().branch_id;
-    timeline
-        .unity_session_command(
-            "prepare",
-            json!({
-                "kind":"hardcore_new","operation_id":operation,"expected_branch_id":branch.0,
-                "snapshot":snapshot("a"),"initial_world":snapshot("b")
-            }),
-        )
-        .unwrap();
-    assert!(
-        timeline
-            .review_global(GlobalAction::ResetHistories)
-            .is_err()
-    );
+    let operation = prepare_hardcore(&mut timeline);
     for name in ["commit", "ack"] {
+        for action in [GlobalAction::ResetHistories, GlobalAction::PurgeDeleted] {
+            assert_eq!(
+                timeline.review_global(action),
+                Err(TimelineError::Invalid(
+                    "Unity session transition requires reconciliation"
+                ))
+            );
+        }
         timeline
             .unity_session_command(name, json!({"operation_id":operation}))
             .unwrap();
