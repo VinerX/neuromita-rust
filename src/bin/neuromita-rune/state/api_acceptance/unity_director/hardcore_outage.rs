@@ -10,7 +10,14 @@ pub(in super::super) struct Client(BufReader<TcpStream>);
 
 impl Client {
     pub(in super::super) fn connect(rt: &Runtime<State>) -> Self {
-        let addr = rt.state.runtime.as_ref().unwrap().test_link.get().unwrap();
+        let addr = rt
+            .state
+            .runtime
+            .as_ref()
+            .unwrap()
+            .game_link_address
+            .get()
+            .unwrap();
         let socket = TcpStream::connect(addr).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(15)))

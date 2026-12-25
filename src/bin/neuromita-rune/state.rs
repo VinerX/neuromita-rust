@@ -702,7 +702,20 @@ impl State {
             return;
         }
         if let Some(owner) = &self.launcher_owner {
-            if let Err(e) = owner.submit(command) {
+            let transition = matches!(command, LauncherCommand::Toggle)
+                && crate::desktop_common::runtime::transition_requested();
+            let address = self
+                .runtime
+                .as_ref()
+                .filter(|runtime| !runtime.commands.is_closed())
+                .and_then(|runtime| runtime.game_link_address.get().copied());
+            let Some(request) =
+                crate::desktop_common::runtime::unity_launch_request(transition, address)
+            else {
+                self.notice = Some(strings::core_unavailable());
+                return;
+            };
+            if let Err(e) = owner.submit_with(command, request) {
                 self.error = Some(e);
             } else {
                 self.notice = Some(strings::launcher_game_queued());

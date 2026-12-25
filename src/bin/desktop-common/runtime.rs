@@ -33,9 +33,51 @@ use tokio_util::sync::CancellationToken;
 #[cfg(not(feature = "rune-ui"))]
 pub use super::chat_fence;
 
+pub(crate) fn transition_requested() -> bool {
+    std::env::var_os("NEUROMITA_TEST_OPERATION").is_some()
+        || std::env::var_os("NEUROMITA_TEST_SAVE_ROOT").is_some()
+}
+
+pub(crate) fn unity_launch_request(
+    transition: bool,
+    address: Option<std::net::SocketAddr>,
+) -> Option<neuromita::launcher::LaunchRequest> {
+    let request = neuromita::launcher::LaunchRequest::new();
+    if !transition {
+        return Some(request);
+    }
+    let endpoint = address?;
+    let port = endpoint.port();
+    if endpoint.ip() != std::net::Ipv4Addr::LOCALHOST
+        || port < 1024
+        || port == neuromita::app::standalone::GAME_LINK_PORT
+    {
+        return None;
+    }
+    Some(request.with_environment([("NEUROMITA_TRANSITION_PORT".into(), port.to_string().into())]))
+}
+
+#[test]
+fn transition_launch_requires_a_bound_private_endpoint() {
+    assert!(
+        unity_launch_request(false, None)
+            .unwrap()
+            .environment
+            .is_empty()
+    );
+    assert!(unity_launch_request(true, None).is_none());
+    for address in ["127.0.0.1:0", "127.0.0.1:12345", "0.0.0.0:50505"] {
+        assert!(unity_launch_request(true, Some(address.parse().unwrap())).is_none());
+    }
+    let request = unity_launch_request(true, Some("127.0.0.1:50505".parse().unwrap())).unwrap();
+    assert_eq!(
+        request.environment,
+        vec![("NEUROMITA_TRANSITION_PORT".into(), "50505".into())]
+    );
+}
+
 pub struct DesktopRuntime {
-    #[cfg(test)]
-    pub(crate) test_link: std::sync::Arc<std::sync::OnceLock<String>>,
+    pub(crate) game_link_address: std::sync::Arc<std::sync::OnceLock<std::net::SocketAddr>>,
     pub commands: mpsc::Sender<Command>,
     stop: CancellationToken,
     thread: Option<thread::JoinHandle<()>>,
@@ -50,7 +92,7 @@ impl DesktopRuntime {
                 commands,
                 stop: CancellationToken::new(),
                 thread: None,
-                test_link: Default::default(),
+                game_link_address: Default::default(),
             },
             receive,
         )
@@ -90,10 +132,8 @@ impl DesktopRuntime {
         let (commands, receive) = mpsc::channel(32);
         let stop = CancellationToken::new();
         let stopped = stop.clone();
-        #[cfg(test)]
-        let test_link = std::sync::Arc::new(std::sync::OnceLock::new());
-        #[cfg(test)]
-        let link_address = test_link.clone();
+        let game_link_address = std::sync::Arc::new(std::sync::OnceLock::new());
+        let link_address = game_link_address.clone();
         let thread = thread::Builder::new()
             .name("neuromita-desktop".into())
             .spawn(move || {
@@ -145,7 +185,7 @@ impl DesktopRuntime {
                 {
                     Ok(runtime) => {
                         runtime.block_on(run(directory, model, capture, receive, stopped, publish, thread_started,
-                            #[cfg(test)] link_address,
+                            link_address,
                         ));
                         tracing::info!(target: "neuromita::diagnostics::desktop", "desktop runtime thread finished");
                     }
@@ -156,8 +196,7 @@ impl DesktopRuntime {
             commands,
             stop,
             thread: Some(thread),
-            #[cfg(test)]
-            test_link,
+            game_link_address,
         })
     }
 }
@@ -179,7 +218,7 @@ async fn run(
     stop: CancellationToken,
     publish: impl Fn(Update) + Send + Sync,
     thread_started: std::time::Instant,
-    #[cfg(test)] link_address: std::sync::Arc<std::sync::OnceLock<String>>,
+    link_address: std::sync::Arc<std::sync::OnceLock<std::net::SocketAddr>>,
 ) {
     tracing::debug!(directory = %directory.display(), "desktop runtime thread started");
     let runtime_ready = thread_started.elapsed();
@@ -195,7 +234,7 @@ async fn run(
         telegram_voice.clone(),
         telegram_admin.clone(),
         capture,
-        if cfg!(test) {
+        if cfg!(test) || transition_requested() {
             0
         } else {
             neuromita::app::standalone::GAME_LINK_PORT
@@ -214,9 +253,9 @@ async fn run(
             return;
         }
     };
-    #[cfg(test)]
     if let Some(link) = app.game_link() {
-        link_address.set(link.address().to_string()).unwrap();
+        link_address.set(link.address()).unwrap();
+        #[cfg(test)]
         eprintln!("Rune test GameLink {}", link.address());
     }
     let core_ready = thread_started.elapsed();

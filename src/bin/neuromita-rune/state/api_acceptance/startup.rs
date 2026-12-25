@@ -35,18 +35,26 @@ fn desktop_core_queues_updates_before_first_frame_only_for_consented_profiles() 
         onboarding::accept(&data, "ru").unwrap();
         state.onboarding = onboarding::startup_state(&data).unwrap();
         state.start_core();
-        let first = state.runtime.as_ref().unwrap().test_link.clone();
+        let first = state.runtime.as_ref().unwrap().game_link_address.clone();
         state.start_core();
         assert!(std::sync::Arc::ptr_eq(
             &first,
-            &state.runtime.as_ref().unwrap().test_link
+            &state.runtime.as_ref().unwrap().game_link_address
         ));
         assert!(state.launcher_owner.is_none());
         state
     });
     let mut rt = host.headless_runtime((1120.0, 680.0), Env::new(true, 1.0));
     let deadline = Instant::now() + Duration::from_secs(30);
-    while rt.state.runtime.as_ref().unwrap().test_link.get().is_none() {
+    while rt
+        .state
+        .runtime
+        .as_ref()
+        .unwrap()
+        .game_link_address
+        .get()
+        .is_none()
+    {
         assert!(
             Instant::now() < deadline,
             "core did not start before first frame"

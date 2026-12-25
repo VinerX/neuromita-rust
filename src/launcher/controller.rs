@@ -39,7 +39,7 @@ fn has_external_game(status: &SessionStatus) -> bool {
 }
 
 pub struct LauncherController {
-    sender: Option<mpsc::SyncSender<LauncherCommand>>,
+    sender: Option<mpsc::SyncSender<(LauncherCommand, super::LaunchRequest)>>,
     stopped: Arc<AtomicBool>,
     toggle_pending: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -99,7 +99,7 @@ impl LauncherController {
                             gallery_changed(photos);
                         }
                     }
-                    let force_scan = matches!(command, Ok(LauncherCommand::Toggle));
+                    let force_scan = matches!(command, Ok((LauncherCommand::Toggle, _)));
                     if force_scan {
                         publish(LauncherUpdate {
                             state: session.owned_state().unwrap_or(OwnedProcessState::Idle),
@@ -111,12 +111,12 @@ impl LauncherController {
                         });
                     }
                     let result = match command {
-                        Ok(LauncherCommand::Toggle) => match session.owned_state() {
+                        Ok((LauncherCommand::Toggle, request)) => match session.owned_state() {
                             Ok(OwnedProcessState::Running { .. }) => session.stop().map(|_| ()),
-                            Ok(_) => session.start().map(|_| ()),
+                            Ok(_) => session.start_with(request).map(|_| ()),
                             Err(error) => Err(error),
                         },
-                        Ok(LauncherCommand::OpenLocation) => session.open_location(),
+                        Ok((LauncherCommand::OpenLocation, _)) => session.open_location(),
                         Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
@@ -195,12 +195,20 @@ impl LauncherController {
     }
 
     pub fn submit(&self, command: LauncherCommand) -> Result<(), String> {
+        self.submit_with(command, super::LaunchRequest::new())
+    }
+
+    pub fn submit_with(
+        &self,
+        command: LauncherCommand,
+        request: super::LaunchRequest,
+    ) -> Result<(), String> {
         let sender = self.sender.as_ref().ok_or("launcher is stopped")?;
         let toggle = matches!(command, LauncherCommand::Toggle);
         if toggle && self.toggle_pending.swap(true, Ordering::AcqRel) {
             return Err("launcher operation is already in progress".into());
         }
-        if let Err(error) = sender.try_send(command) {
+        if let Err(error) = sender.try_send((command, request)) {
             if toggle {
                 self.toggle_pending.store(false, Ordering::Release);
             }
