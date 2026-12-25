@@ -457,6 +457,9 @@ impl HubOperations {
         let Some(selection) = &mut recipe.selection else {
             return false;
         };
+        if selection.rvc_offer().is_none() {
+            return false;
+        }
         selection.include_rvc = !selection.include_rvc;
         recipe.republish();
         true

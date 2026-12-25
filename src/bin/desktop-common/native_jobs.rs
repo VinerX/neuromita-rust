@@ -136,8 +136,9 @@ impl WorkerBrowserSelection {
                 let package = owner
                     .worker_package_plan(&selection.package_id, &selection.archive_sha256)
                     .await?;
-                selection.include_rvc =
-                    selection.package_id == "silero-tts" && !package.rvc_available;
+                selection.include_rvc = selection.rvc_offer()
+                    == Some(neuromita::ai_runtime::native_worker_recipe::RvcOffer::Recommended)
+                    && !package.rvc_available;
                 selection.model_ids = package.initial_recipe_models(model.as_deref())?;
                 let review = owner
                     .preview_worker_recipe(selection.clone())

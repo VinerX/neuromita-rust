@@ -1563,11 +1563,9 @@ impl AiHubNativeService {
         let settings_revision = self.settings_revision()?;
         let inventory_revision = *self.observe_inventory().borrow();
         let observed = self.observe_catalog().await?;
-        let tts = matches!(
-            selection.package_id.as_str(),
-            "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice"
-        );
-        if selection.include_rvc && !tts {
+        if selection.include_rvc
+            && super::native_worker_recipe::RvcOffer::for_package(&selection.package_id).is_none()
+        {
             return Err("RVC is only offered for TTS".into());
         }
         if selection.model_ids.len() > 256

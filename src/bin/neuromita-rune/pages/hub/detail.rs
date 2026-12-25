@@ -959,7 +959,10 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                     }
                     content = content.child(section).child(divider());
                 }
-                if p.key.package_id == "silero-tts" && !p.rvc_available {
+                if super::RvcOffer::for_package(&p.key.package_id)
+                    == Some(super::RvcOffer::Recommended)
+                    && !p.rvc_available
+                {
                     let key = p.key.clone();
                     let scope = s.hub.detail_scope();
                     content = content

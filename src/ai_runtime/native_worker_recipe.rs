@@ -16,6 +16,32 @@ pub struct WorkerRecipeSelection {
     pub replace_archive: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RvcOffer {
+    Recommended,
+    Optional,
+}
+
+impl RvcOffer {
+    pub fn for_package(package: &str) -> Option<Self> {
+        use super::native_worker_package::WorkerPurpose;
+        match WorkerPurpose::from_declaration(package, None) {
+            Some(WorkerPurpose::Tts) if package == "silero-tts" => Some(Self::Recommended),
+            Some(WorkerPurpose::Tts) => Some(Self::Optional),
+            _ => None,
+        }
+    }
+}
+
+impl WorkerRecipeSelection {
+    pub fn rvc_offer(&self) -> Option<RvcOffer> {
+        if self.replace_archive.is_some() {
+            return None;
+        }
+        RvcOffer::for_package(&self.package_id)
+    }
+}
+
 #[derive(Debug)]
 pub struct WorkerRecipeInstallOutcome {
     pub reused: bool,
@@ -132,5 +158,35 @@ impl WorkerRecipePlan {
         self.runtimes.iter().any(|runtime| {
             !runtime.installed && runtime.dependency == WorkerBackendDependency::TensorRtRtx
         })
+    }
+}
+
+#[cfg(test)]
+mod rvc_tests {
+    use super::*;
+
+    #[test]
+    fn recipe_rvc_offer_follows_worker_purpose_and_never_extends_updates() {
+        for (id, expected) in [
+            ("silero-tts", Some(RvcOffer::Recommended)),
+            ("f5-tts", Some(RvcOffer::Optional)),
+            ("fish-speech-1.5", Some(RvcOffer::Optional)),
+            ("omnivoice", Some(RvcOffer::Optional)),
+            ("whisper", None),
+            ("semantic", None),
+            ("rvc-v2", None),
+            ("unknown", None),
+        ] {
+            let mut selection = WorkerRecipeSelection {
+                package_id: id.into(),
+                archive_sha256: String::new(),
+                model_ids: Vec::new(),
+                include_rvc: false,
+                replace_archive: None,
+            };
+            assert_eq!(selection.rvc_offer(), expected, "{id}");
+            selection.replace_archive = Some("old".into());
+            assert_eq!(selection.rvc_offer(), None, "{id}");
+        }
     }
 }

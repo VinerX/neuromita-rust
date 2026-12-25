@@ -11,6 +11,7 @@ use crate::desktop_common::contracts::VoiceSetAction;
 use neuromita::{
     ai_runtime::{
         native_worker_package::WorkerBackendDependency,
+        native_worker_recipe::RvcOffer,
         native_worker_runtime::{CudaRuntimePlan, TENSORRT_LICENSE_URL, TensorRtRuntimePlan},
     },
     presentation::ai_hub_catalog::{SpeechHubResourceState, worker_label},
@@ -1001,11 +1002,8 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     }
     if updating {
         result = result.child(body(s.t(tr::hub_update_stops_worker())).wrap());
-    } else if matches!(
-        selection.package_id.as_str(),
-        "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice"
-    ) {
-        let title = s.t(if selection.package_id == "silero-tts" {
+    } else if let Some(offer) = selection.rvc_offer() {
+        let title = s.t(if offer == RvcOffer::Recommended {
             tr::hub_recipe_rvc()
         } else {
             tr::hub_recipe_rvc_optional()
