@@ -330,6 +330,15 @@ impl State {
         else {
             return;
         };
+        let Some(request) = self.personal.current().and_then(|(_, thread)| {
+            crate::desktop_common::contracts::DiagnosticReply::from_history(
+                thread.history.as_deref()?,
+                request,
+                false,
+            )
+        }) else {
+            return;
+        };
         // A missing archive must never fall back to the live character's latest trace.
         let ticket = uuid::Uuid::new_v4();
         if self.dispatch(crate::desktop_common::contracts::Command::DiagnosticView(

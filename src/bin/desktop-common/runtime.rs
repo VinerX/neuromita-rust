@@ -959,9 +959,9 @@ async fn observe(
                 #[cfg(feature = "rune-ui")]
                 Some(Command::DecideChangeAt(ticket, origin, confirm)) => conversation.decide_change_at(ticket, origin, confirm, publish),
                 #[cfg(feature = "rune-ui")]
-                Some(Command::ReadReplyText(ticket, event, request, compact)) => {
-                    let chat = administration.chat.clone();
-                    background_jobs.spawn_blocking(move || Update::ReplyText(ticket, event, chat.archived_reply_text(request, compact)));
+                Some(Command::ReadReplyText(ticket, selection, event, request, compact)) => {
+                    let history = administration.conversation.clone();
+                    background_jobs.spawn_blocking(move || Update::ReplyText(ticket, event, history.archived_reply_text(selection, event, request, compact)));
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => conversation.read_message_image(origin, fence, event, part, ticket, publish).await,

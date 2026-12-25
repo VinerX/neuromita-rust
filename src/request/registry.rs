@@ -30,14 +30,21 @@ fn complete_answer(complete: bool, answer: Option<&BoundedText>) -> Option<Strin
 }
 
 impl RequestRegistry {
-    pub(crate) fn formatted_answer(&self, id: RequestId, compact: bool) -> Option<String> {
-        self.answer(id).map(|answer| format_answer(answer, compact))
+    pub(crate) fn formatted_answer(
+        &self,
+        id: RequestId,
+        owner: crate::character::CharacterId,
+        compact: bool,
+    ) -> Option<String> {
+        self.answer(id, owner)
+            .map(|answer| format_answer(answer, compact))
     }
 
-    fn answer(&self, id: RequestId) -> Option<String> {
+    fn answer(&self, id: RequestId, owner: crate::character::CharacterId) -> Option<String> {
         #[derive(serde::Deserialize)]
         struct Identity {
             id: uuid::Uuid,
+            character: crate::character::CharacterId,
         }
         #[derive(serde::Deserialize)]
         struct Response {
@@ -52,6 +59,7 @@ impl RequestRegistry {
         }
         let archive = self.inner.diagnostic_archive.as_ref()?;
         if let Some(trace) = self.trace(id)
+            && trace.metadata.character_id == owner
             && trace.has_accepted_response()
             && let Some(response) = &trace.provider_response
             && let Some(answer) = complete_answer(response.complete, response.answer_text.as_ref())
@@ -59,12 +67,16 @@ impl RequestRegistry {
             return Some(answer);
         }
         if let Some(view) = archive.pending(id) {
+            if view.request.character != owner || view.request.id != id.0 {
+                return None;
+            }
             let response = view.provider_response.as_ref()?;
             return complete_answer(response.complete, response.answer_text.as_ref());
         }
         let bytes = archive.read(id).ok()?;
         let entry: Entry = serde_json::from_slice(&bytes).ok()?;
         if entry.request.id != id.0
+            || entry.request.character != owner
             || entry.schema_version != diagnostics::DIAGNOSTIC_SCHEMA_VERSION
         {
             return None;
@@ -776,6 +788,7 @@ mod tests {
             },
             audio: None,
         }));
+        assert!(registry.answer(request, CharacterId::Crazy).is_none());
         if simulate_failure {
             let archive = registry.inner.diagnostic_archive.as_ref().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -784,7 +797,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(
-                registry.answer(request).as_deref(),
+                registry.answer(request, CharacterId::Kind).as_deref(),
                 Some("reply [REDACTED]")
             );
             assert!(registry.diagnostic_view(request).unwrap().complete);
@@ -850,10 +863,11 @@ mod tests {
             DiagnosticsLimits::default(),
             Some(RequestArchive::open(root.clone()).unwrap()),
         );
+        assert!(reopened.answer(request, CharacterId::Crazy).is_none());
         let archived = reopened.diagnostic_view(request).unwrap();
         assert_eq!(archived.request.id, request.0);
         assert_eq!(
-            reopened.answer(request).as_deref(),
+            reopened.answer(request, CharacterId::Kind).as_deref(),
             Some(answer.text.as_str())
         );
         let other = RequestId::new();
@@ -862,8 +876,12 @@ mod tests {
             root.join(format!("{other}.json")),
         )
         .unwrap();
-        assert!(reopened.answer(other).is_none());
-        assert!(RequestRegistry::new(4).answer(request).is_none());
+        assert!(reopened.answer(other, CharacterId::Kind).is_none());
+        assert!(
+            RequestRegistry::new(4)
+                .answer(request, CharacterId::Kind)
+                .is_none()
+        );
         assert!(archived.complete);
         assert!(
             matches!(archived.outcome, Some(DiagnosticOutcome::Success { event_id }) if event_id == event.0)

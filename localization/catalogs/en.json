@@ -255,12 +255,12 @@
     "translation": "Speak in game"
   },
   "conversation.clear.body": {
-    "source": "Сообщения будут скрыты только для этого персонажа. Исходные события сохранятся.",
-    "translation": "Messages will be hidden only for this character. Original events are retained."
+    "source": "Сообщения скроются только у этого персонажа. Исходные события, файлы диагностики и резервные копии сохранятся.",
+    "translation": "Messages will be hidden only for this character. Original events, diagnostic files and backups will be retained."
   },
   "conversation.reset.body": {
-    "source": "Начнётся новый контекст персонажа. Прежние события сохранятся; запросы со старым контекстом потеряют актуальность.",
-    "translation": "Start a new character context. Previous events are retained; requests using the old context become stale."
+    "source": "Начнётся новый контекст персонажа. Запросы со старым контекстом потеряют актуальность. Прежние события, файлы диагностики и резервные копии сохранятся.",
+    "translation": "Start a new character context. Requests using the old context will become stale. Previous events, diagnostic files and backups will be retained."
   },
   "conversation.confirm": {
     "source": "Подтвердить",
@@ -399,12 +399,12 @@
     "translation": "Processing…"
   },
   "settings.characters.global.review-reset": {
-    "source": "История чата и рабочий контекст будут сброшены. Незащищённые воспоминания будут помечены удалёнными.",
-    "translation": "Chat history and working context will be reset. Unprotected memories will be marked as deleted."
+    "source": "История чата и рабочий контекст будут сброшены. Незащищённые воспоминания будут помечены удалёнными. Файлы диагностики и резервные копии сохранятся.",
+    "translation": "Chat history and working context will be reset. Unprotected memories will be marked as deleted. Diagnostic files and backups will be retained."
   },
   "settings.characters.global.review-purge": {
-    "source": "Помеченные воспоминания будут удалены из текущей памяти. Перед удалением создаётся резервная копия в Backups/Memory.",
-    "translation": "Marked memories will be removed from current memory. A backup will be created in Backups/Memory first."
+    "source": "Помеченные воспоминания будут удалены из текущей памяти. Перед удалением создаётся копия в Backups/Memory. Файлы диагностики и прежние копии сохранятся.",
+    "translation": "Marked memories will be removed from current memory after a backup in Backups/Memory. Diagnostic files and previous backups will be retained."
   },
   "settings.characters.global.affected": {
     "source": "Затронуто персонажей",

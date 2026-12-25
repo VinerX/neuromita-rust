@@ -147,7 +147,7 @@ fn read_only_reply_menu_renders_inspection_actions_and_routes_the_diagnostic_id(
     rt.pointer_up(x, y);
     frame(&mut rt);
     assert!(
-        matches!(commands.try_recv().unwrap(),Command::DiagnosticView(owner,_,Some(id)) if owner==origin && id==expected)
+        matches!(commands.try_recv().unwrap(),Command::DiagnosticView(owner,_,Some(id)) if owner==origin && id.request==expected)
     );
 }
 
@@ -296,7 +296,8 @@ fn archived_reply_is_delivered_only_to_the_same_open_message_and_history() {
         assert!(s.message_structured_toggle(scope, event, StructuredDisplayMode::Json, binding));
     };
     let mut ticket = || {
-        let Command::ReadReplyText(ticket, id, actual, false) = commands.try_recv().unwrap() else {
+        let Command::ReadReplyText(ticket, _, id, actual, false) = commands.try_recv().unwrap()
+        else {
             panic!("expected archive read")
         };
         assert_eq!((id, actual), (event, request));
@@ -338,4 +339,26 @@ fn archived_reply_is_delivered_only_to_the_same_open_message_and_history() {
         Some("previous history".into())
     )));
     assert!(s.message_reply(&reply).is_none());
+}
+
+#[test]
+fn diagnostic_target_requires_the_displayed_assistant_and_exact_request() {
+    use crate::desktop_common::contracts::DiagnosticReply;
+    let id = RequestId(uuid::Uuid::from_u128(42));
+    let mut reply = message(7, MessageRole::Assistant);
+    reply.request_id = Some(id);
+    let unknown = snapshot(1, 7, vec![], vec![reply.clone()]);
+    assert!(DiagnosticReply::from_history(&unknown, id, true).is_none());
+    reply.speaker = Some(CharacterId::Kind.to_string());
+    let visible = snapshot(2, 7, vec![], vec![reply.clone()]);
+    let target = DiagnosticReply::from_history(&visible, id, true).unwrap();
+    assert_eq!(target.author, CharacterId::Kind);
+    assert_eq!(target.live_selection, Some(visible.selection));
+    assert!(
+        DiagnosticReply::from_history(&visible, RequestId(uuid::Uuid::from_u128(43)), true)
+            .is_none()
+    );
+    reply.role = MessageRole::User;
+    let replaced = snapshot(3, 7, vec![], vec![reply]);
+    assert!(DiagnosticReply::from_history(&replaced, id, true).is_none());
 }

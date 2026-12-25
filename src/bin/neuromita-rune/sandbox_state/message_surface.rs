@@ -358,8 +358,12 @@ impl State {
             return;
         }
         let ticket = Uuid::new_v4();
+        let Some(snapshot) = self.chat().conversation().snapshot() else {
+            return;
+        };
         let sent = self.dispatch(super::Command::ReadReplyText(
             ticket,
+            snapshot.selection,
             event,
             request,
             mode == StructuredDisplayMode::Brief,

@@ -564,9 +564,13 @@ impl State {
         }
         let origin = self.origin().expect("connected sandbox");
         let ticket = Uuid::new_v4();
-        let missing =
-            request.is_none() && (self.game_history_read_only() || self.all_mitas_history());
-        if missing || self.dispatch(Command::DiagnosticView(origin, ticket, request)) {
+        let target = request.and_then(|id| {
+            let snapshot = self.chat().conversation().snapshot()?;
+            crate::desktop_common::contracts::DiagnosticReply::from_history(snapshot, id, true)
+        });
+        let missing = target.is_none()
+            && (request.is_some() || self.game_history_read_only() || self.all_mitas_history());
+        if missing || self.dispatch(Command::DiagnosticView(origin, ticket, target)) {
             self.sandbox_ui.set_inspector_tab(InspectorTab::Debug);
             self.sandbox_ui.set_inspector_open(false);
             self.sandbox_ui.diagnostics.begin_at(ticket, section);

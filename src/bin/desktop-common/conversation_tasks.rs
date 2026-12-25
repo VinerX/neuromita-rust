@@ -235,26 +235,59 @@ impl<'a> ConversationTasks<'a> {
         &mut self,
         origin: ChatOrigin,
         ticket: Uuid,
-        request: Option<RequestId>,
+        request: Option<DiagnosticReply>,
         publish: &impl Fn(Update),
     ) {
-        if self.accepts(origin) {
-            let view = match request {
-                Some(id) => self.api.chat.diagnostic_view(id),
-                None => self.api.chat.latest_diagnostic_view(origin.character),
-            };
-            publish(Update::DiagnosticView(origin, ticket, view.map(Arc::new)));
+        if !self.accepts(origin) {
+            return;
         }
+        let current = || {
+            self.api.selection.snapshot() == origin.selection()
+                && request
+                    .and_then(|r| r.live_selection)
+                    .is_none_or(|selection| {
+                        self.api
+                            .conversation
+                            .current_fence()
+                            .is_ok_and(|f| f.selection == selection)
+                    })
+        };
+        let view = if current() {
+            match request {
+                Some(reply) => self.api.chat.diagnostic_view(reply.request).filter(|v| {
+                    v.request.id == reply.request.0 && v.request.character == reply.author
+                }),
+                None => self
+                    .api
+                    .conversation
+                    .current_diagnostic_view(origin.character),
+            }
+        } else {
+            None
+        };
+        publish(Update::DiagnosticView(
+            origin,
+            ticket,
+            view.filter(|_| current()).map(Arc::new),
+        ));
     }
 
     pub(super) fn diagnostics(&mut self, origin: ChatOrigin, publish: &impl Fn(Update)) {
-        if self.accepts(origin) {
-            let text = match self.api.chat.latest_diagnostics(origin.character) {
-                Ok(Some((_, text))) => text,
+        if self.accepts(origin) && self.api.selection.snapshot() == origin.selection() {
+            let text = match self
+                .api
+                .conversation
+                .current_diagnostic_view(origin.character)
+                .map(|view| serde_json::to_string_pretty(&view))
+                .transpose()
+            {
+                Ok(Some(text)) => text,
                 Ok(None) => "No retained request trace".into(),
                 Err(error) => format!("Cannot export request diagnostics: {error}"),
             };
-            publish(Update::Diagnostics(origin, text));
+            if self.api.selection.snapshot() == origin.selection() {
+                publish(Update::Diagnostics(origin, text));
+            }
         }
     }
 

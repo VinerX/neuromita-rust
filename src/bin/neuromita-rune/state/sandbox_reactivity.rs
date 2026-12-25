@@ -194,7 +194,7 @@ fn sandbox_read_only_request_context_follows_the_visible_assistant_reply() {
 
     assert!(
         matches!(commands.try_recv().unwrap(), Command::DiagnosticView(actual_origin, _, Some(id))
-        if actual_origin == origin && id == expected)
+        if actual_origin == origin && id.request == expected && id.author == CharacterId::Kind && id.live_selection.is_some())
     );
     assert!(state.sandbox_ui.diagnostics.open);
 }

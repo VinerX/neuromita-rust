@@ -282,7 +282,7 @@ pub(super) fn view(s: &State) -> El {
             );
     }
     if let Some(p) = h.preview() {
-        let note=match p.operation(){ConversationChange::ClearMessages=>s.t(neuromita::localization::i18n("conversation.clear.body","Сообщения будут скрыты только для этого персонажа. Исходные события сохранятся.")),ConversationChange::HideMessage(_)=>s.t(tr::history_hide_note()),ConversationChange::ReviseMessage(_,_)=>s.t(tr::history_revise_note()),ConversationChange::ResetContext=>s.t(neuromita::localization::i18n("conversation.reset.body","Начнётся новый контекст персонажа. Прежние события сохранятся; запросы со старым контекстом потеряют актуальность."))};
+        let note=match p.operation(){ConversationChange::ClearMessages=>s.t(neuromita::localization::i18n("conversation.clear.body","Сообщения скроются только у этого персонажа. Исходные события, файлы диагностики и резервные копии сохранятся.")),ConversationChange::HideMessage(_)=>s.t(tr::history_hide_note()),ConversationChange::ReviseMessage(_,_)=>s.t(tr::history_revise_note()),ConversationChange::ResetContext=>s.t(neuromita::localization::i18n("conversation.reset.body","Начнётся новый контекст персонажа. Запросы со старым контекстом потеряют актуальность. Прежние события, файлы диагностики и резервные копии сохранятся."))};
         body = body.child(
             col()
                 .key("history-confirmation")

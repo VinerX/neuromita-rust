@@ -281,6 +281,31 @@ pub struct PersonalReceipt {
     pub history: Result<Box<ConversationSnapshot>, String>,
 }
 
+#[derive(Clone, Copy)]
+pub struct DiagnosticReply {
+    pub request: RequestId,
+    pub author: CharacterId,
+    pub live_selection: Option<neuromita::timeline::selection::TimelineSelection>,
+}
+
+impl DiagnosticReply {
+    pub fn from_history(
+        snapshot: &ConversationSnapshot,
+        request: RequestId,
+        live: bool,
+    ) -> Option<Self> {
+        let reply = snapshot.messages.iter().rev().find(|m| {
+            m.role == neuromita::timeline::domain::MessageRole::Assistant
+                && m.diagnostic_request() == Some(request)
+        })?;
+        Some(Self {
+            request,
+            author: CharacterId::parse(reply.speaker.as_deref()?)?,
+            live_selection: live.then_some(snapshot.selection),
+        })
+    }
+}
+
 pub enum Command {
     #[cfg(feature = "rune-ui")]
     Personal(PersonalTicket, PersonalAction),
@@ -378,7 +403,13 @@ pub enum Command {
     #[cfg(feature = "rune-ui")]
     DecideChangeAt(uuid::Uuid, ChatOrigin, bool),
     #[cfg(feature = "rune-ui")]
-    ReadReplyText(uuid::Uuid, neuromita::timeline::EventId, RequestId, bool),
+    ReadReplyText(
+        uuid::Uuid,
+        neuromita::timeline::selection::TimelineSelection,
+        neuromita::timeline::EventId,
+        RequestId,
+        bool,
+    ),
     #[cfg(feature = "rune-ui")]
     ReadMessageImage(
         ChatOrigin,
@@ -390,7 +421,7 @@ pub enum Command {
     Confirm(ChatOrigin),
     Abort(ChatOrigin),
     Diagnostics(ChatOrigin),
-    DiagnosticView(ChatOrigin, uuid::Uuid, Option<RequestId>),
+    DiagnosticView(ChatOrigin, uuid::Uuid, Option<DiagnosticReply>),
     NewPreset,
     UpdatePreset(PresetId, neuromita::generation::PresetConnectionEdit),
     DeletePreset(PresetId),

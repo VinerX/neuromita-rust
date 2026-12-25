@@ -512,6 +512,7 @@ fn personal_diagnostics_only_accept_explicit_requests_in_the_displayed_history()
     };
     let id = neuromita::request::RequestId(uuid::Uuid::new_v4());
     let mut reply = message(2, MessageRole::Assistant);
+    reply.speaker = Some(CharacterId::Crazy.to_string());
     reply.diagnostic_request_id = Some(id);
     data.history = Ok(snapshot(1, 2, vec![], vec![reply]));
     s.apply(Update::Personal(data));
@@ -519,7 +520,8 @@ fn personal_diagnostics_only_accept_explicit_requests_in_the_displayed_history()
     let Command::DiagnosticView(owner, ticket, Some(request)) = rx.try_recv().unwrap() else {
         panic!("missing scoped request")
     };
-    assert_eq!(request, id);
+    assert_eq!(request.request, id);
+    assert!(request.live_selection.is_none());
     s.choose_history(epoch, true);
     assert!(!s.sandbox_ui.diagnostics.open);
     assert!(!s.apply(Update::DiagnosticView(owner, ticket, None)));

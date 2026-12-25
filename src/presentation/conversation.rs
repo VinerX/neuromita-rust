@@ -1420,6 +1420,49 @@ impl ConversationPresenter {
         })
     }
 
+    pub fn archived_reply_text(
+        &self,
+        selection: TimelineSelection,
+        event: crate::timeline::EventId,
+        request: RequestId,
+        compact: bool,
+    ) -> Option<String> {
+        let fence = self.capture_fence().ok()?;
+        if fence.selection != selection {
+            return None;
+        }
+        let history = self.launcher_history_at(fence.at).ok()?;
+        let message = history
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.event_id == event)?;
+        if message.role != MessageRole::Assistant || message.diagnostic_request() != Some(request) {
+            return None;
+        }
+        let owner = CharacterId::parse(message.speaker.as_deref()?)?;
+        let text = self.chat.archived_reply_text(request, owner, compact)?;
+        self.require_history_fence(fence).ok()?;
+        Some(text)
+    }
+
+    pub fn current_diagnostic_view(
+        &self,
+        character: CharacterId,
+    ) -> Option<crate::request::DiagnosticView> {
+        let fence = self.capture_fence().ok()?;
+        let view = self.chat.latest_diagnostic_view(character)?;
+        let context = view.context.as_ref()?;
+        if view.request.character != character
+            || context.branch_id != fence.at.branch_id
+            || context.through > fence.at.through
+        {
+            return None;
+        }
+        self.require_history_fence(fence).ok()?;
+        Some(view)
+    }
+
     fn latest_visible_usage<'a>(
         &self,
         messages: impl DoubleEndedIterator<Item = &'a ProjectedMessage>,

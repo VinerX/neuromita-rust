@@ -160,11 +160,11 @@ fn dialog_content(s: &State, current: impl Fn(&State) -> bool + Copy + 'static) 
         let description = match review.action() {
             GlobalAction::ResetHistories => i18n(
                 "settings.characters.global.review-reset",
-                "История чата и рабочий контекст будут сброшены. Незащищённые воспоминания будут помечены удалёнными.",
+                "История чата и рабочий контекст будут сброшены. Незащищённые воспоминания будут помечены удалёнными. Файлы диагностики и резервные копии сохранятся.",
             ),
             GlobalAction::PurgeDeleted => i18n(
                 "settings.characters.global.review-purge",
-                "Помеченные воспоминания будут удалены из текущей памяти. Перед удалением создаётся резервная копия в Backups/Memory.",
+                "Помеченные воспоминания будут удалены из текущей памяти. Перед удалением создаётся копия в Backups/Memory. Файлы диагностики и прежние копии сохранятся.",
             ),
         };
         body = body.child(label(s.t(description), 13.0, 400.0, TEXT).wrap());

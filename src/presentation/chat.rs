@@ -61,8 +61,13 @@ pub struct ChatPresenter {
 }
 
 impl ChatPresenter {
-    pub fn archived_reply_text(&self, id: RequestId, compact: bool) -> Option<String> {
-        self.api.registry.formatted_answer(id, compact)
+    pub(super) fn archived_reply_text(
+        &self,
+        id: RequestId,
+        owner: CharacterId,
+        compact: bool,
+    ) -> Option<String> {
+        self.api.registry.formatted_answer(id, owner, compact)
     }
 
     pub fn trace(&self, id: RequestId) -> Option<Arc<crate::request::RequestTrace>> {
