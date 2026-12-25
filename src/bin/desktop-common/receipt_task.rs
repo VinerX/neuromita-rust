@@ -169,6 +169,10 @@ impl<K: ReceiptKey> LatestTask<K> {
     }
 
     pub(super) async fn complete(&mut self) -> Option<Update> {
+        self.complete_with_key().await.map(|(_, update)| update)
+    }
+
+    pub(super) async fn complete_with_key(&mut self) -> Option<(K, Update)> {
         let result = self.tasks.join_next_with_id().await?;
         let id = match &result {
             Ok((id, _)) => *id,
@@ -179,10 +183,13 @@ impl<K: ReceiptKey> LatestTask<K> {
             return None;
         }
         self.active = None;
-        Some(match result {
-            Ok((_, update)) => update,
-            Err(error) => key.failed(error.to_string()),
-        })
+        Some((
+            key,
+            match result {
+                Ok((_, update)) => update,
+                Err(error) => key.failed(error.to_string()),
+            },
+        ))
     }
 }
 

@@ -1,6 +1,7 @@
 pub mod administration;
 mod beat_jobs;
 pub mod capture;
+mod character_reads;
 #[cfg(any(test, not(feature = "rune-ui")))]
 pub mod chat_fence;
 pub(crate) mod cloud_tasks;

@@ -477,6 +477,8 @@ async fn observe_input(
     let _ = administration.releases.refresh();
     let presenter = &administration.conversation;
     let mut media = MediaTasks::new(administration);
+    use super::character_reads::{CharacterReads, ReadTicket};
+    let mut character_reads = CharacterReads::new();
     let mut preset_checks = PresetJobs::new(administration.presets.clone());
     let mut update_jobs = UpdaterJobs::new(administration.updater.clone(), stop);
     let mut dataset_jobs = DatasetJobs::new(directory);
@@ -518,6 +520,7 @@ async fn observe_input(
     publish(Update::McpConfiguration(mcp_configuration.clone()));
     let mut presets = presenter.observe_presets();
     let mut selection = presenter.observe_selection().map_err(|e| e.to_string())?;
+    let read_selection = selection.clone();
     let mut timeline_commits = presenter
         .observe_timeline_commits()
         .map_err(|e| e.to_string())?;
@@ -682,6 +685,9 @@ async fn observe_input(
             },
             completed = media.next() => {
                 media.complete(completed, publish);
+            }
+            update = character_reads.next(&read_selection) => {
+                if let Some(update) = update { publish(update); }
             }
             checked = preset_checks.complete(), if preset_checks.busy() => {
                 if let Some(update) = checked { publish(update); }
@@ -920,20 +926,32 @@ async fn observe_input(
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::CharacterInspector(ticket, character, action)) => {
-                    let result = match action {
-                        InspectorAction::Caption(fence, image, manual) => presenter
-                            .set_character_image_caption(character, fence, image, manual.as_deref())
-                            .await.map(|()| InspectorOutcome::CaptionSaved),
-                        InspectorAction::Read => presenter.inspect_character_data(character).await.map(|s| InspectorOutcome::Snapshot(Box::new(s))).map_err(|e|e.to_string()),
-                        InspectorAction::Events(target) => presenter.inspect_character_events(character, target).await.map(|s| InspectorOutcome::Snapshot(Box::new(s))).map_err(|e|e.to_string()),
-                        InspectorAction::Image(fence, image) => presenter.read_character_image(character, fence, image).await.map(InspectorOutcome::Image),
-                        InspectorAction::Export(path, bytes) => super::administration::publish_export(path, bytes, neuromita::presentation::character_inspector::EXPORT_LIMIT).await.map(InspectorOutcome::Exported),
+                    let owner = presenter.clone();
+                    let read = matches!(&action, InspectorAction::Read | InspectorAction::Events(_) | InspectorAction::Image(..));
+                    let job = async move {
+                        let result = match action {
+                            InspectorAction::Caption(fence, image, manual) => owner
+                                .set_character_image_caption(character, fence, image, manual.as_deref())
+                                .await.map(|()| InspectorOutcome::CaptionSaved),
+                            InspectorAction::Read => owner.inspect_character_data(character).await.map(|s| InspectorOutcome::Snapshot(Box::new(s))).map_err(|e|e.to_string()),
+                            InspectorAction::Events(target) => owner.inspect_character_events(character, target).await.map(|s| InspectorOutcome::Snapshot(Box::new(s))).map_err(|e|e.to_string()),
+                            InspectorAction::Image(fence, image) => owner.read_character_image(character, fence, image).await.map(InspectorOutcome::Image),
+                            InspectorAction::Export(path, bytes) => super::administration::publish_export(path, bytes, neuromita::presentation::character_inspector::EXPORT_LIMIT).await.map(InspectorOutcome::Exported),
+                        };
+                        Update::CharacterInspector(ticket, character, result)
                     };
-                    publish(Update::CharacterInspector(ticket, character, result));
+                    if read {
+                        character_reads.start(ReadTicket::Inspector(ticket, character), *selection.borrow(), job);
+                    } else {
+                        publish(job.await);
+                    }
                 },
                 Some(Command::ReadCharacterHistory(ticket, character, fence, offset)) => {
-                    let page = presenter.character_history_page(character, fence, offset).await.map(Box::new).map_err(|error| error.to_string());
-                    publish(Update::CharacterHistory(ticket, character, page));
+                    let owner = presenter.clone();
+                    character_reads.start(ReadTicket::History(ticket, character), *selection.borrow(), async move {
+                        let page = owner.character_history_page(character, fence, offset).await.map(Box::new).map_err(|error| error.to_string());
+                        Update::CharacterHistory(ticket, character, page)
+                    });
                 },
                 Some(Command::DebugSelect(id)) => {
                     debug_character = id;
