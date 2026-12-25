@@ -2,6 +2,9 @@ use super::*;
 use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 
+#[path = "first_encounter.rs"]
+mod first_encounter;
+
 #[path = "personal_sandbox.rs"]
 mod personal_sandbox;
 
