@@ -11,34 +11,74 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub(crate) struct Hub {
-    capture: Option<VideoCapture>,
-    source: VideoSource,
-    state: Mutex<State>,
+pub(crate) trait FrameSource: Clone + Send + 'static {
+    type Frame: Send + 'static;
+
+    fn next_frame(
+        &self,
+        source: &VideoSource,
+        settings: &CaptureSettings,
+        stop: &CancellationToken,
+    ) -> impl Future<Output = Option<Self::Frame>> + Send;
 }
 
-#[derive(Default)]
-struct State {
+impl FrameSource for VideoCapture {
+    type Frame = CapturedJpeg;
+
+    async fn next_frame(
+        &self,
+        source: &VideoSource,
+        settings: &CaptureSettings,
+        stop: &CancellationToken,
+    ) -> Option<Self::Frame> {
+        self.capture(source, 1, settings, stop)
+            .await
+            .ok()
+            .and_then(|mut frames| frames.pop())
+    }
+}
+
+pub(crate) struct Hub<S: FrameSource = VideoCapture> {
+    capture: Option<S>,
+    source: VideoSource,
+    state: Mutex<State<S::Frame>>,
+}
+
+struct State<F> {
     owners: HashMap<CharacterId, Uuid>,
     requests: HashSet<Uuid>,
-    capture: Option<Worker>,
+    capture: Option<Worker<F>>,
 }
 
-struct Worker {
+impl<F> Default for State<F> {
+    fn default() -> Self {
+        Self {
+            owners: HashMap::new(),
+            requests: HashSet::new(),
+            capture: None,
+        }
+    }
+}
+
+struct Worker<F> {
     settings: CaptureSettings,
     stop: CancellationToken,
-    latest: Arc<Mutex<Option<CapturedJpeg>>>,
+    latest: Arc<Mutex<Option<F>>>,
 }
 
-impl Drop for Worker {
+impl<F> Drop for Worker<F> {
     fn drop(&mut self) {
         self.stop.cancel();
         self.latest.lock().expect("desktop frame poisoned").take();
     }
 }
 
-impl Worker {
-    fn start(capture: VideoCapture, source: VideoSource, settings: CaptureSettings) -> Self {
+impl<F: Send + 'static> Worker<F> {
+    fn start(
+        capture: impl FrameSource<Frame = F>,
+        source: VideoSource,
+        settings: CaptureSettings,
+    ) -> Self {
         let worker = Self {
             settings: settings.clone(),
             stop: CancellationToken::new(),
@@ -52,8 +92,7 @@ impl Worker {
                 let frame = tokio::select! {
                     biased;
                     _ = stop.cancelled() => return,
-                    result = capture.capture(&source, 1, &settings, &stop) =>
-                        result.ok().and_then(|mut frames| frames.pop()),
+                    result = capture.next_frame(&source, &settings, &stop) => result,
                 };
                 {
                     let mut current = latest.lock().expect("desktop frame poisoned");
@@ -84,8 +123,8 @@ fn permitted(settings: &SettingsSnapshot) -> bool {
         && prefs.screen_allowed
 }
 
-impl State {
-    fn reconcile(&mut self, hub: &Hub, settings: &SettingsSnapshot) {
+impl<F: Send + 'static> State<F> {
+    fn reconcile(&mut self, hub: &Hub<impl FrameSource<Frame = F>>, settings: &SettingsSnapshot) {
         let prefs = &settings.values.capture;
         if !permitted(settings) || self.requests.is_empty() || hub.capture.is_none() {
             self.capture = None;
@@ -128,7 +167,9 @@ impl Hub {
             state: Mutex::default(),
         }
     }
+}
 
+impl<S: FrameSource> Hub<S> {
     pub(in crate::game_link) fn owns(&self, character: CharacterId) -> bool {
         self.state
             .lock()
@@ -137,7 +178,7 @@ impl Hub {
             .contains_key(&character)
     }
 
-    pub(super) fn acquire(&self, character: CharacterId) -> Option<Lease<'_>> {
+    pub(super) fn acquire(&self, character: CharacterId) -> Option<Lease<'_, S>> {
         let mut state = self.state.lock().expect("desktop hub poisoned");
         let entry = state.owners.entry(character);
         if let std::collections::hash_map::Entry::Vacant(slot) = entry {
@@ -154,13 +195,13 @@ impl Hub {
     }
 }
 
-pub(super) struct Lease<'a> {
-    hub: &'a Hub,
+pub(super) struct Lease<'a, S: FrameSource = VideoCapture> {
+    hub: &'a Hub<S>,
     pub id: Uuid,
     pub character: CharacterId,
 }
 
-impl Lease<'_> {
+impl<S: FrameSource> Lease<'_, S> {
     pub(super) fn watch(&self, requested: bool, settings: &SettingsSnapshot) -> bool {
         let mut state = self.hub.state.lock().expect("desktop hub poisoned");
         if requested {
@@ -178,7 +219,7 @@ impl Lease<'_> {
     }
 }
 
-impl Drop for Lease<'_> {
+impl<S: FrameSource> Drop for Lease<'_, S> {
     fn drop(&mut self) {
         let mut state = self.hub.state.lock().expect("desktop hub poisoned");
         state.release(self.id);
@@ -187,10 +228,13 @@ impl Drop for Lease<'_> {
 }
 
 #[cfg(test)]
+mod frame_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::{AppSettings, PersistenceState};
-    fn settings() -> SettingsSnapshot {
+    pub(super) fn settings() -> SettingsSnapshot {
         SettingsSnapshot {
             closed: false,
             revision: 0,
