@@ -1,5 +1,8 @@
 use super::*;
-use crate::{memory::MemoryCommand, request::TimelineFence, timeline::domain};
+use crate::{
+    memory::MemoryCommand,
+    timeline::{TimelineFence, domain},
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +183,7 @@ impl GlobalBatch {
                 let file = dir.join(format!("{}-{index}.json", group.character));
                 let payload =
                     serde_json::to_vec_pretty(&group.backup()).map_err(|e| e.to_string())?;
-                crate::adapters::memory_backup::persist_exclusive_backup(&file, &payload)
+                crate::timeline::storage::memory_backup::persist_exclusive_backup(&file, &payload)
                     .map_err(|e| e.to_string())?;
             }
             Some(dir)

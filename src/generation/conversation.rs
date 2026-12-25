@@ -437,9 +437,7 @@ impl LlmConversation {
         {
             segments.push("Normally speak to the player in segments[].text, including when giving a task. Reserve an empty string for a deliberate silent reaction with a visible action or emotion. Keep the HUD objective in hint and word the spoken line naturally. Use intents for decisions, including inventory.respond_to_mita_offer for an active item offer. Wait for the game to confirm any transfer.".to_owned());
         }
-        if let Some(guidance) =
-            crate::game_context::GameExecutor::for_context(context).action_guidance()
-        {
+        if let Some(guidance) = context.game_executor().action_guidance() {
             segments.push(guidance.into());
         }
         if let Some(runtime) = context.runtime_context.as_ref().filter(|runtime| {

@@ -21,3 +21,5 @@ jobs:
           components: rustfmt
       - name: Check first-party Rust sources
         run: cargo +1.100.0 fmt --package neuromita -- --check
+      - name: Check production Core dependency graph
+        run: cargo +1.100.0 test --locked --offline --manifest-path tools/core-architecture-audit/Cargo.toml --test production_core

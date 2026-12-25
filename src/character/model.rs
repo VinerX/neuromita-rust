@@ -194,6 +194,17 @@ pub struct CharacterContext {
 }
 
 impl CharacterContext {
+    pub(crate) fn game_executor(&self) -> crate::game_context::GameExecutor {
+        use crate::game_context::GameExecutor;
+
+        if self.character_id.runtime_profile().visual_novel {
+            return GameExecutor::Novel;
+        }
+        self.runtime_context
+            .as_ref()
+            .map_or(GameExecutor::Native, |runtime| runtime.executor)
+    }
+
     pub(crate) fn supports_secret_reveal(&self) -> bool {
         matches!(
             self.character_id,

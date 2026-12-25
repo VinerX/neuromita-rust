@@ -4,7 +4,7 @@ use std::{fs, io, path::Path};
 
 use thiserror::Error;
 
-use crate::adapters::memory_backup::persist_exclusive_backup;
+use crate::timeline::storage::memory_backup::persist_exclusive_backup;
 use crate::timeline::{
     SessionTimeline,
     domain::TimelineError,

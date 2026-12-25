@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod assets;
+pub(crate) mod memory_backup;
 #[cfg(feature = "sqlite-system")]
 mod sqlite;
 

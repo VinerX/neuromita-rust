@@ -10,14 +10,12 @@ use crate::{
     generation::GenerationError,
     identity::RequestId,
     interaction::TurnIntent,
-    timeline::{
-        ContextAnchor, ContextPosition, EventId, conversation::ConversationAudience,
-        selection::TimelineSelection,
-    },
+    timeline::{ContextPosition, EventId, conversation::ConversationAudience},
     voice::VoiceError,
 };
 
 pub use crate::interaction::RequestSource;
+pub use crate::timeline::TimelineFence;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegenerateProtocol {
@@ -47,12 +45,6 @@ pub trait GenerationCommand: Send + Sync + fmt::Debug {
     fn game_context(&self) -> Option<&GameRuntimeContext> {
         None
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineFence {
-    pub at: ContextAnchor,
-    pub selection: TimelineSelection,
 }
 
 #[derive(Debug, Clone)]

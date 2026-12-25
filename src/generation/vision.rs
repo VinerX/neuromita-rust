@@ -100,7 +100,7 @@ impl VisionRoute {
                 message.kind,
                 EventKind::PlayerMessage | EventKind::CharacterObservation
             ) || context.character_id == CharacterId::GameMaster
-                || GameExecutor::for_context(context) == GameExecutor::Novel
+                || context.game_executor() == GameExecutor::Novel
                 || runtime.is_some_and(|r| r.hardcore_scope.is_some())
             {
                 return Err(GenerationError::Response(

@@ -33,7 +33,7 @@ impl<'a> ToolAvailability<'a> {
             ..Self::for_turn(
                 settings,
                 context.character_id,
-                GameExecutor::for_context(context),
+                context.game_executor(),
                 context.runtime_context.as_deref(),
             )
         }

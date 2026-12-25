@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
 
-use crate::turn::SegmentIntent;
+use crate::generation_contract::SegmentIntent;
 
 pub(crate) const VERSION: u64 = 1;
 const ROOMS: &[&str] = &["corridor", "hall", "kitchen", "bedroom"];

@@ -109,7 +109,7 @@ pub(super) fn sections(
     now: DateTime<Tz>,
     last_ms: Option<u64>,
 ) -> Vec<String> {
-    if GameExecutor::for_context(context) == GameExecutor::Novel {
+    if context.game_executor() == GameExecutor::Novel {
         return Vec::new();
     }
     let mut parts = Vec::new();

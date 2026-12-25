@@ -416,7 +416,7 @@ impl ResponseGenerator {
         let mut input = GenerationInput {
             turn_time: super::turn_context::local_now(),
             inline_graph: request.inline_graph
-                && GameExecutor::for_context(&request.context) != GameExecutor::Novel,
+                && request.context.game_executor() != GameExecutor::Novel,
             image_target: image_target.filter(|_| vision_text.is_none()),
             vision_text,
             timing: request.timing,
@@ -434,7 +434,7 @@ impl ResponseGenerator {
             tool_settings: tools.clone(),
             assets: request.assets,
         };
-        let buffer_openers = GameExecutor::for_context(&input.context) == GameExecutor::Unity
+        let buffer_openers = input.context.game_executor() == GameExecutor::Unity
             && input.response_mode() == ResponseMode::Speech;
         let mut openers = Vec::new();
         let mut depth = 0;
@@ -523,7 +523,7 @@ impl ResponseGenerator {
                     return Err(error);
                 }
             };
-            if GameExecutor::for_context(&input.context) == GameExecutor::Novel {
+            if input.context.game_executor() == GameExecutor::Novel {
                 break super::novel::sanitize_response(output);
             }
             if !tools.reminders {
@@ -707,7 +707,7 @@ impl ResponseGenerator {
         {
             variables.insert("secretExposed".into(), Value::Bool(true));
         }
-        let executor = GameExecutor::for_context(&input.context);
+        let executor = input.context.game_executor();
         if let Some((target, caption)) = external_caption {
             structured.image_description = Some(caption);
             input.image_target = Some(target);

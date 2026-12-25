@@ -56,7 +56,7 @@ pub(super) fn description_target(
     };
     let runtime = context.runtime_context.as_deref();
     if context.character_id == crate::identity::CharacterId::GameMaster
-        || GameExecutor::for_context(context) == GameExecutor::Novel
+        || context.game_executor() == GameExecutor::Novel
         || runtime.is_some_and(|runtime| runtime.hardcore_scope.is_some())
     {
         return None;
@@ -303,7 +303,7 @@ impl LiveMedia {
                 let described = if !required && (image_count == 1 || original.is_frame_sequence()) {
                     original.image_description().map(|description| {
                         let mut caption =
-                            Some(format!("[Earlier image — description: {description}]"));
+                            Some(format!("[Earlier image вЂ” description: {description}]"));
                         parts
                             .into_iter()
                             .filter_map(|part| match part {
@@ -795,12 +795,12 @@ mod tests {
             assert_eq!(parts[1]["text"], "before");
             assert_eq!(
                 parts[2]["text"],
-                "[Earlier image — description: private caption]"
+                "[Earlier image вЂ” description: private caption]"
             );
             assert_eq!(parts[3]["text"], "after");
             assert_eq!(
                 media.entries[&ids[2]].parts[1]["text"],
-                "[Earlier image — description: legacy]"
+                "[Earlier image вЂ” description: legacy]"
             );
             for id in [ids[1], ids[3]] {
                 let part = &media.entries[&id].parts[1];
@@ -2341,6 +2341,15 @@ mod live_http_tests {
     }
     #[tokio::test]
     async fn merging_two_user_events_preserves_both_media_and_event_order() {
+        check_user_media_order(false).await;
+    }
+
+    #[tokio::test]
+    async fn latest_player_image_stays_after_active_context() {
+        check_user_media_order(true).await;
+    }
+
+    async fn check_user_media_order(latest_has_image: bool) {
         let directory = std::env::temp_dir().join(format!("nm-media-merge-{}", Uuid::new_v4()));
         let assets = Arc::new(TimelineAssetStore::new(directory.join("assets"), 1024).unwrap());
         let first_image = assets
@@ -2363,7 +2372,16 @@ mod live_http_tests {
             );
             drafts.push(draft);
         }
-        let target = drafts[1].id;
+        if !latest_has_image {
+            let mut question = EventDraft::new(EventKind::PlayerMessage);
+            question.actor = Some("player".into());
+            question.observers.insert(CharacterId::Crazy);
+            question
+                .payload
+                .insert("content".into(), json!("compare the images"));
+            drafts.push(question);
+        }
+        let target = drafts.last().unwrap().id;
         repository
             .append(branch, 0, "fixture", json!({}), drafts)
             .unwrap();
@@ -2421,16 +2439,30 @@ mod live_http_tests {
                     || message.to_string().contains("c2Vjb25kLWJpbmFyeQ==")
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            media.len(),
-            1,
-            "both source events must stay in one user turn"
-        );
-        assert_eq!(media[0]["role"], "user");
-        let serialized = media[0]["content"].to_string();
-        assert_eq!(serialized.matches("Zmlyc3QtYmluYXJ5").count(), 1);
-        assert_eq!(serialized.matches("c2Vjb25kLWJpbmFyeQ==").count(), 1);
-        assert!(serialized.find("Zmlyc3QtYmluYXJ5") < serialized.find("c2Vjb25kLWJpbmFyeQ=="));
+        let last = messages.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(media.iter().all(|message| message["role"] == "user"));
+        let serialized = body["messages"].to_string();
+        let first = "Zmlyc3QtYmluYXJ5";
+        let second = "c2Vjb25kLWJpbmFyeQ==";
+        assert_eq!(serialized.matches(first).count(), 1);
+        assert_eq!(serialized.matches(second).count(), 1);
+        let state = serialized.find("[Current State]").unwrap();
+        let first_at = serialized.find(first).unwrap();
+        let second_at = serialized.find(second).unwrap();
+        if latest_has_image {
+            assert_eq!(media.len(), 2);
+            assert!(first_at < state && state < second_at);
+            assert!(last["content"].to_string().contains(second));
+        } else {
+            assert_eq!(
+                media.len(),
+                1,
+                "adjacent history must stay in one user turn"
+            );
+            assert!(first_at < second_at && second_at < state);
+            assert!(last["content"].to_string().contains("compare the images"));
+        }
         assert_eq!(observation.0.len(), 1);
         assert_eq!(
             observation.0[0].payload_json.as_ref(),
@@ -3350,7 +3382,7 @@ mod live_http_tests {
             .await
             .to_string();
             assert_eq!(
-                body.matches("[Earlier image — description: older-caption]")
+                body.matches("[Earlier image вЂ” description: older-caption]")
                     .count(),
                 1
             );

@@ -18,16 +18,6 @@ pub enum GameExecutor {
 }
 
 impl GameExecutor {
-    pub(crate) fn for_context(context: &crate::character::CharacterContext) -> Self {
-        if context.character_id.runtime_profile().visual_novel {
-            return Self::Novel;
-        }
-        context
-            .runtime_context
-            .as_ref()
-            .map_or(Self::Native, |runtime| runtime.executor)
-    }
-
     pub(crate) fn action_guidance(self) -> Option<&'static str> {
         match self {
             Self::Native => None,
@@ -46,7 +36,10 @@ impl GameExecutor {
         }
     }
 
-    pub(crate) fn normalize_response_segments(self, segments: &mut [crate::turn::ResponseSegment]) {
+    pub(crate) fn normalize_response_segments(
+        self,
+        segments: &mut [crate::generation_contract::ResponseSegment],
+    ) {
         if self != Self::Unity {
             return;
         }

@@ -141,6 +141,12 @@ pub struct ContextAnchor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineFence {
+    pub at: ContextAnchor,
+    pub selection: TimelineSelection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextPosition {
     Latest,
     At(ContextAnchor),
