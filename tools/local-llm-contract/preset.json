@@ -1,0 +1,27 @@
+{
+  "name": "419 synthetic",
+  "definition": {
+    "provider": "open_ai",
+    "configuration": {
+      "protocol": "compatible",
+      "endpoint": "http://127.0.0.1:1/v1/chat/completions",
+      "model": "native-test",
+      "credential": null,
+      "temperature": 0.5,
+      "max_output_tokens": 128,
+      "timeout_ms": 10000,
+      "options": {
+        "send_temperature": true,
+        "send_max_output_tokens": true,
+        "top_p": null,
+        "presence_penalty": null,
+        "frequency_penalty": null,
+        "output": "schema",
+        "reasoning_enabled": null,
+        "stream": false,
+        "max_retries": 0
+      },
+      "transforms": []
+    }
+  }
+}
