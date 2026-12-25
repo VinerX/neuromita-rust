@@ -77,6 +77,7 @@ function Confirm-QaState([bool]$Hidden, [long]$Revision = -1, [string]$ExpectedR
     $voice = $tts['values']
     $auto = $voice['preferences']['telegram_auto_connect']
     if ($tts['revision'] -ne $read['revision'] -or $voice['backend'] -cne 'telegram' -or
+        $voice['enabled'] -isnot [bool] -or $voice['enabled'] -or
         $auto -isnot [bool] -or $auto) {
         throw 'Unexpected Voice state'
     }
@@ -84,7 +85,7 @@ function Confirm-QaState([bool]$Hidden, [long]$Revision = -1, [string]$ExpectedR
     [void]$values.Remove('hide_private')
     $rest = ConvertTo-Json -InputObject @($values, $voice) -Depth 64 -Compress
     if ($Revision -ge 0 -and $rest -cne $ExpectedRest) { throw 'Other settings changed' }
-    Write-Host "READ id=$($interface['command_id']) revision=$($read['revision']) hide_private=$readback telegram=True auto=False"
+    Write-Host "READ id=$($interface['command_id']) revision=$($read['revision']) hide_private=$readback telegram=True tts=False auto=False"
     return @{ Revision = $read['revision']; Rest = $rest }
 }
 
