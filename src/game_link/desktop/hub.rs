@@ -187,10 +187,13 @@ impl Drop for Lease<'_> {
 }
 
 #[cfg(test)]
+mod observation_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::{AppSettings, PersistenceState};
-    fn settings() -> SettingsSnapshot {
+    pub(super) fn settings() -> SettingsSnapshot {
         SettingsSnapshot {
             closed: false,
             revision: 0,

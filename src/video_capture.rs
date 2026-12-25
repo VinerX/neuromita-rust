@@ -66,18 +66,34 @@ impl VideoSource {
 }
 
 #[derive(Clone, Debug)]
-pub struct CapturedJpeg(Arc<[u8]>);
+pub struct CapturedJpeg(
+    Arc<[u8]>,
+    #[cfg(test)] Option<Arc<std::sync::atomic::AtomicUsize>>,
+);
 
 impl CapturedJpeg {
     pub fn bytes(&self) -> &[u8] {
+        #[cfg(test)]
+        if let Some(reads) = &self.1 {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked(reads: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self(Arc::from([0xff, 0xd8, 0xff, 0xd9]), Some(reads))
     }
 
     fn new(bytes: Vec<u8>) -> Result<Self, CaptureError> {
         if bytes.is_empty() {
             return Err(CaptureError::InvalidFrame);
         }
-        Ok(Self(bytes.into()))
+        Ok(Self(
+            bytes.into(),
+            #[cfg(test)]
+            None,
+        ))
     }
 }
 
@@ -103,9 +119,14 @@ pub enum CaptureError {
     Io(#[from] std::io::Error),
 }
 
+#[cfg(test)]
+type FrameRequests = tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<CapturedJpeg>>;
+
 #[derive(Clone)]
 pub struct VideoCapture {
     binary: PathBuf,
+    #[cfg(test)]
+    synthetic: Option<FrameRequests>,
 }
 
 impl VideoCapture {
@@ -128,7 +149,11 @@ impl VideoCapture {
 
     /// Explicit FFmpeg dependency for callers that supply a trusted local executable.
     pub fn from_binary(binary: PathBuf) -> Option<Self> {
-        (binary.is_absolute() && binary.is_file()).then_some(Self { binary })
+        (binary.is_absolute() && binary.is_file()).then_some(Self {
+            binary,
+            #[cfg(test)]
+            synthetic: None,
+        })
     }
 
     pub async fn cameras(
@@ -170,6 +195,14 @@ impl VideoCapture {
         source.kind().check(settings)?;
         if !(1..=MAX_CAPTURE_FRAMES).contains(&count) {
             return Err(CaptureError::InvalidCount);
+        }
+        #[cfg(test)]
+        if let Some(requests) = &self.synthetic {
+            assert_eq!(source, &VideoSource::Fixture);
+            assert_eq!(count, 1);
+            let (send, receive) = tokio::sync::oneshot::channel();
+            requests.send(send).map_err(|_| CaptureError::Unavailable)?;
+            return Ok(vec![receive.await.map_err(|_| CaptureError::Cancelled)?]);
         }
         let input = match source {
             VideoSource::Screen => vec![
@@ -222,9 +255,18 @@ impl VideoCapture {
     }
 
     #[cfg(test)]
+    pub(crate) fn synthetic(requests: FrameRequests) -> Self {
+        Self {
+            binary: PathBuf::new(),
+            synthetic: Some(requests),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_ffmpeg() -> Self {
         Self {
             binary: "ffmpeg".into(),
+            synthetic: None,
         }
     }
 
@@ -375,6 +417,7 @@ mod tests {
     async fn manual_capture_permissions_gate_only_the_selected_source() {
         let capture = VideoCapture {
             binary: PathBuf::from("nonexistent-neuromita-test-capture-executable"),
+            synthetic: None,
         };
         let camera = VideoSource::Camera(CameraDevice {
             name: "fixture".into(),
