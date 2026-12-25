@@ -202,9 +202,18 @@ pub(crate) fn character_memories_at(
     character: CharacterId,
 ) -> Result<CharacterMemories, TimelineError> {
     let mut book = CharacterMemories::default();
-    for fact in facts.iter() {
+    extend_memories(&mut book, facts, character)?;
+    Ok(book)
+}
+
+pub(super) fn extend_memories(
+    book: &mut CharacterMemories,
+    facts: &[TimelineFact],
+    character: CharacterId,
+) -> Result<(), TimelineError> {
+    for fact in facts {
         if resets_hardcore_actor(fact, character) {
-            book = CharacterMemories::default();
+            *book = CharacterMemories::default();
         }
         // A successful reply owns its retrieval evidence on this branch. Other
         // observers of the dialogue must never inherit the speaker's accesses.
@@ -239,7 +248,7 @@ pub(crate) fn character_memories_at(
         book.apply_committed_at(&change, Some(fact.draft.occurred_at_unix_ms))
             .map_err(TimelineError::Invalid)?;
     }
-    Ok(book)
+    Ok(())
 }
 
 pub(crate) fn validate_character_variables(

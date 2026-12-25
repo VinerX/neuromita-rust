@@ -547,21 +547,6 @@ impl CharacterRegistry {
         )
     }
 
-    fn maintenance_pass(
-        timeline: &mut SessionTimeline,
-        now: u64,
-    ) -> Result<usize, crate::timeline::domain::TimelineError> {
-        if !timeline.prepare_memory_maintenance()? {
-            return Ok(0);
-        }
-        let selected = timeline.selection();
-        let mut total = 0;
-        for character in CharacterId::ALL {
-            total += timeline.expire_character_memories(selected, character, now)?;
-        }
-        Ok(total)
-    }
-
     pub(crate) fn now_unix_ms() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -602,9 +587,11 @@ impl CharacterRegistry {
             !interval.is_zero(),
             "memory maintenance interval must be positive"
         );
+        let mut expiry = crate::timeline::memory_expiry::MemoryExpiry::default();
         {
             let mut locked = timeline.lock().expect("timeline lock poisoned");
-            Self::maintenance_pass(&mut locked, Self::now_unix_ms())
+            expiry
+                .run(&mut locked, Self::now_unix_ms())
                 .expect("memory expiration maintenance must commit at startup");
         }
         let registry = Self {
@@ -635,7 +622,7 @@ impl CharacterRegistry {
                     _ = timer.tick() => {
                         let result = {
                             let mut timeline = timeline.lock().expect("timeline lock poisoned");
-                            Self::maintenance_pass(&mut timeline, Self::now_unix_ms())
+                            expiry.run(&mut timeline, Self::now_unix_ms())
                         };
                         if let Err(error) = result {
                             tracing::warn!(%error, "periodic memory expiration pass failed");

@@ -18,6 +18,7 @@ mod context_summary;
 pub(crate) use context_summary::CharacterConversationView;
 pub(crate) mod character_projection;
 mod event_index;
+pub(crate) mod memory_expiry;
 mod message_history;
 pub(crate) mod reminder;
 mod reply_behavior;
@@ -2412,6 +2413,7 @@ impl SessionTimeline {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn expire_character_memories(
         &mut self,
         expected: TimelineSelection,
@@ -2423,6 +2425,17 @@ impl SessionTimeline {
         let facts = self.store.world(self.branch)?;
         let memories =
             crate::timeline::character_projection::character_memories_at(&facts, character)?;
+        self.commit_expirations(expected, head, character, as_of_unix_ms, &memories)
+    }
+
+    fn commit_expirations(
+        &mut self,
+        expected: TimelineSelection,
+        head: u64,
+        character: CharacterId,
+        as_of_unix_ms: u64,
+        memories: &crate::memory::CharacterMemories,
+    ) -> Result<usize, domain::TimelineError> {
         let changes = memories.resolve_expirations(as_of_unix_ms);
         if changes.is_empty() {
             return Ok(0);

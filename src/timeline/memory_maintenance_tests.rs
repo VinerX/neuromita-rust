@@ -380,6 +380,118 @@ fn forgotten_recall_and_ttl_survive_sqlite_reopen_without_duplicate_expiration()
 }
 
 #[test]
+fn expiry_follows_forks_and_replays_only_the_committed_tail() {
+    use super::{domain::BranchId, memory_expiry::MemoryExpiry};
+    let mut timeline = SessionTimeline::new();
+    let mut pass = MemoryExpiry::default();
+    let mut record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "timer");
+    record.expires_at_unix_ms = Some(100);
+    append_memory(&mut timeline, record.clone());
+    let root = timeline.branch;
+    let mut checkpoint = EventDraft::new(EventKind::Checkpoint);
+    checkpoint.payload.insert("snapshot".into(), json!({}));
+    let boundary = checkpoint.id;
+    timeline
+        .append_test_fact("memory:deadline-fork", checkpoint)
+        .unwrap();
+    let child = BranchId::new();
+    timeline.store.fork(root, boundary, child).unwrap();
+    assert_eq!(pass.run(&mut timeline, 99), Ok(0));
+    assert_eq!(pass.replayed, 2);
+    assert_eq!(pass.run(&mut timeline, 99), Ok(0));
+    assert_eq!(pass.replayed, 0);
+    let mut protect = EventDraft::new(EventKind::CharacterMemoryChanged);
+    protect.actor = Some(CharacterId::Crazy.to_string());
+    protect.observers.insert(CharacterId::Crazy);
+    protect.payload.insert(
+        "change".into(),
+        json!(MemoryChange::SetProtection {
+            id: record.id,
+            protected: true
+        }),
+    );
+    timeline
+        .append_test_fact("protect-on-parent", protect)
+        .unwrap();
+    assert_eq!(pass.run(&mut timeline, 100), Ok(0));
+    assert_eq!(pass.replayed, 1);
+    timeline.select_branch(child, timeline.selection()).unwrap();
+    let child_len = timeline.anchor().through;
+    assert_eq!(pass.run(&mut timeline, 100), Ok(1));
+    assert_eq!(pass.replayed, child_len as usize);
+    assert_eq!(pass.run(&mut timeline, 101), Ok(0));
+    assert_eq!(pass.replayed, 1);
+    timeline.select_branch(root, timeline.selection()).unwrap();
+    assert_eq!(pass.run(&mut timeline, 102), Ok(0));
+    assert_eq!(pass.replayed, 3);
+}
+
+#[cfg(feature = "sqlite-system")]
+#[test]
+fn expiry_observes_second_sqlite_writer_and_preserves_owners() {
+    use super::{
+        TimelineConfig,
+        domain::{BranchId, SessionId},
+        memory_expiry::MemoryExpiry,
+    };
+    let path = std::env::temp_dir().join(format!("expiry-{}.db", uuid::Uuid::new_v4()));
+    let session = SessionId::new();
+    let root = BranchId::new();
+    let open = || {
+        SessionTimeline::from_config(TimelineConfig::Sqlite {
+            database: path.clone(),
+            session,
+            root,
+        })
+        .unwrap()
+    };
+    {
+        let mut reader = open();
+        let mut writer = open();
+        let mut pass = MemoryExpiry::default();
+        assert_eq!(pass.run(&mut reader, 99), Ok(0));
+        for actor in [CharacterId::Crazy, CharacterId::Kind] {
+            let mut record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "timer");
+            record.expires_at_unix_ms = Some(100);
+            let mut draft = EventDraft::new(EventKind::CharacterMemoryChanged);
+            draft.actor = Some(actor.to_string());
+            draft.observers.insert(actor);
+            draft
+                .payload
+                .insert("change".into(), json!(MemoryChange::Upsert(record)));
+            writer
+                .append_test_fact(&format!("timer-{actor}"), draft)
+                .unwrap();
+        }
+        assert_eq!(pass.run(&mut reader, 99), Ok(0));
+        assert_eq!(pass.replayed, 2);
+        assert_eq!(pass.run(&mut reader, 100), Ok(2));
+        assert_eq!(pass.replayed, 0);
+        let facts = reader.read_prefix(reader.anchor()).unwrap();
+        assert_eq!(facts.len(), 4);
+        for (fact, actor) in facts[2..]
+            .iter()
+            .zip([CharacterId::Crazy, CharacterId::Kind])
+        {
+            assert_eq!(fact.draft.observers.len(), 1);
+            assert!(fact.draft.observers.contains(&actor));
+            assert!(
+                super::character_projection::character_memories_at(&facts, actor)
+                    .unwrap()
+                    .resolve_expirations(100)
+                    .is_empty()
+            );
+        }
+        assert_eq!(pass.run(&mut reader, 101), Ok(0));
+        assert_eq!(pass.replayed, 2);
+        assert_eq!(pass.run(&mut reader, 102), Ok(0));
+        assert_eq!(pass.replayed, 0);
+    }
+    assert_eq!(MemoryExpiry::default().run(&mut open(), 103), Ok(0));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn committed_expiry_and_selection_invalidate_memory_observers() {
     let mut timeline = SessionTimeline::new();
     let id = MemoryId::new();
@@ -456,4 +568,88 @@ fn accepted_memory_effect_notifies_after_commit_only() {
     assert!(failed.is_err());
     assert!(!mita.has_changed().unwrap());
     other.borrow_and_update();
+}
+
+#[cfg(feature = "sqlite-system")]
+#[test]
+#[ignore = "manual SQLite memory maintenance scaling measurement"]
+fn expiry_sqlite_idle_scale() {
+    use super::{
+        TimelineConfig,
+        domain::{BranchId, SessionId},
+        memory_expiry::MemoryExpiry,
+    };
+    use std::time::Instant;
+    let path = std::env::temp_dir().join(format!("expiry-scale-{}.db", uuid::Uuid::new_v4()));
+    let root = BranchId::new();
+    let mut timeline = SessionTimeline::from_config(TimelineConfig::Sqlite {
+        database: path.clone(),
+        session: SessionId::new(),
+        root,
+    })
+    .unwrap();
+    let mut record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "due after idle");
+    record.expires_at_unix_ms = Some(2_000_000);
+    append_memory(&mut timeline, record);
+    for size in [1000u64, 10000, 100000] {
+        let mut head = timeline.anchor().through;
+        while head < size {
+            let count = (size - head).min(500);
+            let drafts = (0..count)
+                .map(|_| {
+                    let mut event = EventDraft::new(EventKind::UnityEvent);
+                    event.observers.insert(CharacterId::Kind);
+                    event
+                        .payload
+                        .insert("text".into(), json!("Player entered the room"));
+                    event
+                })
+                .collect();
+            timeline
+                .store
+                .append(root, head, &format!("batch-{head}"), json!({}), drafts)
+                .unwrap();
+            head += count;
+        }
+        let start = Instant::now();
+        for actor in CharacterId::ALL {
+            assert_eq!(
+                timeline.expire_character_memories(timeline.selection(), actor, 0),
+                Ok(0)
+            );
+        }
+        let previous = start.elapsed();
+        let mut pass = MemoryExpiry::default();
+        let start = Instant::now();
+        assert_eq!(pass.run(&mut timeline, 0), Ok(0));
+        let cold = start.elapsed();
+        assert_eq!(pass.replayed, size as usize);
+        let mut idle = Vec::new();
+        for minute in 1..=10 {
+            let start = Instant::now();
+            assert_eq!(pass.run(&mut timeline, minute * 60_000), Ok(0));
+            idle.push(start.elapsed());
+            assert_eq!(pass.replayed, 0);
+        }
+        idle.sort();
+        let mut event = EventDraft::new(EventKind::UnityEvent);
+        event
+            .payload
+            .insert("text".into(), json!("Player returned"));
+        event.observers.insert(CharacterId::Crazy);
+        timeline
+            .append_test_fact(&format!("after-{size}"), event)
+            .unwrap();
+        let start = Instant::now();
+        assert_eq!(pass.run(&mut timeline, 660_000), Ok(0));
+        assert_eq!(pass.replayed, 1);
+        println!(
+            "expiry_scale size={size} legacy={previous:?} cold={cold:?} idle_median={:?} idle_max={:?} one_event={:?}",
+            idle[4],
+            idle[9],
+            start.elapsed()
+        );
+    }
+    drop(timeline);
+    std::fs::remove_file(path).unwrap();
 }
