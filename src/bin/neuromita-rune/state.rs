@@ -1133,6 +1133,15 @@ impl State {
             Update::RvcSelected(ticket, result) => {
                 return self.hub.finish_rvc_selection(ticket, result);
             }
+            Update::TransitionTelegram(Some(values)) => {
+                return self.telegram_ui.prefill_if_empty(values);
+            }
+            Update::TransitionTelegram(None) => {
+                self.notice = Some(neuromita::localization::i18n(
+                    "rune.python.telegram-source-changed",
+                    "Проверьте папку Python и повторите импорт Telegram в настройках.",
+                ));
+            }
             Update::TelegramAuth { phase, status } => {
                 return self.telegram_ui.observe_telegram_auth(phase, status);
             }

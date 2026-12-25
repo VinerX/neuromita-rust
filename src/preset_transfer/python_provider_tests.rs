@@ -220,3 +220,32 @@ fn fresh_profile_preserves_full_custom_catalog_without_an_extra_default() {
     assert_eq!(result.active_id, input["active_id"].as_str().unwrap());
     assert!(result.presets.iter().all(|p| p.id != "fish_audio_default"));
 }
+
+#[test]
+fn transition_telegram_requires_matching_operation_and_reviewed_source() {
+    let root = Folder::new();
+    let data = root.0.join("TestTransition/UserData");
+    fs::create_dir_all(&data).unwrap();
+    let operation = Uuid::new_v4().simple().to_string();
+    let draft = || TelegramReview::transition_draft(&data, &operation);
+    assert!(draft().unwrap().is_none());
+    let source = root.0.join("Settings/settings.json");
+    let input = json!({"NM_TELEGRAM_API_ID":17,"NM_TELEGRAM_API_HASH":"fake-hash",
+        "NM_TELEGRAM_PHONE":"fake-phone","TG_AUTOCONNECT":true})
+    .to_string();
+    fs::write(&source, &input).unwrap();
+    fs::write(
+        data.join("telegram-source.sha256"),
+        sha256_hex(input.as_bytes()),
+    )
+    .unwrap();
+    assert!(draft().is_err());
+    fs::write(data.join("migration-id"), &operation).unwrap();
+    assert!(TelegramReview::transition_draft(&data, &"b".repeat(32)).is_err());
+    let fields = draft().unwrap().unwrap();
+    assert!(
+        fields.api_id == "17" && fields.api_hash == "fake-hash" && fields.phone == "fake-phone"
+    );
+    fs::write(source, format!("{input} ")).unwrap();
+    assert!(draft().is_err());
+}

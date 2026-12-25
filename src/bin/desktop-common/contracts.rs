@@ -870,6 +870,7 @@ pub enum Update {
         request_id: u64,
         error: String,
     },
+    TransitionTelegram(Option<neuromita::preset_transfer::python_providers::TelegramCredentials>),
     TelegramAuth {
         phase: i32,
         status: String,

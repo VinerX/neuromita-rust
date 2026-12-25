@@ -192,6 +192,7 @@ impl Update {
             | Self::SpeechSessionStatus(_)
             | Self::ChatSpeechReceipt(..)
             | Self::MicrophoneTestStatus(_)
+            | Self::TransitionTelegram(_)
             | Self::TelegramAuth { .. }
             | Self::RemoteVoiceObserved(_)
             | Self::RemoteVoiceReceipt(..)

@@ -7403,3 +7403,23 @@ fn global_maintenance_buttons_only_request_preview_and_retire_late_answers() {
         );
     }
 }
+
+#[test]
+fn rune_transition_telegram_never_connects_or_overwrites_fields() {
+    use neuromita::preset_transfer::python_providers::TelegramCredentials;
+    let (state, mut rx) = State::fixture_with_command_channel();
+    let mut rt = runtime(state);
+    let event = |phone: &str| {
+        Update::TransitionTelegram(Some(TelegramCredentials {
+            api_id: "17".into(),
+            api_hash: "fixture-hash".into(),
+            phone: phone.into(),
+        }))
+    };
+    publish(&mut rt, event("first"));
+    publish(&mut rt, event("second"));
+    let tg = &rt.state.telegram_ui;
+    let fields = tg.connect_intent(tg.epoch()).unwrap();
+    assert!(fields.phone == "first" && fields.api_id == "17" && fields.api_hash == "fixture-hash");
+    assert!(rx.try_recv().is_err());
+}

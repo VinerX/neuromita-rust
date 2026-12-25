@@ -217,6 +217,22 @@ impl TelegramFeature {
             self.field_mut(field).replace_text(value);
         }
     }
+    pub fn prefill_if_empty(
+        &mut self,
+        values: neuromita::preset_transfer::python_providers::TelegramCredentials,
+    ) -> bool {
+        if self.phase != 0
+            || self
+                .secrets
+                .values()
+                .any(|field| field.expose_secret(|s| !s.is_empty()))
+        {
+            return false;
+        }
+        self.import_credentials(values);
+        true
+    }
+
     pub fn import_credentials(
         &mut self,
         values: neuromita::preset_transfer::python_providers::TelegramCredentials,

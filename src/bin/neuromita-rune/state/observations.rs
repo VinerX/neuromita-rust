@@ -379,6 +379,7 @@ impl State {
                             && AudioChoices::project(old, p) != AudioChoices::project(next, p)
                     })
             }
+            Update::TransitionTelegram(_) => true,
             Update::TelegramAuth { phase, status: _ } => {
                 voice_backend == Some(TtsBackend::Telegram)
                     && (self.settings_observe(&[Area::Voice])

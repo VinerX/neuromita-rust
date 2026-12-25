@@ -223,6 +223,14 @@ async fn run(
     tracing::debug!(directory = %directory.display(), "desktop runtime thread started");
     let runtime_ready = thread_started.elapsed();
     publish(Update::Connecting);
+    if let Ok(operation) = std::env::var("NEUROMITA_TEST_OPERATION") {
+        use neuromita::preset_transfer::python_providers::TelegramReview;
+        match TelegramReview::transition_draft(&directory, &operation) {
+            Ok(None) => {}
+            Ok(Some(draft)) => publish(Update::TransitionTelegram(Some(draft))),
+            Err(_) => publish(Update::TransitionTelegram(None)),
+        }
+    }
     let telegram_voice = Arc::new(DynamicTelegramVoice::default());
     let telegram_admin = Arc::new(TelegramAdmin::new(
         directory.clone(),

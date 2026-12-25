@@ -75,6 +75,42 @@ fn credentials(bytes: &[u8]) -> Result<TelegramCredentials, String> {
 pub struct TelegramReview(Source);
 
 impl TelegramReview {
+    /// The original Python test installation remains the sole credential store.
+    pub fn transition_draft(
+        data: &std::path::Path,
+        operation: &str,
+    ) -> Result<Option<TelegramCredentials>, String> {
+        let marker = data.join("telegram-source.sha256");
+        let invalid = || "Telegram source changed. Review the Python folder again.".to_string();
+        if !marker.try_exists().map_err(|_| invalid())? {
+            return Ok(None);
+        }
+        let transition = data.parent().ok_or_else(invalid)?;
+        let root = transition.parent().ok_or_else(invalid)?;
+        if data != root.join("TestTransition/UserData")
+            || operation.len() != 32
+            || !operation.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        let id = data.join("migration-id");
+        for (path, length) in [(&id, 32), (&marker, 64)] {
+            let metadata = std::fs::symlink_metadata(path).map_err(|_| invalid())?;
+            if !metadata.is_file() || metadata.len() != length {
+                return Err(invalid());
+            }
+        }
+        if std::fs::read(id).map_err(|_| invalid())? != operation.as_bytes() {
+            return Err(invalid());
+        }
+        let expected = std::fs::read(marker).map_err(|_| invalid())?;
+        let bytes = read_file(root, "settings.json").map_err(|_| invalid())?;
+        if expected != sha256_hex(&bytes).as_bytes() {
+            return Err(invalid());
+        }
+        credentials(&bytes).map(Some)
+    }
+
     pub fn inspect(root: PathBuf) -> Result<Self, String> {
         let (source, bytes) = Source::open(root, "settings.json")?;
         credentials(&bytes)?;
