@@ -2626,7 +2626,6 @@ async fn same_branch_character_handle_acceptance_survives_post_commit_cancel() {
             handle.id(),
             acceptance,
             crate::generation::ProposedResponse::from_structured(structured).unwrap(),
-            None,
             crate::timeline::conversation::ConversationAudience::private_to(CharacterId::Crazy),
         )
         .await

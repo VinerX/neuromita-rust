@@ -149,7 +149,6 @@ enum Command {
         request: RequestId,
         context: Box<AcceptanceContext>,
         proposed: TurnProposal,
-        audio: Option<AudioArtifact>,
         audience: ConversationAudience,
         reply: oneshot::Sender<Result<AcceptedResponse, CharacterError>>,
     },
@@ -458,7 +457,6 @@ impl CharacterHandle {
         request: RequestId,
         context: AcceptanceContext,
         proposed: TurnProposal,
-        audio: Option<AudioArtifact>,
         audience: ConversationAudience,
     ) -> Result<AcceptedResponse, CharacterError> {
         let (reply, receive) = oneshot::channel();
@@ -467,7 +465,6 @@ impl CharacterHandle {
                 request,
                 context: Box::new(context),
                 proposed,
-                audio,
                 audience,
                 reply,
             })
@@ -907,11 +904,10 @@ impl CharacterHandler {
                     request,
                     context,
                     proposed,
-                    audio,
                     audience,
                     reply,
                 } => {
-                    let _ = reply.send(self.accept(request, *context, proposed, audio, audience));
+                    let _ = reply.send(self.accept(request, *context, proposed, audience));
                 }
                 Command::MemorySnapshot(reply) => {
                     let result = self
@@ -1336,7 +1332,6 @@ impl CharacterHandler {
         request: RequestId,
         context: AcceptanceContext,
         proposed: TurnProposal,
-        audio: Option<AudioArtifact>,
         audience: ConversationAudience,
     ) -> Result<AcceptedResponse, CharacterError> {
         let mut timeline = self
@@ -1572,7 +1567,7 @@ impl CharacterHandler {
             effects: effects.into(),
             event_id: accepted.message,
             context: context.anchor,
-            audio,
+            audio: None,
             game_invite,
         })
     }
@@ -1756,7 +1751,6 @@ mod turn_tests {
             request,
             acceptance(&context),
             TurnProposal::from_structured(response).unwrap(),
-            None,
             ConversationAudience::private_to(CharacterId::Crazy),
         );
         assert!(matches!(result, Err(CharacterError::StaleState)));
@@ -1780,7 +1774,6 @@ mod turn_tests {
             request,
             acceptance(&context),
             game_proposal(),
-            None,
             ConversationAudience::private_to(CharacterId::Crazy),
         );
         assert!(matches!(result, Err(CharacterError::StaleState)));
@@ -1798,7 +1791,6 @@ mod turn_tests {
             request,
             acceptance(&context),
             game_proposal(),
-            None,
             ConversationAudience::private_to(CharacterId::Crazy),
         );
         assert!(matches!(result, Err(CharacterError::StaleState)));
@@ -1951,7 +1943,6 @@ mod turn_tests {
                 "answer",
             ))
             .unwrap(),
-            None,
             ConversationAudience::private_to(CharacterId::Crazy),
         )
     }
@@ -1972,7 +1963,6 @@ mod turn_tests {
             request,
             context,
             ProposedResponse::from_structured(structured).unwrap(),
-            None,
             ConversationAudience::private_to(CharacterId::Crazy),
         )
     }
@@ -2047,7 +2037,6 @@ mod turn_tests {
                 request,
                 acceptance(&context),
                 proposal,
-                None,
                 ConversationAudience::private_to(CharacterId::Crazy),
             );
             let timeline = handler.timeline.lock().unwrap();
@@ -2111,7 +2100,6 @@ mod turn_tests {
             request,
             acceptance(&context),
             rejected,
-            None,
             ConversationAudience::private_to(CharacterId::Crazy),
         );
         assert!(error.is_err());
@@ -2137,7 +2125,6 @@ mod turn_tests {
                 request,
                 acceptance(&context),
                 valid,
-                None,
                 ConversationAudience::private_to(CharacterId::Crazy),
             )
             .unwrap();
@@ -2209,7 +2196,6 @@ mod turn_tests {
                     request,
                     acceptance(&context),
                     proposal,
-                    None,
                     ConversationAudience::private_to(CharacterId::Crazy),
                 )
                 .unwrap();

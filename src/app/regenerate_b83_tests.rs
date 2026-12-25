@@ -124,7 +124,6 @@ async fn b83_foreign_knowledge_change_rejects_post_dispatch_acceptance(
             handle.id(),
             acceptance,
             crate::generation::ProposedResponse::from_structured(structured).unwrap(),
-            None,
             crate::timeline::conversation::ConversationAudience::private_to(CharacterId::Crazy),
         )
         .await;

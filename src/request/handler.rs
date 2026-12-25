@@ -811,8 +811,8 @@ impl MessageHandler {
             Ok(audio) => (audio, None),
             Err(error) => (None, Some(error)),
         };
-        let accepted = match character
-            .accept(id, acceptance, proposed, audio, message.audience().clone())
+        let mut accepted = match character
+            .accept(id, acceptance, proposed, message.audience().clone())
             .await
         {
             Ok(response) => {
@@ -860,6 +860,7 @@ impl MessageHandler {
         {
             tracing::warn!(%error, "game follow-up reaction was not admitted");
         }
+        accepted.audio = audio;
         let outcome = match voice_error {
             Some(error) => RequestOutcome::VoiceGenerationFailed {
                 response: accepted,
