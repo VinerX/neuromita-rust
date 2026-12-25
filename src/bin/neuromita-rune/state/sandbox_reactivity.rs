@@ -1096,6 +1096,10 @@ fn game_request_progress_tracks_text_and_voice_without_sandbox_actions() {
         );
         assert!(rt.presented("chat-composer").is_none());
         assert!(rt.presented("sandbox-request-status").is_none());
+        assert_eq!(
+            text(&rt, "game-pending-text").as_deref(),
+            (revision == 4).then_some("Ответ")
+        );
     }
     let next = request_tick(rt.state.chat.conversation().snapshot().unwrap(), 5, vec![]);
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
@@ -1103,6 +1107,7 @@ fn game_request_progress_tracks_text_and_voice_without_sandbox_actions() {
     rt.settle_all();
     rt.frame(0.016);
     assert!(rt.presented("game-request-progress").is_none());
+    assert!(rt.presented("game-pending-text").is_none());
 }
 
 fn stream_tick(

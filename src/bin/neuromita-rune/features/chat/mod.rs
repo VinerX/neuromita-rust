@@ -14,6 +14,7 @@ pub(in crate::desktop) use operations::{
 use operations::{ChatOperations, SentSubmission};
 pub(in crate::desktop) use projection::{
     ConversationObservation, ConversationUi, HistoryRowKind, HistoryRows, RequestPhase,
+    RequestVisual,
 };
 use uuid::Uuid;
 

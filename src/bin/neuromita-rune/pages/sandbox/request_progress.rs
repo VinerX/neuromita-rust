@@ -31,7 +31,7 @@ fn phase_text(s: &State, phase: RequestPhase) -> String {
     }
 }
 
-pub(super) fn game_status(s: &State) -> Option<El> {
+fn game_request(s: &State) -> Option<&crate::desktop::features::chat::RequestVisual> {
     use neuromita::request::RequestSource;
     if !s.sandbox_connected() || !s.game_history_read_only() {
         return None;
@@ -44,7 +44,62 @@ pub(super) fn game_status(s: &State) -> Option<El> {
     ) {
         return None;
     }
-    let request = conversation.request_visual()?;
+    conversation
+        .request_visual()
+        .filter(|request| request.id == active.metadata.id)
+}
+
+pub(super) fn pending_reply(
+    s: &State,
+) -> Option<(&crate::desktop::features::chat::RequestVisual, &str)> {
+    let request = game_request(s)?;
+    if !matches!(
+        request.phase,
+        RequestPhase::TextReady | RequestPhase::Voice | RequestPhase::Accepting
+    ) {
+        return None;
+    }
+    let text = request.partial.as_deref()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some((request, text))
+}
+
+pub(super) fn game_text(s: &State) -> Option<El> {
+    let (request, text) = pending_reply(s)?;
+    let body = col()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(
+            label(
+                s.t(character_definition(request.character).name),
+                12.0,
+                700.0,
+                "#FF8FC8",
+            )
+            .wrap(),
+        )
+        .child(
+            label(text, super::messages::font(s), 400.0, TEXT)
+                .key("game-pending-text")
+                .wrap_anywhere()
+                .selectable(true),
+        );
+    Some(
+        row()
+            .key(format!("game-pending-{}", request.id.0))
+            .w_full()
+            .gap(9.0)
+            .items_start()
+            .child(character_avatar(s, request.character, 30.0))
+            .child(super::messages::bubble_limit(s, body, 0.0))
+            .child(spacer()),
+    )
+}
+
+pub(super) fn game_status(s: &State) -> Option<El> {
+    let request = game_request(s)?;
     let name = s.t(character_definition(request.character).name);
     Some(
         row()

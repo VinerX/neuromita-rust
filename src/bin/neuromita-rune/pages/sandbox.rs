@@ -612,6 +612,7 @@ fn is_empty_conversation(s: &State) -> bool {
                     .last()
                     .is_some_and(|message| message.sequence <= through)
             }))
+            && request_progress::pending_reply(s).is_none()
             && (s.all_mitas_history()
                 || (s.chat().conversation().request_visual().is_none()
                     && snapshot
@@ -763,6 +764,9 @@ fn messages(s: &State) -> El {
                     .virtual_rows_version((history.version(show), selected, cutoff, hidden))
                     .virtual_rows_append_only(),
             );
+        }
+        if let Some(text) = request_progress::game_text(s) {
+            list = list.child(text);
         }
         if s.sandbox_live()
             && let Some(progress) = request_progress::view(s, snapshot)
