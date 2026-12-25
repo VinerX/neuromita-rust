@@ -74,6 +74,13 @@ impl ChatPresenter {
         self.api.registry.trace(id)
     }
 
+    pub async fn remove_archive_copy(
+        &self,
+        copy: crate::request::ArchiveCopy,
+    ) -> std::io::Result<()> {
+        self.api.registry.remove_archive_copy(copy).await
+    }
+
     pub fn diagnostic_view(&self, id: RequestId) -> Option<crate::request::DiagnosticView> {
         self.api.registry.diagnostic_view(id)
     }

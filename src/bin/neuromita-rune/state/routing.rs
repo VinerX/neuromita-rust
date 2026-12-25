@@ -203,6 +203,7 @@ impl Update {
             | Self::DraftEdited(..)
             | Self::ReplyText(..)
             | Self::DiagnosticView(..)
+            | Self::ArchiveCopyRemoved(..)
             | Self::GroupActionError(..) => Route::MAIN,
             // Legacy-only observations never wake Rune.
             Self::McpConfiguration(..)

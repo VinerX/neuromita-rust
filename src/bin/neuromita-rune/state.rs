@@ -1374,6 +1374,9 @@ impl State {
             Update::ReplyText(ticket, event, result) => {
                 return self.receive_message_reply(ticket, event, result);
             }
+            Update::ArchiveCopyRemoved(ticket, success) => {
+                return self.sandbox_ui.diagnostics.finish_removal(ticket, success);
+            }
             Update::DiagnosticView(o, ticket, view) => {
                 if !self.accepts(o) || self.mount().page() != Some(Page::Sandbox) {
                     return false;

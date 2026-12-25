@@ -39,6 +39,7 @@ mod retrieval;
 
 #[derive(Default)]
 pub(super) struct DiagnosticsUi {
+    removal: Removal,
     pub open: bool,
     session: Option<Uuid>,
     revision: u64,
@@ -105,6 +106,11 @@ impl DiagnosticsUi {
         self.ready
     }
     #[cfg(test)]
+    #[cfg(test)]
+    pub fn copy_removed(&self) -> bool {
+        self.removal == Removal::Removed
+    }
+
     pub fn view(&self) -> Option<&DiagnosticView> {
         self.view.as_deref()
     }
@@ -136,6 +142,37 @@ impl DiagnosticsUi {
         }
         Some(&mut s.sandbox_ui.diagnostics)
     }
+    fn remove(s: &mut State, binding: DiagnosticBinding) {
+        let Some(ui) = Self::at(s, binding) else {
+            return;
+        };
+        if ui.removal != Removal::Confirm {
+            return;
+        }
+        let Some(copy) = ui.view.as_ref().and_then(|view| view.archive_copy) else {
+            return;
+        };
+        let ticket = Uuid::new_v4();
+        ui.removal = Removal::Pending(ticket);
+        ui.changed();
+        if !s.dispatch(crate::desktop_common::contracts::Command::RemoveArchiveCopy(ticket, copy)) {
+            s.sandbox_ui.diagnostics.finish_removal(ticket, false);
+        }
+    }
+
+    pub(super) fn finish_removal(&mut self, ticket: Uuid, success: bool) -> bool {
+        if !self.open || self.removal != Removal::Pending(ticket) {
+            return false;
+        }
+        self.removal = if success {
+            Removal::Removed
+        } else {
+            Removal::Failed
+        };
+        self.changed();
+        true
+    }
+
     fn close(s: &mut State, binding: DiagnosticBinding) {
         if binding.surface.current(s) && s.sandbox_ui.diagnostics.session == Some(binding.session) {
             s.sandbox_ui.diagnostics = Self::default();
@@ -1494,6 +1531,40 @@ fn response_view(
                 .child(body),
         )
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    #[default]
+    Idle,
+    Confirm,
+    Pending(Uuid),
+    Removed,
+    Failed,
+}
+
+fn archive_controls(s: &State, ui: &DiagnosticsUi, binding: DiagnosticBinding) -> El {
+    let action = |key: &str, title: String, accent: bool, next: Removal| {
+        sk::button(key, title, None, accent, std::convert::identity)
+            .on_press(move |s: &mut State| {
+                if let Some(ui) = DiagnosticsUi::at(s, binding) {
+                    ui.removal = next;
+                    ui.changed();
+                }
+            })
+            .build()
+    };
+    match ui.removal {
+        Removal::Idle => row().child(action("diagnostic-remove", s.t(i18n("rune.diagnostics.archive-remove", "Удалить копию с диска")),false, Removal::Confirm)),
+        Removal::Confirm => row().w_full().items_center().gap(10.0)
+            .child(sk::hint(s.t(i18n("rune.diagnostics.archive-question", "Удалить с диска только этот запрос и ответ? Диалог, воспоминания и данные в оперативной памяти сохранятся."))).grow(1.0).min_w(0.0))
+            .child(action("diagnostic-remove-cancel", s.t(i18n("rune.diagnostics.archive-cancel", "Отмена")),false,Removal::Idle))
+            .child(sk::button("diagnostic-remove-confirm", s.t(i18n("rune.diagnostics.archive-confirm", "Удалить")),None,true,std::convert::identity)
+                .on_press(move |s:&mut State| DiagnosticsUi::remove(s,binding)).build()),
+        Removal::Pending(_) => sk::hint(s.t(i18n("rune.diagnostics.archive-pending", "Удаление копии…"))),
+        Removal::Removed => sk::hint(s.t(i18n("rune.diagnostics.archive-removed", "Копия удалена с диска. Открытый запрос остаётся в памяти."))).key("diagnostic-copy-removed"),
+        Removal::Failed => sk::hint(s.t(i18n("rune.diagnostics.archive-failed", "Не удалось удалить копию. Откройте запрос заново и проверьте, остался ли файл."))),
+    }
+}
+
 fn viewer(s: &State, ui: &DiagnosticsUi, v: &DiagnosticView, binding: DiagnosticBinding) -> El {
     let copy_button = |key: &str, title: String, contents: fn(&DiagnosticView) -> String| {
         sk::button(key, title, None, false, |visual| visual.h(33.0).radius(5.0))
@@ -1507,6 +1578,7 @@ fn viewer(s: &State, ui: &DiagnosticsUi, v: &DiagnosticView, binding: Diagnostic
     };
     col().w_full().grow(1.0).min_h(0.0).gap(7.0)
         .child(header(s,v))
+        .children(v.archive_copy.map(|_| archive_controls(s,ui,binding)))
         .child(row().w_full().items_center().gap(5.0).child(tab(ui,binding,Section::Prompt,"request",s.t(i18n("rune.diagnostics.tab-request", "Запрос")))).child(tab(ui,binding,Section::Response,"response",s.t(i18n("rune.diagnostics.tab-response", "Ответ"))))
             .child(tab(ui,binding,Section::Usage,"usage",s.t(i18n("rune.diagnostics.tab-usage", "Токены"))))
             .child(tab(ui,binding,Section::Retrieval,"retrieval",s.t(i18n("rune.diagnostics.tab-retrieval", "RAG и память")))))
@@ -1579,6 +1651,20 @@ pub(super) fn overlay(s: &State, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn removal_receipt_only_updates_the_confirming_view() {
+        let mut ui = DiagnosticsUi::default();
+        ui.begin(Uuid::new_v4());
+        let ticket = Uuid::new_v4();
+        ui.removal = Removal::Pending(ticket);
+        assert!(!ui.finish_removal(Uuid::new_v4(), true));
+        assert!(ui.finish_removal(ticket, false));
+        assert!(ui.removal == Removal::Failed);
+        ui.begin(Uuid::new_v4());
+        assert!(!ui.finish_removal(ticket, true));
+        assert!(ui.removal == Removal::Idle);
+    }
+
     #[test]
     fn diagnostic_publication_retires_content_and_close_from_previous_session() {
         let mut state = State::fixture();

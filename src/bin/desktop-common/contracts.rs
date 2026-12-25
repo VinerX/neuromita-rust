@@ -423,6 +423,8 @@ pub enum Command {
     Confirm(ChatOrigin),
     Abort(ChatOrigin),
     Diagnostics(ChatOrigin),
+    #[cfg(feature = "rune-ui")]
+    RemoveArchiveCopy(uuid::Uuid, neuromita::request::ArchiveCopy),
     DiagnosticView(ChatOrigin, uuid::Uuid, Option<DiagnosticReply>),
     NewPreset,
     UpdatePreset(PresetId, neuromita::generation::PresetConnectionEdit),
@@ -856,6 +858,8 @@ pub enum Update {
     ),
     #[cfg(feature = "rune-ui")]
     ChangeDecisionReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
+    #[cfg(feature = "rune-ui")]
+    ArchiveCopyRemoved(uuid::Uuid, bool),
     Diagnostics(ChatOrigin, String),
     DiagnosticView(
         ChatOrigin,

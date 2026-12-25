@@ -435,6 +435,7 @@ impl State {
             | Update::ChangeDecisionReceipt(..)
             | Update::Personal(..)
             | Update::DiagnosticView(..)
+            | Update::ArchiveCopyRemoved(..)
             | Update::GroupActionError(..) => self.page == Page::Sandbox,
             Update::Selection(next) => {
                 self.page == Page::Sandbox

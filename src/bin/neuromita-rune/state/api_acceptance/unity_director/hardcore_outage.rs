@@ -277,6 +277,98 @@ fn hardcore_retry_keeps_one_input_and_only_accepts_the_exact_failed_attempt() {
 }
 
 #[test]
+fn archive_copy_removal_keeps_game_history_and_other_requests() {
+    use neuromita::character::CharacterId;
+    let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+    let (profile, listener, mut rt, rx) = start_with_retries(CharacterId::Kind, 1);
+    wait_for(&mut rt, &rx, |s| s.standard_editable());
+    rt.update(|s, _| {
+        s.save_standard(
+            neuromita::presentation::StandardSettingsEdit::RequestArchive(
+                neuromita::settings::RequestArchiveSettings {
+                    enabled: true,
+                    ..Default::default()
+                },
+            ),
+        )
+    });
+    wait_for(&mut rt, &rx, |s| {
+        s.settings.as_ref().is_some_and(|v| {
+            v.values.request_archive.enabled && v.persisted_revision == Some(v.revision)
+        })
+    });
+    let mut game = Client::connect(&rt);
+    let kind = game.start();
+    rt.update_if(|s, _| {
+        s.navigate(Page::Sandbox);
+        true
+    });
+    wait_for(&mut rt, &rx, |s| {
+        s.chat
+            .conversation()
+            .snapshot()
+            .is_some_and(|snap| snap.hardcore && snap.read_only)
+    });
+    let mut copies = Vec::new();
+    for (input, answer) in [
+        ("FirstQuestion", "FirstAnswer"),
+        ("SecondQuestion", "SecondAnswer"),
+    ] {
+        game.turn(&kind, input);
+        reply(&listener, input, true, answer);
+        let result = game.receive("task_update");
+        assert_eq!(result["status"], "SUCCESS");
+        wait_for(&mut rt, &rx, |s| {
+            s.chat
+                .conversation()
+                .snapshot()
+                .is_some_and(|snap| snap.messages.iter().any(|m| m.content.as_str() == answer))
+        });
+        let request = rt
+            .state
+            .chat
+            .conversation()
+            .snapshot()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| m.content.as_str() == answer)
+            .unwrap()
+            .diagnostic_request()
+            .unwrap();
+        let path = profile
+            .0
+            .join("RequestContexts")
+            .join(format!("{request}.json"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !path.is_file() {
+            assert!(std::time::Instant::now() < deadline, "archive not written");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        copies.push(path);
+    }
+    let previous = std::fs::read(&copies[0]).unwrap();
+    let anchor = rt.state.chat.conversation().snapshot().unwrap().at;
+    rt.update(|s, _| s.sandbox_diagnostics());
+    wait_for(&mut rt, &rx, |s| s.sandbox_ui.diagnostics.ready());
+    tap(&mut rt, "diagnostic-remove");
+    tap(&mut rt, "diagnostic-remove-cancel");
+    assert!(copies[1].is_file());
+    tap(&mut rt, "diagnostic-remove");
+    tap(&mut rt, "diagnostic-remove-confirm");
+    wait_for(&mut rt, &rx, |s| s.sandbox_ui.diagnostics.copy_removed());
+    assert!(!copies[1].exists());
+    assert_eq!(previous, std::fs::read(&copies[0]).unwrap());
+    let snap = rt.state.chat.conversation().snapshot().unwrap();
+    assert_eq!(anchor, snap.at);
+    assert!(
+        snap.messages
+            .iter()
+            .any(|m| m.content.as_str() == "SecondAnswer")
+    );
+}
+
+#[test]
 fn hardcore_history_follows_both_actors_without_redirecting_game_turns() {
     use neuromita::character::CharacterId;
     let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();

@@ -20,11 +20,26 @@ const PENDING: usize = 4;
 
 type Pending = Arc<Mutex<HashMap<RequestId, Arc<DiagnosticView>>>>;
 
+/// A disk copy actually opened in this archive instance. Not transferable through JSON.
+#[derive(Clone, Copy, Debug)]
+pub struct ArchiveCopy {
+    instance: uuid::Uuid,
+    id: RequestId,
+    timed: bool,
+    digest: ring::digest::Digest,
+}
+
+enum Job {
+    Write(RequestId),
+    Remove(ArchiveCopy, tokio::sync::oneshot::Sender<io::Result<()>>),
+}
+
 pub(crate) struct RequestArchive {
+    instance: uuid::Uuid,
     root: PathBuf,
     enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     pending: Pending,
-    sender: Option<mpsc::SyncSender<RequestId>>,
+    sender: Option<mpsc::SyncSender<Job>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -62,7 +77,7 @@ impl RequestArchive {
         mut write: impl FnMut(&mut Storage, &Path, &DiagnosticView) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let pending: Pending = Arc::default();
-        let (sender, receiver) = mpsc::sync_channel::<RequestId>(PENDING);
+        let (sender, receiver) = mpsc::sync_channel::<Job>(PENDING);
         let work = pending.clone();
         let directory = root.clone();
         let allowed = enabled.clone();
@@ -77,7 +92,11 @@ impl RequestArchive {
                     next = Instant::now() + Duration::from_secs(3600);
                 }
                 let id = match receiver.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                    Ok(id) => id,
+                    Ok(Job::Remove(copy, result)) => {
+                        let _ = result.send(storage.remove_copy(&directory, copy));
+                        continue;
+                    }
+                    Ok(Job::Write(id)) => id,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
@@ -91,6 +110,7 @@ impl RequestArchive {
             }
         })?;
         Ok(Self {
+            instance: uuid::Uuid::new_v4(),
             root,
             enabled,
             pending,
@@ -113,7 +133,7 @@ impl RequestArchive {
             && self
                 .sender
                 .as_ref()
-                .is_some_and(|tx| tx.try_send(id).is_ok())
+                .is_some_and(|tx| tx.try_send(Job::Write(id)).is_ok())
         {
             pending.insert(id, Arc::new(view));
         } else {
@@ -128,6 +148,28 @@ impl RequestArchive {
             .expect("pending archive")
             .get(&id)
             .cloned()
+    }
+
+    pub(super) fn opened_copy(&self, id: RequestId, bytes: &[u8]) -> ArchiveCopy {
+        ArchiveCopy {
+            instance: self.instance,
+            id,
+            timed: expiry_header(bytes).is_some(),
+            digest: ring::digest::digest(&ring::digest::SHA256, bytes),
+        }
+    }
+
+    pub(super) async fn remove(&self, copy: ArchiveCopy) -> io::Result<()> {
+        if self.instance != copy.instance {
+            return Err(io::Error::other("archive changed"));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.sender
+            .as_ref()
+            .ok_or_else(|| io::Error::other("archive closed"))?
+            .try_send(Job::Remove(copy, tx))
+            .map_err(|_| io::Error::other("archive busy or closed"))?;
+        rx.await.map_err(|_| io::Error::other("archive stopped"))?
     }
 
     pub(super) fn read(&self, id: RequestId) -> io::Result<Vec<u8>> {
@@ -226,6 +268,19 @@ struct Storage {
 }
 
 impl Storage {
+    fn remove_copy(&mut self, root: &Path, copy: ArchiveCopy) -> io::Result<()> {
+        validate_directory(root)?;
+        let suffix = if copy.timed { "timed.json" } else { "json" };
+        let path = root.join(format!("{}.{suffix}", copy.id));
+        let bytes = read_entry(&path)?;
+        if ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref() != copy.digest.as_ref() {
+            return Err(io::Error::other("archive entry changed"));
+        }
+        fs::remove_file(path)?;
+        self.used = None;
+        Ok(())
+    }
+
     fn expire(&mut self, root: &Path, now: u64) -> io::Result<()> {
         if let Err(error) = validate_directory(root) {
             return if error.kind() == io::ErrorKind::NotFound {
@@ -489,6 +544,40 @@ mod tests {
         assert_eq!(fs::read(root.join(format!("{id}.json"))).unwrap(), b"one");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_removal_only_accepts_the_exact_opened_copy() {
+        let root = std::env::temp_dir().join(format!("nm-remove-{}", RequestId::new()));
+        let mut storage = Storage::default();
+        let first = RequestId::new();
+        let other = RequestId::new();
+        storage.persist(&root, &view(first), None).unwrap();
+        storage
+            .persist(&root, &view(other), Some(u64::MAX))
+            .unwrap();
+        let archive = RequestArchive::open(root.clone(), || false, || None).unwrap();
+        let bytes = archive.read(first).unwrap();
+        let copy = archive.opened_copy(first, &bytes);
+        let path = root.join(format!("{first}.json"));
+        let mut replacement = bytes.clone();
+        replacement.push(b' ');
+        fs::write(&path, &replacement).unwrap();
+        assert!(archive.remove(copy).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        let refreshed = archive.opened_copy(first, &archive.read(first).unwrap());
+        archive.remove(refreshed).await.unwrap();
+        assert!(!path.exists());
+        assert!(archive.remove(refreshed).await.is_err());
+        let timed = archive.opened_copy(other, &archive.read(other).unwrap());
+        drop(archive);
+        let reopened = RequestArchive::open(root.clone(), || false, || None).unwrap();
+        assert!(reopened.remove(timed).await.is_err());
+        let current = reopened.opened_copy(other, &reopened.read(other).unwrap());
+        reopened.remove(current).await.unwrap();
+        drop(reopened);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

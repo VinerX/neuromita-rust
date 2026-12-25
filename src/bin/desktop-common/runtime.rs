@@ -967,6 +967,13 @@ async fn observe(
                 Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => conversation.read_message_image(origin, fence, event, part, ticket, publish).await,
                 Some(Command::Confirm(origin)) => conversation.confirm(origin, publish),
                 Some(Command::Abort(origin)) => conversation.abort(origin, publish),
+                #[cfg(feature = "rune-ui")]
+                Some(Command::RemoveArchiveCopy(ticket,copy)) => {
+                    let chat = administration.chat.clone();
+                    background_jobs.spawn(async move {
+                        Update::ArchiveCopyRemoved(ticket, chat.remove_archive_copy(copy).await.is_ok())
+                    });
+                },
                 Some(Command::DiagnosticView(origin, ticket, request)) => conversation.diagnostic_view(origin, ticket, request, publish),
                 Some(Command::Diagnostics(origin)) => conversation.diagnostics(origin, publish),
                 Some(Command::Select(origin, new_character)) => conversation.select(origin, new_character, publish).await,

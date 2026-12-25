@@ -1212,6 +1212,7 @@ impl RequestTrace {
 
     pub fn view(&self) -> DiagnosticView {
         DiagnosticView {
+            archive_copy: None,
             schema_version: self.schema_version,
             request: DiagnosisMetadata::from(&self.metadata),
             input: self.input.clone(),
@@ -1326,6 +1327,8 @@ impl RequestTrace {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticView {
+    #[serde(skip)]
+    pub archive_copy: Option<super::ArchiveCopy>,
     pub schema_version: u32,
     pub request: DiagnosisMetadata,
     pub input: BoundedText,

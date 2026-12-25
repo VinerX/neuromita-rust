@@ -180,10 +180,11 @@ impl RegistryInner {
             }
         };
         match serde_json::from_slice::<DiagnosticView>(&bytes) {
-            Ok(view)
+            Ok(mut view)
                 if view.request.id == id.0
                     && view.schema_version == super::diagnostics::DIAGNOSTIC_SCHEMA_VERSION =>
             {
+                view.archive_copy = Some(archive.opened_copy(id, &bytes));
                 Some(view)
             }
             _ => {
@@ -452,6 +453,15 @@ impl RequestRegistry {
             DiagnosticsLookup::Expired { .. } | DiagnosticsLookup::Missing => None,
         }
     }
+    pub(crate) async fn remove_archive_copy(&self, copy: ArchiveCopy) -> std::io::Result<()> {
+        self.inner
+            .diagnostic_archive
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("archive unavailable"))?
+            .remove(copy)
+            .await
+    }
+
     pub(crate) fn diagnostic_view(&self, id: RequestId) -> Option<DiagnosticView> {
         self.inner
             .archived_view(id)
@@ -868,6 +878,13 @@ mod tests {
         assert!(reopened.answer(request, CharacterId::Crazy).is_none());
         let archived = reopened.diagnostic_view(request).unwrap();
         assert_eq!(archived.request.id, request.0);
+        assert!(archived.archive_copy.is_some());
+        assert!(
+            serde_json::to_value(&archived)
+                .unwrap()
+                .get("archive_copy")
+                .is_none()
+        );
         assert_eq!(
             reopened.answer(request, CharacterId::Kind).as_deref(),
             Some(answer.text.as_str())

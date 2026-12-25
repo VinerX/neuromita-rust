@@ -2,6 +2,7 @@ mod game_actions;
 pub use game_actions::{GameActions, GameOutcome};
 mod admission;
 mod archive;
+pub use archive::ArchiveCopy;
 pub(crate) use archive::RequestArchive;
 mod diagnostics;
 mod handler;

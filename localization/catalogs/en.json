@@ -3148,6 +3148,34 @@
     "source": "симв.",
     "translation": "chars"
   },
+  "rune.diagnostics.archive-remove": {
+    "source": "Удалить копию с диска",
+    "translation": "Delete disk copy"
+  },
+  "rune.diagnostics.archive-question": {
+    "source": "Удалить с диска только этот запрос и ответ? Диалог, воспоминания и данные в оперативной памяти сохранятся.",
+    "translation": "Delete only this request and reply from disk? Chat history, memories and in-memory data will remain."
+  },
+  "rune.diagnostics.archive-confirm": {
+    "source": "Удалить",
+    "translation": "Delete"
+  },
+  "rune.diagnostics.archive-cancel": {
+    "source": "Отмена",
+    "translation": "Cancel"
+  },
+  "rune.diagnostics.archive-pending": {
+    "source": "Удаление копии…",
+    "translation": "Deleting copy…"
+  },
+  "rune.diagnostics.archive-removed": {
+    "source": "Копия удалена с диска. Открытый запрос остаётся в памяти.",
+    "translation": "Disk copy deleted. The open request remains in memory."
+  },
+  "rune.diagnostics.archive-failed": {
+    "source": "Не удалось удалить копию. Откройте запрос заново и проверьте, остался ли файл.",
+    "translation": "Could not delete the copy. Reopen the request to check whether the file remains."
+  },
   "rune.diagnostics.close": {
     "source": "Закрыть",
     "translation": "Close"
