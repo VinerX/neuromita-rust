@@ -4802,7 +4802,9 @@ mod tests {
         let saved = engine("second");
         let other = engine("first");
         let mut speech = SpeechSettings::default();
-        speech.select_model(AiService::Tts, Some(a.clone())).unwrap();
+        speech
+            .select_model(AiService::Tts, Some(a.clone()))
+            .unwrap();
         speech.set_rvc_enabled(&a, true).unwrap();
         speech.rvc_model = Some(saved.clone());
         speech.select_model(AiService::Tts, Some(b)).unwrap();
