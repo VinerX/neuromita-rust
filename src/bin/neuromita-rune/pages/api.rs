@@ -1182,53 +1182,92 @@ fn confirmation(s: &State) -> Option<El> {
                 ),
         );
     }
-    if let Some(target) = s.api_workspace_read().target() {
-        return Some(
-            sk::card("api-unsaved-confirm", 12.0, 8.0)
-                .child(sk::ink(s.t(tr::api_unsaved())).wrap())
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(
-                            sk::button_enabled(
-                                "api-save-switch",
-                                s.t(tr::api_save_switch()),
-                                None,
-                                true,
-                                live(s) && s.api_workspace_read().can_save(),
-                                std::convert::identity,
-                            )
-                            .on_press(move |s: &mut State| s.api_switch_at(scope, target, true))
-                            .build(),
-                        )
-                        .child(
-                            sk::button_enabled(
-                                "api-discard-switch",
-                                s.t(tr::api_discard_switch()),
-                                None,
-                                false,
-                                !s.api_workspace_read().busy,
-                                std::convert::identity,
-                            )
-                            .on_press(move |s: &mut State| s.api_switch_at(scope, target, false))
-                            .build(),
-                        )
-                        .child(
-                            sk::button_enabled(
-                                "api-switch-cancel",
-                                s.t(tr::api_cancel()),
-                                None,
-                                false,
-                                !s.api_workspace_read().busy,
-                                std::convert::identity,
-                            )
-                            .on_press(move |s: &mut State| s.api_cancel_switch(scope, target))
-                            .build(),
-                        ),
-                ),
-        );
-    }
     None
+}
+
+fn switch_dialog(s: &State, layer: &mut Vec<El>) {
+    let workspace = s.api_workspace_read();
+    let Some(target) = workspace.target() else {
+        return;
+    };
+    let scope = s.api_action_scope();
+    let title = workspace
+        .preset_cards()
+        .find(|p| Some(p.id) == workspace.selected)
+        .map(|p| p.name.to_owned())
+        .unwrap_or_else(|| s.t(tr::api_fallback_preset()));
+    let panel = col()
+        .key("api-unsaved-confirm")
+        .w_full()
+        .max_w(540.0)
+        .radius(14.0)
+        .fill(c(BACKGROUND))
+        .border(1.0, c(SETTINGS_BORDER))
+        .padding(22.0)
+        .gap(14.0)
+        .child(label(title, 16.0, 700.0, TEXT).wrap())
+        .child(sk::ink(s.t(tr::api_unsaved())).wrap())
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    sk::button_enabled(
+                        "api-save-switch",
+                        s.t(tr::api_save_switch()),
+                        None,
+                        true,
+                        live(s) && s.api_workspace_read().can_save(),
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| s.api_switch_at(scope, target, true))
+                    .build(),
+                )
+                .child(
+                    sk::button_enabled(
+                        "api-discard-switch",
+                        s.t(tr::api_discard_switch()),
+                        None,
+                        false,
+                        !s.api_workspace_read().busy,
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| s.api_switch_at(scope, target, false))
+                    .build(),
+                )
+                .child(
+                    sk::button_enabled(
+                        "api-switch-cancel",
+                        s.t(tr::api_cancel()),
+                        None,
+                        false,
+                        !s.api_workspace_read().busy,
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| s.api_cancel_switch(scope, target))
+                    .build(),
+                ),
+        )
+        .modal(false, move |s: &mut State| {
+            s.api_cancel_switch(scope, target)
+        });
+    layer.push(
+        el().key("api-unsaved-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(sk::form_kit().c.scrim)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("api-unsaved-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .center()
+            .child(panel),
+    );
 }
 fn editor(s: &State, layer: &mut Vec<El>) -> El {
     let wide = rune::memo::layout_with("api-editor", |r| r[2] >= 720.0).unwrap_or(false);
@@ -1250,13 +1289,10 @@ fn editor(s: &State, layer: &mut Vec<El>) -> El {
                 .child(sk::hint(s.t(tr::api_choose_hint()))),
         );
     }
-    let prompt = confirmation(s);
-    if s.api_workspace_read().delete().is_some()
-        && let Some(prompt) = prompt
-    {
+    if let Some(prompt) = confirmation(s) {
         return editor.child(prompt);
     }
-    editor = editor.child(header(s, wide)).children(prompt);
+    editor = editor.child(header(s, wide));
     editor.child(
         col()
             .key("api-editor-panel")
@@ -1302,6 +1338,7 @@ pub fn view(s: &State, layer: &mut Vec<El>) -> El {
     let nav = s.navigation_epoch();
     let first = sidebar(s, layer);
     let second = editor(s, layer);
+    switch_dialog(s, layer);
     rune_kit::SplitPane::horizontal(s.api_workspace_read().sidebar_ratio, first, second)
         .key("api-workspace")
         .handle_key("api-splitter")

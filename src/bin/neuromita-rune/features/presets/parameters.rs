@@ -237,8 +237,11 @@ impl ParametersDraft {
     pub fn document(&self) -> Option<Document> {
         let mut d = self.base.clone()?;
         for f in &d.schema.fields {
-            d.values
-                .insert(f.id.clone(), f.parse_text(&self.fields[&f.id].text));
+            let text = &self.fields[&f.id].text;
+            // Keep the original JSON representation of untouched imported values and implicit defaults.
+            if *text != f.display(d.value(f)) {
+                d.values.insert(f.id.clone(), f.parse_text(text));
+            }
         }
         Some(d)
     }

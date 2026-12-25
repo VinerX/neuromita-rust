@@ -858,17 +858,29 @@ impl State {
             self.api_ui.set_target(Some(target));
             return;
         }
+        self.api_apply_target(target);
+    }
+    fn api_apply_target(&mut self, target: Target) {
         match target {
             Target::Select(id) => self.api_ui.select(id),
             Target::Create => self.api_mutate(Action::Create),
         }
     }
     pub fn api_discard_switch(&mut self) {
-        let target = self.api_ui.target.take();
-        self.api_ui.discard();
-        if let Some(target) = target {
-            self.api_request_target(target);
+        let Some(target) = self.api_ui.target() else {
+            return;
+        };
+        if self.api_ui.busy() {
+            return;
         }
+        if matches!(target, Target::Select(id) if !self.api_ui.contains(id))
+            || (matches!(target, Target::Create) && !self.api_live())
+        {
+            self.api_ui.set_target(None);
+            return;
+        }
+        self.api_ui.discard();
+        self.api_apply_target(target);
     }
     pub fn api_save(&mut self) {
         if self.preview || !matches!(self.connection, super::state::Connection::Connected(_)) {

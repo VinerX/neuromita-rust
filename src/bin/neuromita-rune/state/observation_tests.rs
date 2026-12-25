@@ -6039,6 +6039,57 @@ fn rune_preset_connection_bindings_reject_selection_provider_tab_and_section_aba
 }
 
 #[test]
+fn rune_preset_imported_text_number_switches_without_loop_and_modal_honors_cancel() {
+    use crate::desktop::api_state::{Field, Target};
+    use neuromita::generation::{PresetId, parameter_schema};
+    let (mut state, _rx) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    state.settings = Some(super::super::settings_state::fixture());
+    let mut catalog = crate::desktop::api_state::fixture();
+    let mut doc = parameter_schema::for_provider("compatible").unwrap();
+    assert!(doc.schema.fields.iter().any(|f| f.id == "max_tokens"));
+    doc.values
+        .insert("max_tokens".into(), serde_json::json!("5000"));
+    catalog.records[2].parameters = Some(doc.clone());
+    state.api_ui.observe(catalog);
+    let mut rt = Runtime::new(
+        state,
+        super::super::view,
+        (984.0, 721.0),
+        Env::new(true, 1.0),
+    );
+    tab(&mut rt, Tab::Section(SettingsArea::Api));
+    rt.update(|s, _| s.api_request_target(Target::Select(PresetId(3))));
+    settle(&mut rt);
+    assert!(!rt.state.api_ui.dirty());
+    assert_eq!(rt.state.api_ui.draft.parameters.document(), Some(doc));
+    rt.update(|s, _| s.api_request_target(Target::Select(PresetId(2))));
+    settle(&mut rt);
+    assert_eq!(rt.state.api_ui.selected, Some(PresetId(2)));
+    rt.update(|s, _| {
+        s.api_request_target(Target::Select(PresetId(3)));
+        s.api_ui.field_mut(Field::Name).replace_text("edited");
+        s.api_request_target(Target::Select(PresetId(2)));
+    });
+    settle(&mut rt);
+    for button in ["api-switch-cancel", "api-discard-switch"] {
+        assert!(rt.find("api-unsaved-layer").is_some());
+        assert!(rt.accessibility_action(button, rune::rune_a11y::Action::Click, None));
+        settle(&mut rt);
+        assert!(rt.state.api_ui.target().is_none());
+        assert!(rt.find("api-unsaved-layer").is_none());
+        if button == "api-switch-cancel" {
+            assert!(rt.state.api_ui.dirty());
+            assert_eq!(rt.state.api_ui.selected, Some(PresetId(3)));
+            rt.update(|s, _| s.api_request_target(Target::Select(PresetId(2))));
+            settle(&mut rt);
+        }
+    }
+    assert_eq!(rt.state.api_ui.selected, Some(PresetId(2)));
+    assert!(!rt.state.api_ui.dirty());
+}
+
+#[test]
 fn rune_preset_active_delete_controls_fit_a_compact_window() {
     for size in [(984.0, 721.0), (1120.0, 680.0), (1440.0, 900.0)] {
         let (mut state, mut commands) = State::fixture_with_command_channel();
