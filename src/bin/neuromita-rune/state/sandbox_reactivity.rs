@@ -148,6 +148,10 @@ fn text(rt: &Runtime<State>, key: &str) -> Option<String> {
         .and_then(|e| e.text)
 }
 
+fn pending_text_key(id: RequestId) -> String {
+    format!("game-pending-text-{}", id.0)
+}
+
 fn frame(rt: &mut Runtime<State>) {
     for _ in 0..4 {
         rt.frame(0.016);
@@ -1099,7 +1103,7 @@ fn game_request_progress_tracks_text_and_voice_without_sandbox_actions() {
         assert!(rt.presented("chat-composer").is_none());
         assert!(rt.presented("sandbox-request-status").is_none());
         assert_eq!(
-            text(&rt, "game-pending-text").as_deref(),
+            text(&rt, &pending_text_key(current.metadata.id)).as_deref(),
             (revision == 4).then_some("Ответ")
         );
     }
@@ -1109,7 +1113,10 @@ fn game_request_progress_tracks_text_and_voice_without_sandbox_actions() {
     rt.settle_all();
     rt.frame(0.016);
     assert!(rt.presented("game-request-progress").is_none());
-    assert!(rt.presented("game-pending-text").is_none());
+    assert!(
+        rt.presented(&pending_text_key(current.metadata.id))
+            .is_none()
+    );
 }
 
 fn stream_tick(

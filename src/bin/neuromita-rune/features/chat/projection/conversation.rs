@@ -53,9 +53,12 @@ impl ConversationUi {
     pub fn request_visual(&self) -> Option<&RequestVisual> {
         self.request.visual.as_ref()
     }
-    pub fn game_request(&self, all: bool) -> Option<&RequestVisual> {
+    pub fn game_requests(&self, all: bool) -> impl DoubleEndedIterator<Item = &RequestVisual> {
+        let selected = self.snapshot().map(|snapshot| snapshot.character);
         self.request
-            .game_request((!all).then_some(self.snapshot()?.character))
+            .game_requests()
+            .iter()
+            .filter(move |r| all || selected == Some(r.character))
     }
     pub fn active_request(&self) -> Option<&RequestView> {
         self.request.active(self.snapshot()?)

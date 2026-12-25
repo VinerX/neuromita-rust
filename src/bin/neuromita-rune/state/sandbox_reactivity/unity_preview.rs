@@ -160,8 +160,8 @@ async fn unity_reply_visible_in_rune_while_synthesis_is_blocked() {
     frame(&mut rt);
     rt.settle_all();
     frame(&mut rt);
-    assert!(rt.presented("game-pending-text").is_some());
-    assert_eq!(text(&rt, "game-pending-text").as_deref(), Some(ANSWER));
+    assert!(rt.presented(&pending_text_key(id)).is_some());
+    assert_eq!(text(&rt, &pending_text_key(id)).as_deref(), Some(ANSWER));
 
     voice.release.notify_one();
     timeout(deadline, async {
@@ -198,7 +198,7 @@ async fn unity_reply_visible_in_rune_while_synthesis_is_blocked() {
     frame(&mut rt);
     rt.settle_all();
     frame(&mut rt);
-    assert!(rt.presented("game-pending-text").is_none());
+    assert!(rt.presented(&pending_text_key(id)).is_none());
     app.shutdown().await.unwrap();
 }
 
@@ -223,6 +223,7 @@ fn unity_preview_respects_history_filter_and_cancellation() {
             text: "private".into(),
         }),
     );
+    let id = game.metadata.id;
     let mut generating = game.clone();
     let draft = Arc::make_mut(&mut generating.snapshot);
     draft.state = RequestState::Processing(ProcessingStage::GeneratingText);
@@ -232,7 +233,7 @@ fn unity_preview_respects_history_filter_and_cancellation() {
     next.hardcore = true;
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
     frame(&mut rt);
-    assert!(text(&rt, "game-pending-text").is_none());
+    assert!(text(&rt, &pending_text_key(id)).is_none());
     let draft = Arc::make_mut(&mut generating.snapshot);
     draft.revision += 1;
     draft.streamed_text = Some("another draft".into());
@@ -253,13 +254,13 @@ fn unity_preview_respects_history_filter_and_cancellation() {
     );
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
     frame(&mut rt);
-    assert_eq!(text(&rt, "game-pending-text").as_deref(), Some(ANSWER));
+    assert_eq!(text(&rt, &pending_text_key(id)).as_deref(), Some(ANSWER));
     rt.update(|s, _| s.sandbox_ui.set_all_mitas_history(false));
     frame(&mut rt);
-    assert!(text(&rt, "game-pending-text").is_none());
+    assert!(text(&rt, &pending_text_key(id)).is_none());
     rt.update(|s, _| s.sandbox_ui.set_all_mitas_history(true));
     frame(&mut rt);
-    assert_eq!(text(&rt, "game-pending-text").as_deref(), Some(ANSWER));
+    assert_eq!(text(&rt, &pending_text_key(id)).as_deref(), Some(ANSWER));
     let cancelled = Arc::make_mut(&mut game.snapshot);
     cancelled.revision += 1;
     cancelled.state = RequestState::Cancelled;
@@ -270,5 +271,99 @@ fn unity_preview_respects_history_filter_and_cancellation() {
     );
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
     frame(&mut rt);
-    assert!(text(&rt, "game-pending-text").is_none());
+    assert!(text(&rt, &pending_text_key(id)).is_none());
+}
+
+fn voice_preview(id: u128, character: CharacterId, answer: &str) -> RequestView {
+    let mut view = request(
+        id,
+        character,
+        TurnIntent::Initiate,
+        RequestState::Processing(ProcessingStage::GeneratingVoice {
+            text: answer.into(),
+        }),
+    );
+    view.metadata.source = RequestSource::Game(uuid::Uuid::new_v4());
+    Arc::make_mut(&mut view.snapshot).metadata = view.metadata.clone();
+    view
+}
+
+#[test]
+fn unity_parallel_previews_accept_either_kind_first() {
+    for first in [0_usize, 1] {
+        let (mut rt, origin, _) = stream_runtime((1120.0, 680.0), 1.0, 0);
+        let answers = ["First reply", "Second reply"];
+        let turns = [
+            voice_preview(10, CharacterId::Kind, answers[0]),
+            voice_preview(10 + (1 << 32), CharacterId::Kind, answers[1]),
+        ];
+        let ids = turns.each_ref().map(|r| r.metadata.id);
+        let keys = ids.map(pending_text_key);
+        // Timeline can arrive before the request observation catches up.
+        let history = [first, 1 - first].map(|index| {
+            let mut reply = message(if index == first { 1 } else { 2 }, MessageRole::Assistant);
+            reply.request_id = Some(ids[index]);
+            reply.content = answers[index].into();
+            reply
+        });
+        for step in 0..=2 {
+            let mut next = snapshot(
+                2 + step as u64,
+                step as u64,
+                turns.to_vec(),
+                history[..step].to_vec(),
+            );
+            next.read_only = true;
+            next.hardcore = true;
+            rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+            frame(&mut rt);
+            rt.settle_all();
+            frame(&mut rt);
+            for i in 0..2 {
+                let pending = step == 0 || (step == 1 && i != first);
+                assert_eq!(
+                    text(&rt, &keys[i]).as_deref(),
+                    pending.then_some(answers[i])
+                );
+            }
+            if step == 0 {
+                let names =
+                    ids.map(|id| text(&rt, &format!("game-pending-name-{}", id.0)).unwrap());
+                assert_ne!(names[0], names[1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn unity_parallel_previews_filter_and_cancel_independently() {
+    let (mut rt, origin, _) = stream_runtime((1120.0, 680.0), 1.0, 0);
+    let mut kind = voice_preview(7, CharacterId::Kind, "Kind reply");
+    let mut crazy = voice_preview(8, CharacterId::Crazy, "Follow-up");
+    crazy.metadata.source = RequestSource::GameFollowUp;
+    Arc::make_mut(&mut crazy.snapshot).metadata = crazy.metadata.clone();
+    let a = pending_text_key(kind.metadata.id);
+    let b = pending_text_key(crazy.metadata.id);
+    let mut next = snapshot(2, 0, vec![kind.clone(), crazy.clone()], vec![]);
+    next.read_only = true;
+    next.hardcore = true;
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+    for all in [true, false, true] {
+        rt.update(|s, _| s.sandbox_ui.set_all_mitas_history(all));
+        frame(&mut rt);
+        assert_eq!(text(&rt, &a).as_deref(), all.then_some("Kind reply"));
+        assert_eq!(text(&rt, &b).as_deref(), Some("Follow-up"));
+    }
+    let cancelled = Arc::make_mut(&mut kind.snapshot);
+    cancelled.revision += 1;
+    cancelled.state = RequestState::Cancelled;
+    let next = request_tick(
+        rt.state.chat.conversation().snapshot().unwrap(),
+        3,
+        vec![kind, crazy],
+    );
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+    frame(&mut rt);
+    assert!(text(&rt, &a).is_none());
+    assert_eq!(text(&rt, &b).as_deref(), Some("Follow-up"));
 }

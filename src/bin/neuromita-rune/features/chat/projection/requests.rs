@@ -87,11 +87,8 @@ impl RequestProjection {
         self.active.and_then(|_| self.latest(snapshot))
     }
 
-    pub fn game_request(&self, character: Option<CharacterId>) -> Option<&RequestVisual> {
-        self.game
-            .iter()
-            .filter(|r| character.is_none_or(|id| id == r.character))
-            .max_by_key(|r| r.game_text().is_some())
+    pub fn game_requests(&self) -> &[RequestVisual] {
+        &self.game
     }
 
     pub fn streaming_content(&self) -> Option<(RequestId, &str)> {

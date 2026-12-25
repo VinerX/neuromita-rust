@@ -320,7 +320,10 @@ impl State {
                     .enter_initial(selection.character, self.api_ui.catalog.as_ref());
             }
         }
-        if self.characters_live() {
+        self.refresh_character_debug();
+    }
+    pub(super) fn refresh_character_debug(&mut self) {
+        if self.character_debug_mounted() && self.characters_live() {
             self.dispatch(Command::DebugSelect(self.characters_ui.profile.selected()));
         }
     }
@@ -344,9 +347,7 @@ impl State {
         }
         self.characters_ui.close_popups();
         self.characters_ui.debug = None;
-        if self.characters_live() {
-            self.dispatch(Command::DebugSelect(id));
-        }
+        self.refresh_character_debug();
     }
     pub fn character_discard(&mut self) {
         if !self.characters_ui.profile.pending()

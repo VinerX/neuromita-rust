@@ -3471,6 +3471,139 @@ fn rune_reactivity_catalog_voice_hardware_duplicates_and_recovery() {
     );
 }
 
+fn telegram_form() -> (Runtime<State>, SettingsSnapshot) {
+    use neuromita::preset_transfer::python_providers::TelegramCredentials;
+    let mut state = State::fixture();
+    state.preview = false;
+    state.connection = Connection::Connected("fixture".into());
+    let mut rt = Runtime::new(
+        state,
+        crate::desktop::view,
+        (1440.0, 1600.0),
+        Env::new(true, 1.0),
+    );
+    let mut snapshot = (*crate::desktop::settings_state::fixture()).clone();
+    snapshot.values.speech.tts.backend = neuromita::settings::TtsBackend::Telegram;
+    snapshot.values.interface.hide_private = false;
+    administration(&mut rt, &snapshot, 20, vec![]);
+    publish(
+        &mut rt,
+        Update::TransitionTelegram(Some(TelegramCredentials {
+            api_id: "17".into(),
+            api_hash: "fixture-hash".into(),
+            phone: "12345".into(),
+        })),
+    );
+    tab(&mut rt, Tab::Section(SettingsArea::Voice));
+    (rt, snapshot)
+}
+
+#[test]
+fn rune_telegram_external_privacy_refreshes_fields_and_edit_bindings() {
+    use crate::desktop::features::telegram::Field;
+    let (mut rt, mut snapshot) = telegram_form();
+    let check = |rt: &Runtime<State>, masked: bool| {
+        let label = rt.state.t(if masked {
+            strings::ref_voice_show_secret()
+        } else {
+            strings::ref_voice_hide_secret()
+        });
+        let elements = rt.elements();
+        for (field, key) in [
+            (Field::ApiId, "api-id"),
+            (Field::Hash, "hash"),
+            (Field::Phone, "phone"),
+        ] {
+            let secret = rt.state.telegram().secret(field);
+            assert!(secret.expose_secret(|value| !value.is_empty()));
+            assert_eq!(secret.is_revealed(), !masked);
+            let eye = format!("settings-telegram-{key}-eye");
+            assert!(
+                elements.iter().any(|e| !e.exiting
+                    && e.key.as_deref() == Some(eye.as_str())
+                    && e.label.as_deref() == Some(label.as_str())),
+                "{eye}"
+            );
+        }
+    };
+    check(&rt, false);
+    let old = rt.state.telegram_scope().unwrap();
+    let before = rt.stats.rebuilds;
+    saved_edit(&mut snapshot, |v| v.interface.hide_private = true);
+    administration(&mut rt, &snapshot, 20, vec![]);
+    assert!(rt.stats.rebuilds > before);
+    check(&rt, true);
+    assert!(
+        rt.state
+            .telegram_secret_at(Some(old), Field::Phone)
+            .is_none()
+    );
+    let (x, y) = rt.find("settings-telegram-phone/value/input").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    assert!(rt.has_secure_focus());
+    rt.paste("987");
+    rt.frame(0.016);
+    assert!(
+        rt.state
+            .telegram()
+            .secret(Field::Phone)
+            .expose_secret(|value| value.contains("987"))
+    );
+    check(&rt, true);
+    saved_edit(&mut snapshot, |v| v.interface.hide_private = false);
+    administration(&mut rt, &snapshot, 20, vec![]);
+    check(&rt, false);
+}
+
+#[test]
+fn rune_telegram_password_is_masked_until_explicit_reveal() {
+    use crate::desktop::features::telegram::Field;
+    let (mut rt, _) = telegram_form();
+    let eye = "settings-telegram-password-eye";
+    assert!(rt.find(eye).is_none());
+    publish(
+        &mut rt,
+        Update::TelegramAuth {
+            phase: 2,
+            status: "password".into(),
+        },
+    );
+    settle(&mut rt);
+    let (x, y) = rt.find("settings-telegram-password/value/input").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    rt.paste("fixture-password");
+    rt.frame(0.016);
+    assert!(!rt.state.telegram().secret(Field::Password).is_revealed());
+    for revealed in [true, false] {
+        let (x, y) = rt.find(eye).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        let password = rt.state.telegram().secret(Field::Password);
+        assert!(password.expose_secret(|value| value == "fixture-password"));
+        assert_eq!(password.is_revealed(), revealed);
+        assert!(!rt.a11y_json().contains("fixture-password"));
+    }
+}
+
+#[test]
+fn rune_telegram_privacy_does_not_rebuild_local_voice() {
+    let mut rt = runtime(State::fixture());
+    let mut snapshot = (**rt.state.settings.as_ref().unwrap()).clone();
+    administration(&mut rt, &snapshot, 20, vec![]);
+    tab(&mut rt, Tab::Section(SettingsArea::Voice));
+    let before = rt.stats.rebuilds;
+    saved_edit(&mut snapshot, |v| {
+        v.interface.hide_private = !v.interface.hide_private
+    });
+    administration(&mut rt, &snapshot, 20, vec![]);
+    assert_eq!(rt.stats.rebuilds, before);
+}
+
 #[test]
 fn rune_reactivity_telegram_and_settings_receipts_mounted_matrix() {
     use neuromita::{character::CharacterId, settings::TtsBackend};

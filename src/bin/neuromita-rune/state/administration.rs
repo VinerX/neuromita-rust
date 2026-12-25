@@ -1,7 +1,7 @@
 use super::super::settings_state::Tab;
 use super::{Page, State};
 use crate::desktop_common::contracts::AdministrationSnapshot;
-use neuromita::settings::{PersistenceState, SettingsArea, SettingsSnapshot};
+use neuromita::settings::{PersistenceState, SettingsArea, SettingsSnapshot, TtsBackend};
 
 pub(super) struct AdministrationChange {
     pub changed: bool,
@@ -36,6 +36,8 @@ fn section_values_changed(tab: Tab, old: &SettingsSnapshot, next: &SettingsSnaps
                 || a.speech.tts_model != b.speech.tts_model
                 || a.speech.voice_set != b.speech.voice_set
                 || a.voice != b.voice
+                || (b.speech.tts.backend == TtsBackend::Telegram
+                    && a.interface.hide_private != b.interface.hide_private)
         }
         Tab::Section(Area::Games) => {
             a.game_link != b.game_link

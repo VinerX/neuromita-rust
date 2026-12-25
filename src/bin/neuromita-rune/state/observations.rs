@@ -105,6 +105,11 @@ impl State {
         matches!(self.mount().settings(), Some(Tab::Section(area)) if areas.contains(&area))
     }
 
+    pub(in crate::desktop) fn character_debug_mounted(&self) -> bool {
+        self.settings_observe(&[SettingsArea::Characters])
+            && self.settings_section_open("characters-debug", false)
+    }
+
     pub(in crate::desktop) fn sandbox_debug_mounted(&self) -> bool {
         self.mount().page() == Some(Page::Sandbox)
             && self.sandbox_ui.inspector_open()
@@ -339,15 +344,7 @@ impl State {
             | Update::MemoryRecallResult(..)
             | Update::CharacterHistoryAction(..)
             | Update::CharacterHistory(..) => self.settings_observe(&[Area::Characters]),
-            Update::CharacterDebug { .. } => {
-                self.settings_observe(&[Area::Characters])
-                    && self
-                        .settings_ui
-                        .expanded
-                        .get("characters-debug")
-                        .copied()
-                        .unwrap_or(false)
-            }
+            Update::CharacterDebug { .. } => self.character_debug_mounted(),
             Update::GraphCapability(_) => {
                 self.settings_observe(&[Area::Characters])
                     && self

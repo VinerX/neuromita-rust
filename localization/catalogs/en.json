@@ -951,8 +951,8 @@
     "translation": "Hide private data"
   },
   "settings.general.hide-private-note": {
-    "source": "Скрывает номер телефона, API ID и API Hash в настройках Telegram. Пароль всегда скрыт.",
-    "translation": "Masks the phone number, API ID and API hash in Telegram settings. The password stays hidden."
+    "source": "Скрывает номер телефона, API ID и API Hash в настройках Telegram. Пароль по умолчанию скрыт. Чтобы показать его, нажмите на значок глаза.",
+    "translation": "Masks the phone number, API ID and API hash in Telegram settings. The password is hidden by default. Click the eye icon to show it."
   },
   "settings.general.ipc": {
     "source": "Локальное IPC-управление",

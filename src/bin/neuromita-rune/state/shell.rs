@@ -257,6 +257,121 @@ mod tests {
     use neuromita::audio::controller::{SpeechSessionPhase, SpeechSessionSnapshot};
 
     #[test]
+    fn character_debug_navigation_requests_only_visible_selection() {
+        use neuromita::character::CharacterId::{Cappie, Crazy, Kind};
+        let (mut state, mut rx) = State::fixture_with_command_channel();
+        state.connection = Connection::Connected("fixture".into());
+        state.settings = Some(crate::desktop::settings_state::fixture());
+        state.api_ui.observe(crate::desktop::api_state::fixture());
+        state.selection = Some(neuromita::presentation::ChatSelection {
+            character: Kind,
+            revision: 1,
+        });
+        let tab = Tab::Section(SettingsArea::Characters);
+        assert!(state.navigate_settings(tab));
+        assert_eq!(state.character_profile_read().selected(), Kind);
+        state.character_select(Cappie);
+        assert!(rx.try_recv().is_err());
+
+        let open = state
+            .settings_section_read("characters-debug", false)
+            .binding
+            .unwrap();
+        state.settings_section_intent(open);
+        state.settings_section_intent(open);
+        assert!(matches!(rx.try_recv(), Ok(Command::DebugSelect(Cappie))));
+        assert!(rx.try_recv().is_err());
+        state.character_select(Crazy);
+        assert!(matches!(rx.try_recv(), Ok(Command::DebugSelect(Crazy))));
+        state.navigate(Page::Home);
+        assert!(state.navigate_settings(tab));
+        assert!(matches!(rx.try_recv(), Ok(Command::DebugSelect(Crazy))));
+        state.set_settings_section_open("characters-debug", false);
+        state.navigate(Page::Home);
+        assert!(state.navigate_settings(tab));
+        state.settings_section_intent(open);
+        assert!(!state.character_debug_mounted());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    #[ignore = "headless Rune navigation timings, run alone with --nocapture"]
+    fn rune_navigation_first_and_repeat_frames() {
+        use crate::desktop::{api_state, desktop_spec, hub_fixture, settings_state};
+        use std::time::Instant;
+
+        let mut rt = rune::App::new(desktop_spec())
+            .init(|| {
+                let mut state = State::fixture();
+                let settings = settings_state::fixture();
+                state.observe_standard(&settings.values);
+                state.settings = Some(settings);
+                state.hub = hub_fixture::fixture();
+                let catalog = api_state::fixture();
+                state.characters_ui.observe(&catalog, vec![]);
+                state.api_ui.observe(catalog);
+                state
+            })
+            .headless_runtime((1440.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+
+        let pages = Page::ALL
+            .into_iter()
+            .filter(|p| *p != Page::Home)
+            .map(|page| {
+                let key = if page == Page::Sandbox {
+                    "page-sandbox".to_owned()
+                } else {
+                    format!("active-page-{}", page.key())
+                };
+                (Page::Home, None, page, key)
+            });
+        let tabs = Tab::all().filter(|t| *t != Tab::General).map(|tab| {
+            (
+                Page::Settings,
+                Some(tab),
+                Page::Settings,
+                format!("settings-section-{}", tab.key()),
+            )
+        });
+        for (source, tab, page, key) in pages.chain(tabs) {
+            for visit in 1..=2 {
+                rt.update(|s, _| {
+                    if source == Page::Settings {
+                        assert!(s.navigate_settings(Tab::General));
+                    } else {
+                        s.navigate(source);
+                    }
+                });
+                rt.frame(0.016);
+                rt.settle_all();
+                rt.frame(0.016);
+                let before = rt.stats.rebuilds;
+                let start = Instant::now();
+                rt.update(|s, _| match tab {
+                    Some(tab) => s.settings_tab_intent(s.settings_navigation().unwrap().lease, tab),
+                    None => s.navigate(page),
+                });
+                let update = start.elapsed();
+                rt.frame(0.016);
+                let first = start.elapsed();
+                let rebuilds = rt.stats.rebuilds - before;
+                rt.settle_all();
+                rt.frame(0.016);
+                assert_eq!(rt.state.mount().page(), Some(page));
+                assert!(rt.presented(&key).is_some(), "{key}");
+                eprintln!(
+                    "{key} visit={visit} update_us={} frame_us={} rebuilds={rebuilds}",
+                    update.as_micros(),
+                    (first - update).as_micros()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn settings_deep_link_enters_only_target_surface() {
         let (mut state, mut rx) = State::fixture_with_command_channel();
         state.connection = Connection::Connected("fixture".into());

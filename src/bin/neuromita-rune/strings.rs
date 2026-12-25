@@ -1186,7 +1186,7 @@ pub fn ref_settings_general_hide_private() -> LocalizedText {
 pub fn ref_settings_general_hide_private_note() -> LocalizedText {
     i18n(
         "settings.general.hide-private-note",
-        "Скрывает номер телефона, API ID и API Hash в настройках Telegram. Пароль всегда скрыт.",
+        "Скрывает номер телефона, API ID и API Hash в настройках Telegram. Пароль по умолчанию скрыт. Чтобы показать его, нажмите на значок глаза.",
     )
 }
 pub fn ref_settings_general_ipc() -> LocalizedText {

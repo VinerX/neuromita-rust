@@ -461,6 +461,7 @@ impl State {
             let epoch = self.settings_ui.disclosure_epochs.entry(key).or_default();
             *epoch = epoch.checked_add(1).expect("section generation exhausted");
             match key {
+                "characters-debug" if open => self.refresh_character_debug(),
                 "characters-danger" => self.characters_ui.global.dismiss(),
                 "characters-prompt" | "characters-provider" => {
                     self.retire_character_profile_surface()

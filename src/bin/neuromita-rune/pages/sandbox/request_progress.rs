@@ -1,7 +1,7 @@
 //! Request-local presentation; accepted messages still come exclusively from Timeline.
 use super::{character_avatar, icon_button, local};
 use crate::desktop::{
-    features::chat::RequestPhase,
+    features::chat::{RequestPhase, RequestVisual},
     settings_kit as sk,
     state::{RequestIntent, State},
     strings,
@@ -31,54 +31,69 @@ fn phase_text(s: &State, phase: RequestPhase) -> String {
     }
 }
 
-fn game_request(s: &State) -> Option<&crate::desktop::features::chat::RequestVisual> {
-    if !s.sandbox_connected() || s.sandbox_live() {
-        return None;
+fn game_requests(s: &State) -> impl DoubleEndedIterator<Item = &RequestVisual> {
+    let visible = s.sandbox_connected() && !s.sandbox_live();
+    s.chat()
+        .conversation()
+        .game_requests(s.all_mitas_history())
+        .filter(move |_| visible)
+}
+
+pub(super) fn pending_replies(s: &State) -> impl Iterator<Item = (&RequestVisual, &str)> {
+    game_requests(s).filter_map(|request| Some((request, request.game_text()?)))
+}
+
+pub(super) fn game_texts(s: &State) -> impl Iterator<Item = El> + '_ {
+    let replies: Vec<_> = pending_replies(s).collect();
+    let mut counts = std::collections::HashMap::new();
+    for (request, _) in &replies {
+        let suffix = request.id.0.as_u128() as u32;
+        *counts.entry((request.character, None)).or_insert(0) += 1;
+        *counts.entry((request.character, Some(suffix))).or_insert(0) += 1;
     }
-    s.chat().conversation().game_request(s.all_mitas_history())
+    replies.into_iter().map(move |(request, text)| {
+        let mut name = s.t(character_definition(request.character).name);
+        if counts[&(request.character, None)] > 1 {
+            let suffix = request.id.0.as_u128() as u32;
+            name = if counts[&(request.character, Some(suffix))] == 1 {
+                format!("{name} · #{suffix:08x}")
+            } else {
+                format!("{name} · #{}", request.id.0.simple())
+            };
+        }
+        game_text(s, request, name, text)
+    })
 }
 
-pub(super) fn pending_reply(
-    s: &State,
-) -> Option<(&crate::desktop::features::chat::RequestVisual, &str)> {
-    let request = game_request(s)?;
-    Some((request, request.game_text()?))
-}
-
-pub(super) fn game_text(s: &State) -> Option<El> {
-    let (request, text) = pending_reply(s)?;
+fn game_text(s: &State, request: &RequestVisual, name: String, text: &str) -> El {
     let body = col()
         .min_w(0.0)
         .gap(5.0)
         .child(
-            label(
-                s.t(character_definition(request.character).name),
-                12.0,
-                700.0,
-                "#FF8FC8",
-            )
-            .wrap(),
+            label(name, 12.0, 700.0, "#FF8FC8")
+                .key(format!("game-pending-name-{}", request.id.0))
+                .wrap(),
         )
         .child(
             label(text, super::messages::font(s), 400.0, TEXT)
-                .key("game-pending-text")
+                .key(format!("game-pending-text-{}", request.id.0))
                 .wrap_anywhere()
                 .selectable(true),
         );
-    Some(
-        row()
-            .key(format!("game-pending-{}", request.id.0))
-            .w_full()
-            .gap(9.0)
-            .items_start()
-            .child(character_avatar(s, request.character, 30.0))
-            .child(super::messages::bubble_limit(s, body, 0.0))
-            .child(spacer()),
-    )
+    row()
+        .key(format!("game-pending-{}", request.id.0))
+        .w_full()
+        .gap(9.0)
+        .items_start()
+        .child(character_avatar(s, request.character, 30.0))
+        .child(super::messages::bubble_limit(s, body, 0.0))
+        .child(spacer())
 }
 
 pub(super) fn game_status(s: &State) -> Option<El> {
-    let request = game_request(s)?;
+    let request = game_requests(s)
+        .rfind(|r| r.game_text().is_some())
+        .or_else(|| game_requests(s).next_back())?;
     let name = s.t(character_definition(request.character).name);
     Some(
         row()
