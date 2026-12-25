@@ -1369,22 +1369,20 @@ mod tests {
         .unwrap();
         let encoded = serde_json::to_value(encode(context, &template)).unwrap();
         let user = encoded["contents"].as_array().unwrap();
-        assert_eq!(user.len(), 4);
-        assert_eq!(user[2]["role"], "model");
+        assert_eq!(user.len(), 3);
+        assert_eq!(user[0]["parts"][0]["text"], "Why did the door open?");
+        assert_eq!(user[1]["role"], "model");
         assert!(
-            user[2]["parts"][0]["text"]
+            user[1]["parts"][0]["text"]
                 .as_str()
                 .unwrap()
                 .starts_with("[Current State]")
         );
-        let world = user[0]["parts"][0]["text"].as_str().unwrap();
-        assert!(world.contains("Событие, вызвавшее текущую реакцию"));
-        assert!(world.contains("UnityEvent"));
-        assert!(world.contains("door opened"));
-        assert_eq!(user[0]["role"], "user");
-        assert_eq!(user[1]["parts"][0]["text"], "Why did the door open?");
-        let last = user[3]["parts"][0]["text"].as_str().unwrap();
-        assert!(last.contains("отмеченное событие"));
+        assert_eq!(user[2]["role"], "user");
+        let last = user[2]["parts"][0]["text"].as_str().unwrap();
+        assert!(last.contains("UnityEvent"));
+        assert!(last.contains("door opened"));
+        assert!(last.contains("Earlier event"));
         assert!(last.contains("Comment on the event"));
         assert_eq!(encoded.to_string().matches("door opened").count(), 1);
         assert!(!encoded.to_string().contains("only KindMita knows"));

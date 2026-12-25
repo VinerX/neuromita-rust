@@ -42,7 +42,7 @@ pub(super) fn view(s: &State) -> El {
         .child(row().w_full().gap(8.0).items_center().child(sk::line_edit_opt(&draft.directory,"dataset-directory","Dataset directory","".into(),edit,move|s:&mut State|s.dataset_draft_edit(scope,false)).grow(1.0).min_w(0.0))
             .child(sk::button_enabled("dataset-folder",local(s,"Выбрать папку","Choose folder"),None,false,edit&&!u.folder_pending(), std::convert::identity).on_press(move|s:&mut State,tx: &mut rune::Tx|if s.dataset_admits(scope){s.choose_dataset_folder(tx)}else{tx.live_only()}).build()))
         .child(row().w_full().items_center().gap(8.0).child(sk::ink(local(s,"Ограничить число записей","Limit stored records")).grow(1.0).wrap()).child(sk::switch_control("dataset-limit",local(s,"Лимит записей","Record limit"),draft.limited,edit,move|s|s.toggle_dataset_draft(scope,true))))
-        .children(draft.limited.then(||sk::field_row(local(s,"Максимум записей","Maximum records"),sk::line_edit_opt(&draft.max_records,"dataset-max-records","Max records","10000".into(),edit,move|s:&mut State|s.dataset_draft_edit(scope,true)))))
+        .child(sk::field_row(local(s,"Максимум записей","Maximum records"),sk::line_edit_opt(&draft.max_records,"dataset-max-records","Max records","10000".into(),edit,move|s:&mut State|s.dataset_draft_edit(scope,true))))
         .children(draft.limited.then(||note(s,"При превышении лимита старые записи удаляются при сборе новых.","On exceeding the limit, older records are removed during collection.")))
         .children(draft.conflict.then(||label(local(s,"Конфигурация изменена извне. Сбросьте черновик.","Configuration changed externally. Reload the draft."),12.0,400.0,DANGER).wrap()))
         .children(draft.value().err().map(|e|label(e,12.0,400.0,DANGER).wrap()))

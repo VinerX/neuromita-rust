@@ -2230,8 +2230,14 @@ async fn queued_reaction_uses_newer_known_player_message_at_dispatch() {
     assert!(user.contains(&"Why did you open the door?"));
     assert!(user.iter().any(|text| text.contains("React to the door")));
     assert!(
+        user.last()
+            .is_some_and(|text| text.contains("Событие, вызвавшее текущую реакцию")
+                && text.contains("door opened"))
+    );
+    assert!(
         user.iter()
-            .any(|text| text.contains("отреагировать на отмеченное событие"))
+            .position(|text| text.contains("Why did you open the door?"))
+            .is_some_and(|index| index < user.len() - 1)
     );
     assert_eq!(
         user.iter()

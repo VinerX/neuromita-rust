@@ -409,7 +409,8 @@ impl DatasetFeature {
             return None;
         }
         if limit {
-            self.draft.limited.then_some(&mut self.draft.max_records)
+            self.draft.limited = true;
+            Some(&mut self.draft.max_records)
         } else {
             Some(&mut self.draft.directory)
         }
@@ -637,6 +638,35 @@ mod tests {
         };
         assert!(ui.observe_query(ticket, Ok(Box::new(view))));
         ui
+    }
+
+    #[test]
+    fn editing_record_limit_enables_retention_and_allows_opting_out() {
+        let mut ui = observed();
+        let epoch = ui.epoch();
+        ui.edit_draft(epoch, false)
+            .unwrap()
+            .replace_text(std::env::temp_dir().display().to_string());
+        ui.edit_draft(epoch, true).unwrap().replace_text("2500");
+        assert_eq!(
+            ui.draft()
+                .value()
+                .unwrap()
+                .retention
+                .max_records()
+                .unwrap()
+                .to_string(),
+            "2500"
+        );
+        ui.toggle_draft(epoch, true);
+        assert!(
+            ui.draft()
+                .value()
+                .unwrap()
+                .retention
+                .max_records()
+                .is_none()
+        );
     }
 
     #[test]

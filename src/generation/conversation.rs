@@ -159,7 +159,7 @@ pub(crate) fn project_history_window(
         history_markers: false,
         ..Default::default()
     };
-    timed_history(
+    let (messages, target_index) = timed_history(
         view,
         listener,
         target,
@@ -167,7 +167,8 @@ pub(crate) fn project_history_window(
         current_observation,
         policy,
         &mut Default::default(),
-    )
+    );
+    (messages, target_index.is_some())
 }
 
 fn timed_history(
@@ -178,7 +179,7 @@ fn timed_history(
     current_observation: Option<EventId>,
     timing: crate::settings::DialogueTiming,
     clock: &mut super::turn_context::HistoryClock,
-) -> (Vec<LlmMessage>, bool) {
+) -> (Vec<LlmMessage>, Option<usize>) {
     let context_entries = view.context_entries();
     let target_id = target.map(|(id, _)| id);
     let feedback = collect_action_feedback(&context_entries);
@@ -198,7 +199,7 @@ fn timed_history(
             || index + 1 < entries.len()
     });
     let mut messages = Vec::with_capacity(entries.len());
-    let mut target_present = false;
+    let mut target_index = None;
     for entry in entries {
         if let (Some(window), ContextEntry::Message(message)) = (window, entry)
             && Some(message.event_id) != current_observation
@@ -296,7 +297,7 @@ fn timed_history(
             clock.observe(timing, at, Some(id) == target_id, marker, &mut text);
         }
         if Some(id) == target_id {
-            target_present = true;
+            target_index = Some(messages.len());
             if focus_needs_marker {
                 let label = match target.map(|(_, intent)| intent) {
                     Some(TurnIntent::React(_)) => "Событие, вызвавшее текущую реакцию",
@@ -310,7 +311,7 @@ fn timed_history(
         }
         messages.push(LlmMessage { role, text, source });
     }
-    (messages, target_present)
+    (messages, target_index)
 }
 
 #[derive(Clone, Copy)]
@@ -607,7 +608,7 @@ impl LlmConversation {
         if profile.visual_novel {
             timing.history_markers = false;
         }
-        let (mut messages, target_present) = timed_history(
+        let (mut messages, target_index) = timed_history(
             &context.view,
             context.character_id,
             focus,
@@ -616,6 +617,25 @@ impl LlmConversation {
             timing,
             &mut clock,
         );
+        let target_present = target_index.is_some();
+        // Keep a queued event once, with its source. Its position is known even for
+        // world events, which have no attachment source.
+        let reaction_event = match (context.focus.intent, target_index) {
+            (TurnIntent::React(_), Some(index)) => {
+                let older = index + 1 < messages.len();
+                let mut event = messages.remove(index);
+                event.role = LlmRole::User;
+                if older {
+                    event
+                        .text
+                        .push_str("\nEarlier event. Account for subsequent history.");
+                }
+                event.text.push('\n');
+                event.text.push_str(&context.current_input);
+                Some(event)
+            }
+            _ => None,
+        };
         // Keep the latest player turn intact, including its attachment origin.
         // Replies to earlier messages retain the original chronology and focus marker.
         let current_player = match context.focus.intent {
@@ -748,6 +768,7 @@ impl LlmConversation {
         }
 
         messages.extend(current_player);
+        messages.extend(reaction_event);
         let task = match context.focus.intent {
             TurnIntent::Reply(_)
                 if target_present
@@ -762,12 +783,8 @@ impl LlmConversation {
             TurnIntent::Reply(_) => {
                 Some("Текущая задача — ответить на указанное известное сообщение.".to_owned())
             }
-            TurnIntent::React(_) => Some(if target_present {
-                format!(
-                    "Текущая задача — отреагировать на отмеченное событие. Учитывай более поздние известные сведения.\n{}",
-                    context.current_input
-                )
-            } else if let Some(cause) = &context.focus.reaction {
+            TurnIntent::React(_) if target_present => None,
+            TurnIntent::React(_) => Some(if let Some(cause) = &context.focus.reaction {
                 format!(
                     "Текущая задача — реакция на известное событие ({:?}): {}.\n{}",
                     cause.kind,
@@ -874,7 +891,7 @@ mod tests {
             Default::default(),
             &mut clock,
         );
-        assert!(found);
+        assert!(found.is_some());
         assert_eq!(clock.last_ms, Some(8 * 3_600_000));
         assert_eq!(history.len(), 4);
         assert!(history[1].text.starts_with("[Gap: 4 hours] "));
