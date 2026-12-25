@@ -707,7 +707,7 @@ pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
             "MITA_CAMERA_USE_FILE_TRANSFER": false,
             "IMAGE_TRANSPORT_MODE": "socket",
             "MIC_ACTIVE": asr.enabled,
-            "MIC_INSTANT_SENT": asr.instant_send,
+            "MIC_INSTANT_SENT": asr.auto_send_delay().is_some(),
             "MIC_MUTE_WHILE_SPEAKING": asr.pause_while_speaking,
             "ASR_INPUT_MODE": match asr.input_mode.as_str() {
                 "push_to_talk" => "ptt",

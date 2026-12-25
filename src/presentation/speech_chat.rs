@@ -4,7 +4,6 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use tokio::sync::{Notify, mpsc, watch};
@@ -621,12 +620,7 @@ impl SpeechChatPresenter {
         let Ok((combined, revision)) = outcome else {
             return;
         };
-        if preferences.instant_send {
-            let delay = if preferences.delayed_send {
-                Duration::from_millis(u64::from(preferences.send_delay_ms))
-            } else {
-                Duration::ZERO
-            };
+        if let Some(delay) = preferences.auto_send_delay() {
             let owner = self.clone();
             tokio::spawn(async move {
                 tokio::select! {
@@ -650,7 +644,7 @@ impl SpeechChatPresenter {
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
                 let scope = self.selection.scope();
                 let (current, current_epoch) = self.settings.asr.policy_stamp();
-                if !current.instant_send
+                if current.auto_send_delay().is_none()
                     || current_epoch != policy_epoch
                     || state.revision != revision
                     || state.per_roster.get(&scope.roster) != Some(&text)
@@ -783,6 +777,7 @@ mod tests {
         voice::{AudioArtifact, AudioFormat},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[derive(Default)]
     struct RecordingPlayback(AtomicUsize);

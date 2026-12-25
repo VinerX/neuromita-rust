@@ -87,6 +87,19 @@ pub enum AsrRecognitionMode {
     Streaming,
 }
 
+impl AsrPreferences {
+    /// None keeps a draft. Zero submits immediately. Preserve the saved delay while disabled.
+    pub fn auto_send_delay(&self) -> Option<std::time::Duration> {
+        self.instant_send.then(|| {
+            if self.delayed_send {
+                std::time::Duration::from_millis(u64::from(self.send_delay_ms))
+            } else {
+                std::time::Duration::ZERO
+            }
+        })
+    }
+}
+
 impl Default for AsrPreferences {
     fn default() -> Self {
         Self {

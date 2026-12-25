@@ -75,12 +75,13 @@ impl CaptureKey {
     }
 
     fn text(&self, text: String, preferences: &AsrPreferences) -> Value {
+        let delay = preferences.auto_send_delay();
         json!({
             "type": "asr_text", "session_id": self.session,
             "press_generation": self.press, "capture_id": self.id.simple().to_string(),
             "id": self.id.simple().to_string(), "revision": 1, "final": true,
-            "text": text, "autosend": preferences.instant_send,
-            "delay_sec": if preferences.delayed_send { f64::from(preferences.send_delay_ms) / 1000.0 } else { 0.0 },
+            "text": text, "autosend": delay.is_some(),
+            "delay_sec": delay.unwrap_or_default().as_secs_f64(),
         })
     }
 }
@@ -436,5 +437,22 @@ mod tests {
         assert_eq!(frame["final"], true);
         assert_eq!(frame["autosend"], true);
         assert_eq!(frame["delay_sec"], 3.0);
+        for (auto, delayed, seconds) in [
+            (false, true, 0.0),
+            (false, false, 0.0),
+            (true, false, 0.0),
+            (true, true, 2.75),
+        ] {
+            let settings = AsrPreferences {
+                instant_send: auto,
+                delayed_send: delayed,
+                send_delay_ms: 2750,
+                ..Default::default()
+            };
+            let frame = key.text("speech".into(), &settings);
+            assert_eq!(frame["autosend"], auto);
+            assert_eq!(frame["delay_sec"], seconds);
+            assert_eq!(settings.send_delay_ms, 2750);
+        }
     }
 }

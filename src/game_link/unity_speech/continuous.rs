@@ -71,6 +71,7 @@ impl SpeechConversation for ContinuousConversation {
                             "game transcript exceeded the capture limit".into(),
                         ));
                     }
+                    let delay = self.preferences.auto_send_delay();
                     deliver(
                         &self.output,
                         &self.connection,
@@ -80,10 +81,8 @@ impl SpeechConversation for ContinuousConversation {
                             "id": ticket.id().simple().to_string(),
                             "text": text,
                             "final": true,
-                            "autosend": self.preferences.instant_send,
-                            "delay_sec": if self.preferences.delayed_send {
-                                f64::from(self.preferences.send_delay_ms) / 1000.0
-                            } else { 0.0 },
+                            "autosend": delay.is_some(),
+                            "delay_sec": delay.unwrap_or_default().as_secs_f64(),
                         }),
                     );
                     Ok(())
