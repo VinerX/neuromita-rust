@@ -380,10 +380,53 @@ fn forgotten_recall_and_ttl_survive_sqlite_reopen_without_duplicate_expiration()
 }
 
 #[test]
-fn expiry_follows_forks_and_replays_only_the_committed_tail() {
-    use super::{domain::BranchId, memory_expiry::MemoryExpiry};
+fn semantic_refresh_shares_expiry_tail_and_rejects_stale_turns() {
+    use super::{domain::TimelineError, memory_expiry::MemoryProjection};
     let mut timeline = SessionTimeline::new();
-    let mut pass = MemoryExpiry::default();
+    let mut pass = MemoryProjection::default();
+    let mut record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "timer");
+    record.expires_at_unix_ms = Some(100);
+    append_memory(&mut timeline, record.clone());
+    let capture = |timeline: &SessionTimeline, actor| {
+        timeline
+            .capture_turn(actor, None, timeline.anchor())
+            .unwrap()
+    };
+    let before = capture(&timeline, CharacterId::Crazy);
+    assert_eq!(pass.run(&mut timeline, 99), Ok(0));
+    assert_eq!(pass.replayed, 1);
+    assert_eq!(pass.snapshot(&timeline, before).unwrap(), vec![record]);
+    assert_eq!(pass.replayed, 0);
+    assert!(
+        pass.snapshot(&timeline, capture(&timeline, CharacterId::Kind))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(pass.replayed, 0);
+    assert_eq!(pass.run(&mut timeline, 100), Ok(1));
+    assert_eq!(
+        pass.snapshot(&timeline, before),
+        Err(TimelineError::ConcurrentWrite)
+    );
+    let after = capture(&timeline, CharacterId::Crazy);
+    let records = pass.snapshot(&timeline, after).unwrap();
+    assert_eq!(pass.replayed, 1);
+    let facts = timeline.read_prefix(timeline.anchor()).unwrap();
+    assert_eq!(
+        records,
+        super::character_projection::character_memories_at(&facts, CharacterId::Crazy)
+            .unwrap()
+            .all()
+    );
+    assert_eq!(pass.run(&mut timeline, 101), Ok(0));
+    assert_eq!(pass.replayed, 0);
+}
+
+#[test]
+fn expiry_follows_forks_and_replays_only_the_committed_tail() {
+    use super::{domain::BranchId, memory_expiry::MemoryProjection};
+    let mut timeline = SessionTimeline::new();
+    let mut pass = MemoryProjection::default();
     let mut record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "timer");
     record.expires_at_unix_ms = Some(100);
     append_memory(&mut timeline, record.clone());
@@ -432,7 +475,7 @@ fn expiry_observes_second_sqlite_writer_and_preserves_owners() {
     use super::{
         TimelineConfig,
         domain::{BranchId, SessionId},
-        memory_expiry::MemoryExpiry,
+        memory_expiry::MemoryProjection,
     };
     let path = std::env::temp_dir().join(format!("expiry-{}.db", uuid::Uuid::new_v4()));
     let session = SessionId::new();
@@ -448,7 +491,7 @@ fn expiry_observes_second_sqlite_writer_and_preserves_owners() {
     {
         let mut reader = open();
         let mut writer = open();
-        let mut pass = MemoryExpiry::default();
+        let mut pass = MemoryProjection::default();
         assert_eq!(pass.run(&mut reader, 99), Ok(0));
         for actor in [CharacterId::Crazy, CharacterId::Kind] {
             let mut record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "timer");
@@ -487,7 +530,7 @@ fn expiry_observes_second_sqlite_writer_and_preserves_owners() {
         assert_eq!(pass.run(&mut reader, 102), Ok(0));
         assert_eq!(pass.replayed, 0);
     }
-    assert_eq!(MemoryExpiry::default().run(&mut open(), 103), Ok(0));
+    assert_eq!(MemoryProjection::default().run(&mut open(), 103), Ok(0));
     std::fs::remove_file(path).unwrap();
 }
 
@@ -577,7 +620,7 @@ fn expiry_sqlite_idle_scale() {
     use super::{
         TimelineConfig,
         domain::{BranchId, SessionId},
-        memory_expiry::MemoryExpiry,
+        memory_expiry::MemoryProjection,
     };
     use std::time::Instant;
     let path = std::env::temp_dir().join(format!("expiry-scale-{}.db", uuid::Uuid::new_v4()));
@@ -619,7 +662,7 @@ fn expiry_sqlite_idle_scale() {
             );
         }
         let previous = start.elapsed();
-        let mut pass = MemoryExpiry::default();
+        let mut pass = MemoryProjection::default();
         let start = Instant::now();
         assert_eq!(pass.run(&mut timeline, 0), Ok(0));
         let cold = start.elapsed();

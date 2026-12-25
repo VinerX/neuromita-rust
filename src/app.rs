@@ -344,6 +344,7 @@ pub struct ApplicationLifecycle {
 /// occasional idle poll. Notifications only schedule a read; a foreign SQLite
 /// writer never has to deliver them. No provider request is made here.
 fn reconcile_semantic_knowledge(
+    projection: &crate::timeline::memory_expiry::SharedMemoryProjection,
     timeline: &Mutex<SessionTimeline>,
     knowledge: &KnowledgeRetrieval,
     character: CharacterId,
@@ -355,27 +356,16 @@ fn reconcile_semantic_knowledge(
     if !knowledge.needs_authoritative_refresh(character, turn) {
         return Ok(());
     }
-    let (_selection, anchor, world) = timeline
-        .selected_world_snapshot()
+    let memories = projection
+        .snapshot(&timeline, turn)
         .map_err(|error| error.to_string())?;
-    if anchor.through != turn.context_head {
-        return Err("Timeline moved while reconciling knowledge".into());
-    }
-    let memories = crate::timeline::character_projection::character_memories_at(&world, character)
-        .map_err(|error| error.to_string())?
-        .all();
-    let after = timeline
-        .capture_turn(character, None, timeline.anchor())
-        .map_err(|error| error.to_string())?;
-    if turn != after {
-        return Err("Timeline advanced during knowledge reconciliation".into());
-    }
     knowledge
         .refresh_authoritative(character, turn, &memories)
         .map_err(|error| error.to_string())
 }
 
 async fn run_semantic_knowledge_reconciler(
+    projection: crate::timeline::memory_expiry::SharedMemoryProjection,
     timeline: Arc<Mutex<SessionTimeline>>,
     knowledge: Arc<KnowledgeRuntime>,
     character: CharacterId,
@@ -396,7 +386,9 @@ async fn run_semantic_knowledge_reconciler(
         let Some(knowledge) = knowledge.try_read() else {
             continue;
         };
-        if let Err(error) = reconcile_semantic_knowledge(&timeline, &knowledge, character) {
+        if let Err(error) =
+            reconcile_semantic_knowledge(&projection, &timeline, &knowledge, character)
+        {
             tracing::warn!(%character, %error, "authoritative semantic cache refresh deferred");
         }
     }
@@ -1221,6 +1213,7 @@ impl ApplicationLifecycle {
                 )
             };
             owners.push(tokio::spawn(run_semantic_knowledge_reconciler(
+                characters.memory_projection.clone(),
                 Arc::clone(&timeline),
                 Arc::clone(&knowledge),
                 id,

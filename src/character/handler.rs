@@ -476,6 +476,7 @@ impl CharacterHandle {
 
 #[derive(Clone)]
 pub(crate) struct CharacterRegistry {
+    pub(crate) memory_projection: crate::timeline::memory_expiry::SharedMemoryProjection,
     timeline: Arc<Mutex<SessionTimeline>>,
     active: Arc<Mutex<PrimaryHandles>>,
     runtime: tokio::runtime::Handle,
@@ -587,14 +588,15 @@ impl CharacterRegistry {
             !interval.is_zero(),
             "memory maintenance interval must be positive"
         );
-        let mut expiry = crate::timeline::memory_expiry::MemoryExpiry::default();
+        let projection = crate::timeline::memory_expiry::SharedMemoryProjection::default();
         {
             let mut locked = timeline.lock().expect("timeline lock poisoned");
-            expiry
-                .run(&mut locked, Self::now_unix_ms())
+            projection
+                .expire(&mut locked, Self::now_unix_ms())
                 .expect("memory expiration maintenance must commit at startup");
         }
         let registry = Self {
+            memory_projection: projection.clone(),
             timeline: Arc::clone(&timeline),
             active: Arc::new(Mutex::new(PrimaryHandles::default())),
             runtime: tokio::runtime::Handle::current(),
@@ -622,7 +624,7 @@ impl CharacterRegistry {
                     _ = timer.tick() => {
                         let result = {
                             let mut timeline = timeline.lock().expect("timeline lock poisoned");
-                            expiry.run(&mut timeline, Self::now_unix_ms())
+                            projection.expire(&mut timeline, Self::now_unix_ms())
                         };
                         if let Err(error) = result {
                             tracing::warn!(%error, "periodic memory expiration pass failed");

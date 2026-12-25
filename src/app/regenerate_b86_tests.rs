@@ -123,6 +123,7 @@ async fn b86_local_context_reset_watcher_reconciles_cached_memory() {
     };
     let stop = CancellationToken::new();
     let task = tokio::spawn(run_semantic_knowledge_reconciler(
+        crate::timeline::memory_expiry::SharedMemoryProjection::default(),
         timeline.clone(),
         Arc::new(KnowledgeRuntime::for_test(knowledge.clone())),
         CharacterId::Crazy,
@@ -178,6 +179,7 @@ async fn b86_foreign_sqlite_memory_delete_evicted_while_owner_idle() {
     };
     let stop = CancellationToken::new();
     let task = tokio::spawn(run_semantic_knowledge_reconciler(
+        crate::timeline::memory_expiry::SharedMemoryProjection::default(),
         timeline.clone(),
         Arc::new(KnowledgeRuntime::for_test(knowledge.clone())),
         CharacterId::Crazy,
@@ -280,6 +282,7 @@ async fn b86_foreign_control_refreshes_idle_cache(mode: u8) {
     };
     let stop = CancellationToken::new();
     let task = tokio::spawn(run_semantic_knowledge_reconciler(
+        crate::timeline::memory_expiry::SharedMemoryProjection::default(),
         timeline.clone(),
         Arc::new(KnowledgeRuntime::for_test(knowledge.clone())),
         CharacterId::Crazy,

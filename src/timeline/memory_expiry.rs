@@ -1,35 +1,84 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use super::{
-    SessionTimeline,
+    ContextAnchor, SessionTimeline,
     character_projection::extend_memories,
     domain::{EventKind, TimelineError, TimelineFact},
     prefix::CommittedPrefix,
+    selection::TimelineTurn,
 };
-use crate::{identity::CharacterId, memory::CharacterMemories};
+use crate::{
+    identity::CharacterId,
+    memory::{CharacterMemories, MemoryRecord},
+};
 
-/// Private to one maintenance worker. No character receives another actor's projection.
+/// One per character registry. Callers hold the owning timeline before entering
+/// either operation. The projection lock never spans a retrieval cache update.
+#[derive(Clone, Default)]
+pub(crate) struct SharedMemoryProjection(Arc<Mutex<MemoryProjection>>);
+
+impl SharedMemoryProjection {
+    pub(crate) fn expire(
+        &self,
+        timeline: &mut SessionTimeline,
+        now: u64,
+    ) -> Result<usize, TimelineError> {
+        self.0
+            .lock()
+            .map_err(|_| TimelineError::Invalid("memory projection poisoned"))?
+            .run(timeline, now)
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        timeline: &SessionTimeline,
+        turn: TimelineTurn,
+    ) -> Result<Vec<MemoryRecord>, TimelineError> {
+        self.0
+            .lock()
+            .map_err(|_| TimelineError::Invalid("memory projection poisoned"))?
+            .snapshot(timeline, turn)
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct MemoryExpiry {
+pub(super) struct MemoryProjection {
     prefix: Option<CommittedPrefix>,
     books: BTreeMap<CharacterId, CharacterMemories>,
     #[cfg(test)]
     pub(super) replayed: usize,
 }
 
-impl MemoryExpiry {
-    pub(crate) fn run(
+impl MemoryProjection {
+    pub(super) fn snapshot(
         &mut self,
-        timeline: &mut SessionTimeline,
-        now: u64,
-    ) -> Result<usize, TimelineError> {
-        if !timeline.prepare_memory_maintenance()? {
-            *self = Self::default();
-            return Ok(0);
-        }
-        let selected = timeline.selection();
-        timeline.assert_selection(selected)?;
+        timeline: &SessionTimeline,
+        turn: TimelineTurn,
+    ) -> Result<Vec<MemoryRecord>, TimelineError> {
+        timeline.assert_selection(turn.selection)?;
         let at = timeline.anchor();
+        if at.through != turn.context_head {
+            return Err(TimelineError::ConcurrentWrite);
+        }
+        self.update(timeline, at)?;
+        if timeline.capture_turn(turn.character, turn.trigger, timeline.anchor())? != turn {
+            return Err(TimelineError::ConcurrentWrite);
+        }
+        Ok(self
+            .books
+            .get(&turn.character)
+            .map(CharacterMemories::all)
+            .unwrap_or_default())
+    }
+
+    fn update(
+        &mut self,
+        timeline: &SessionTimeline,
+        at: ContextAnchor,
+    ) -> Result<(), TimelineError> {
         let read = timeline.read_projection_prefix(at, self.prefix)?;
         if !read.extends {
             self.books.clear();
@@ -44,6 +93,23 @@ impl MemoryExpiry {
             self.replayed = read.facts.len();
         }
         self.prefix = Some(read.prefix);
+
+        Ok(())
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        timeline: &mut SessionTimeline,
+        now: u64,
+    ) -> Result<usize, TimelineError> {
+        if !timeline.prepare_memory_maintenance()? {
+            *self = Self::default();
+            return Ok(0);
+        }
+        let selected = timeline.selection();
+        timeline.assert_selection(selected)?;
+        let at = timeline.anchor();
+        self.update(timeline, at)?;
 
         // Only our own committed drafts may advance the expected head. A concurrent
         // writer invalidates the append and its facts are replayed on the next pass.
