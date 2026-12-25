@@ -1126,6 +1126,62 @@ impl CharacterHandler {
         }
     }
 
+    fn stale_preparation(
+        &self,
+        request: RequestId,
+        stage: &'static str,
+        reason: &'static str,
+    ) -> CharacterError {
+        tracing::warn!(target: "neuromita::diagnostics::context_preparation",
+            request_id = %request, character = %self.character.id, stage, reason,
+            "character context preparation invalidated");
+        CharacterError::StaleState
+    }
+
+    fn preparation_timeline_reason(error: &crate::timeline::domain::TimelineError) -> &'static str {
+        use crate::timeline::domain::TimelineError;
+
+        match error {
+            TimelineError::ConcurrentWrite => "concurrent_write",
+            TimelineError::NotFound => "not_found",
+            TimelineError::Conflict => "conflict",
+            TimelineError::Invalid(_) => "invalid",
+            TimelineError::Storage(_) => "storage",
+            TimelineError::SnapshotPublicationUncertain { .. } => "snapshot_publication_uncertain",
+        }
+    }
+
+    fn check_preparation_admission(
+        &self,
+        timeline: &SessionTimeline,
+        admission: TimelineAdmission,
+        request: RequestId,
+        stage: &'static str,
+    ) -> Result<(), CharacterError> {
+        use crate::timeline::domain::TimelineError;
+
+        timeline
+            .assert_admission(self.character.id, admission)
+            .map_err(|error| {
+                // Refine only a rejected admission using local evidence, without rereading storage.
+                let reason = match &error {
+                    TimelineError::ConcurrentWrite
+                        if timeline.selection() != admission.selection =>
+                    {
+                        "selection_changed"
+                    }
+                    TimelineError::ConcurrentWrite
+                        if *timeline.observe_context_epoch(self.character.id).borrow()
+                            != admission.context_epoch =>
+                    {
+                        "local_epoch_mismatch"
+                    }
+                    _ => Self::preparation_timeline_reason(&error),
+                };
+                self.stale_preparation(request, stage, reason)
+            })
+    }
+
     fn initialize_and_prepare(
         &mut self,
         request: RequestId,
@@ -1142,9 +1198,12 @@ impl CharacterHandler {
                 .lock()
                 .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
             self.assert_owner(&timeline)?;
-            timeline
-                .assert_admission(self.character.id, admission)
-                .map_err(|_| CharacterError::StaleState)?;
+            self.check_preparation_admission(
+                &timeline,
+                admission,
+                request,
+                "initialization_admission",
+            )?;
             if !matches!(at, ContextPosition::Latest) {
                 return Err(CharacterError::Internal(
                     "prompt initialization is not allowed at a historical anchor".into(),
@@ -1161,7 +1220,7 @@ impl CharacterHandler {
             )
             .map_err(|error| match error {
                 crate::timeline::domain::TimelineError::ConcurrentWrite => {
-                    CharacterError::StaleState
+                    self.stale_preparation(request, "initialize_memory", "concurrent_write")
                 }
                 crate::timeline::domain::TimelineError::Invalid(reason) => {
                     CharacterError::InvalidMemory(reason)
@@ -1170,7 +1229,13 @@ impl CharacterHandler {
             })?;
             let updated = timeline
                 .admission(self.character.id, admission.selection)
-                .map_err(|_| CharacterError::StaleState)?;
+                .map_err(|error| {
+                    self.stale_preparation(
+                        request,
+                        "refresh_admission",
+                        Self::preparation_timeline_reason(&error),
+                    )
+                })?;
             (updated, !edit.applied.is_empty())
         };
         let context = self.context_admitted(request, guidance, intent, at, updated_admission)?;
@@ -1196,7 +1261,7 @@ impl CharacterHandler {
 
     fn context_admitted(
         &mut self,
-        _request: RequestId,
+        request: RequestId,
         guidance: Arc<str>,
         intent: TurnIntent,
         at: ContextPosition,
@@ -1207,14 +1272,14 @@ impl CharacterHandler {
             .lock()
             .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
         self.assert_owner(&timeline)?;
-        timeline
-            .assert_admission(self.character.id, admission)
-            .map_err(|_| CharacterError::StaleState)?;
+        self.check_preparation_admission(&timeline, admission, request, "context_admission")?;
         let captured =
             timeline
                 .capture_context(self.character.id, at)
                 .map_err(|error| match error {
-                    ContextCaptureError::StaleKnowledge => CharacterError::StaleState,
+                    ContextCaptureError::StaleKnowledge => {
+                        self.stale_preparation(request, "capture_context", "stale_knowledge")
+                    }
                     ContextCaptureError::Invalid(reason) => CharacterError::Internal(reason),
                 })?;
         let anchor = captured.read_version.anchor;
@@ -1271,9 +1336,13 @@ impl CharacterHandler {
                 anchor,
             )
             .map_err(|error| CharacterError::Internal(error.to_string()))?;
-        timeline
-            .assert_turn(turn)
-            .map_err(|_| CharacterError::StaleState)?;
+        timeline.assert_turn(turn).map_err(|error| {
+            self.stale_preparation(
+                request,
+                "assert_turn",
+                Self::preparation_timeline_reason(&error),
+            )
+        })?;
         let variables = std::collections::BTreeMap::from([
             (
                 "CHARACTER_ID".to_owned(),
@@ -2587,6 +2656,123 @@ mod turn_tests {
         }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn context_preparation_distinguishes_stale_kind_reply_without_logging_content() {
+        use std::collections::BTreeMap;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        type Fields = BTreeMap<String, String>;
+
+        #[derive(Clone, Default)]
+        struct Events(Arc<Mutex<Vec<Fields>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() == "neuromita::diagnostics::context_preparation" {
+                    let mut fields = BTreeMap::new();
+                    event.record(
+                        &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                            fields.insert(field.name().to_owned(), format!("{value:?}"));
+                        },
+                    );
+                    self.0.lock().unwrap().push(fields);
+                }
+            }
+        }
+
+        let kind = CharacterId::Kind;
+        let mut handler = CharacterHandler::for_character(
+            Character::create(kind),
+            Arc::new(Mutex::new(SessionTimeline::new())),
+            GamePolicy::default(),
+            None,
+            None,
+        );
+        let input = EventId::new();
+        let (original, at, current, after_reset) = {
+            let mut timeline = handler.timeline.lock().unwrap();
+            timeline
+                .publish_player_message(kind, input, Arc::from("private-player-marker"))
+                .unwrap();
+            let selection = timeline.selection();
+            let original = timeline.admission(kind, selection).unwrap();
+            let at = timeline.anchor();
+            timeline
+                .reset_character_context(selection, kind, EventId::new())
+                .unwrap();
+            (
+                original,
+                at,
+                timeline.admission(kind, selection).unwrap(),
+                timeline.anchor(),
+            )
+        };
+        let events = Events::default();
+        let subscriber = tracing_subscriber::registry().with(events.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            for (admission, position, stage, reason) in [
+                (
+                    original,
+                    ContextPosition::Latest,
+                    "context_admission",
+                    "local_epoch_mismatch",
+                ),
+                (
+                    current,
+                    ContextPosition::At(at),
+                    "capture_context",
+                    "stale_knowledge",
+                ),
+            ] {
+                let request = RequestId::new();
+                let result = handler.context_admitted(
+                    request,
+                    Arc::from("private-guidance-marker"),
+                    TurnIntent::Reply(input),
+                    position,
+                    admission,
+                );
+                assert!(matches!(result, Err(CharacterError::StaleState)));
+                let captured = std::mem::take(&mut *events.0.lock().unwrap());
+                assert_eq!(captured.len(), 1);
+                let fields = &captured[0];
+                assert_eq!(fields.len(), 5);
+                assert!(fields["request_id"] == request.to_string());
+                assert!(fields["character"] == "Kind");
+                assert!(fields["stage"] == format!("{stage:?}"));
+                assert!(fields["reason"] == format!("{reason:?}"));
+                assert!(fields["message"] == "character context preparation invalidated");
+            }
+        });
+        assert_eq!(handler.timeline.lock().unwrap().anchor(), after_reset);
+    }
+
+    #[test]
+    fn context_preparation_omits_timeline_error_payloads() {
+        use crate::timeline::domain::TimelineError;
+
+        for (error, expected) in [
+            (TimelineError::Invalid("private-message-marker"), "invalid"),
+            (
+                TimelineError::Storage("private-secret-marker".into()),
+                "storage",
+            ),
+            (
+                TimelineError::SnapshotPublicationUncertain {
+                    destination: "private-path-marker".into(),
+                    cause: "private-cause-marker".into(),
+                },
+                "snapshot_publication_uncertain",
+            ),
+        ] {
+            assert!(CharacterHandler::preparation_timeline_reason(&error) == expected);
         }
     }
 

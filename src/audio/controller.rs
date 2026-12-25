@@ -264,7 +264,7 @@ impl SpeechCaptureConfig {
 }
 
 struct ActiveSession {
-    restart: SuspendedCapture,
+    restart: CaptureRequest,
     stop: CancellationToken,
     control: mpsc::Sender<SpeechControl>,
     task: JoinHandle<()>,
@@ -278,18 +278,30 @@ enum HoldOwner {
     Scoped(uuid::Uuid),
 }
 
+type CaptureFactory = dyn Fn(&SpeechCaptureConfig) -> Result<Box<dyn super::device::AudioCapture>, SpeechSessionError>
+    + Send
+    + Sync;
+
 #[derive(Clone)]
-pub struct SuspendedCapture {
-    epoch: uuid::Uuid,
+struct CaptureRequest {
     handler: SpeechInputHandler,
     stop: CancellationToken,
     config: SpeechCaptureConfig,
+    open: Arc<CaptureFactory>,
+}
+
+#[derive(Clone)]
+pub struct SuspendedCapture {
+    epoch: uuid::Uuid,
+    request: CaptureRequest,
+    hold: Arc<HoldOwner>,
 }
 
 pub struct SpeechSessionController {
     epoch: uuid::Uuid,
     sender: watch::Sender<SpeechSessionObservation>,
     active: Option<ActiveSession>,
+    suspended_hold: std::sync::Weak<HoldOwner>,
 }
 
 impl Default for SpeechSessionController {
@@ -303,8 +315,43 @@ impl Default for SpeechSessionController {
             epoch,
             sender,
             active: None,
+            suspended_hold: Default::default(),
         }
     }
+}
+
+fn report_capture_health(
+    sender: &watch::Sender<SpeechSessionObservation>,
+    capture_session_id: uuid::Uuid,
+    run_stop: &CancellationToken,
+    health: AsrCaptureHealth,
+) {
+    if run_stop.is_cancelled() {
+        return;
+    }
+    tracing::info!(target: CAPTURE_LOG_TARGET, %capture_session_id, ?health, "ASR stream health changed");
+    let unavailable = matches!(health, AsrCaptureHealth::Unavailable);
+    let last_error = match health {
+        AsrCaptureHealth::Recovering => Some("ASR recovering; recording remains open".to_owned()),
+        AsrCaptureHealth::Healthy => None,
+        AsrCaptureHealth::Unavailable => {
+            run_stop.cancel();
+            Some("ASR unavailable; reinitialize before another recording".to_owned())
+        }
+    };
+    sender.send_if_modified(|observation| {
+        if observation.generation != capture_session_id
+            || observation.snapshot.phase != SpeechSessionPhase::Listening
+        {
+            return false;
+        }
+        if unavailable {
+            observation.manual_hold = false;
+            observation.snapshot.phase = SpeechSessionPhase::Failed;
+        }
+        observation.snapshot.last_error = last_error;
+        true
+    });
 }
 
 impl SpeechSessionController {
@@ -378,22 +425,43 @@ impl SpeechSessionController {
         stop: CancellationToken,
         config: SpeechCaptureConfig,
         hold: Option<uuid::Uuid>,
-        setup_capture: impl FnOnce(
+        setup_capture: impl Fn(
             &SpeechCaptureConfig,
         )
-            -> Result<Box<dyn super::device::AudioCapture>, SpeechSessionError>,
+            -> Result<Box<dyn super::device::AudioCapture>, SpeechSessionError>
+        + Send
+        + Sync
+        + 'static,
     ) -> Result<(), SpeechCaptureError> {
         self.reap().await;
         if self.active.is_some() {
             return Err(SpeechCaptureError::AlreadyRunning);
         }
-        if stop.is_cancelled() {
+        let initial_hold = config.mode().initial_hold(hold)?;
+        self.start_session(
+            CaptureRequest {
+                handler,
+                stop,
+                config,
+                open: Arc::new(setup_capture),
+            },
+            initial_hold,
+        )
+    }
+
+    fn start_session(
+        &mut self,
+        restart: CaptureRequest,
+        initial_hold: HoldOwner,
+    ) -> Result<(), SpeechCaptureError> {
+        if restart.stop.is_cancelled() {
             return Err(SpeechCaptureError::Invalid(
                 "application is shutting down".into(),
             ));
         }
+        let config = &restart.config;
         let mode = config.mode();
-        let initial_hold = mode.initial_hold(hold)?;
+        self.suspended_hold = Default::default();
         self.epoch = uuid::Uuid::new_v4();
         self.publish(SpeechSessionSnapshot {
             phase: SpeechSessionPhase::Starting,
@@ -402,14 +470,8 @@ impl SpeechSessionController {
         let capture_session_id = self.epoch;
         let native_capture = config.native_host.is_some();
         let started = std::time::Instant::now();
-        let restart = SuspendedCapture {
-            epoch: self.epoch,
-            handler: handler.clone(),
-            stop: stop.clone(),
-            config: config.clone(),
-        };
         let setup = (|| {
-            let capture = setup_capture(&config)?;
+            let capture = (restart.open)(config)?;
             let segmenter =
                 SpeechSegmenter::new(EarshotVad::new(config.threshold), config.segment_config())?;
             Ok::<_, SpeechSessionError>((capture, segmenter))
@@ -441,7 +503,8 @@ impl SpeechSessionController {
             manual_hold: mode == CaptureMode::PushToTalk,
         });
         let sender = self.sender.clone();
-        let run_stop = stop.child_token();
+        let handler = restart.handler.clone();
+        let run_stop = restart.stop.child_token();
         let session_stop = run_stop.clone();
         tracing::info!(target: CAPTURE_LOG_TARGET, %capture_session_id, ?mode, native_capture, "capture listening");
         let span =
@@ -451,18 +514,7 @@ impl SpeechSessionController {
             let result = handler
                 .run_with_health(capture, segmenter, receive, run_stop.child_token(),
                     std::time::Duration::from_secs(30), |health| {
-                        if run_stop.is_cancelled() { return; }
-                        tracing::info!(target: CAPTURE_LOG_TARGET, %capture_session_id, ?health, "ASR stream health changed");
-                        let last_error = match health {
-                            AsrCaptureHealth::Recovering => Some("ASR recovering; recording remains open".to_owned()),
-                            AsrCaptureHealth::Healthy => None,
-                            AsrCaptureHealth::Unavailable => Some("ASR unavailable; reinitialize before another recording".to_owned()),
-                        };
-                        sender.send_if_modified(|observation| {
-                            if observation.generation != capture_session_id || observation.snapshot.phase != SpeechSessionPhase::Listening { return false; }
-                            observation.snapshot = SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, last_error };
-                            true
-                        });
+                        report_capture_health(&sender, capture_session_id, &run_stop, health);
                     })
                 .await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -473,7 +525,7 @@ impl SpeechSessionController {
                     elapsed_ms, cancelled = run_stop.is_cancelled(), "capture session finished"),
             }
             sender.send_if_modified(|observation| {
-                if observation.generation != capture_session_id { return false; }
+                if observation.generation != capture_session_id || observation.snapshot.phase == SpeechSessionPhase::Failed { return false; }
                 observation.manual_hold = false;
                 observation.snapshot = match result {
                     Ok(()) => SpeechSessionSnapshot::default(),
@@ -495,6 +547,10 @@ impl SpeechSessionController {
 
     pub async fn press(&mut self, pressed: bool) -> Result<(), SpeechCaptureError> {
         self.reap().await;
+        if !pressed && self.suspended_hold.upgrade().is_some() {
+            self.stop().await;
+            return Ok(());
+        }
         let active = self.active.as_mut().ok_or(SpeechCaptureError::NotRunning)?;
         if active.restart.config.mode() == CaptureMode::GameHold {
             return Err(SpeechCaptureError::HoldConflict);
@@ -542,6 +598,10 @@ impl SpeechSessionController {
 
     pub(crate) async fn end_hold(&mut self, hold: uuid::Uuid) {
         self.reap().await;
+        if self.suspended_hold.upgrade().as_deref() == Some(&HoldOwner::Scoped(hold)) {
+            self.stop().await;
+            return;
+        }
         if let Some(active) = self.active.as_mut().filter(|active| {
             active.hold == HoldOwner::Scoped(hold)
                 && active.restart.config.mode() == CaptureMode::PushToTalk
@@ -579,24 +639,47 @@ impl SpeechSessionController {
 
     pub async fn suspend(&mut self) -> Option<SuspendedCapture> {
         self.reap().await;
-        let mut restart = self.active.as_ref()?.restart.clone();
+        let active = self.active.as_ref()?;
+        let mode = active.restart.config.mode();
+        let resumable = !mode.game_owned()
+            && (mode != CaptureMode::Radio || active.hold != HoldOwner::Released)
+            && !active.stop.is_cancelled()
+            && self.snapshot().phase == SpeechSessionPhase::Listening;
+        let restart = resumable.then(|| (active.restart.clone(), active.hold));
         self.stop().await;
-        if restart.config.mode().game_owned() {
-            return None;
-        }
-        restart.epoch = self.epoch;
-        Some(restart)
+        let (request, hold) = restart?;
+        let hold = Arc::new(hold);
+        // Keep releases effective only while the matching suspension still exists.
+        self.suspended_hold = Arc::downgrade(&hold);
+        Some(SuspendedCapture {
+            epoch: self.epoch,
+            request,
+            hold,
+        })
     }
 
     pub async fn resume(&mut self, suspended: SuspendedCapture) -> Result<(), SpeechCaptureError> {
         if suspended.epoch != self.epoch {
             return Err(SpeechCaptureError::StaleSuspension);
         }
-        self.start(suspended.handler, suspended.stop, suspended.config)
-            .await
+        self.start_session(suspended.request, *suspended.hold)
+    }
+
+    pub(crate) async fn stop_if_active(&mut self) {
+        if self.suspended_hold.upgrade().is_some()
+            || matches!(
+                self.snapshot().phase,
+                SpeechSessionPhase::Listening
+                    | SpeechSessionPhase::Starting
+                    | SpeechSessionPhase::Stopping
+            )
+        {
+            self.stop().await;
+        }
     }
 
     pub async fn stop(&mut self) {
+        self.suspended_hold = Default::default();
         self.epoch = uuid::Uuid::new_v4();
         if let Some(active) = self.active.take() {
             self.publish(SpeechSessionSnapshot {
@@ -652,6 +735,9 @@ pub fn playback(config: &SpeechCaptureConfig) -> Arc<dyn super::device::AudioPla
 }
 
 #[cfg(test)]
+pub(crate) use tests::{fixture_config_with_mode, start_fixture_with_config};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -667,14 +753,16 @@ mod tests {
         assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
     }
 
-    struct FixtureCapture(mpsc::Receiver<super::super::device::DeviceError>);
+    struct FixtureCapture(
+        Arc<tokio::sync::Mutex<mpsc::Receiver<super::super::device::DeviceError>>>,
+    );
     impl super::super::device::AudioCapture for FixtureCapture {
         fn next_frame(
             &mut self,
         ) -> super::super::device::DeviceFuture<'_, Option<super::super::vad::MonoPcm16Frame>>
         {
             Box::pin(async {
-                match self.0.recv().await {
+                match self.0.lock().await.recv().await {
                     Some(error) => Err(error),
                     None => Ok(None),
                 }
@@ -762,12 +850,16 @@ mod tests {
     }
 
     fn fixture_config() -> SpeechCaptureConfig {
+        fixture_config_with_mode("push_to_talk")
+    }
+
+    pub(crate) fn fixture_config_with_mode(mode: &str) -> SpeechCaptureConfig {
         let binary = std::env::current_exe().unwrap();
         SpeechCaptureConfig::from_preferences(
             &AsrPreferences {
                 audio_backend: "pulse".into(),
                 device_id: "fixture".into(),
-                input_mode: "push_to_talk".into(),
+                input_mode: mode.into(),
                 ..Default::default()
             },
             binary.clone(),
@@ -780,14 +872,23 @@ mod tests {
         owner: &mut SpeechSessionController,
         hold: Option<uuid::Uuid>,
     ) -> mpsc::Sender<super::super::device::DeviceError> {
+        start_fixture_with_config(owner, hold, fixture_config()).await
+    }
+
+    pub(crate) async fn start_fixture_with_config(
+        owner: &mut SpeechSessionController,
+        hold: Option<uuid::Uuid>,
+        config: SpeechCaptureConfig,
+    ) -> mpsc::Sender<super::super::device::DeviceError> {
         let (send, receive) = mpsc::channel(1);
+        let receive = Arc::new(tokio::sync::Mutex::new(receive));
         owner
             .start_with(
                 fixture_handler(),
                 CancellationToken::new(),
-                fixture_config(),
+                config,
                 hold,
-                |_| Ok(Box::new(FixtureCapture(receive))),
+                move |_| Ok(Box::new(FixtureCapture(receive.clone()))),
             )
             .await
             .unwrap();
@@ -890,17 +991,12 @@ mod tests {
     async fn one_shot_hold_is_owned_until_release_and_cannot_be_resumed() {
         let mut owner = SpeechSessionController::default();
         let hold = uuid::Uuid::new_v4();
-        let (_send, receive) = mpsc::channel(1);
-        owner
-            .start_with(
-                fixture_handler(),
-                CancellationToken::new(),
-                fixture_config().with_one_shot_hold(),
-                Some(hold),
-                |_| Ok(Box::new(FixtureCapture(receive))),
-            )
-            .await
-            .unwrap();
+        let _send = start_fixture_with_config(
+            &mut owner,
+            Some(hold),
+            fixture_config().with_one_shot_hold(),
+        )
+        .await;
         let mut observed = owner.observe();
         let stamp = observed.borrow_and_update().stamp();
         assert!(!observed.borrow().manual_hold);
@@ -929,17 +1025,12 @@ mod tests {
         .unwrap();
         assert_eq!(observed.borrow().generation, stamp.generation);
 
-        let (_send, receive) = mpsc::channel(1);
-        owner
-            .start_with(
-                fixture_handler(),
-                CancellationToken::new(),
-                fixture_config().with_one_shot_hold(),
-                Some(hold),
-                |_| Ok(Box::new(FixtureCapture(receive))),
-            )
-            .await
-            .unwrap();
+        let _send = start_fixture_with_config(
+            &mut owner,
+            Some(hold),
+            fixture_config().with_one_shot_hold(),
+        )
+        .await;
         assert!(owner.suspend().await.is_none());
         assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
     }
@@ -947,17 +1038,12 @@ mod tests {
     #[tokio::test]
     async fn game_voice_activity_is_restarted_only_by_the_game_owner() {
         let mut owner = SpeechSessionController::default();
-        let (_send, receive) = mpsc::channel(1);
-        owner
-            .start_with(
-                fixture_handler(),
-                CancellationToken::new(),
-                fixture_config().with_game_voice_activity(),
-                None,
-                |_| Ok(Box::new(FixtureCapture(receive))),
-            )
-            .await
-            .unwrap();
+        let _send = start_fixture_with_config(
+            &mut owner,
+            None,
+            fixture_config().with_game_voice_activity(),
+        )
+        .await;
         assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Listening);
         assert!(owner.suspend().await.is_none());
         assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
@@ -979,17 +1065,9 @@ mod tests {
             .await;
         assert!(matches!(result, Err(SpeechCaptureError::HoldConflict)));
         assert_eq!(owner.observation().stamp(), idle);
-        let (_send, receive) = mpsc::channel(1);
-        owner
-            .start_with(
-                fixture_handler(),
-                CancellationToken::new(),
-                fixture_config().with_voice_activity(),
-                None,
-                |_| Ok(Box::new(FixtureCapture(receive))),
-            )
-            .await
-            .unwrap();
+        let _send =
+            start_fixture_with_config(&mut owner, None, fixture_config().with_voice_activity())
+                .await;
         let listening = owner.observation();
         assert_eq!(listening.snapshot.phase, SpeechSessionPhase::Listening);
         assert!(!listening.manual_hold);
@@ -1026,6 +1104,145 @@ mod tests {
         assert!(matches!(
             owner.require_stamp(suspended).await,
             Err(SpeechCaptureError::StaleSession)
+        ));
+    }
+
+    #[tokio::test]
+    async fn suspension_restores_continuous_radio_and_push_to_talk_modes() {
+        for (mode, expected_hold) in [
+            ("continuous", HoldOwner::Released),
+            ("radio", HoldOwner::Unscoped),
+            ("push_to_talk", HoldOwner::Released),
+        ] {
+            let mut owner = SpeechSessionController::default();
+            let _send =
+                start_fixture_with_config(&mut owner, None, fixture_config_with_mode(mode)).await;
+            assert_eq!(owner.active.as_ref().unwrap().hold, expected_hold);
+            let suspended = owner.suspend().await.unwrap();
+            assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
+            owner.resume(suspended).await.unwrap();
+            assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Listening);
+            assert_eq!(owner.active.as_ref().unwrap().hold, expected_hold);
+            assert_eq!(owner.observation().manual_hold, mode == "push_to_talk");
+            owner.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn suspension_restores_manual_press_and_scoped_hold() {
+        let mut owner = SpeechSessionController::default();
+        let _capture = start_fixture(&mut owner, None).await;
+        owner.press(true).await.unwrap();
+        let suspended = owner.suspend().await.unwrap();
+        owner.resume(suspended).await.unwrap();
+        assert_eq!(owner.active.as_ref().unwrap().hold, HoldOwner::Unscoped);
+        owner.press(false).await.unwrap();
+        assert_eq!(owner.active.as_ref().unwrap().hold, HoldOwner::Released);
+
+        let hold = uuid::Uuid::new_v4();
+        let stamp = owner.observation().stamp();
+        owner.begin_hold(stamp, hold).await.unwrap();
+        let suspended = owner.suspend().await.unwrap();
+        owner.resume(suspended).await.unwrap();
+        assert_eq!(owner.active.as_ref().unwrap().hold, HoldOwner::Scoped(hold));
+        owner.end_hold(hold).await;
+        assert_eq!(owner.active.as_ref().unwrap().hold, HoldOwner::Released);
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn suspension_release_revokes_only_the_matching_hold() {
+        let mut owner = SpeechSessionController::default();
+        let id = uuid::Uuid::new_v4();
+        let _capture = start_fixture(&mut owner, Some(id)).await;
+        let suspended = owner.suspend().await.unwrap();
+        owner.end_hold(uuid::Uuid::new_v4()).await;
+        owner.resume(suspended).await.unwrap();
+        assert_eq!(owner.active.as_ref().unwrap().hold, HoldOwner::Scoped(id));
+
+        let suspended = owner.suspend().await.unwrap();
+        let duplicate = suspended.clone();
+        owner.end_hold(id).await;
+        for ticket in [suspended, duplicate] {
+            assert!(matches!(
+                owner.resume(ticket).await,
+                Err(SpeechCaptureError::StaleSuspension)
+            ));
+        }
+        assert!(owner.active.is_none());
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
+    }
+
+    #[tokio::test]
+    async fn suspension_release_prevents_manual_and_radio_reopen() {
+        for mode in ["push_to_talk", "radio"] {
+            let mut owner = SpeechSessionController::default();
+            let _capture =
+                start_fixture_with_config(&mut owner, None, fixture_config_with_mode(mode)).await;
+            if mode == "push_to_talk" {
+                owner.press(true).await.unwrap();
+            }
+            let suspended = owner.suspend().await.unwrap();
+            owner.press(false).await.unwrap();
+            assert!(matches!(
+                owner.resume(suspended).await,
+                Err(SpeechCaptureError::StaleSuspension)
+            ));
+            assert!(owner.active.is_none());
+        }
+
+        let mut owner = SpeechSessionController::default();
+        let _capture =
+            start_fixture_with_config(&mut owner, None, fixture_config_with_mode("radio")).await;
+        owner.press(false).await.unwrap();
+        assert!(owner.suspend().await.is_none());
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
+    }
+
+    #[tokio::test]
+    async fn suspension_unavailable_asr_cancels_capture_but_recovery_does_not() {
+        let mut owner = SpeechSessionController::default();
+        let _capture = start_fixture(&mut owner, None).await;
+        let stop = owner.active.as_ref().unwrap().stop.clone();
+        report_capture_health(
+            &owner.sender,
+            owner.epoch,
+            &stop,
+            AsrCaptureHealth::Recovering,
+        );
+        assert!(!stop.is_cancelled());
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Listening);
+        report_capture_health(
+            &owner.sender,
+            owner.epoch,
+            &stop,
+            AsrCaptureHealth::Unavailable,
+        );
+        assert!(stop.is_cancelled());
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Failed);
+        assert!(!owner.observation().manual_hold);
+        assert!(owner.suspend().await.is_none());
+        assert!(owner.active.is_none());
+    }
+
+    #[tokio::test]
+    async fn suspension_reopen_failure_is_terminal() {
+        let mut owner = SpeechSessionController::default();
+        let _capture = start_fixture(&mut owner, None).await;
+        let mut suspended = owner.suspend().await.unwrap();
+        suspended.request.open = Arc::new(|_| {
+            Err(super::super::device::DeviceError::Stopped("fixture loss".into()).into())
+        });
+        let duplicate = suspended.clone();
+        assert!(matches!(
+            owner.resume(suspended).await,
+            Err(SpeechCaptureError::Session(_))
+        ));
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Failed);
+        assert!(owner.active.is_none());
+        assert!(matches!(
+            owner.resume(duplicate).await,
+            Err(SpeechCaptureError::StaleSuspension)
         ));
     }
 

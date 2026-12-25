@@ -1,0 +1,274 @@
+use super::*;
+use neuromita::{
+    app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
+    game_link::GameLinkConfig,
+    generation::{
+        GenerationInput, GenerationPreset, GenerationProvider, ProviderFuture, ProviderKind,
+        ProviderTemplate, ResponseGenerator, StructuredResponse,
+        gemini::{GeminiTemplate, GenerationSettings},
+    },
+    settings::{SettingsApi, VoiceSettings},
+    voice::{VoiceError, VoiceFuture, VoiceOptions, VoiceProvider},
+};
+use serde_json::{Value, json};
+use std::{num::NonZeroUsize, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+    sync::Notify,
+    time::timeout,
+};
+
+const ANSWER: &str = "Ответ до окончания озвучки.";
+
+struct Model;
+
+impl GenerationProvider for Model {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Gemini
+    }
+
+    fn generate(&self, _: GenerationInput, _: ProviderTemplate) -> ProviderFuture<'_> {
+        Box::pin(async { Ok(StructuredResponse::spoken(ANSWER)) })
+    }
+}
+
+#[derive(Default)]
+struct DelayedVoice {
+    started: Notify,
+    release: Notify,
+}
+
+impl VoiceProvider for DelayedVoice {
+    fn synthesize(&self, text: Arc<str>, options: VoiceOptions) -> VoiceFuture<'_> {
+        Box::pin(async move {
+            assert_eq!(options.character, Some(CharacterId::Kind));
+            assert_eq!(&*text, ANSWER);
+            self.started.notify_one();
+            self.release.notified().await;
+            Err(VoiceError::Unavailable)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_reply_visible_in_rune_while_synthesis_is_blocked() {
+    let _serial = crate::CORE_TEST_MUTEX.lock().await;
+    let limit = NonZeroUsize::new(8).unwrap();
+    let deadline = Duration::from_secs(10);
+    let voice = Arc::new(DelayedVoice::default());
+    let mut config = ApplicationConfig::minimal(
+        GenerationPreset::new(ProviderTemplate::Gemini(
+            GeminiTemplate::google(
+                "test-model",
+                "test-key",
+                GenerationSettings::new(0.0, 128, deadline).unwrap(),
+            )
+            .unwrap(),
+        )),
+        ResponseGenerator::new([Arc::new(Model) as Arc<dyn GenerationProvider>]).unwrap(),
+        RuntimeLimits {
+            request_queue: limit,
+            discovery_buffer: limit,
+            character_commands: limit,
+            presenter_updates: limit,
+            retained_finished: limit,
+        },
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    config.voice = voice.clone();
+    config.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    SettingsApi::edit::<VoiceSettings>(|s| s.in_game = true).unwrap();
+    let api = app.presenter();
+    let scope = api.selection.scope();
+    assert_ne!(scope.selection.character, CharacterId::Kind);
+    let mut state = State::fixture();
+    state.preview = false;
+    state.connection = Connection::Connected("fixture".into());
+    state.settings = Some(crate::desktop::settings_state::fixture());
+    state.selection = Some(scope.selection);
+    state.navigate(Page::Sandbox);
+    let origin = state.origin().unwrap();
+    let mut rt = Runtime::new(
+        state,
+        crate::desktop::view,
+        (1120.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    rt.add_font(
+        include_bytes!("../../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice(),
+    );
+    let initial = api.conversation.snapshot_scope(scope, None).await.unwrap();
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, Box::new(initial)), tx));
+    rt.update(|s, _| s.sandbox_ui.set_all_mitas_history(true));
+    frame(&mut rt);
+    let mut requests = api.conversation.observe_requests();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+        .await
+        .unwrap()
+        .into_split();
+    let mut lines = BufReader::new(read).lines();
+    let task = json!({
+        "action":"create_task","req_id":uuid::Uuid::new_v4(),"type":"answer",
+        "character":"Kind","sender":"Player","participants":["Kind"],
+        "data":{"message":"Ты меня слышишь?"},"context":{}
+    });
+    write
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    timeout(deadline, voice.started.notified()).await.unwrap();
+    let pending = timeout(deadline, async {
+        requests
+            .wait_for(|model| {
+                model.requests.iter().any(|r| {
+                    matches!(r.metadata.source, RequestSource::Game(_))
+                        && matches!(
+                            r.snapshot.state,
+                            RequestState::Processing(ProcessingStage::GeneratingVoice { .. })
+                        )
+                })
+            })
+            .await
+            .unwrap();
+        api.conversation.snapshot_scope(scope, None).await.unwrap()
+    })
+    .await
+    .expect("Rune must receive the request without waiting for TTS");
+    let row = pending
+        .requests
+        .requests
+        .iter()
+        .find(|r| matches!(r.metadata.source, RequestSource::Game(_)))
+        .unwrap();
+    let id = row.metadata.id;
+    assert!(row.snapshot.can_cancel());
+    assert_eq!(row.snapshot.provisional_text(), Some(ANSWER));
+    assert!(
+        pending
+            .messages
+            .iter()
+            .all(|m| m.role != MessageRole::Assistant)
+    );
+
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, Box::new(pending)), tx));
+    frame(&mut rt);
+    rt.settle_all();
+    frame(&mut rt);
+    assert!(rt.presented("game-pending-text").is_some());
+    assert_eq!(text(&rt, "game-pending-text").as_deref(), Some(ANSWER));
+
+    voice.release.notify_one();
+    timeout(deadline, async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["type"] == "task_update" && frame["status"] != "PENDING" {
+                assert_eq!(frame["status"], "FAILED_ON_VOICEOVER");
+                assert_eq!(frame["body"]["result"]["response"], ANSWER);
+                return;
+            }
+        }
+        panic!("missing final Unity response");
+    })
+    .await
+    .unwrap();
+    timeout(
+        deadline,
+        requests.wait_for(|model| {
+            model
+                .requests
+                .iter()
+                .any(|r| r.metadata.id == id && r.snapshot.is_resolved())
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let done = api.conversation.snapshot_scope(scope, None).await.unwrap();
+    assert_eq!(
+        done.messages.iter().filter(|m| m.content == ANSWER).count(),
+        1
+    );
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, Box::new(done)), tx));
+    frame(&mut rt);
+    rt.settle_all();
+    frame(&mut rt);
+    assert!(rt.presented("game-pending-text").is_none());
+    app.shutdown().await.unwrap();
+}
+
+#[test]
+fn unity_preview_respects_history_filter_and_cancellation() {
+    let (mut rt, origin, _) = stream_runtime((1120.0, 680.0), 1.0, 0);
+    let mut game = request(
+        4,
+        CharacterId::Kind,
+        TurnIntent::Initiate,
+        RequestState::Processing(ProcessingStage::TextReady {
+            text: ANSWER.into(),
+        }),
+    );
+    game.metadata.source = RequestSource::Game(uuid::Uuid::new_v4());
+    Arc::make_mut(&mut game.snapshot).metadata = game.metadata.clone();
+    let other = request(
+        5,
+        CharacterId::Crazy,
+        TurnIntent::Initiate,
+        RequestState::Processing(ProcessingStage::GeneratingVoice {
+            text: "private".into(),
+        }),
+    );
+    let mut generating = game.clone();
+    let draft = Arc::make_mut(&mut generating.snapshot);
+    draft.state = RequestState::Processing(ProcessingStage::GeneratingText);
+    draft.streamed_text = Some("draft".into());
+    let mut next = snapshot(2, 0, vec![generating.clone(), other.clone()], vec![]);
+    next.read_only = true;
+    next.hardcore = true;
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+    frame(&mut rt);
+    assert!(text(&rt, "game-pending-text").is_none());
+    let draft = Arc::make_mut(&mut generating.snapshot);
+    draft.revision += 1;
+    draft.streamed_text = Some("another draft".into());
+    let next = request_tick(
+        rt.state.chat.conversation().snapshot().unwrap(),
+        3,
+        vec![generating, other.clone()],
+    );
+    rt.update_if(|s, tx| {
+        assert!(!s.apply_rendered(Update::Snapshot(origin, next), tx));
+        false
+    });
+    Arc::make_mut(&mut game.snapshot).revision = 3;
+    let next = request_tick(
+        rt.state.chat.conversation().snapshot().unwrap(),
+        4,
+        vec![game.clone(), other.clone()],
+    );
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+    frame(&mut rt);
+    assert_eq!(text(&rt, "game-pending-text").as_deref(), Some(ANSWER));
+    rt.update(|s, _| s.sandbox_ui.set_all_mitas_history(false));
+    frame(&mut rt);
+    assert!(text(&rt, "game-pending-text").is_none());
+    rt.update(|s, _| s.sandbox_ui.set_all_mitas_history(true));
+    frame(&mut rt);
+    assert_eq!(text(&rt, "game-pending-text").as_deref(), Some(ANSWER));
+    let cancelled = Arc::make_mut(&mut game.snapshot);
+    cancelled.revision += 1;
+    cancelled.state = RequestState::Cancelled;
+    let next = request_tick(
+        rt.state.chat.conversation().snapshot().unwrap(),
+        5,
+        vec![game, other],
+    );
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+    frame(&mut rt);
+    assert!(text(&rt, "game-pending-text").is_none());
+}

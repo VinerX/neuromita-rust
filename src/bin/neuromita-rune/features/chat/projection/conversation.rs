@@ -53,6 +53,10 @@ impl ConversationUi {
     pub fn request_visual(&self) -> Option<&RequestVisual> {
         self.request.visual.as_ref()
     }
+    pub fn game_request(&self, all: bool) -> Option<&RequestVisual> {
+        self.request
+            .game_request((!all).then_some(self.snapshot()?.character))
+    }
     pub fn active_request(&self) -> Option<&RequestView> {
         self.request.active(self.snapshot()?)
     }

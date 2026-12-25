@@ -32,38 +32,17 @@ fn phase_text(s: &State, phase: RequestPhase) -> String {
 }
 
 fn game_request(s: &State) -> Option<&crate::desktop::features::chat::RequestVisual> {
-    use neuromita::request::RequestSource;
-    if !s.sandbox_connected() || !s.game_history_read_only() {
+    if !s.sandbox_connected() || s.sandbox_live() {
         return None;
     }
-    let conversation = s.chat().conversation();
-    let active = conversation.active_request()?;
-    if !matches!(
-        active.metadata.source,
-        RequestSource::Game(_) | RequestSource::GameFollowUp
-    ) {
-        return None;
-    }
-    conversation
-        .request_visual()
-        .filter(|request| request.id == active.metadata.id)
+    s.chat().conversation().game_request(s.all_mitas_history())
 }
 
 pub(super) fn pending_reply(
     s: &State,
 ) -> Option<(&crate::desktop::features::chat::RequestVisual, &str)> {
     let request = game_request(s)?;
-    if !matches!(
-        request.phase,
-        RequestPhase::TextReady | RequestPhase::Voice | RequestPhase::Accepting
-    ) {
-        return None;
-    }
-    let text = request.partial.as_deref()?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some((request, text))
+    Some((request, request.game_text()?))
 }
 
 pub(super) fn game_text(s: &State) -> Option<El> {

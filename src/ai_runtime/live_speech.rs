@@ -14,7 +14,9 @@ use super::{
     service_workers::{ServiceModel, ServiceWorkerRegistry},
 };
 use crate::{
-    audio::controller::SpeechSessionController,
+    audio::controller::{
+        SpeechCaptureError, SpeechSessionController, SpeechSessionPhase, SuspendedCapture,
+    },
     settings::{
         SettingsOwner, SpeechModelReference, SpeechSettings, TtsBackend, WorkerImplementation,
     },
@@ -27,6 +29,66 @@ struct Selection {
     model: Option<SpeechModelReference>,
     content: Option<String>,
     execution: Option<crate::settings::WorkerExecutionPreference>,
+}
+
+#[derive(Default)]
+struct CaptureReconfiguration {
+    pending: Option<SuspendedCapture>,
+    previous: Option<SpeechSettings>,
+}
+
+impl CaptureReconfiguration {
+    fn input_changed(&self, speech: &SpeechSettings) -> bool {
+        self.previous.as_ref().is_some_and(|previous| {
+            previous.asr != speech.asr || previous.asr_model_options != speech.asr_model_options
+        })
+    }
+
+    async fn observe_input(
+        &mut self,
+        capture: &Mutex<SpeechSessionController>,
+        speech: &SpeechSettings,
+    ) {
+        if self.input_changed(speech) {
+            self.pending = None;
+            capture.lock().await.stop().await;
+        }
+        self.previous = Some(speech.clone());
+    }
+
+    async fn suspend(&mut self, capture: &Mutex<SpeechSessionController>) {
+        let mut controller = capture.lock().await;
+        if self.pending.is_some() && controller.snapshot().phase == SpeechSessionPhase::Stopped {
+            return;
+        }
+        self.pending = controller.suspend().await;
+        if self.pending.is_none() {
+            controller.stop().await;
+        }
+    }
+
+    async fn stop(&mut self, controller: &mut SpeechSessionController) {
+        controller.stop_if_active().await;
+        self.pending = None;
+    }
+
+    async fn settle(&mut self, controller: &mut SpeechSessionController, phase: RuntimePhase) {
+        match phase {
+            RuntimePhase::Starting | RuntimePhase::WorkerRunning => {}
+            RuntimePhase::ModelReady => {
+                let Some(session) = self.pending.take() else {
+                    return;
+                };
+                match controller.resume(session).await {
+                    Ok(()) | Err(SpeechCaptureError::StaleSuspension) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to restore speech capture after ASR reconfiguration");
+                    }
+                }
+            }
+            _ => self.stop(controller).await,
+        }
+    }
 }
 
 impl Selection {
@@ -257,12 +319,52 @@ impl LiveSpeechRuntime {
         }
     }
 
+    fn selection(&self, settings: &crate::settings::AppSettings, service: AiService) -> Selection {
+        let mut selection = Selection::from_profile(settings, service);
+        selection.content = selection
+            .model
+            .as_ref()
+            .and_then(|model| self.native.selected_worker_content(model));
+        selection
+    }
+
+    async fn settle_asr(
+        &self,
+        desired: &Selection,
+        owner: &SettingsOwner,
+        capture: &Mutex<SpeechSessionController>,
+        reconfiguration: &mut CaptureReconfiguration,
+        stop: &CancellationToken,
+    ) {
+        // Input can change while the worker starts or while we wait for the microphone.
+        let mut controller = capture.lock().await;
+        let Ok(current) = owner.snapshot_all() else {
+            reconfiguration.stop(&mut controller).await;
+            return;
+        };
+        let speech = &current.values.speech;
+        if stop.is_cancelled()
+            || current.closed
+            || !speech.asr.enabled
+            || reconfiguration.input_changed(speech)
+        {
+            reconfiguration.stop(&mut controller).await;
+            return;
+        }
+        if &self.selection(&current.values, AiService::Asr) != desired {
+            return;
+        }
+        let phase = self.snapshot().service(AiService::Asr).phase;
+        reconfiguration.settle(&mut controller, phase).await;
+    }
+
     async fn reconcile_service(
         &self,
         service: AiService,
-        mut desired: Selection,
+        settings: &crate::settings::AppSettings,
         owner: &SettingsOwner,
         capture: &Mutex<SpeechSessionController>,
+        reconfiguration: &mut CaptureReconfiguration,
         stop: &CancellationToken,
         explicit: bool,
     ) {
@@ -275,18 +377,25 @@ impl LiveSpeechRuntime {
         if stop.is_cancelled() {
             return;
         }
-        desired.content = desired
-            .model
-            .as_ref()
-            .and_then(|model| self.native.selected_worker_content(model));
+        if service == AiService::Asr {
+            reconfiguration
+                .observe_input(capture, &settings.speech)
+                .await;
+        }
+        let desired = self.selection(settings, service);
         let active = self.registry.active(service);
         let disabled_worker =
             !desired.requested && active.as_ref().is_ok_and(|active| active.is_some());
         if applied.as_ref() == Some(&desired) && !disabled_worker && !explicit {
+            drop(applied);
+            if service == AiService::Asr {
+                self.settle_asr(&desired, owner, capture, reconfiguration, stop)
+                    .await;
+            }
             return;
         }
         if service == AiService::Asr {
-            capture.lock().await.stop().await;
+            reconfiguration.suspend(capture).await;
         }
         let result = match desired.native_model() {
             Ok(Some(model)) if !desired.preload && !explicit => {
@@ -354,17 +463,15 @@ impl LiveSpeechRuntime {
                 Err(error)
             }
         };
-        let current = owner.snapshot_all().ok().map(|snapshot| {
-            let mut current = Selection::from_profile(&snapshot.values, service);
-            current.content = current
-                .model
-                .as_ref()
-                .and_then(|model| self.native.selected_worker_content(model));
-            current
-        });
+        let current = owner
+            .snapshot_all()
+            .ok()
+            .filter(|snapshot| !snapshot.closed)
+            .map(|snapshot| self.selection(&snapshot.values, service));
         if stop.is_cancelled() || current.as_ref() != Some(&desired) {
             // A package cutover owns process replacement. A watcher that read
             // the old content pin must not retire the newly published process.
+            let disabled = current.as_ref().is_none_or(|current| !current.requested);
             let only_content_changed = current.is_some_and(|mut current| {
                 current.content.clone_from(&desired.content);
                 current == desired
@@ -376,6 +483,10 @@ impl LiveSpeechRuntime {
                 self.set_status(service, ServiceRuntimeStatus::default());
             }
             *applied = None;
+            if service == AiService::Asr && (stop.is_cancelled() || disabled) {
+                let mut controller = capture.lock().await;
+                reconfiguration.stop(&mut controller).await;
+            }
             return;
         }
         match result {
@@ -408,7 +519,12 @@ impl LiveSpeechRuntime {
                 );
             }
         }
-        *applied = Some(desired);
+        *applied = Some(desired.clone());
+        drop(applied);
+        if service == AiService::Asr {
+            self.settle_asr(&desired, owner, capture, reconfiguration, stop)
+                .await;
+        }
     }
 
     pub async fn refresh(&self) -> RuntimeSnapshot {
@@ -422,42 +538,60 @@ impl LiveSpeechRuntime {
             else {
                 continue;
             };
-            if let Ok(snapshot) = self.native.snapshot().await {
-                if let Some(session) = snapshot.service_workers.into_iter().find(|session| {
-                    session.service == Self::kind(service)
-                        && session.choice.model_id == model.model_id
-                        && self
-                            .registry
-                            .active(service)
-                            .is_ok_and(|active| active.is_some_and(|active| active.model == *model))
-                }) && let Some(worker) = session.worker
-                {
-                    self.publish_worker(
-                        service,
-                        &worker,
-                        model
-                            .source_key()
-                            .map(str::to_owned)
-                            .expect("validated revision"),
-                        session.recovery,
-                    )
-                    .await;
-                } else if self.snapshot().service(service).phase == RuntimePhase::ModelReady {
-                    self.set_status(
-                        service,
-                        if applied.as_ref().is_some_and(|selection| selection.preload) {
+            let snapshot = match self.native.snapshot().await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    if service == AiService::Asr {
+                        self.set_status(
+                            service,
                             ServiceRuntimeStatus {
                                 phase: RuntimePhase::Failed,
-                                last_error: Some(
-                                    "Selected native speech session is missing".into(),
-                                ),
+                                last_error: Some(error.to_string()),
                                 ..Default::default()
-                            }
-                        } else {
-                            ServiceRuntimeStatus::default()
-                        },
-                    );
+                            },
+                        );
+                    }
+                    continue;
                 }
+            };
+            if let Some(session) = snapshot.service_workers.into_iter().find(|session| {
+                session.service == Self::kind(service)
+                    && session.choice.model_id == model.model_id
+                    && self
+                        .registry
+                        .active(service)
+                        .is_ok_and(|active| active.is_some_and(|active| active.model == *model))
+            }) && let Some(worker) = session.worker
+            {
+                self.publish_worker(
+                    service,
+                    &worker,
+                    model
+                        .source_key()
+                        .map(str::to_owned)
+                        .expect("validated revision"),
+                    session.recovery,
+                )
+                .await;
+            } else if self.snapshot().service(service).phase == RuntimePhase::ModelReady
+                || (service == AiService::Asr
+                    && matches!(
+                        self.snapshot().service(service).phase,
+                        RuntimePhase::Starting | RuntimePhase::WorkerRunning
+                    ))
+            {
+                self.set_status(
+                    service,
+                    if applied.as_ref().is_some_and(|selection| selection.preload) {
+                        ServiceRuntimeStatus {
+                            phase: RuntimePhase::Failed,
+                            last_error: Some("Selected native speech session is missing".into()),
+                            ..Default::default()
+                        }
+                    } else {
+                        ServiceRuntimeStatus::default()
+                    },
+                );
             }
         }
         self.snapshot()
@@ -522,28 +656,23 @@ async fn watch_service(
     };
     let mut poll = tokio::time::interval(Duration::from_secs(3));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previous_asr = None;
+    let mut status = runtime.observe();
+    let mut reconfiguration = CaptureReconfiguration::default();
     loop {
         let settings = updates.borrow_and_update().clone();
         if stop.is_cancelled() || settings.closed {
             break;
         }
-        if service == AiService::Asr {
-            let current_asr = (
-                &settings.values.speech.asr,
-                &settings.values.speech.asr_model_options,
-            );
-            if previous_asr
-                .as_ref()
-                .is_some_and(|(asr, options)| asr != current_asr.0 || options != current_asr.1)
-            {
-                capture.lock().await.stop().await;
-            }
-            previous_asr = Some((current_asr.0.clone(), current_asr.1.clone()));
-        }
-        let desired = Selection::from_profile(&settings.values, service);
         runtime
-            .reconcile_service(service, desired, owner, capture, stop, false)
+            .reconcile_service(
+                service,
+                &settings.values,
+                owner,
+                capture,
+                &mut reconfiguration,
+                stop,
+                false,
+            )
             .await;
         tokio::select! {
             biased;
@@ -564,14 +693,30 @@ async fn watch_service(
                 };
                 let desired = Selection::from_profile(&snapshot.values, service);
                 if desired.requested && expected.as_ref().is_none_or(|model| desired.model.as_ref() == Some(model)) {
-                    runtime.reconcile_service(service, desired, owner, capture, stop, true).await;
+                    runtime
+                        .reconcile_service(
+                            service,
+                            &snapshot.values,
+                            owner,
+                            capture,
+                            &mut reconfiguration,
+                            stop,
+                            true,
+                        )
+                        .await;
                     if let Some(done) = completion {
                         let _ = done.send(());
                     }
                 }
             },
+            result = status.changed(), if service == AiService::Asr => {
+                if result.is_err() { break; }
+            }
             _ = poll.tick() => {}
         }
+    }
+    if service == AiService::Asr {
+        capture.lock().await.stop().await;
     }
     incoming.close();
 }
@@ -579,6 +724,242 @@ async fn watch_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::audio::controller::{fixture_config_with_mode, start_fixture_with_config};
+
+    async fn start_reconfigurable_capture(
+        capture: &Mutex<SpeechSessionController>,
+        mode: &str,
+    ) -> mpsc::Sender<crate::audio::device::DeviceError> {
+        start_fixture_with_config(
+            &mut *capture.lock().await,
+            None,
+            fixture_config_with_mode(mode),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn capture_reconfiguration_restores_continuous_and_manual_modes() {
+        for mode in ["continuous", "radio", "push_to_talk"] {
+            let capture = Mutex::new(SpeechSessionController::default());
+            let _send = start_reconfigurable_capture(&capture, mode).await;
+            let mut change = CaptureReconfiguration::default();
+            change.suspend(&capture).await;
+            change.suspend(&capture).await;
+            let mut controller = capture.lock().await;
+            for phase in [RuntimePhase::Starting, RuntimePhase::WorkerRunning] {
+                change.settle(&mut controller, phase).await;
+                assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
+                assert!(change.pending.is_some());
+            }
+            change
+                .settle(&mut controller, RuntimePhase::ModelReady)
+                .await;
+            let observation = controller.observation();
+            assert_eq!(observation.snapshot.phase, SpeechSessionPhase::Listening);
+            assert_eq!(observation.manual_hold, mode == "push_to_talk");
+            assert!(change.pending.is_none());
+            controller.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_reconfiguration_drops_failed_or_superseded_sessions() {
+        let capture = Mutex::new(SpeechSessionController::default());
+        let mut change = CaptureReconfiguration::default();
+        for suspended in [false, true] {
+            for phase in [RuntimePhase::Failed, ServiceRuntimeStatus::default().phase] {
+                let _send = start_reconfigurable_capture(&capture, "continuous").await;
+                if suspended {
+                    change.suspend(&capture).await;
+                }
+                let mut controller = capture.lock().await;
+                change.settle(&mut controller, phase).await;
+                change
+                    .settle(&mut controller, RuntimePhase::ModelReady)
+                    .await;
+                assert!(change.pending.is_none());
+                assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
+            }
+        }
+        let _send = start_reconfigurable_capture(&capture, "continuous").await;
+        change.suspend(&capture).await;
+        let _replacement = start_reconfigurable_capture(&capture, "push_to_talk").await;
+        let mut controller = capture.lock().await;
+        let replacement = controller.observation();
+        change
+            .settle(&mut controller, RuntimePhase::ModelReady)
+            .await;
+        assert_eq!(controller.observation(), replacement);
+        controller.stop().await;
+    }
+
+    #[tokio::test]
+    async fn capture_reconfiguration_release_during_model_change_stays_stopped() {
+        for scoped in [false, true] {
+            let capture = Mutex::new(SpeechSessionController::default());
+            let id = uuid::Uuid::new_v4();
+            let _send = start_fixture_with_config(
+                &mut *capture.lock().await,
+                scoped.then_some(id),
+                fixture_config_with_mode("push_to_talk"),
+            )
+            .await;
+            if !scoped {
+                capture.lock().await.press(true).await.unwrap();
+            }
+            let mut change = CaptureReconfiguration::default();
+            change.suspend(&capture).await;
+            let mut controller = capture.lock().await;
+            change
+                .settle(&mut controller, RuntimePhase::WorkerRunning)
+                .await;
+            if scoped {
+                controller.end_hold(id).await;
+            } else {
+                controller.press(false).await.unwrap();
+            }
+            change
+                .settle(&mut controller, RuntimePhase::ModelReady)
+                .await;
+            assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
+            assert!(change.pending.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_reconfiguration_game_modes_require_a_new_game_request() {
+        for held in [false, true] {
+            let capture = Mutex::new(SpeechSessionController::default());
+            let config = fixture_config_with_mode("push_to_talk");
+            let config = if held {
+                config.with_one_shot_hold()
+            } else {
+                config.with_game_voice_activity()
+            };
+            let _send = start_fixture_with_config(
+                &mut *capture.lock().await,
+                held.then(uuid::Uuid::new_v4),
+                config,
+            )
+            .await;
+            let mut change = CaptureReconfiguration::default();
+            change.suspend(&capture).await;
+            assert!(change.pending.is_none());
+            let mut controller = capture.lock().await;
+            change
+                .settle(&mut controller, RuntimePhase::ModelReady)
+                .await;
+            assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_reconfiguration_distinguishes_model_switch_from_disable_and_input_change() {
+        for disable in [false, true] {
+            let capture = Mutex::new(SpeechSessionController::default());
+            let mut change = CaptureReconfiguration::default();
+            let mut speech = SpeechSettings::default();
+            speech.asr.enabled = true;
+            speech.asr.input_mode = "continuous".into();
+            speech
+                .select_model(
+                    AiService::Asr,
+                    Some(SpeechModelReference::rust("first", "a".repeat(64))),
+                )
+                .unwrap();
+            change.observe_input(&capture, &speech).await;
+            let _send = start_reconfigurable_capture(&capture, "continuous").await;
+            let old = Selection::read(&speech, AiService::Asr);
+            speech
+                .select_model(
+                    AiService::Asr,
+                    Some(SpeechModelReference::rust("second", "b".repeat(64))),
+                )
+                .unwrap();
+            assert_ne!(old, Selection::read(&speech, AiService::Asr));
+            change.observe_input(&capture, &speech).await;
+            change.suspend(&capture).await;
+            assert!(change.pending.is_some());
+            if disable {
+                speech.asr.enabled = false;
+            } else {
+                speech.asr.input_mode = "radio".into();
+            }
+            assert!(change.input_changed(&speech));
+            change.observe_input(&capture, &speech).await;
+            let mut controller = capture.lock().await;
+            change
+                .settle(&mut controller, RuntimePhase::ModelReady)
+                .await;
+            assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
+            assert!(change.pending.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_reconfiguration_late_ready_rechecks_input_and_shutdown() {
+        use crate::settings::{
+            AppSettings, MemorySettingsRepository, SettingsConfig, SettingsLifecycle,
+            SettingsSource,
+        };
+        let mut profile = AppSettings::initial_profile();
+        profile.speech.asr.enabled = true;
+        profile.speech.asr.input_mode = "continuous".into();
+        profile
+            .speech
+            .select_model(
+                AiService::Asr,
+                Some(SpeechModelReference::rust("fixture", "gigaam-v3")),
+            )
+            .unwrap();
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(profile),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let root = std::env::temp_dir().join(format!("asr-settle-{}", uuid::Uuid::new_v4()));
+        let native = AiHubNativeService::new(root);
+        let live = LiveSpeechRuntime::new(native.clone(), ServiceWorkerRegistry::new());
+        let current = owner.snapshot_all().unwrap();
+        let desired = live.selection(&current.values, AiService::Asr);
+        assert!(desired.requested);
+        live.set_status(
+            AiService::Asr,
+            ServiceRuntimeStatus {
+                phase: RuntimePhase::ModelReady,
+                ..Default::default()
+            },
+        );
+
+        for (mode, cancel, expected) in [
+            ("continuous", false, SpeechSessionPhase::Listening),
+            ("radio", false, SpeechSessionPhase::Stopped),
+            ("continuous", true, SpeechSessionPhase::Stopped),
+        ] {
+            let capture = Mutex::new(SpeechSessionController::default());
+            let mut change = CaptureReconfiguration::default();
+            let mut before = current.values.speech.clone();
+            before.asr.input_mode = mode.into();
+            change.observe_input(&capture, &before).await;
+            let _send = start_reconfigurable_capture(&capture, mode).await;
+            change.suspend(&capture).await;
+            assert!(change.pending.is_some());
+            let stop = CancellationToken::new();
+            if cancel {
+                stop.cancel();
+            }
+            live.settle_asr(&desired, &owner, &capture, &mut change, &stop)
+                .await;
+            assert_eq!(capture.lock().await.snapshot().phase, expected);
+            assert!(change.pending.is_none());
+            capture.lock().await.stop().await;
+        }
+        native.shutdown().await;
+    }
 
     #[tokio::test]
     async fn on_demand_waits_for_owner_and_observes_cancellation_and_shutdown() {

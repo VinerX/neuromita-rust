@@ -43,6 +43,7 @@ pub(super) struct RequestProjection {
     latest: Option<usize>,
     pub visual: Option<RequestVisual>,
     active: Option<(RequestId, bool)>,
+    game: Vec<RequestVisual>,
 }
 
 impl RequestProjection {
@@ -55,10 +56,26 @@ impl RequestProjection {
         let active = view
             .filter(|r| !r.snapshot.is_resolved())
             .map(|r| (r.metadata.id, r.snapshot.can_cancel()));
+        // Unity turns belong to the game history independently of the composer's roster.
+        let game = snapshot
+            .requests
+            .requests
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.metadata.source,
+                    RequestSource::Game(_) | RequestSource::GameFollowUp
+                ) && !r.snapshot.is_resolved()
+                    && r.snapshot.cancel_reason.is_none()
+                    && !history.accepted(r.metadata.id)
+            })
+            .map(|r| RequestVisual::new(snapshot, history, r))
+            .collect();
         Self {
             latest,
             visual,
             active,
+            game,
         }
     }
 
@@ -70,16 +87,34 @@ impl RequestProjection {
         self.active.and_then(|_| self.latest(snapshot))
     }
 
+    pub fn game_request(&self, character: Option<CharacterId>) -> Option<&RequestVisual> {
+        self.game
+            .iter()
+            .filter(|r| character.is_none_or(|id| id == r.character))
+            .max_by_key(|r| r.game_text().is_some())
+    }
+
     pub fn streaming_content(&self) -> Option<(RequestId, &str)> {
         let visual = self.visual.as_ref()?;
         Some((visual.id, visual.partial.as_deref()?))
+    }
+
+    fn same_game_view(&self, other: &Self) -> bool {
+        fn visible(r: &RequestVisual) -> (RequestId, CharacterId, RequestPhase, Option<&str>) {
+            (r.id, r.character, r.phase, r.game_text())
+        }
+        self.game
+            .iter()
+            .map(visible)
+            .eq(other.game.iter().map(visible))
     }
 
     pub fn text_only_change(&self, other: &Self) -> bool {
         let (Some(a), Some(b)) = (&self.visual, &other.visual) else {
             return false;
         };
-        self.active == other.active
+        self.same_game_view(other)
+            && self.active == other.active
             && a.id == b.id
             && a.character == b.character
             && a.phase == b.phase
@@ -93,7 +128,7 @@ impl RequestProjection {
     }
 
     pub fn same_view(&self, other: &Self) -> bool {
-        self.visual == other.visual && self.active == other.active
+        self.visual == other.visual && self.active == other.active && self.same_game_view(other)
     }
 }
 
@@ -140,6 +175,19 @@ fn request_visible(snapshot: &ConversationSnapshot, r: &RequestView) -> bool {
 }
 
 impl RequestVisual {
+    pub fn game_text(&self) -> Option<&str> {
+        if !matches!(
+            self.phase,
+            RequestPhase::TextReady | RequestPhase::Voice | RequestPhase::Accepting
+        ) {
+            return None;
+        }
+        self.partial
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     fn new(snapshot: &ConversationSnapshot, history: &HistoryRows, request: &RequestView) -> Self {
         let r = &request.snapshot;
         let id = request.metadata.id;
