@@ -1,4 +1,5 @@
 mod cycles;
+mod game_link_boundary;
 mod rune_graph;
 use quote::ToTokens;
 use std::{
@@ -87,6 +88,7 @@ struct Audit {
     files: BTreeSet<PathBuf>,
     errors: Vec<String>,
     desktop_boundary: bool,
+    game_link_boundary: Option<game_link_boundary::Boundary>,
     rune_feature_boundary: bool,
     rune_dependency_graph: bool,
     rune_graph: rune_graph::RuneGraph,
@@ -221,6 +223,9 @@ impl Scanner<'_> {
     }
 
     fn edge(&mut self, segments: &[String], line: usize) {
+        if let Some(boundary) = &mut self.audit.game_link_boundary {
+            boundary.reference(&self.scope, segments, format!("{}:{line}", self.file.display()));
+        }
         self.feature_dependency(segments, line);
         if self.audit.rune_dependency_graph {
             self.audit.rune_graph.path(&self.scope, segments, format!("{}:{line}{}", self.file.display(), if self.in_state_impl { "[State-impl]" } else { "" }));
@@ -289,6 +294,9 @@ impl Scanner<'_> {
         let name = m.ident.to_string();
         let mut scope = self.scope.clone();
         scope.push(name.clone());
+        if let Some(boundary) = &mut self.audit.game_link_boundary {
+            boundary.module(&scope);
+        }
         if self.audit.rune_dependency_graph { self.audit.rune_graph.module(&scope); }
         let module_dir = self.module_dir.join(&name);
         if let Some((_, items)) = &m.content {
@@ -338,6 +346,16 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         if excluded(attrs(i)) {
             return;
         }
+        if self.audit.game_link_boundary.is_some() {
+            if self.scope.is_empty() && !matches!(i, Item::Mod(m) if m.ident == "game_link")
+                && !matches!(i, Item::Use(_))
+            {
+                return;
+            }
+            if attrs(i).iter().any(|a| a.path().segments.last().is_some_and(|s| s.ident == "test")) {
+                return;
+            }
+        }
         if let Item::Mod(m) = i {
             self.module(m);
         } else {
@@ -363,9 +381,23 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         }
     }
     fn visit_item_use(&mut self, i: &'ast syn::ItemUse) {
-        use_paths(&i.tree, &mut Vec::new(), &mut |p, _| {
+        use_paths(&i.tree, &mut Vec::new(), &mut |p, alias| {
+            if let Some(boundary) = &mut self.audit.game_link_boundary {
+                boundary.import(&self.scope, p, alias);
+            }
             self.edge(p, i.use_token.span.start().line)
         });
+    }
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if let Some(boundary) = &mut self.audit.game_link_boundary
+            && self.scope.first().is_some_and(|s| s == "game_link")
+        {
+            let tokens = syn::buffer::TokenBuffer::new2(mac.tokens.clone());
+            game_link_boundary::macro_paths(tokens.begin(), &mut |path, line| {
+                boundary.reference(&self.scope, path, format!("{}:{line}", self.file.display()));
+            });
+        }
+        visit::visit_macro(self, mac);
     }
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         if self.audit.rune_feature_boundary
@@ -456,6 +488,10 @@ fn main() {
         .expect("parse library root");
     let mut audit = Audit {
         desktop_boundary: std::env::args().skip(2).any(|arg| arg == "--desktop-boundary"),
+        game_link_boundary: std::env::args()
+            .skip(2)
+            .any(|arg| arg == "--game-link-boundary")
+            .then(game_link_boundary::Boundary::default),
         rune_feature_boundary: std::env::args().skip(2).any(|arg| matches!(arg.as_str(), "--rune-feature-boundary" | "--rune-dependency-graph")),
         rune_dependency_graph: std::env::args().skip(2).any(|arg| arg == "--rune-dependency-graph"),
         ..Audit::default()
@@ -496,7 +532,10 @@ fn main() {
     if audit.rune_dependency_graph {
         audit.errors.extend(audit.rune_graph.report(&audit.aliases));
     }
-    if audit.desktop_boundary || audit.rune_feature_boundary {
+    if let Some(boundary) = &audit.game_link_boundary {
+        audit.errors.extend(boundary.report());
+    }
+    if audit.desktop_boundary || audit.rune_feature_boundary || audit.game_link_boundary.is_some() {
         for error in &audit.errors {
             eprintln!("{error}");
         }
