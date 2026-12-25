@@ -25,6 +25,7 @@ fn resolves_relative_paths_and_root_reexports() {
 fn rejects_a_relative_dependency_cycle() {
     let output = audit("cycle");
     assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("dependency cycle group:"));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("EDGE\ta\tb\t"));
     assert!(stdout.contains("EDGE\tb\ta\t"));

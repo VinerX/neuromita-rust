@@ -1,3 +1,4 @@
+mod cycles;
 mod rune_graph;
 use quote::ToTokens;
 use std::{
@@ -542,7 +543,13 @@ fn main() {
         audit.files.len()
     );
     if !remaining.is_empty() {
-        eprintln!("dependency cycle or path to cycle: {remaining:?}");
+        let (groups, dependents) = cycles::split(remaining.clone(), audit.edges.keys());
+        for group in groups {
+            eprintln!("dependency cycle group: {group:?}");
+        }
+        if !dependents.is_empty() {
+            eprintln!("depend on a cycle: {dependents:?}");
+        }
     }
     if !remaining.is_empty() || !audit.errors.is_empty() {
         std::process::exit(1);
