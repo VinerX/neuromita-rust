@@ -637,13 +637,6 @@ pub fn hub_install_package() -> LocalizedText {
     i18n("rune.hub.install-package", "Установить пакет")
 }
 
-pub fn hub_runtime_desc() -> LocalizedText {
-    i18n(
-        "rune.hub.runtime-desc",
-        "Этот компонент нужен некоторым моделям.",
-    )
-}
-
 pub fn hub_backends() -> LocalizedText {
     i18n("rune.hub.backends", "Бэкенды")
 }
@@ -723,51 +716,6 @@ pub fn hub_discard() -> LocalizedText {
         "rune.hub.discard",
         "Отменить несохранённые изменения и вернуться в каталог?",
     )
-}
-
-pub fn hub_desc_f5() -> LocalizedText {
-    i18n("rune.hub.desc-f5", "Клонирование голоса по короткой записи")
-}
-
-pub fn hub_desc_fish() -> LocalizedText {
-    i18n("rune.hub.desc-fish", "Клонирование по записи и расшифровке")
-}
-
-pub fn hub_desc_omni() -> LocalizedText {
-    i18n("rune.hub.desc-omni", "Многоязычное клонирование тембра")
-}
-
-pub fn hub_desc_silero() -> LocalizedText {
-    i18n(
-        "rune.hub.desc-silero",
-        "Встроенные голоса · преобразование RVC",
-    )
-}
-
-pub fn hub_desc_gigaam() -> LocalizedText {
-    i18n("rune.hub.desc-gigaam", "Русская речь · декодеры CTC и RNNT")
-}
-
-pub fn hub_desc_whisper() -> LocalizedText {
-    i18n(
-        "rune.hub.desc-whisper",
-        "Многоязычное распознавание Large v3",
-    )
-}
-
-pub fn hub_desc_semantic() -> LocalizedText {
-    i18n(
-        "rune.hub.desc-semantic",
-        "Векторный поиск и переранжирование",
-    )
-}
-
-pub fn hub_desc_beat() -> LocalizedText {
-    i18n("rune.hub.desc-beat", "Удары и первые доли тактов")
-}
-
-pub fn hub_desc_rvc() -> LocalizedText {
-    i18n("rune.hub.desc-rvc", "Перенос тембра на голос персонажа")
 }
 
 pub fn settings_tab_general() -> LocalizedText {

@@ -20,18 +20,30 @@ use neuromita::{
 pub type Key = PublishedWorkerPackageKey;
 
 pub fn package_description(package_id: &str) -> neuromita::localization::LocalizedText {
-    use super::strings as tr;
+    use neuromita::localization::i18n;
     match package_id {
-        "f5-tts" => tr::hub_desc_f5(),
-        "fish-speech-1.5" => tr::hub_desc_fish(),
-        "omnivoice" => tr::hub_desc_omni(),
-        "silero-tts" => tr::hub_desc_silero(),
-        "gigaam-v3" => tr::hub_desc_gigaam(),
-        "whisper" => tr::hub_desc_whisper(),
-        "semantic" => tr::hub_desc_semantic(),
-        "beat-this" => tr::hub_desc_beat(),
-        "rvc-v2" => tr::hub_desc_rvc(),
-        _ => tr::hub_runtime_desc(),
+        "f5-tts" => i18n("rune.hub.desc-f5", "Клонирование голоса по короткой записи"),
+        "fish-speech-1.5" => i18n("rune.hub.desc-fish", "Клонирование по записи и расшифровке"),
+        "omnivoice" => i18n("rune.hub.desc-omni", "Многоязычное клонирование тембра"),
+        "silero-tts" => i18n(
+            "rune.hub.desc-silero",
+            "Встроенные голоса · преобразование RVC",
+        ),
+        "gigaam-v3" => i18n("rune.hub.desc-gigaam", "Русская речь · декодеры CTC и RNNT"),
+        "whisper" => i18n(
+            "rune.hub.desc-whisper",
+            "Многоязычное распознавание Large v3",
+        ),
+        "semantic" => i18n(
+            "rune.hub.desc-semantic",
+            "Векторный поиск и переранжирование",
+        ),
+        "beat-this" => i18n("rune.hub.desc-beat", "Удары и первые доли тактов"),
+        "rvc-v2" => i18n("rune.hub.desc-rvc", "Перенос тембра на голос персонажа"),
+        _ => i18n(
+            "rune.hub.runtime-desc",
+            "Этот компонент нужен некоторым моделям.",
+        ),
     }
 }
 #[derive(Clone, PartialEq, Eq)]

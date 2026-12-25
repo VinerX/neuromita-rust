@@ -8,6 +8,7 @@
   "src/bin/neuromita-rune/game_folder.rs",
   "src/bin/neuromita-rune/game_generation.rs",
   "src/bin/neuromita-rune/game_windows/chess.rs",
+  "src/bin/neuromita-rune/model_catalog/mod.rs",
   "src/bin/neuromita-rune/pages/characters.rs",
   "src/bin/neuromita-rune/pages/engine.rs",
   "src/bin/neuromita-rune/pages/sandbox.rs",
