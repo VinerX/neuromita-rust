@@ -491,3 +491,60 @@ fn spoken(output: StructuredResponse) -> Option<(String, Vec<Value>)> {
     let text = words.join(" ").trim().to_owned();
     (!text.is_empty()).then_some((text, segments))
 }
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    async fn pending_reply(runtime: &mut Runtime) -> Reply {
+        let turn = Turn {
+            character: "Cartridge_probe".into(),
+            request: "pending".into(),
+            event: "answer".into(),
+            token: "insertion".into(),
+            instruction: CONTRACT.into(),
+            sender: "Player".into(),
+            user: "question".into(),
+            speakers: Vec::new(),
+            history_limit: 8,
+            budget: 2048,
+        };
+        let (_, job) = runtime.start(turn);
+        job.run(
+            "",
+            || true,
+            |_| async { Ok(StructuredResponse::spoken("reply")) },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_persistence_and_late_reply_cannot_overwrite_restored_lines() {
+        let mut runtime = Runtime::default();
+        let original = json!({"Cartridge_probe":[{"role":"user","content":"before"}]});
+        runtime.restore(&original).unwrap();
+        let reply = pending_reply(&mut runtime).await;
+        assert!(runtime.snapshot().is_err());
+        let mut attempted = false;
+        assert!(
+            reply
+                .commit_with(|owner, before, after| {
+                    attempted = true;
+                    assert_eq!(owner, "Cartridge_probe");
+                    assert_eq!(before, &original[owner]);
+                    assert_eq!(after[2]["content"], "reply");
+                    false
+                })
+                .is_none()
+        );
+        assert!(attempted);
+        assert_eq!(runtime.snapshot().unwrap(), original);
+
+        let late = pending_reply(&mut runtime).await;
+        let restored = json!({"Cartridge_probe":[{"role":"assistant","content":"restored"}]});
+        runtime.restore(&restored).unwrap();
+        assert!(late.commit().is_none());
+        assert_eq!(runtime.snapshot().unwrap(), restored);
+    }
+}
