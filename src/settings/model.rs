@@ -1127,9 +1127,35 @@ impl Default for LocalControlSettings {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveRetention {
+    #[default]
+    Manual,
+    Day,
+    Week,
+    Month,
+}
+
+impl ArchiveRetention {
+    pub const ALL: [Self; 4] = [Self::Manual, Self::Day, Self::Week, Self::Month];
+
+    pub fn duration(self) -> Option<std::time::Duration> {
+        let days = match self {
+            Self::Manual => return None,
+            Self::Day => 1,
+            Self::Week => 7,
+            Self::Month => 30,
+        };
+        Some(std::time::Duration::from_secs(days * 86400))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestArchiveSettings {
     pub enabled: bool,
+    #[serde(default)]
+    pub retention: ArchiveRetention,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -107,6 +107,10 @@ pub enum ControlEdit {
         area: SettingsArea,
         observed: bool,
     },
+    ArchiveRetention {
+        observed: neuromita::settings::RequestArchiveSettings,
+        selected: neuromita::settings::ArchiveRetention,
+    },
     RequestArchive {
         observed: bool,
     },
@@ -284,6 +288,15 @@ impl ControlEdit {
             Self::Visibility { area, observed } => {
                 return (current.interface.visibility.is_visible(area) == observed)
                     .then_some(Candidate::Visibility(area, !observed));
+            }
+            Self::ArchiveRetention { observed, selected } => {
+                if current.request_archive != observed || selected == observed.retention {
+                    return None;
+                }
+                StandardSettingsEdit::RequestArchive(neuromita::settings::RequestArchiveSettings {
+                    retention: selected,
+                    ..observed
+                })
             }
             Self::RequestArchive { observed } => {
                 let mut next = current.request_archive;

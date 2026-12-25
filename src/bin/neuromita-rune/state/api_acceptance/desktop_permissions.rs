@@ -21,6 +21,21 @@ fn request_archive_requires_local_consent_and_can_be_disabled_after_restart() {
                 .enabled,
             enabled
         );
+        use neuromita::settings::ArchiveRetention;
+        assert_eq!(
+            rt.state
+                .settings
+                .as_ref()
+                .unwrap()
+                .values
+                .request_archive
+                .retention,
+            if pass == 0 {
+                ArchiveRetention::Manual
+            } else {
+                ArchiveRetention::Week
+            }
+        );
         if pass == 2 {
             break;
         }
@@ -32,6 +47,17 @@ fn request_archive_requires_local_consent_and_can_be_disabled_after_restart() {
         rt.settle_all();
         rt.frame(0.016);
         tap_select_option(&mut rt, "settings-section-privacy");
+        if pass == 0 {
+            tap_select_option(&mut rt, "archive-retention-week");
+            wait_for(&mut rt, &rx, |s| {
+                s.standard_editable()
+                    && s.settings.as_ref().is_some_and(|snapshot| {
+                        snapshot.values.request_archive.retention == ArchiveRetention::Week
+                            && !snapshot.values.request_archive.enabled
+                            && snapshot.persisted_revision == Some(snapshot.revision)
+                    })
+            });
+        }
         tap_select_option(&mut rt, "settings-request-archive");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()

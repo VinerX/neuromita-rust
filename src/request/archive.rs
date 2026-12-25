@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MIB: usize = 1024 * 1024;
@@ -31,10 +32,17 @@ impl RequestArchive {
     pub(crate) fn open(
         root: PathBuf,
         enabled: impl Fn() -> bool + Send + Sync + 'static,
+        retention: impl Fn() -> Option<Duration> + Send + 'static,
     ) -> Option<Arc<Self>> {
-        let mut storage = Storage::default();
-        match Self::start(root, Arc::new(enabled), move |root, view| {
-            storage.persist(root, view)
+        match Self::start(root, Arc::new(enabled), move |storage, root, view| {
+            let expires = retention()
+                .map(|ttl| {
+                    unix_seconds()?
+                        .checked_add(ttl.as_secs())
+                        .ok_or_else(|| io::Error::other("invalid expiry"))
+                })
+                .transpose()?;
+            storage.persist(root, view, expires)
         }) {
             Ok(archive) => Some(Arc::new(archive)),
             Err(error) => {
@@ -51,7 +59,7 @@ impl RequestArchive {
     fn start(
         root: PathBuf,
         enabled: Arc<dyn Fn() -> bool + Send + Sync>,
-        mut write: impl FnMut(&Path, &DiagnosticView) -> io::Result<()> + Send + 'static,
+        mut write: impl FnMut(&mut Storage, &Path, &DiagnosticView) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let pending: Pending = Arc::default();
         let (sender, receiver) = mpsc::sync_channel::<RequestId>(PENDING);
@@ -59,10 +67,23 @@ impl RequestArchive {
         let directory = root.clone();
         let allowed = enabled.clone();
         let worker = thread::Builder::new().name("request-archive".into()).spawn(move || {
-            while let Ok(id) = receiver.recv() {
+            let mut storage = Storage::default();
+            let mut next = Instant::now();
+            loop {
+                if Instant::now() >= next {
+                    if let Err(error) = unix_seconds().and_then(|now| storage.expire(&directory, now)) {
+                        tracing::warn!(%error, "request archive expiry check failed");
+                    }
+                    next = Instant::now() + Duration::from_secs(3600);
+                }
+                let id = match receiver.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(id) => id,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 let view = work.lock().expect("pending archive").get(&id).cloned();
                 if let Some(view) = view {
-                    if allowed() && let Err(error) = write(&directory, &view) {
+                    if allowed() && let Err(error) = write(&mut storage, &directory, &view) {
                         tracing::warn!(request_id = %id, %error, "request context archive failed");
                     }
                     work.lock().expect("pending archive").remove(&id);
@@ -110,20 +131,65 @@ impl RequestArchive {
     }
 
     pub(super) fn read(&self, id: RequestId) -> io::Result<Vec<u8>> {
-        let path = self.root.join(format!("{id}.json"));
-        let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.is_file() || metadata.len() > ENTRY_BYTES as u64 {
-            return Err(io::Error::other("invalid request archive entry"));
+        validate_directory(&self.root)?;
+        let timed = self.root.join(format!("{id}.timed.json"));
+        match read_entry(&timed) {
+            Ok(bytes) => {
+                let expiry =
+                    expiry_header(&bytes).ok_or_else(|| io::Error::other("missing expiry"))?;
+                if expiry <= unix_seconds()? {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                Ok(bytes)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                read_entry(&self.root.join(format!("{id}.json")))
+            }
+            Err(error) => Err(error),
         }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        fs::File::open(path)?
-            .take(ENTRY_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > ENTRY_BYTES {
-            return Err(io::Error::other("overlong request archive entry"));
-        }
-        Ok(bytes)
     }
+}
+
+fn unix_seconds() -> io::Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(io::Error::other)
+}
+
+fn validate_directory(root: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err(io::Error::other("invalid archive directory"));
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct TimedEntry<'a> {
+    neuromita_expires_unix_s: u64,
+    #[serde(flatten)]
+    view: &'a DiagnosticView,
+}
+
+fn expiry_header(bytes: &[u8]) -> Option<u64> {
+    let value = bytes.strip_prefix(br#"{"neuromita_expires_unix_s":"#)?;
+    let end = value.iter().position(|&b| b == b',')?;
+    std::str::from_utf8(&value[..end]).ok()?.parse().ok()
+}
+
+fn read_entry(path: &Path) -> io::Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() > ENTRY_BYTES as u64 {
+        return Err(io::Error::other("invalid request archive entry"));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    fs::File::open(path)?
+        .take(ENTRY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > ENTRY_BYTES {
+        return Err(io::Error::other("overlong request archive entry"));
+    }
+    Ok(bytes)
 }
 
 impl Drop for RequestArchive {
@@ -160,17 +226,81 @@ struct Storage {
 }
 
 impl Storage {
-    fn persist(&mut self, root: &Path, view: &DiagnosticView) -> io::Result<()> {
+    fn expire(&mut self, root: &Path, now: u64) -> io::Result<()> {
+        if let Err(error) = validate_directory(root) {
+            return if error.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        for item in fs::read_dir(root)? {
+            let item = item?;
+            let name = item.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(id) = name
+                .strip_suffix(".timed.json")
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            if name != format!("{id}.timed.json") || !item.file_type()?.is_file() {
+                continue;
+            }
+            if let Err(error) = self.expire_entry(&item.path(), id, now) {
+                tracing::warn!(%id, %error, "could not expire request copy");
+            }
+        }
+        Ok(())
+    }
+
+    fn expire_entry(&mut self, path: &Path, id: uuid::Uuid, now: u64) -> io::Result<()> {
+        let mut head = [0; 64];
+        fs::File::open(path)?.read_exact(&mut head)?;
+        let Some(expiry) = expiry_header(&head) else {
+            return Ok(());
+        };
+        if expiry > now {
+            return Ok(());
+        }
+        let bytes = read_entry(path)?;
+        if expiry_header(&bytes) != Some(expiry) {
+            return Ok(());
+        }
+        let record = serde_json::from_slice::<DiagnosticView>(&bytes).map_err(io::Error::other)?;
+        if record.schema_version == super::diagnostics::DIAGNOSTIC_SCHEMA_VERSION
+            && record.request.id == id
+        {
+            fs::remove_file(path)?;
+            self.used = None;
+        }
+        Ok(())
+    }
+
+    fn persist(
+        &mut self,
+        root: &Path,
+        view: &DiagnosticView,
+        expires: Option<u64>,
+    ) -> io::Result<()> {
         let mut entry = Entry::default();
-        serde_json::to_writer(&mut entry, view).map_err(io::Error::other)?;
+        match expires {
+            Some(expiry) => serde_json::to_writer(
+                &mut entry,
+                &TimedEntry {
+                    neuromita_expires_unix_s: expiry,
+                    view,
+                },
+            ),
+            None => serde_json::to_writer(&mut entry, view),
+        }
+        .map_err(io::Error::other)?;
         self.publish(root, RequestId(view.request.id), &entry.0, DIRECTORY_BYTES)
     }
 
     fn publish(&mut self, root: &Path, id: RequestId, data: &[u8], quota: u64) -> io::Result<()> {
         fs::create_dir_all(root)?;
-        if !fs::symlink_metadata(root)?.is_dir() {
-            return Err(io::Error::other("invalid archive directory"));
-        }
+        validate_directory(root)?;
         // One writer per profile. Count legacy files once, never evict user data implicitly.
         let used = match self.used {
             Some(bytes) => bytes,
@@ -189,7 +319,19 @@ impl Storage {
         if quota.saturating_sub(used) < data.len() as u64 {
             return Err(io::Error::other("request diagnostic directory full"));
         }
-        crate::portable::file_publication::atomic_create(&root.join(format!("{id}.json")), data)?;
+        let (path, other) = (
+            root.join(format!("{id}.json")),
+            root.join(format!("{id}.timed.json")),
+        );
+        let (target, alternate) = if expiry_header(data).is_some() {
+            (other, path)
+        } else {
+            (path, other)
+        };
+        if alternate.try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        crate::portable::file_publication::atomic_create(&target, data)?;
         self.used = Some(used + data.len() as u64);
         Ok(())
     }
@@ -275,7 +417,7 @@ mod tests {
         let archive = RequestArchive::start(
             PathBuf::new(),
             Arc::new(move || flag.load(Ordering::Acquire)),
-            move |_, v| {
+            move |_, _, v| {
                 ready.send(RequestId(v.request.id)).unwrap();
                 if v.request.id == first.0 {
                     wait.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -308,7 +450,7 @@ mod tests {
         let (resume, wait) = mpsc::channel();
         let ids: Vec<_> = (0..=PENDING).map(|_| RequestId::new()).collect();
         let first = ids[0];
-        let archive = RequestArchive::start(PathBuf::new(), Arc::new(|| true), move |_, v| {
+        let archive = RequestArchive::start(PathBuf::new(), Arc::new(|| true), move |_, _, v| {
             ready.send(RequestId(v.request.id)).unwrap();
             if v.request.id == first.0 {
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -350,11 +492,48 @@ mod tests {
     }
 
     #[test]
+    fn expiry_only_removes_due_matching_copies_and_releases_quota() {
+        let root = std::env::temp_dir().join(format!("nm-expiry-{}", RequestId::new()));
+        let mut storage = Storage::default();
+        let id = RequestId::new();
+        let other = RequestId::new();
+        let timed = root.join(format!("{id}.timed.json"));
+        let future = RequestId::new();
+        let legacy = RequestId::new();
+        storage.persist(&root, &view(id), Some(100)).unwrap();
+        storage
+            .persist(&root, &view(future), Some(u64::MAX))
+            .unwrap();
+        storage.persist(&root, &view(legacy), None).unwrap();
+        assert!(storage.persist(&root, &view(id), None).is_err());
+        let mismatched = root.join(format!("{other}.timed.json"));
+        fs::copy(&timed, &mismatched).unwrap();
+        let unrelated = root.join("notes.timed.json");
+        fs::copy(&timed, &unrelated).unwrap();
+        storage.expire(&root, 99).unwrap();
+        assert!(timed.exists());
+        storage.expire(&root, 100).unwrap();
+        assert!(!timed.exists());
+        assert!(storage.used.is_none());
+        assert!(mismatched.exists() && unrelated.exists());
+        let archive = RequestArchive::open(root.clone(), || false, || None).unwrap();
+        for key in [future, legacy] {
+            let record: DiagnosticView =
+                serde_json::from_slice(&archive.read(key).unwrap()).unwrap();
+            assert_eq!(record.request.id, key.0);
+        }
+        assert!(archive.read(other).is_err());
+        drop(archive);
+        assert!(mismatched.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn oversized_json_is_never_published() {
         let root = std::env::temp_dir().join(format!("nm-archive-{}", RequestId::new()));
         let mut record = view(RequestId::new());
         record.input.text = "\n".repeat(ENTRY_BYTES / 2);
-        assert!(Storage::default().persist(&root, &record).is_err());
+        assert!(Storage::default().persist(&root, &record, None).is_err());
         assert!(!root.exists());
     }
 }

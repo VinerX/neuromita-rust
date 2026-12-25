@@ -1137,9 +1137,19 @@ impl ApplicationLifecycle {
         };
         let archive_settings = settings_owner.observe()?;
         let request_archive = request_diagnostics_root.and_then(|root| {
-            crate::request::RequestArchive::open(root, move || {
-                archive_settings.borrow().values.request_archive.enabled
-            })
+            let enabled = archive_settings.clone();
+            crate::request::RequestArchive::open(
+                root,
+                move || enabled.borrow().values.request_archive.enabled,
+                move || {
+                    archive_settings
+                        .borrow()
+                        .values
+                        .request_archive
+                        .retention
+                        .duration()
+                },
+            )
         });
         let registry = Arc::new(RequestRegistry::with_archive(
             limits.discovery_buffer.get(),

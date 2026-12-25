@@ -914,6 +914,30 @@
     "source": "Приватность",
     "translation": "Privacy"
   },
+  "settings.general.archive-retention-title": {
+    "source": "Срок хранения новых копий",
+    "translation": "Keep new copies for"
+  },
+  "settings.general.archive-retention-manual": {
+    "source": "Бессрочно",
+    "translation": "Indefinitely"
+  },
+  "settings.general.archive-retention-day": {
+    "source": "Сутки",
+    "translation": "1 day"
+  },
+  "settings.general.archive-retention-week": {
+    "source": "7 дней",
+    "translation": "7 days"
+  },
+  "settings.general.archive-retention-month": {
+    "source": "30 дней",
+    "translation": "30 days"
+  },
+  "settings.general.archive-retention-note": {
+    "source": "Срок задаётся при записи. По его истечении файл удалится при запуске или очередной ежечасной проверке. Изменение срока не затронет прежние копии.",
+    "translation": "Each file keeps the expiry set when written. Expired files are deleted at startup or during the next hourly check. Changes only affect new copies."
+  },
   "settings.general.request-archive-title": {
     "source": "Сохранять подробные запросы на диске",
     "translation": "Save detailed requests to disk"

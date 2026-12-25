@@ -1196,6 +1196,30 @@ pub fn ref_settings_general_panel_controls_pending() -> LocalizedText {
 pub fn ref_settings_general_privacy() -> LocalizedText {
     i18n("settings.general.privacy", "Приватность")
 }
+pub fn archive_retention_title() -> LocalizedText {
+    i18n(
+        "settings.general.archive-retention-title",
+        "Срок хранения новых копий",
+    )
+}
+pub fn archive_retention_manual() -> LocalizedText {
+    i18n("settings.general.archive-retention-manual", "Бессрочно")
+}
+pub fn archive_retention_day() -> LocalizedText {
+    i18n("settings.general.archive-retention-day", "Сутки")
+}
+pub fn archive_retention_week() -> LocalizedText {
+    i18n("settings.general.archive-retention-week", "7 дней")
+}
+pub fn archive_retention_month() -> LocalizedText {
+    i18n("settings.general.archive-retention-month", "30 дней")
+}
+pub fn archive_retention_note() -> LocalizedText {
+    i18n(
+        "settings.general.archive-retention-note",
+        "Срок задаётся при записи. По его истечении файл удалится при запуске или очередной ежечасной проверке. Изменение срока не затронет прежние копии.",
+    )
+}
 pub fn request_archive_title() -> LocalizedText {
     i18n(
         "settings.general.request-archive-title",

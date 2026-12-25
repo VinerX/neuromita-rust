@@ -350,6 +350,45 @@ fn local_control(s: &State) -> El {
     panel
 }
 
+fn archive_retention(s: &State, v: &AppSettings) -> El {
+    use neuromita::settings::ArchiveRetention as Term;
+    let stamp = s.standard_stamp(StandardSurface::Privacy);
+    let observed = v.request_archive;
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(sk::ink(s.t(tr::archive_retention_title())).wrap())
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .children(Term::ALL.into_iter().map(|selected| {
+                    let (key, title) = match selected {
+                        Term::Manual => ("manual", tr::archive_retention_manual()),
+                        Term::Day => ("day", tr::archive_retention_day()),
+                        Term::Week => ("week", tr::archive_retention_week()),
+                        Term::Month => ("month", tr::archive_retention_month()),
+                    };
+                    sk::button_enabled(
+                        &format!("archive-retention-{key}"),
+                        s.t(title),
+                        None,
+                        observed.retention == selected,
+                        s.standard_editable(),
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.standard_control_at(
+                            stamp,
+                            ControlEdit::ArchiveRetention { observed, selected },
+                        )
+                    })
+                    .build()
+                })),
+        )
+        .child(sk::hint(s.t(tr::archive_retention_note())))
+}
+
 fn general(s: &State, v: &AppSettings) -> El {
     let mut visibility = col().w_full().gap(6.0);
     for tab in Tab::all() {
@@ -432,7 +471,8 @@ fn general(s: &State, v: &AppSettings) -> El {
                     ControlEdit::RequestArchive {
                         observed: v.request_archive.enabled,
                     },
-                )),
+                ))
+                .child(archive_retention(s, v)),
         ))
         .child(super::super::state::profile::panel(s))
         .child(sk::collapsible(

@@ -1763,9 +1763,9 @@ impl State {
                 stamp.surface == StandardSurface::GameCamera
             }
             ControlEdit::Visibility { .. } => stamp.surface == StandardSurface::Visibility,
-            ControlEdit::RequestArchive { .. } | ControlEdit::HidePrivate { .. } => {
-                stamp.surface == StandardSurface::Privacy
-            }
+            ControlEdit::ArchiveRetention { .. }
+            | ControlEdit::RequestArchive { .. }
+            | ControlEdit::HidePrivate { .. } => stamp.surface == StandardSurface::Privacy,
             ControlEdit::ChatVoice { .. }
             | ControlEdit::ChatTimestamps { .. }
             | ControlEdit::ChatSystem { .. }
