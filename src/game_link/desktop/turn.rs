@@ -117,12 +117,12 @@ impl Turn {
         })
     }
 
-    pub(super) async fn next(&mut self, api: &GameLinkServices) -> (Value, bool) {
+    pub(super) async fn next(&mut self) -> Option<Arc<crate::request::RequestSnapshot>> {
         loop {
             let snapshot = match tokio::time::timeout_at(self.deadline, self.observer.next()).await
             {
                 Ok(Ok(Some(snapshot))) => snapshot,
-                _ => return (super::error(&self.id, "desktop turn expired"), true),
+                _ => return None,
             };
             let stage = match &snapshot.state {
                 RequestState::Processing(ProcessingStage::GeneratingVoice { .. }) => {
@@ -137,27 +137,42 @@ impl Turn {
                 continue;
             }
             self.phase = stage;
-            let admission = self.handle.record.admission();
-            let valid = api.timeline.lock().is_ok_and(|timeline| {
-                timeline
-                    .assert_sandbox_write()
-                    .and_then(|_| {
-                        timeline.assert_admission(snapshot.metadata.character_id, admission)
-                    })
-                    .is_ok()
-            });
-            if !valid {
-                return (super::error(&self.id, "desktop timeline changed"), true);
-            }
-            let mut frame = self.route.update(&snapshot);
-            if let Some(stage) = stage {
-                frame["status"] = json!(stage);
-                frame["body"]["status"] = json!(stage);
-            } else {
-                presentation(&mut frame);
-            }
-            return (frame, stage.is_none());
+            return Some(snapshot);
         }
+    }
+
+    pub(super) async fn prepare(
+        &self,
+        api: &GameLinkServices,
+        snapshot: Option<Arc<crate::request::RequestSnapshot>>,
+    ) -> (Value, bool, Option<crate::game_link::unity::VoiceFile>) {
+        let Some(snapshot) = snapshot else {
+            return (super::error(&self.id, "desktop turn expired"), true, None);
+        };
+        let stage = self.phase;
+        let (mut frame, audio) = self.route.update(&snapshot).await;
+        let admission = self.handle.record.admission();
+        let valid = api.timeline.lock().is_ok_and(|timeline| {
+            timeline
+                .assert_sandbox_write()
+                .and_then(|_| timeline.assert_admission(snapshot.metadata.character_id, admission))
+                .is_ok()
+        });
+        if !valid {
+            return (
+                super::error(&self.id, "desktop timeline changed"),
+                true,
+                None,
+            );
+        }
+
+        if let Some(stage) = stage {
+            frame["status"] = json!(stage);
+            frame["body"]["status"] = json!(stage);
+        } else {
+            presentation(&mut frame);
+        }
+        (frame, stage.is_none(), audio)
     }
 }
 

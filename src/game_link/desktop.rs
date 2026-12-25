@@ -353,11 +353,13 @@ pub(super) async fn serve(
                     session.send(tx, frame)?;
                 }
             }
-            (frame, done) = async {
-                session.turn.as_mut().expect("active turn").next(api).await
+            snapshot = async {
+                session.turn.as_mut().expect("active turn").next().await
             }, if session.turn.is_some() => {
+                let (frame,done,audio) = session.turn.as_ref().expect("active turn").prepare(api, snapshot).await;
                 if done { session.turn.take(); }
                 session.send(tx, frame)?;
+                if let Some(file)=audio {file.publish();}
             }
             incoming = read_bounded_line(reader, &mut buffer, LINE_LIMIT * 3) => {
                 let Some(line) = incoming? else { break; };

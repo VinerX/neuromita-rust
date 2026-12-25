@@ -576,7 +576,7 @@ impl Hub {
         if !self.publish_opener(api, connection, uid, frame.clone()) {
             return;
         }
-        let mut path = None;
+        let mut staged = None;
         if let Some(speech) = opener.speech {
             // The final answer owns the voice worker once its text is ready.
             let mut updates = handle.observe();
@@ -598,18 +598,23 @@ impl Hub {
                 } => result,
             };
             if let Some(audio) = audio {
-                path = tokio::task::spawn_blocking(move || write_voice_file(&audio))
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
+                staged = VoiceFile::stage(audio).await.ok();
             }
         }
         if handle.snapshot().cancel_reason.is_some() {
             return;
         }
         frame["phase"] = json!("ready");
-        frame["voiceover_path"] = json!(path.unwrap_or_default());
-        self.publish_opener(api, connection, uid, frame);
+        frame["voiceover_path"] = json!(
+            staged
+                .as_ref()
+                .map_or(std::path::Path::new(""), VoiceFile::path)
+        );
+        if self.publish_opener(api, connection, uid, frame)
+            && let Some(file) = staged
+        {
+            file.publish();
+        }
     }
 
     async fn follow(
@@ -644,7 +649,8 @@ impl Hub {
                             if snapshot.is_resolved() {
                                 generation_failed = matches!(snapshot.state,
                                     RequestState::Finished(RequestOutcome::TextGenerationFailed(_)));
-                                break route.update(&snapshot);
+                                let (frame, audio) = route.update(&snapshot).await;
+                                return Completion::Reply(frame, audio);
                             }
                         }
                     }
@@ -768,6 +774,7 @@ impl Hub {
 }
 
 enum Completion {
+    Reply(Value, Option<VoiceFile>),
     Frame(Value),
     Cartridge(Result<cartridge_runtime::Reply, cartridge_runtime::Failure>),
 }
@@ -783,6 +790,12 @@ impl Completion {
     ) -> Value {
         match self {
             Self::Frame(frame) => frame,
+            Self::Reply(frame, audio) => {
+                if let Some(file) = audio {
+                    file.publish();
+                }
+                frame
+            }
             Self::Cartridge(Err(cartridge_runtime::Failure::Generation)) => route.frame(
                 uid,
                 1,

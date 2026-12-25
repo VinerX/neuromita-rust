@@ -31,6 +31,8 @@ mod cartridge;
 mod cartridge_link;
 mod cartridge_runtime;
 mod delivery;
+mod voice_file;
+pub(super) use voice_file::VoiceFile;
 mod runtime_events;
 mod service;
 pub(super) use delivery::{Hub, OutputGuard};
@@ -1553,7 +1555,8 @@ impl TaskRoute {
         )
     }
 
-    pub(super) fn update(&self, snapshot: &RequestSnapshot) -> Value {
+    pub(super) async fn update(&self, snapshot: &RequestSnapshot) -> (Value, Option<VoiceFile>) {
+        let mut staged = None;
         let (status, mut result, mut error) = match &snapshot.state {
             RequestState::Pending | RequestState::Processing(_) => ("PENDING", json!({}), None),
             RequestState::Cancelled => ("CANCELLED", json!({}), None),
@@ -1576,8 +1579,11 @@ impl TaskRoute {
         if let RequestState::Finished(RequestOutcome::Success(response)) = &snapshot.state
             && let Some(audio) = &response.audio
         {
-            match write_voice_file(audio) {
-                Ok(path) => result["voiceover_path"] = json!(path),
+            match VoiceFile::stage(audio.clone()).await {
+                Ok(file) => {
+                    result["voiceover_path"] = json!(file.path());
+                    staged = Some(file);
+                }
                 Err(reason) => {
                     status = "FAILED_ON_VOICEOVER";
                     error = Some(reason.to_string());
@@ -1617,7 +1623,7 @@ impl TaskRoute {
         {
             frame["body"]["data"]["character_stats"] = character_stats(&response.state_after);
         }
-        frame
+        (frame, staged)
     }
 
     fn frame(
@@ -1634,51 +1640,6 @@ impl TaskRoute {
                       "data": self.data, "result": result, "error": error, "created_at": 0, "updated_at": 0 },
         })
     }
-}
-
-fn write_voice_file(audio: &crate::voice::AudioArtifact) -> io::Result<std::path::PathBuf> {
-    use std::{fs, io::Write, time::Duration};
-    if audio.bytes.is_empty() || audio.bytes.len() > 64 * 1024 * 1024 {
-        return Err(io::Error::other("Unity voice artifact exceeds limits"));
-    }
-    let directory = std::env::temp_dir().join("neuromita-unity-voice");
-    if !directory.is_absolute()
-        || directory.to_string_lossy().starts_with(r"\\")
-        || directory.to_string_lossy().starts_with("//")
-    {
-        return Err(io::Error::other(
-            "Unity voice output requires a local directory",
-        ));
-    }
-    fs::create_dir_all(&directory)?;
-    for entry in fs::read_dir(&directory)?.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) == Some("wav")
-            && path
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .is_some_and(|stem| Uuid::parse_str(stem).is_ok())
-            && entry
-                .metadata()
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age > Duration::from_secs(86_400))
-        {
-            let _ = fs::remove_file(path);
-        }
-    }
-    let path = directory.join(format!("{}.wav", Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)?;
-    if let Err(error) = file.write_all(&audio.bytes).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&path);
-        return Err(error);
-    }
-    Ok(path)
 }
 
 fn refresh_voice_path(mut frame: Value) -> Value {
@@ -1883,8 +1844,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn exact_gameplay_keeps_validated_actions_without_redirecting_speech() {
+    #[tokio::test]
+    async fn exact_gameplay_keeps_validated_actions_without_redirecting_speech() {
         let session = Uuid::new_v4();
         let request = RequestId::new();
         let event = EventId::new();
@@ -1928,7 +1889,7 @@ mod tests {
             durable_resolution: None,
         };
         let mut route = TaskRoute::new(&unity_id(request.0), "Kind", "answer");
-        let sandbox = route.update(&snapshot);
+        let sandbox = route.update(&snapshot).await.0;
         route.data["hardcore_actor_memory"] = json!({
             "session_id": unity_id(session),
             "branch_id": unity_id(branch),
@@ -1936,7 +1897,7 @@ mod tests {
             "character_id": "Kind",
             "epoch": 2
         });
-        let hardcore = route.update(&snapshot);
+        let hardcore = route.update(&snapshot).await.0;
         assert!(hardcore["body"]["data"].get("character_stats").is_none());
         assert!(hardcore["body"]["result"].get("character_stats").is_none());
         assert_eq!(
