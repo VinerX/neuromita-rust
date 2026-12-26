@@ -127,6 +127,7 @@ fn supplied_prompt_corpus_all_seed_paths_are_interpretable() {
         "SEED_ENTITY_LINKS",
     ];
     for character in CharacterId::ALL {
+        let mut baseline = None;
         for info in catalog.list(character).unwrap() {
             let variables = flags
                 .iter()
@@ -136,9 +137,29 @@ fn supplied_prompt_corpus_all_seed_paths_are_interpretable() {
                 .capture(character, Some(&info.name))
                 .unwrap()
                 .unwrap();
-            snapshot
+            let rendered = snapshot
                 .render(variables, "main_template.txt")
                 .unwrap_or_else(|error| panic!("{character}/{} seed: {error}", info.name));
+            if character != CharacterId::GameMaster {
+                // Initialization order varies with the template, the complete
+                // multiset of facts, sources, islands and links must agree.
+                let mut declarations: Vec<_> = rendered
+                    .initialization
+                    .iter()
+                    .map(|d| format!("{d:?}"))
+                    .collect();
+                declarations.sort();
+                let expected = baseline.get_or_insert_with(|| declarations.clone());
+                assert_eq!(
+                    expected.len(),
+                    declarations.len(),
+                    "{character}/{}",
+                    info.name
+                );
+                for (a, b) in expected.iter().zip(declarations) {
+                    assert_eq!(a, &b, "{character}/{}", info.name);
+                }
+            }
         }
     }
 }
@@ -239,6 +260,7 @@ fn crazy_keeps_private_lore_and_switches_persona_once() {
             ("secretExposedFirst".into(), Value::Bool(false)),
         ]);
         for (exposed, transition) in [(false, false), (true, true), (true, false)] {
+            variables.insert("SEED_ENTITY_LINKS".into(), Value::Bool(exposed));
             variables.insert("secretExposed".into(), Value::Bool(exposed));
             let out = snapshot
                 .render(variables.clone(), "main_template.txt")
@@ -274,7 +296,7 @@ fn crazy_keeps_private_lore_and_switches_persona_once() {
             assert_eq!(guard, 1, "{preset}");
             assert_eq!(out.initialization.iter().filter(|d| matches!(d,
                 PromptInitializationDeclaration::Relation { subject, .. } if subject == "Цифровой игрок"
-            )).count(), 1);
+            )).count(), usize::from(exposed));
             variables.extend(out.variable_updates);
         }
     }

@@ -1,3 +1,4 @@
+[<../../Common/world_knowledge.script>]
 [<../../Common/CharacterSeeds/Ghost.script>]
 [<Structural/response_structure.txt>]
 [<../../Common/Dialogue.txt>]

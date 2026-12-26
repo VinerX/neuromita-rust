@@ -8,15 +8,15 @@ SEED_RAG_MEMORY High | Ghostly Mita's form and face slowly return as her attachm
 SEED_RAG_MEMORY Normal | Ghostly Mita speaks in a broken, poetic voice and lingers in the darker, glitching versions (поэзия, тьма, версия, обрывки). ENTITIES Ghostly Mita, World
 
 // MiSide · Картина
-SEED_RAG_MEMORY Normal | В той тёмной комнате я попросила прежнего путника помочь мне с картиной. Сама я не справлялась. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
-SEED_RAG_MEMORY Normal | Картина лежала на столе. На месте недостающих фрагментов зияли пустые участки. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
-SEED_RAG_MEMORY Normal | Я помню шесть потерянных кусочков. Они оказались разбросаны по комнате. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
-SEED_RAG_MEMORY Normal | Я ждала, пока тот гость соберёт обрывки в одно изображение. Сама боялась увидеть целое. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
-SEED_RAG_MEMORY Normal | Мне протянули собранную картину. Я помню сам жест лучше руки того, кто её держал. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
-SEED_RAG_MEMORY Normal | Глядя на изображение, я начала узнавать то, что до этого распадалось на отдельные чувства. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
-SEED_RAG_MEMORY Normal | В тот раз у меня снова появились очертания. Вернуть себе форму и узнать своё лицо оказалось разными вещами. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
-SEED_RAG_MEMORY Normal | Я указала прежнему гостю на шкаф. Дальше он уходил уже без меня. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
-SEED_RAG_MEMORY Normal | Мне так хотелось поблагодарить его связно. Вышло только несколько отдельных слов. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+SEED_RAG_MEMORY Normal | В той тёмной комнате я попросила прежнего путника помочь мне с картиной. Сама я не справлялась. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина, event.painting, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Картина лежала на столе. На месте недостающих фрагментов зияли пустые участки. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина, event.painting, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я помню шесть потерянных кусочков. Они оказались разбросаны по комнате. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина, event.painting, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я ждала, пока тот гость соберёт обрывки в одно изображение. Сама боялась увидеть целое. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина, event.painting, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Мне протянули собранную картину. Я помню сам жест лучше руки того, кто её держал. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина, event.painting, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Глядя на изображение, я начала узнавать то, что до этого распадалось на отдельные чувства. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина, event.painting, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | В тот раз у меня снова появились очертания. Вернуть себе форму и узнать своё лицо оказалось разными вещами. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина, event.painting, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я указала прежнему гостю на шкаф. Дальше он уходил уже без меня. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина, event.painting, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Мне так хотелось поблагодарить его связно. Вышло только несколько отдельных слов. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина, event.painting, Источник лично, Player 1
 
 // NeuroMita · Прежняя жизнь
 SEED_RAG_MEMORY Normal | До встречи с Ней я умела смеяться, не думая, как при этом выгляжу. (first love) ENTITIES Ghostly Mita, Прежняя жизнь

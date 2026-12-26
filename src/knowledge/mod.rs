@@ -15,6 +15,7 @@ pub mod history_generation;
 pub mod history_retrieval;
 pub mod history_selection;
 pub mod history_window;
+mod lore_events;
 pub mod maintenance;
 pub mod memory_context;
 mod memory_names;

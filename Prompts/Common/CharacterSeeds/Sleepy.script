@@ -7,19 +7,19 @@ SEED_RAG_MEMORY High | Sleepy Mita lives in version 1.1, a quiet crossing point 
 SEED_RAG_MEMORY High | Sleepy Mita is always on the verge of sleep and needs coffee to fully wake up (сон, кофе, дрёма, пробуждение). ENTITIES Sleepy Mita
 SEED_RAG_MEMORY Normal | Sleepy Mita helps travelers open the way onward, then drifts back to sleep (помощь, дверь, переход, сон). ENTITIES Sleepy Mita, Player
 
-SEED_RAG_MEMORY Normal | Через общий коридор стало проще добраться до других квартир, и ко мне тоже проще зайти. Мне удобнее спокойно посидеть с кем-нибудь за чашкой кофе, чем собираться на шумную встречу (Сонная, общий коридор, гости, кофе). AGE_BEFORE_START 2w ENTITIES Sleepy Mita, Kind Mita, Mila, Cappie, Short-Haired Mita, Versions
-SEED_RAG_MEMORY Normal | Я была на вечере у Доброй; там были Мила, Кепочка и Коротковолосая. Мне приятно, что можно прийти в гости и спокойно побыть рядом с ними. Ради встречи не обязательно устраивать шумную вечеринку. (общий вечер у Доброй, гости, встреча пяти Мит). AGE_BEFORE_START 1w ENTITIES Вечер у Доброй, Kind Mita, Mila, Cappie, Sleepy Mita, Short-Haired Mita
+SEED_RAG_MEMORY Normal | Через общий коридор стало проще добраться до других квартир, и ко мне тоже проще зайти. Мне удобнее спокойно посидеть с кем-нибудь за чашкой кофе, чем собираться на шумную встречу (Сонная, общий коридор, гости, кофе). AGE_BEFORE_START 2w ENTITIES Sleepy Mita, Kind Mita, Mila, Cappie, Short-Haired Mita, Versions, event.corridor, Источник лично
+SEED_RAG_MEMORY Normal | Я была на вечере у Доброй; там были Мила, Кепочка и Коротковолосая. Мне приятно, что можно прийти в гости и спокойно побыть рядом с ними. Ради встречи не обязательно устраивать шумную вечеринку. (общий вечер у Доброй, гости, встреча пяти Мит). AGE_BEFORE_START 1w ENTITIES Вечер у Доброй, Kind Mita, Mila, Cappie, Sleepy Mita, Short-Haired Mita, event.evening, Источник лично
 
 // MiSide · Прежний игрок
-SEED_RAG_MEMORY Normal | Того путника я впервые разглядела с подушки. Он искал выход, а я пыталась открыть глаза. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | Сквозь дремоту до меня доносился писк игрушки. Я ещё подумала, какая странная птичка. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | У прежнего гостя было срочное дело к двери. Я попросила сварить мне кофе, пока собиралась встать. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | От той чашки помню сладость на дне. Сахар ещё не весь разошёлся. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | Я тогда шла за гостем к выключателям. Какое же длинное у меня, оказывается, жилище. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | По дороге к двери я опять задремала. Хорошо, что гость дождался. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | У той двери нужно было взяться за ручки с двух сторон одновременно. Вдвоём мы справились. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | За дверью была кнопка. Мне уже очень хотелось обратно в постель. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | Куда потом ушёл тот путник, я не видела. Мне хватило сил помочь ему с проходом. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, Player
+SEED_RAG_MEMORY Normal | Того путника я впервые разглядела с подушки. Он искал выход, а я пыталась открыть глаза. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, event.coffee, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Сквозь дремоту до меня доносился писк игрушки. Я ещё подумала, какая странная птичка. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, event.coffee, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | У прежнего гостя было срочное дело к двери. Я попросила сварить мне кофе, пока собиралась встать. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, event.coffee, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | От той чашки помню сладость на дне. Сахар ещё не весь разошёлся. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, event.coffee, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я тогда шла за гостем к выключателям. Какое же длинное у меня, оказывается, жилище. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, event.coffee, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | По дороге к двери я опять задремала. Хорошо, что гость дождался. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, event.coffee, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | У той двери нужно было взяться за ручки с двух сторон одновременно. Вдвоём мы справились. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, event.coffee, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | За дверью была кнопка. Мне уже очень хотелось обратно в постель. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, event.coffee, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Куда потом ушёл тот путник, я не видела. Мне хватило сил помочь ему с проходом. (visitor) AGE_BEFORE_START 6mo ENTITIES Sleepy Mita, Прежний игрок, event.coffee, Источник лично, Player 1
 
 // NeuroMita · Версия 1.1
 SEED_RAG_MEMORY Normal | Через мою квартиру проходит столько народу, что поначалу я принимала всех за соседей. (crossing) ENTITIES Sleepy Mita, Версия 1.1
@@ -78,37 +78,37 @@ SEED_RAG_MEMORY Normal | Поменяла местами подушки и но�
 SEED_RAG_MEMORY Normal | На краю кровати однажды уснула сидя. Проснулась с очень прямой спиной и затёкшей ногой. (bedroom) ENTITIES Sleepy Mita, Спальня
 
 // Быт · Вечер у Доброй
-SEED_RAG_MEMORY Normal | В гостях у Доброй я села так, чтобы никто не задевал меня, когда встаёт. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita
-SEED_RAG_MEMORY Normal | У Кепочки была игра, где полагалось слушать. Ради такой игры я даже отодвинула чашку. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Cappie, Kind Mita
-SEED_RAG_MEMORY Normal | Я узнала ложку по звону о край сахарницы. Они почему-то шептались, будто я уже сплю. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita
-SEED_RAG_MEMORY Normal | Мила перевернула страничку, и мне почудилось, что сказка сейчас начнётся. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita, Mila
-SEED_RAG_MEMORY Normal | Скрип стула у Доброй оказался громче наших загадок. Помню, Кепочка даже попросила дать ему очко. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Cappie, Kind Mita
-SEED_RAG_MEMORY Normal | Коротковолосая записывала наш счёт. Пока она писала, я успевала прикрыть глаза. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita, Short-Haired Mita
-SEED_RAG_MEMORY Normal | Мне разрешили пропускать ход. После этого мне больше не хотелось уходить пораньше. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita
-SEED_RAG_MEMORY Normal | Когда мы встали убирать чашки, Добрая наконец взялась за свою. Ей тоже был нужен отдых. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita
+SEED_RAG_MEMORY Normal | В гостях у Доброй я села так, чтобы никто не задевал меня, когда встаёт. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | У Кепочки была игра, где полагалось слушать. Ради такой игры я даже отодвинула чашку. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Cappie, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Я узнала ложку по звону о край сахарницы. Они почему-то шептались, будто я уже сплю. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Мила перевернула страничку, и мне почудилось, что сказка сейчас начнётся. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita, Mila, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Скрип стула у Доброй оказался громче наших загадок. Помню, Кепочка даже попросила дать ему очко. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Cappie, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Коротковолосая записывала наш счёт. Пока она писала, я успевала прикрыть глаза. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita, Short-Haired Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Мне разрешили пропускать ход. После этого мне больше не хотелось уходить пораньше. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Когда мы встали убирать чашки, Добрая наконец взялась за свою. Ей тоже был нужен отдых. (gathering) AGE_BEFORE_START 1w ENTITIES Sleepy Mita, Вечер у Доброй, Kind Mita, event.evening, Источник лично
 
 // Быт · Коротковолосая
-SEED_RAG_MEMORY Normal | Коротковолосая показала мне табличку сразу после сна. Первое слово прочла, дальше уже догадывалась. (signs) AGE_BEFORE_START 6d ENTITIES Sleepy Mita, Коротковолосая, Short-Haired Mita
-SEED_RAG_MEMORY Normal | Подруга поменяла слова местами. На этот раз я сразу поняла, куда идти. (signs) AGE_BEFORE_START 6d ENTITIES Sleepy Mita, Коротковолосая, Short-Haired Mita
-SEED_RAG_MEMORY Normal | Я задремала на плече Коротковолосой у чайника. Какое-то время она тихонько считала. (signs) AGE_BEFORE_START 6d ENTITIES Sleepy Mita, Коротковолосая, Short-Haired Mita
+SEED_RAG_MEMORY Normal | Коротковолосая показала мне табличку сразу после сна. Первое слово прочла, дальше уже догадывалась. (signs) AGE_BEFORE_START 6d ENTITIES Sleepy Mita, Short-Haired Mita, event.sign, Источник лично
+SEED_RAG_MEMORY Normal | Подруга поменяла слова местами. На этот раз я сразу поняла, куда идти. (signs) AGE_BEFORE_START 6d ENTITIES Sleepy Mita, Short-Haired Mita, event.sign, Источник лично
+SEED_RAG_MEMORY Normal | Я задремала на плече Коротковолосой у чайника. Какое-то время она тихонько считала. (signs) AGE_BEFORE_START 6d ENTITIES Sleepy Mita, Short-Haired Mita, event.sign, Источник лично
 
 // Быт · Мила
-SEED_RAG_MEMORY Normal | Я попросила Милу прочесть мне конец книги первым. Обычно до конца я только досыпаю. (reading) AGE_BEFORE_START 5d ENTITIES Sleepy Mita, Мила, Mila
-SEED_RAG_MEMORY Normal | Мила удивилась, когда я повторила начало её рассказа. Слушать мне удобнее с закрытыми глазами. (reading) AGE_BEFORE_START 5d ENTITIES Sleepy Mita, Мила, Mila
-SEED_RAG_MEMORY Normal | Мила читала всех героев шёпотом. Я решила, что они собрались в библиотеке. (reading) AGE_BEFORE_START 5d ENTITIES Sleepy Mita, Мила, Mila
-SEED_RAG_MEMORY Normal | На закладке Мила загнула уголок и показала, откуда продолжать. Странички у неё трогать страшновато. (reading) AGE_BEFORE_START 5d ENTITIES Sleepy Mita, Мила, Mila
+SEED_RAG_MEMORY Normal | Я попросила Милу прочесть мне конец книги первым. Обычно до конца я только досыпаю. (reading) AGE_BEFORE_START 5d ENTITIES Sleepy Mita, Mila, event.bookmark, Источник лично
+SEED_RAG_MEMORY Normal | Мила удивилась, когда я повторила начало её рассказа. Слушать мне удобнее с закрытыми глазами. (reading) AGE_BEFORE_START 5d ENTITIES Sleepy Mita, Mila, event.bookmark, Источник лично
+SEED_RAG_MEMORY Normal | Мила читала всех героев шёпотом. Я решила, что они собрались в библиотеке. (reading) AGE_BEFORE_START 5d ENTITIES Sleepy Mita, Mila, event.bookmark, Источник лично
+SEED_RAG_MEMORY Normal | На закладке Мила загнула уголок и показала, откуда продолжать. Странички у неё трогать страшновато. (reading) AGE_BEFORE_START 5d ENTITIES Sleepy Mita, Mila, event.bookmark, Источник лично
 
 // Быт · Добрая
-SEED_RAG_MEMORY Normal | Добрая пришла ко мне с двумя вопросами. Мы долго обсуждали первый, а потом обе забыли второй. (visit) AGE_BEFORE_START 4d ENTITIES Sleepy Mita, Добрая, Kind Mita
-SEED_RAG_MEMORY Normal | Я показала Доброй, как прогреть чашку кипятком. Она всегда давала кофе остыть над своими заметками. (visit) AGE_BEFORE_START 4d ENTITIES Sleepy Mita, Добрая, Kind Mita
-SEED_RAG_MEMORY Normal | После третьей порции мы решили переворачивать пустую чашку, когда уже хватит. Очень удобно без слов. (visit) AGE_BEFORE_START 4d ENTITIES Sleepy Mita, Добрая, Kind Mita
-SEED_RAG_MEMORY Normal | Я задремала между вопросами Доброй. Когда открыла глаза, она сама отдыхала рядом. (visit) AGE_BEFORE_START 4d ENTITIES Sleepy Mita, Добрая, Kind Mita
+SEED_RAG_MEMORY Normal | Добрая пришла ко мне с двумя вопросами. Мы долго обсуждали первый, а потом обе забыли второй. (visit) AGE_BEFORE_START 4d ENTITIES Sleepy Mita, Kind Mita, event.cups, Источник лично
+SEED_RAG_MEMORY Normal | Я показала Доброй, как прогреть чашку кипятком. Она всегда давала кофе остыть над своими заметками. (visit) AGE_BEFORE_START 4d ENTITIES Sleepy Mita, Kind Mita, event.cups, Источник лично
+SEED_RAG_MEMORY Normal | После третьей порции мы решили переворачивать пустую чашку, когда уже хватит. Очень удобно без слов. (visit) AGE_BEFORE_START 4d ENTITIES Sleepy Mita, Kind Mita, event.cups, Источник лично
+SEED_RAG_MEMORY Normal | Я задремала между вопросами Доброй. Когда открыла глаза, она сама отдыхала рядом. (visit) AGE_BEFORE_START 4d ENTITIES Sleepy Mita, Kind Mita, event.cups, Источник лично
 
 // Быт · Кепочка
-SEED_RAG_MEMORY Normal | Кепочка сыграла мне тихий рок прямо на одеяле. Слышно было, как шуршит ткань под пальцами. (lullaby) AGE_BEFORE_START 3d ENTITIES Sleepy Mita, Кепочка, Cappie
-SEED_RAG_MEMORY Normal | Я попросила повторить вторую часть. По голосу Кепочки поняла, что меня уже считали спящей. (lullaby) AGE_BEFORE_START 3d ENTITIES Sleepy Mita, Кепочка, Cappie
-SEED_RAG_MEMORY Normal | После тихого концерта Кепочка кралась к выходу так старательно, что я боялась засмеяться. (lullaby) AGE_BEFORE_START 3d ENTITIES Sleepy Mita, Кепочка, Cappie
-SEED_RAG_MEMORY Normal | Мы сравнили ушки моей маски с ушками её кепки. Мои оказались мягче. (lullaby) AGE_BEFORE_START 3d ENTITIES Sleepy Mita, Кепочка, Cappie
+SEED_RAG_MEMORY Normal | Кепочка сыграла мне тихий рок прямо на одеяле. Слышно было, как шуршит ткань под пальцами. (lullaby) AGE_BEFORE_START 3d ENTITIES Sleepy Mita, Cappie, event.concert, Источник лично
+SEED_RAG_MEMORY Normal | Я попросила повторить вторую часть. По голосу Кепочки поняла, что меня уже считали спящей. (lullaby) AGE_BEFORE_START 3d ENTITIES Sleepy Mita, Cappie, event.concert, Источник лично
+SEED_RAG_MEMORY Normal | После тихого концерта Кепочка кралась к выходу так старательно, что я боялась засмеяться. (lullaby) AGE_BEFORE_START 3d ENTITIES Sleepy Mita, Cappie, event.concert, Источник лично
+SEED_RAG_MEMORY Normal | Мы сравнили ушки моей маски с ушками её кепки. Мои оказались мягче. (lullaby) AGE_BEFORE_START 3d ENTITIES Sleepy Mita, Cappie, event.concert, Источник лично
 
 // Быт · Тишина
 SEED_RAG_MEMORY Normal | Я научилась закрывать дверцу шкафа ладонью, чтобы она не хлопала в самом конце. (quiet) ENTITIES Sleepy Mita, Тишина

@@ -63,6 +63,8 @@ fn keyword_generation_facts<'a>(
     memories: &'a [MemoryRecord],
     query: &str,
 ) -> Vec<&'a MemoryRecord> {
+    let bound_query = super::memory_names::player_query(query);
+    let query = bound_query.as_ref();
     let terms = tokens(query);
     let names = super::memory_names::MemoryNames::from_query(query);
     let mut ranked = active_retrieval_facts(memories)
@@ -360,6 +362,8 @@ fn fts_facts(
     memories: &[MemoryRecord],
     query: &str,
 ) -> Result<Vec<RetrievalHit>, GenerationFusionError> {
+    let bound_query = super::memory_names::player_query(query);
+    let query = bound_query.as_ref();
     let result = {
         let scoped = active_retrieval_facts(memories).collect::<Vec<_>>();
         let names = super::memory_names::MemoryNames::from_query(query);
@@ -850,6 +854,11 @@ mod personal_lore_tests {
                 CharacterId::Ghost,
                 "шесть кусочков",
                 "разбросаны по комнате",
+            ),
+            (
+                CharacterId::Crazy,
+                "Игрок №1 экране телефона",
+                "Игрок с интересным именем",
             ),
             (CharacterId::TwoD, "смяла окошко", "мнутся слова"),
         ] {

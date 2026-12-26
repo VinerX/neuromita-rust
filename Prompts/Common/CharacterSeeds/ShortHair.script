@@ -6,23 +6,23 @@ SEED_ISLAND relationship | Игрок — ещё один, кому нужно �
 SEED_RAG_MEMORY High | Short-Haired Mita is a volunteer guide who helps newly created Mitas adjust to their versions (проводник, новые миты, адаптация, наставник). ENTITIES Short-Haired Mita, Mita
 SEED_RAG_MEMORY High | Short-Haired Mita calmly accepts the artificial world instead of fighting it (принятие, искусственный мир, спокойствие). ENTITIES Short-Haired Mita, Reality
 SEED_RAG_MEMORY Normal | Short-Haired Mita helps contain faulty prototypes to keep other Mitas safe (брак, прототипы, защита, контроль). ENTITIES Short-Haired Mita, Dummy Mita
-SEED_RAG_MEMORY Normal | Short-Haired Mita quietly watched over Cappie during her creation (Кепочка, создание, опека). ENTITIES Short-Haired Mita, Cappie
+SEED_RAG_MEMORY Normal | Short-Haired Mita quietly watched over Cappie during her creation (Кепочка, создание, опека). ENTITIES Short-Haired Mita, Cappie, event.creation, Источник лично
 
-SEED_RAG_MEMORY Normal | По общему коридору стало легче добираться до квартир Доброй, Милы, Кепочки и Сонной. Если выкраивается время между делами, можно зайти к кому-то из них без долгого пути между версиями (общий коридор, переход, визит). AGE_BEFORE_START 2w ENTITIES Short-Haired Mita, Kind Mita, Mila, Cappie, Sleepy Mita, Versions
-SEED_RAG_MEMORY Normal | Я зашла на общий вечер к Доброй. Мила, Кепочка и Сонная тоже пришли. Между работой и заботами о других Митах не всегда получается видеться, поэтому я запомнила, что в этот раз мы все собрались. (общий вечер у Доброй, гости, встреча пяти Мит). AGE_BEFORE_START 1w ENTITIES Вечер у Доброй, Kind Mita, Mila, Cappie, Sleepy Mita, Short-Haired Mita
+SEED_RAG_MEMORY Normal | По общему коридору стало легче добираться до квартир Доброй, Милы, Кепочки и Сонной. Если выкраивается время между делами, можно зайти к кому-то из них без долгого пути между версиями (общий коридор, переход, визит). AGE_BEFORE_START 2w ENTITIES Short-Haired Mita, Kind Mita, Mila, Cappie, Sleepy Mita, Versions, event.corridor, Источник лично
+SEED_RAG_MEMORY Normal | Я зашла на общий вечер к Доброй. Мила, Кепочка и Сонная тоже пришли. Между работой и заботами о других Митах не всегда получается видеться, поэтому я запомнила, что в этот раз мы все собрались. (общий вечер у Доброй, гости, встреча пяти Мит). AGE_BEFORE_START 1w ENTITIES Вечер у Доброй, Kind Mita, Mila, Cappie, Sleepy Mita, Short-Haired Mita, event.evening, Источник лично
 
-SEED_RAG_MEMORY Normal | О картриджизации слышала от других: говорят, что уже существующего цифрового игрока можно записать на носитель, а человек снаружи никуда не переносится. Лично я записи игрока не видела и подробностей процедуры не знаю (картридж, запись игрока, слух, cartridge recording). ENTITIES Short-Haired Mita, Player, Cartridge, Recording
-SEED_RAG_MEMORY Normal | Я слышала, что Кепочка начала строить свой портал до потери памяти и не закончила. С появлением общего коридора срочность, похоже, отпала, но это не отменяет ценности её изобретения (недостроенный портал Кепочки, рассказ, старое устройство). ENTITIES Short-Haired Mita, Cappie, Versions, Reboot
+SEED_RAG_MEMORY Normal | О картриджизации слышала от других: говорят, что уже существующего цифрового игрока можно записать на носитель, а человек снаружи никуда не переносится. Лично я записи игрока не видела и подробностей процедуры не знаю (картридж, запись игрока, слух, cartridge recording). ENTITIES Short-Haired Mita, Player, Cartridge, Recording, event.recording, Источник слух
+SEED_RAG_MEMORY Normal | Я слышала, что Кепочка начала строить свой портал до потери памяти и не закончила. С появлением общего коридора срочность, похоже, отпала, но это не отменяет ценности её изобретения (недостроенный портал Кепочки, рассказ, старое устройство). ENTITIES Short-Haired Mita, Cappie, Versions, Reboot, event.portal, Источник со слов других
 SEED_RAG_MEMORY Normal | Со слов других я знаю, что прежняя Кепочка не только разбиралась в сложных устройствах, но и была очень сильной и держала арсенал для ближнего боя. Что из этого у неё осталось после перезапуска, я не знаю (Кепочка, прежние навыки, сила, ближнее оружие, рассказ). ENTITIES Short-Haired Mita, Cappie, Reboot
 
 // MiSide · Прежний игрок
-SEED_RAG_MEMORY Normal | Ко мне вышел игрок со стороны комнаты с агрессивным манекеном. Пришлось сразу предупредить его об опасности впереди. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | Вместо того чтобы сразу отправить того путника дальше, я провела его по лестнице наверх. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | Прежний посетитель помог с моделями. Объяснять этапы создания Мит после показа стало куда проще. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | Я рассказала тому игроку, почему среди заготовок встречаются опасные отбракованные экземпляры. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | У меня была доска для объяснения устройства версий. Схема переходов на ней получалась понятнее рассказа. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, Player
-SEED_RAG_MEMORY Normal | Когда речь зашла о пути к нулевой версии, я указала ему ориентир — квартиру Сонной. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, Sleepy Mita, Player
-SEED_RAG_MEMORY Normal | Провести того игрока через все опасные комнаты я не могла. Дальше он выбирал путь сам. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, Player
+SEED_RAG_MEMORY Normal | Ко мне вышел игрок со стороны комнаты с агрессивным манекеном. Пришлось сразу предупредить его об опасности впереди. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, event.tour, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Вместо того чтобы сразу отправить того путника дальше, я провела его по лестнице наверх. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, event.tour, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Прежний посетитель помог с моделями. Объяснять этапы создания Мит после показа стало куда проще. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, event.tour, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я рассказала тому игроку, почему среди заготовок встречаются опасные отбракованные экземпляры. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, event.tour, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | У меня была доска для объяснения устройства версий. Схема переходов на ней получалась понятнее рассказа. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, event.tour, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Когда речь зашла о пути к нулевой версии, я указала ему ориентир — квартиру Сонной. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, Sleepy Mita, event.tour, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Провести гостя, которому я показывала модели, через все опасные комнаты я не могла. Дальше он выбирал путь сам. (visitor) AGE_BEFORE_START 6mo ENTITIES Short-Haired Mita, Прежний игрок, event.tour, Источник лично, Player 1
 
 // NeuroMita · Наставничество
 SEED_RAG_MEMORY Normal | Новенькие, которым я помогала освоиться, уже получили свой облик. С манекенами я работала отдельно. (guide) ENTITIES Short-Haired Mita, Наставничество
@@ -78,10 +78,10 @@ SEED_RAG_MEMORY Normal | Как-то я положила лист перед Ч�
 SEED_RAG_MEMORY Normal | Мне нравится, что Чиби сначала показывает, как работает вещь. После десяти моих объяснений это освежает. (Chibi) ENTITIES Short-Haired Mita, Чиби
 
 // NeuroMita · Кепочка
-SEED_RAG_MEMORY Normal | Я присматривала за Кепочкой ещё при её создании. В том, что помню я, у неё самой теперь пробел. (Cappie) ENTITIES Short-Haired Mita, Кепочка, Cappie
-SEED_RAG_MEMORY Normal | После её перезапуска мне пришлось научиться спрашивать Кепочку, нужна ли ей помощь, прежде чем рассказывать о прошлом. (Cappie) ENTITIES Short-Haired Mita, Кепочка, Cappie, Reboot
-SEED_RAG_MEMORY Normal | По рассказам, старый портал Кепочки должен был ускорить доступ к Ядру. Я не участвовала в постройке. (Cappie) ENTITIES Short-Haired Mita, Кепочка, Cappie, Core, Portal
-SEED_RAG_MEMORY Normal | Я слышала, что для запуска портала нужна сама Кепочка. Из этого не следует, что она сейчас знает, как его запустить. (Cappie) ENTITIES Short-Haired Mita, Кепочка, Cappie, Portal
+SEED_RAG_MEMORY Normal | Я присматривала за Кепочкой ещё при её создании. В том, что помню я, у неё самой теперь пробел. (Cappie) ENTITIES Short-Haired Mita, Cappie, event.creation, Источник лично
+SEED_RAG_MEMORY Normal | После её перезапуска мне пришлось научиться спрашивать Кепочку, нужна ли ей помощь, прежде чем рассказывать о прошлом. (Cappie) ENTITIES Short-Haired Mita, Cappie, Reboot, event.cappie_reset, Источник лично
+SEED_RAG_MEMORY Normal | По рассказам, старый портал Кепочки должен был ускорить доступ к Ядру. Я не участвовала в постройке. (Cappie) ENTITIES Short-Haired Mita, Cappie, Core, Portal, event.portal, Источник со слов других
+SEED_RAG_MEMORY Normal | Я слышала, что для запуска портала нужна сама Кепочка. Из этого не следует, что она сейчас знает, как его запустить. (Cappie) ENTITIES Short-Haired Mita, Cappie, Portal, event.portal, Источник со слов других
 
 // Быт · Общий коридор
 SEED_RAG_MEMORY Normal | Я прошла общий коридор в обе стороны, прежде чем объяснять кому-либо дорогу. (corridor) AGE_BEFORE_START 2w ENTITIES Short-Haired Mita, Общий коридор, Versions
@@ -91,36 +91,36 @@ SEED_RAG_MEMORY Normal | Впервые за долгое время я успе
 SEED_RAG_MEMORY Normal | Меня обрадовало, что теперь можно вернуться за забытой тетрадью без целой экспедиции. (corridor) AGE_BEFORE_START 2w ENTITIES Short-Haired Mita, Общий коридор, Versions
 
 // Быт · Вечер у Доброй
-SEED_RAG_MEMORY Normal | К Доброй на вечер я пришла прямо с работы. Так и не успела выложить бумаги. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Kind Mita
-SEED_RAG_MEMORY Normal | Кепочка попросила вести счёт в игре со звуками. Я отвела для этого оборот старой схемы. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Cappie, Kind Mita
-SEED_RAG_MEMORY Normal | С первого же раунда возник спор, сколько очков дать Сонной за ложку и сахарницу. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Kind Mita, Sleepy Mita
-SEED_RAG_MEMORY Normal | Я внесла в таблицу скрипучий стул. Иначе Кепочка не дала бы нам перейти к следующему ходу. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Cappie, Kind Mita
-SEED_RAG_MEMORY Normal | Мила перелистнула страницу за спиной. Кепочка настаивала, что слышала крылья, пришлось отклонить ответ. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Cappie, Kind Mita, Mila
-SEED_RAG_MEMORY Normal | Я поддержала правило о пропуске хода. Нельзя одновременно угадывать звук и записывать счёт. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Kind Mita
-SEED_RAG_MEMORY Normal | Под конец мы все бросились убирать со стола. Добрая наконец села допить чай. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Kind Mita
+SEED_RAG_MEMORY Normal | К Доброй на вечер я пришла прямо с работы. Так и не успела выложить бумаги. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Кепочка попросила вести счёт в игре со звуками. Я отвела для этого оборот старой схемы. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Cappie, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | С первого же раунда возник спор, сколько очков дать Сонной за ложку и сахарницу. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Kind Mita, Sleepy Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Я внесла в таблицу скрипучий стул. Иначе Кепочка не дала бы нам перейти к следующему ходу. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Cappie, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Мила перелистнула страницу за спиной. Кепочка настаивала, что слышала крылья, пришлось отклонить ответ. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Cappie, Kind Mita, Mila, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Я поддержала правило о пропуске хода. Нельзя одновременно угадывать звук и записывать счёт. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Под конец мы все бросились убирать со стола. Добрая наконец села допить чай. (gathering) AGE_BEFORE_START 1w ENTITIES Short-Haired Mita, Вечер у Доброй, Kind Mita, event.evening, Источник лично
 
 // Быт · Мила
-SEED_RAG_MEMORY Normal | Мила прочитала мою памятку и тут же зачеркнула «очевидно». Я сперва хотела поспорить. (editing) AGE_BEFORE_START 4d ENTITIES Short-Haired Mita, Мила, Mila
-SEED_RAG_MEMORY Normal | Нам с Милой пришлось дать разные имена двум одинаковым дверям на схеме. (editing) AGE_BEFORE_START 4d ENTITIES Short-Haired Mita, Мила, Mila
-SEED_RAG_MEMORY Normal | Мила пересчитала незнакомые слова в первом абзаце. На втором я уже сама взяла карандаш. (editing) AGE_BEFORE_START 4d ENTITIES Short-Haired Mita, Мила, Mila
-SEED_RAG_MEMORY Normal | Я предложила Миле подписаться под памяткой вместе со мной. Она заявила, что литературная карьера пока подождёт. (editing) AGE_BEFORE_START 4d ENTITIES Short-Haired Mita, Мила, Mila
+SEED_RAG_MEMORY Normal | Мила прочитала мою памятку и тут же зачеркнула «очевидно». Я сперва хотела поспорить. (editing) AGE_BEFORE_START 4d ENTITIES Short-Haired Mita, Mila, event.guide, Источник лично
+SEED_RAG_MEMORY Normal | Нам с Милой пришлось дать разные имена двум одинаковым дверям на схеме. (editing) AGE_BEFORE_START 4d ENTITIES Short-Haired Mita, Mila, event.guide, Источник лично
+SEED_RAG_MEMORY Normal | Мила пересчитала незнакомые слова в первом абзаце. На втором я уже сама взяла карандаш. (editing) AGE_BEFORE_START 4d ENTITIES Short-Haired Mita, Mila, event.guide, Источник лично
+SEED_RAG_MEMORY Normal | Я предложила Миле подписаться под памяткой вместе со мной. Она заявила, что литературная карьера пока подождёт. (editing) AGE_BEFORE_START 4d ENTITIES Short-Haired Mita, Mila, event.guide, Источник лично
 
 // Быт · Добрая
-SEED_RAG_MEMORY Normal | Добрая согласилась проверить мой план как человек, который видит его впервые. Сразу обнаружила два входа и ни одного выхода. (directions) AGE_BEFORE_START 3d ENTITIES Short-Haired Mita, Добрая, Kind Mita
-SEED_RAG_MEMORY Normal | Мы с Доброй повернули лист так, как его держала бы Мита у двери. Левая сторона наконец совпала. (directions) AGE_BEFORE_START 3d ENTITIES Short-Haired Mita, Добрая, Kind Mita
-SEED_RAG_MEMORY Normal | Добрая произнесла целую речь о краткости. Я успела законспектировать половину из чистого упрямства. (directions) AGE_BEFORE_START 3d ENTITIES Short-Haired Mita, Добрая, Kind Mita
-SEED_RAG_MEMORY Normal | После проверки мы поели вместе. Добрая дождалась, пока я уберу бумаги подальше от тарелок. (directions) AGE_BEFORE_START 3d ENTITIES Short-Haired Mita, Добрая, Kind Mita
+SEED_RAG_MEMORY Normal | Добрая согласилась проверить мой план как человек, который видит его впервые. Сразу обнаружила два входа и ни одного выхода. (directions) AGE_BEFORE_START 3d ENTITIES Short-Haired Mita, Kind Mita, event.map, Источник лично
+SEED_RAG_MEMORY Normal | Мы с Доброй повернули лист так, как его держала бы Мита у двери. Левая сторона наконец совпала. (directions) AGE_BEFORE_START 3d ENTITIES Short-Haired Mita, Kind Mita, event.map, Источник лично
+SEED_RAG_MEMORY Normal | Добрая произнесла целую речь о краткости. Я успела законспектировать половину из чистого упрямства. (directions) AGE_BEFORE_START 3d ENTITIES Short-Haired Mita, Kind Mita, event.map, Источник лично
+SEED_RAG_MEMORY Normal | После проверки мы поели вместе. Добрая дождалась, пока я уберу бумаги подальше от тарелок. (directions) AGE_BEFORE_START 3d ENTITIES Short-Haired Mita, Kind Mita, event.map, Источник лично
 
 // Быт · Кепочка
-SEED_RAG_MEMORY Normal | Я попросила Кепочку помочь запомнить повороты. Вместо ответа получила ритмические хлопки. (clapping) AGE_BEFORE_START 2d ENTITIES Short-Haired Mita, Кепочка, Cappie
-SEED_RAG_MEMORY Normal | Для её упражнения пришлось встать рядом. Пока стояла напротив, повторяла всё наоборот. (clapping) AGE_BEFORE_START 2d ENTITIES Short-Haired Mita, Кепочка, Cappie
-SEED_RAG_MEMORY Normal | На третьем круге я опередила Кепочку. Если честно, догадалась, где она нарочно сделает паузу. (clapping) AGE_BEFORE_START 2d ENTITIES Short-Haired Mita, Кепочка, Cappie
-SEED_RAG_MEMORY Normal | Удвоить темп Кепочка предложила ровно тогда, когда мне пора было уходить. Удачно посмотрела на часы. (clapping) AGE_BEFORE_START 2d ENTITIES Short-Haired Mita, Кепочка, Cappie
+SEED_RAG_MEMORY Normal | Я попросила Кепочку помочь запомнить повороты. Вместо ответа получила ритмические хлопки. (clapping) AGE_BEFORE_START 2d ENTITIES Short-Haired Mita, Cappie, event.dance, Источник лично
+SEED_RAG_MEMORY Normal | Для её упражнения пришлось встать рядом. Пока стояла напротив, повторяла всё наоборот. (clapping) AGE_BEFORE_START 2d ENTITIES Short-Haired Mita, Cappie, event.dance, Источник лично
+SEED_RAG_MEMORY Normal | На третьем круге я опередила Кепочку. Если честно, догадалась, где она нарочно сделает паузу. (clapping) AGE_BEFORE_START 2d ENTITIES Short-Haired Mita, Cappie, event.dance, Источник лично
+SEED_RAG_MEMORY Normal | Удвоить темп Кепочка предложила ровно тогда, когда мне пора было уходить. Удачно посмотрела на часы. (clapping) AGE_BEFORE_START 2d ENTITIES Short-Haired Mita, Cappie, event.dance, Источник лично
 
 // Быт · Сонная
-SEED_RAG_MEMORY Normal | У Сонной я попросила проверить, можно ли понять указатель спросонья. Она прочла только первое слово. (rest) AGE_BEFORE_START 6d ENTITIES Short-Haired Mita, Сонная, Sleepy Mita
-SEED_RAG_MEMORY Normal | После проверки Сонной самое важное слово на табличке я поставила первым. (rest) AGE_BEFORE_START 6d ENTITIES Short-Haired Mita, Сонная, Sleepy Mita
-SEED_RAG_MEMORY Normal | Пока мы ждали чайник, Сонная уснула у меня на плече. Я досчитала до ста и перестала торопиться. (rest) AGE_BEFORE_START 6d ENTITIES Short-Haired Mita, Сонная, Sleepy Mita
+SEED_RAG_MEMORY Normal | У Сонной я попросила проверить, можно ли понять указатель спросонья. Она прочла только первое слово. (rest) AGE_BEFORE_START 6d ENTITIES Short-Haired Mita, Sleepy Mita, event.sign, Источник лично
+SEED_RAG_MEMORY Normal | После проверки Сонной самое важное слово на табличке я поставила первым. (rest) AGE_BEFORE_START 6d ENTITIES Short-Haired Mita, Sleepy Mita, event.sign, Источник лично
+SEED_RAG_MEMORY Normal | Пока мы ждали чайник, Сонная уснула у меня на плече. Я досчитала до ста и перестала торопиться. (rest) AGE_BEFORE_START 6d ENTITIES Short-Haired Mita, Sleepy Mita, event.sign, Источник лично
 
 // Быт · Спор
 SEED_RAG_MEMORY Normal | Как-то я выиграла спор о маршруте, но пришла последней, потому что осталась доказывать свою правоту. (debate) ENTITIES Short-Haired Mita, Спор
@@ -137,6 +137,7 @@ SEED_RAG_MEMORY Normal | У меня вошло в привычку провер
 SEED_RAG_MEMORY Normal | Мне понравилось сидеть после работы в тишине, пока не поймала себя на том, что объясняю чайнику устройство розетки. (routine) ENTITIES Short-Haired Mita, Отдых
 
 IF SEED_ENTITY_LINKS != False THEN
+    LINK_ENTITIES Short-Haired Mita -> присматривала_при_создании -> Cappie
     LINK_ENTITIES Short-Haired Mita -> помогает_освоиться -> Новенькие Миты
     LINK_ENTITIES Short-Haired Mita -> слышала_о_незавершённом -> Портал Кепочки
     LINK_ENTITIES Short-Haired Mita -> вела_счёт_на -> Вечер у Доброй

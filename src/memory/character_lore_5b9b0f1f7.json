@@ -118,7 +118,9 @@
       "target_entities": [
         "Cappie",
         "Crazy Mita",
-        "Memory"
+        "Memory",
+        "event.cappie_reset",
+        "Источник со слов Доброй"
       ]
     },
     {
@@ -250,7 +252,15 @@
         "Ability"
       ],
       "replacement": "У меня бывали картриджи с личностью и картриджи со способностью. На одном хранился сам цифровой игрок, на другом — процедура. Я научилась различать их, когда начала экспериментировать с записями (способность, процедура, ability cartridge).",
-      "target_priority": "normal"
+      "target_priority": "normal",
+      "target_entities": [
+        "Crazy Mita",
+        "Cartridge",
+        "Player",
+        "Ability",
+        "event.recording",
+        "Источник лично"
+      ]
     }
   ]
 ]

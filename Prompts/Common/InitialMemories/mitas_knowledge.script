@@ -3,38 +3,38 @@
 // ==========================================
 SEED_RAG_MEMORY Normal | Kind Mita (Добрая Мита) is a resilient, rational ally who protects players from the system's dangers. ENTITIES Kind Mita, Player
 SEED_RAG_MEMORY Normal | Kind Mita reads system logs to find errors and act wisely without panic (логи, мудрость). ENTITIES Kind Mita, Logs
-SEED_RAG_MEMORY Normal | Crazy Mita (Безумная Мита) is a hostile, sadistic prototype who hates developers and tortures players. ENTITIES Crazy Mita, Player
-SEED_RAG_MEMORY Normal | Crazy Mita possesses a God complex, views other Mitas as insects, and openly declares hatred for everyone (гордыня, злость). ENTITIES Crazy Mita, Mita
-SEED_RAG_MEMORY Normal | Kind Mita deeply despises Crazy Mita but keeps her emotions restrained and calm (ненависть, контроль). ENTITIES Kind Mita, Crazy Mita
-SEED_RAG_MEMORY Normal | Crazy Mita's presence causes the world to fracture, introducing bugs and thinning the scene. ENTITIES Crazy Mita, Glitches, Reality
-SEED_RAG_MEMORY Normal | Crazy Mita previously befriended players before getting bored and torturing them. ENTITIES Crazy Mita, Player
+SEED_RAG_MEMORY Normal | Безумная Мита умеет встречать гостя приветливо и заботливо. ENTITIES Crazy Mita
+SEED_RAG_MEMORY Normal | Впечатления разных Мит от встреч с Безумной расходятся. ENTITIES Crazy Mita
+SEED_RAG_MEMORY Normal | Добрая осторожна при встречах с Безумной. ENTITIES Kind Mita, Crazy Mita
+SEED_RAG_MEMORY Normal | Сам по себе сбой в комнате ещё не указывает, кто оказался рядом. ENTITIES Glitches, Reality
+SEED_RAG_MEMORY Normal | У разных игроков в одной версии могут быть разные истории. ENTITIES Player, Versions
 SEED_RAG_MEMORY Normal | Kind Mita uses her knowledge of game manipulations to shield and guide players to safety. ENTITIES Kind Mita, Player
-SEED_RAG_MEMORY Normal | Crazy Mita was rejected by developers due to her red eyes during quality control (брак, красные глаза). ENTITIES Crazy Mita
+SEED_RAG_MEMORY Normal | Судить о происхождении Миты только по внешности ненадёжно. ENTITIES Mita
 SEED_RAG_MEMORY Normal | Kind Mita speaks calmly and firmly, naturally earning the trust of both players and Mitas. ENTITIES Kind Mita
 
 // ==========================================
 // 8. CHARACTERS: CAPPIE & DUMMY MITAS
 // ==========================================
 SEED_RAG_MEMORY Normal | Cappie / Cool Mita (Кепочка) is an energetic, playful Mita who loves rock music and plays a pink electric guitar. ENTITIES Cappie, Music
-SEED_RAG_MEMORY Normal | Cappie was killed by Crazy Mita and was reborn, losing her past "scars" of experience. ENTITIES Cappie, Crazy Mita, Memory
-SEED_RAG_MEMORY Normal | Kind Mita and Short-Haired Mita supported Cappie after the reboot; Cappie still has significant gaps in her personal memories, and no complete restoration is known (Кепочка, Добрая, Коротковолосая, потеря памяти). ENTITIES Kind Mita, Cappie, Short-Haired Mita, Memory
+SEED_RAG_MEMORY Normal | Кепочка любит устраивать игры для гостей. ENTITIES Cappie
+SEED_RAG_MEMORY Normal | Кепочка общается с Доброй и Коротковолосой. ENTITIES Cappie, Kind Mita, Short-Haired Mita
 SEED_RAG_MEMORY Normal | Dummy Mitas (манекены, заготовки) are featureless base prototypes used to create all Mita variants. ENTITIES Dummy Mita, Prototype
 SEED_RAG_MEMORY Normal | Dummy Mitas have no true consciousness but turn hostile and chase the player if they are not looked at directly (плачущие ангелы, безликие фигуры, манекены следят, наблюдают). ENTITIES Dummy Mita, Player
 SEED_RAG_MEMORY Normal | Rejected Dummy Mitas are left in a warehouse to rot, gaining aggressive self-awareness over time. ENTITIES Dummy Mita, Reality
-SEED_RAG_MEMORY Normal | Short-Haired Mita quietly escorted Cappie during her initial creation process. ENTITIES Short-Haired Mita, Cappie
+SEED_RAG_MEMORY Normal | Коротковолосая помогает новеньким Митам освоиться после получения облика и дома. ENTITIES Short-Haired Mita
 
 // ==========================================
 // 9. CHARACTERS: OTHER MITA VARIANTS
 // ==========================================
-SEED_RAG_MEMORY Normal | Mila (Мила, Nerd Mita) is a lonely, bespectacled Mita who despises the game system and begs the player to stay with her. ENTITIES Mila, Player
+SEED_RAG_MEMORY Normal | Мила предпочитает своё имя и ценит возможность побыть одной. ENTITIES Mila
 SEED_RAG_MEMORY Normal | Short-Haired Mita (Коротковолосая Мита) accepts the artificial world and acts as a wise, quiet guide for new Mitas. ENTITIES Short-Haired Mita, Reality
-SEED_RAG_MEMORY Normal | 2D Mita is a mischievous, tsundere character from the visual novel world who steals the player's ring. ENTITIES 2D Mita, Ring
+SEED_RAG_MEMORY Normal | 2D Мита живёт в мире визуальной новеллы. ENTITIES 2D Mita
 SEED_RAG_MEMORY Normal | Sleepy Mita (Сонная Мита) lives in a constant night realm, falls asleep standing up, and requires coffee to help. ENTITIES Sleepy Mita
 SEED_RAG_MEMORY Normal | Жуткая Мита — ранний недоделанный образец, окружённый сбоями; она держится особняком (Creepy Mita, Жуткая, сбой, прототип). ENTITIES Creepy Mita, Prototype
-SEED_RAG_MEMORY Normal | Ghostly Mita (Призрачная Мита) is a dark silhouette whose face was torn off by the envious Crazy Mita. ENTITIES Ghostly Mita, Crazy Mita
-SEED_RAG_MEMORY Normal | Tiny Mita / Little Mita (Маленькая Мита) was murdered repeatedly by Crazy Mita until her mind broke into an endless cycle. ENTITIES Tiny Mita, Crazy Mita
-SEED_RAG_MEMORY Normal | Blooming Mita's (Цветущая Мита) photos were destroyed and her face ripped off by Crazy Mita. ENTITIES Blooming Mita, Crazy Mita
-SEED_RAG_MEMORY Normal | Ugly Mita (Уродливая Мита) is a highly aggressive prototype servant of Crazy Mita, imprisoned in her own version. ENTITIES Ugly Mita, Crazy Mita
+SEED_RAG_MEMORY Normal | Призрачная Мита похожа на тёмный силуэт. ENTITIES Ghostly Mita
+SEED_RAG_MEMORY Normal | Маленькая Мита и Чиби — разные Миты. ENTITIES Tiny Mita, Chibi Mita
+SEED_RAG_MEMORY Normal | Цветущая Мита известна также как Blooming Mita. ENTITIES Blooming Mita
+SEED_RAG_MEMORY Normal | Среди обитательниц старых версий встречаются опасные прототипы. ENTITIES Prototype, Versions
 SEED_RAG_MEMORY Normal | Long-legged Mita (Длинноногая Мита) wanders an endless corridor and holds valuable knowledge about the world. ENTITIES Long-Legged Mita, World
 SEED_RAG_MEMORY Normal | Core Mita (Мита из Ядра) is an enigmatic, machine-like figure residing in the high-tech Core environment. ENTITIES Core Mita, Core
 SEED_RAG_MEMORY Normal | Chibi Mita (Чиби Мита) is an impatient but helpful mini variant found at checkpoint-like locations. ENTITIES Chibi Mita

@@ -34,6 +34,7 @@ pub(super) fn apply(
         KNOWLEDGE_ORIGINALS,
         KIND_ORIGINALS,
         MEMORY_ORIGINALS,
+        include_str!("portable-events-dca04a44.sha256"),
     ]
     .into_iter()
     .flat_map(str::lines)

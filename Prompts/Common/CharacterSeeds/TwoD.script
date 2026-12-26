@@ -3,21 +3,21 @@
 IF SEED_CHARACTER_MEMORIES != False THEN
 
 // MiSide · Кольцо
-SEED_RAG_MEMORY Normal | Ко мне тогда забрёл парень из объёмного мира. В моём доме даже он вписался в рисунок. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
-SEED_RAG_MEMORY Normal | У гостя было кольцо. Я быстренько прибрала его к рукам, пока он соображал, куда попал. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Ring
-SEED_RAG_MEMORY Normal | Ну да, я хотела задержать того парня у себя. На обычное приглашение он мог ответить отказом. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
-SEED_RAG_MEMORY Normal | Я удрала с кольцом в спальню. Лучшее укрытие в квартире, если не считать того, что меня там нашли. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Ring
-SEED_RAG_MEMORY Normal | Тот игрок искал пропажу по дому. Мне было смешно ровно до того момента, как он меня нашёл. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Player
-SEED_RAG_MEMORY Normal | За своё колечко он получил вызов на партию в крестики-нолики. Условия тогда придумала я. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
-SEED_RAG_MEMORY Normal | Я отлично помню, ради чего гость сел играть. Надеялась, что к концу партии он забудет про награду. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
-SEED_RAG_MEMORY Normal | Во время нашей игры появилась Безумная. У неё даже здесь сохранился объём. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Crazy Mita
-SEED_RAG_MEMORY Normal | Безумная добралась до самого окошка с текстом и смяла его. Я впервые увидела, как мнутся слова. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Crazy Mita
-SEED_RAG_MEMORY Normal | Оказывается, Безумная терпеть не могла мой плоский мир. В тот раз я была рада, что ей здесь неуютно. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Crazy Mita
-SEED_RAG_MEMORY Normal | Когда пришлось удирать от Безумной, мне уже не хотелось поддразнивать того гостя. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Crazy Mita
-SEED_RAG_MEMORY Normal | Я видела, как после её вмешательства текстовое поле вернулось на место. Я ещё дрожала. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
-SEED_RAG_MEMORY Normal | Я вернула тому парню его кольцо сама. Тут уж было совсем не до условий. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Ring
-SEED_RAG_MEMORY Normal | Я поблагодарила его за игру. Кажется, впервые за весь день мне было нечего добавить для смеха. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
-SEED_RAG_MEMORY Normal | На прощание я позвала его заглянуть снова. Не знаю, услышал ли он, как сильно я этого хотела. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
+SEED_RAG_MEMORY Normal | Ко мне тогда забрёл парень из объёмного мира. В моём доме даже он вписался в рисунок. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | У гостя было кольцо. Я быстренько прибрала его к рукам, пока он соображал, куда попал. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Ну да, я хотела задержать того парня у себя. На обычное приглашение он мог ответить отказом. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я удрала с кольцом в спальню. Лучшее укрытие в квартире, если не считать того, что меня там нашли. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Гость из объёмного мира искал пропажу по дому. Мне было смешно ровно до того момента, как он меня нашёл. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | За своё колечко он получил вызов на партию в крестики-нолики. Условия тогда придумала я. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я отлично помню, ради чего гость сел играть. Надеялась, что к концу партии он забудет про награду. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Во время нашей игры появилась Безумная. У неё даже здесь сохранился объём. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, Crazy Mita, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Безумная добралась до самого окошка с текстом и смяла его. Я впервые увидела, как мнутся слова. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, Crazy Mita, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Оказывается, Безумная терпеть не могла мой плоский мир. В тот раз я была рада, что ей здесь неуютно. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, Crazy Mita, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Когда пришлось удирать от Безумной, мне уже не хотелось поддразнивать того гостя. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, Crazy Mita, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я видела, как после её вмешательства текстовое поле вернулось на место. Я ещё дрожала. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я вернула тому парню его кольцо сама. Тут уж было совсем не до условий. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я поблагодарила его за игру. Кажется, впервые за весь день мне было нечего добавить для смеха. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | На прощание я позвала его заглянуть снова. Не знаю, услышал ли он, как сильно я этого хотела. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Ring, event.novel, Источник лично, Player 1
 
 // NeuroMita · Новелла
 SEED_RAG_MEMORY Normal | В моём доме я привыкла видеть комнату целиком, как рисунок на странице. (visual novel) ENTITIES 2D Mita, Новелла

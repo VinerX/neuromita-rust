@@ -255,8 +255,9 @@ fn render_facts<'a>(
             .lore_date
             .map(|date| format!(" [{}]", describe_lore_age(date.age_days(now))))
             .unwrap_or_default();
+        let perspective = super::lore_events::perspective(record).unwrap_or_default();
         let line = format!(
-            "{} ({:?}){}{age}: {}\n",
+            "{} ({:?}){}{age}{perspective}: {}\n",
             record.id.0, record.priority, state, record.content
         );
         let length = line.chars().count();

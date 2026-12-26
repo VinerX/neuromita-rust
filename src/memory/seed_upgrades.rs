@@ -257,10 +257,8 @@ mod tests {
         book.apply_committed(&MemoryChange::Upsert(personal.clone()))
             .unwrap();
         let changes = book.resolve_prompt(&commands, None).unwrap();
-        assert_eq!(
-            changes.len(),
-            45 + 4 + 3 + 18 + 2 + 15 + 3 + 2 + 5 + 2 + 2 + 1 + 4
-        );
+        // Rooms, world, Mitas, home, canonical, Crazy, personal groups.
+        assert_eq!(changes.len(), 45 + 25 + 24 + 3 + 5 + 2 + 14);
         for change in changes {
             book.apply_committed(&change).unwrap();
         }
