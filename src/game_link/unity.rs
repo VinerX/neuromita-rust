@@ -2088,6 +2088,7 @@ mod tests {
                     label: Some("Friend".into()),
                     summary: Some("private".into()),
                     carry: Some(Permission::Deny),
+                    permissions: [("hug".to_owned(), Permission::Allow)].into(),
                 },
                 None,
             )),
@@ -2123,7 +2124,7 @@ mod tests {
             sandbox["body"]["result"]["player_access"],
             json!({
                 "version": 1, "session": session, "branch": branch, "owner": turn.owner.actor.0,
-                "generation": 3, "revision": 42, "label": "Friend", "carry": "deny"
+                "generation": 3, "revision": 42, "label": "Friend", "carry": "deny", "permissions":{"hug":"allow"}
             })
         );
         assert!(hardcore["body"]["result"].get("player_access").is_none());

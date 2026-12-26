@@ -98,6 +98,9 @@ fn rejects_malformed_or_unauthorized_changes_before_acceptance() {
     for patch in [
         serde_json::json!({}),
         serde_json::json!({"carry":"always"}),
+        serde_json::json!({"permissions":{"everything":"allow"}}),
+        serde_json::json!({"permissions":{"carry":"allow"}}),
+        serde_json::json!({"permissions":{"patting":"yes"}}),
         serde_json::json!({"owner":"Kind"}),
         serde_json::json!({"summary":"x".repeat(351)}),
         serde_json::json!({"label":"<b>friend</b>"}),
@@ -119,6 +122,79 @@ fn rejects_malformed_or_unauthorized_changes_before_acceptance() {
         .is_err()
     );
     assert_eq!(h.timeline.lock().unwrap().anchor(), head);
+}
+
+#[test]
+fn action_permissions_are_independent_and_replay_only_visible_changes() {
+    let mut h = handler();
+    let (_, reply) = update(
+        &mut h,
+        serde_json::json!({
+            "permissions":{"hug":"allow","patting":"deny","give_item":"ask"}
+        }),
+    );
+    let wire = serde_json::to_value(reply.player_access.unwrap()).unwrap();
+    assert_eq!(wire["carry"], "ask");
+    assert_eq!(wire["permissions"]["hug"], "allow");
+    assert!(wire["permissions"].get("hold_hands").is_none());
+    let (cause, reply) = update(
+        &mut h,
+        serde_json::json!({"permissions":{"hug":"deny","meal":"allow"}}),
+    );
+    let wire = serde_json::to_value(reply.player_access.unwrap()).unwrap();
+    assert_eq!(
+        wire["permissions"],
+        serde_json::json!({
+            "hug":"deny","patting":"deny","give_item":"ask","meal":"allow"
+        })
+    );
+    {
+        let mut t = h.timeline.lock().unwrap();
+        let selection = t.selection();
+        t.change_character_knowledge(
+            selection,
+            CharacterId::Crazy,
+            EventId::new(),
+            false,
+            vec![cause],
+        )
+        .unwrap();
+    }
+    let (_, ctx) = prepare(&mut h);
+    let permissions = &ctx.player_relationship.state.permissions;
+    assert_eq!(permissions["hug"], Permission::Allow);
+    assert!(!permissions.contains_key("meal"));
+}
+
+#[test]
+fn all_actions_fit_the_prompt_and_the_snapshot_without_the_summary() {
+    let schema = crate::relationships::schema();
+    let keys =
+        schema["properties"]["relationships"]["properties"]["player"]["properties"]["permissions"]
+            ["properties"]
+            .as_object()
+            .unwrap();
+    let mut h = handler();
+    let grants: serde_json::Map<String, serde_json::Value> = keys
+        .keys()
+        .map(|name| (name.clone(), serde_json::json!("allow")))
+        .collect();
+    assert_eq!(grants.len(), 10);
+    let (_, reply) = update(
+        &mut h,
+        serde_json::json!({
+            "permissions":grants, "label":"\\".repeat(40), "summary":"x".repeat(350), "carry":"allow"
+        }),
+    );
+    let wire = serde_json::to_value(reply.player_access.unwrap()).unwrap();
+    assert_eq!(wire["permissions"], serde_json::Value::Object(grants));
+    assert!(wire.get("summary").is_none());
+    let (_, ctx) = prepare(&mut h);
+    let prompt = ctx.player_relationship.prompt();
+    assert!(prompt.chars().count() <= 800);
+    assert!(prompt.contains("walk_arm_player"));
+    assert!(prompt.contains("xxx"));
+    assert!(prompt.ends_with('}'));
 }
 
 #[test]
