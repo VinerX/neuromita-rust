@@ -47,7 +47,14 @@ fn rooms() -> &'static [Entry] {
     })
 }
 
-fn catalogs() -> [(bool, &'static [Entry]); 6] {
+fn catalogs() -> impl Iterator<Item = (bool, &'static [Entry])> {
+    // Match each former stock group independently. With a partial
+    // book or disabled character seeds the group is deliberately untouched.
+    static PERSONAL: OnceLock<Vec<Vec<Entry>>> = OnceLock::new();
+    let personal = PERSONAL.get_or_init(|| {
+        serde_json::from_str(include_str!("character_lore_5b9b0f1f7.json"))
+            .expect("bundled character migration manifest")
+    });
     static TABLE: OnceLock<Lore> = OnceLock::new();
     let lore = TABLE.get_or_init(|| {
         serde_json::from_str(include_str!("world_lore_525c0b8cc.json"))
@@ -61,6 +68,8 @@ fn catalogs() -> [(bool, &'static [Entry]); 6] {
         (false, &lore.home),
         (false, &lore.canonical),
     ]
+    .into_iter()
+    .chain(personal.iter().map(|entries| (true, entries.as_slice())))
 }
 
 impl CharacterMemories {
@@ -174,7 +183,7 @@ impl CharacterMemories {
             .cloned()
             .collect();
         changes.extend(upgraded.resolve_at_world_start(&remaining, start)?);
-        if changes.len() > MAX_MEMORY_EDIT_CHANGES {
+        if changes.len() > MAX_PROMPT_INITIALIZATION_CHANGES {
             return Err("upgraded prompt exceeds memory change limit");
         }
         Ok(changes)
@@ -248,7 +257,8 @@ mod tests {
         book.apply_committed(&MemoryChange::Upsert(personal.clone()))
             .unwrap();
         let changes = book.resolve_prompt(&commands, None).unwrap();
-        assert_eq!(changes.len(), 45 + 4 + 3 + 18 + 2 + 15 + 3 + 2);
+        // Rooms, world, Mitas, home, canonical, Crazy, personal groups.
+        assert_eq!(changes.len(), 45 + 25 + 24 + 3 + 5 + 2 + 14);
         for change in changes {
             book.apply_committed(&change).unwrap();
         }
@@ -270,7 +280,7 @@ mod tests {
 
     #[test]
     fn current_stock_facts_reseed_after_forgetting_without_reviving_user_edits() {
-        let (_, catalog) = catalogs().into_iter().find(|(rag, _)| !rag).unwrap();
+        let (_, catalog) = catalogs().find(|(rag, _)| !rag).unwrap();
         let commands: Vec<_> = catalog
             .iter()
             .filter_map(|row| {

@@ -35,16 +35,16 @@ SEED_RAG_MEMORY Normal | The "Core" resides in a cold, industrial zone contraste
 
 // -- Версии мира (Versions) --
 SEED_RAG_MEMORY Normal | The world is split into numbered "versions" (Ver 0, 1.0, 1.1 and so on), each a separate instance with its own rooms (версии, номер версии, инстанс). ENTITIES Versions, World
-SEED_RAG_MEMORY Normal | Every Mita belongs to her own version and is identified by an index code (индекс, код версии, принадлежность). ENTITIES Mita, Versions
+SEED_RAG_MEMORY Normal | У штатной Миты обычно есть индекс и своя версия. Применимость этого правила к отдельным прототипам требует проверки (индекс, код версии). ENTITIES Mita, Versions
 SEED_RAG_MEMORY Normal | Travel between versions goes through doors and transitions, sometimes needing a key such as the Ring (переходы между версиями, ключ, кольцо). ENTITIES Versions, Ring, Doors
 SEED_RAG_MEMORY Normal | Version 0 holds the Core and is watched over by the enigmatic Core Mita (нулевая версия, ядро, хранитель). ENTITIES Versions, Core, Core Mita
 SEED_RAG_MEMORY Normal | Sleepy Mita's version 1.1 is a quiet crossing point that travelers pass through between versions (версия 1.1, перекрёсток, Сонная). ENTITIES Versions, Sleepy Mita
-SEED_RAG_MEMORY Normal | A Mita with no assigned player, home or index is incomplete and desperate to belong somewhere (без игрока, без дома, без индекса, неприкаянность). ENTITIES Mita, Versions
+SEED_RAG_MEMORY Normal | Если прежний гость покинул старую версию, новый игрок может так и не появиться. Это само по себе не доказывает неисправность Миты или её дома. ENTITIES Mita, Versions
 
 // -- Дополнительные связи --
 LINK_ENTITIES World -> split_into -> Versions
 LINK_ENTITIES Core Mita -> keeps -> Core
 LINK_ENTITIES Core -> generates -> Reality
 LINK_ENTITIES Glitches -> break -> Physics
-LINK_ENTITIES Reboot -> wipes -> Logs
+LINK_ENTITIES Reboot -> may_erase -> Memory
 LINK_ENTITIES Ring -> unlocks -> Doors

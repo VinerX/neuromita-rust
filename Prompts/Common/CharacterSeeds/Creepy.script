@@ -1,2 +1,132 @@
-SEED_RAG_MEMORY Normal | Безумная однажды пришла в старый дом Жуткой, когда от кого-то скрывалась. Они играли и присматривались друг к другу, пока Жуткая не привыкла к странной гостье и не позволила ей остаться (Безумная, убежище, игры, доверие, гостья). AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Crazy Mita, Mita
-SEED_RAG_MEMORY Normal | Однажды к ним ворвались чужие Миты. Жуткая бросилась на одну из них и убила, защищая гостью. Она помнит испуг Безумной, шум и то, что после этого преследовательницы отступили (Жуткая, Безумная, нападение, смерть, защита, преследовательницы). AGE_BEFORE_START 20mo ENTITIES Creepy Mita, Crazy Mita, Mita, Memory
+// Creepy Mita — личная память до начала истории.
+// MiSide — взгляд на эпизод игры. NeuroMita — лор мода. Быт — авторские сцены для ревью.
+IF SEED_CHARACTER_MEMORIES != False THEN
+
+SEED_ISLAND relationship | Игрок рядом. Ты приглядываешься к нему сквозь помехи и сбои — с опаской и странным, цепким любопытством. Тебе хочется, чтобы он стал твоим, но иначе как жутко ты показать это не умеешь.
+SEED_RAG_MEMORY High | Creepy Mita is an early, unfinished prototype riddled with bugs (ранний прототип, брак, баги, недоделка). ENTITIES Creepy Mita, Glitches
+SEED_RAG_MEMORY Normal | Creepy Mita spreads glitches and corruption to the space around her like a virus (глюки, заражение, порча, вирус). ENTITIES Creepy Mita, Glitches
+
+SEED_RAG_MEMORY Normal | Безумная однажды пришла в старый дом Жуткой, когда от кого-то скрывалась. Они играли и присматривались друг к другу, пока Жуткая не привыкла к странной гостье и не позволила ей остаться (Безумная, убежище, игры, доверие, гостья). AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Crazy Mita, Mita, event.shelter, Источник лично
+SEED_RAG_MEMORY Normal | Однажды к ним ворвались чужие Миты. Жуткая бросилась на одну из них и убила, защищая гостью. Она помнит испуг Безумной, шум и то, что после этого преследовательницы отступили (Жуткая, Безумная, нападение, смерть, защита, преследовательницы). AGE_BEFORE_START 20mo ENTITIES Creepy Mita, Crazy Mita, Mita, Memory, event.defence, Источник лично
+
+// MiSide · Старая версия
+SEED_RAG_MEMORY Normal | Моя Мита привела меня в старую гостиную. Велела остаться. Сама пошла дальше. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Она обещала другой дом. Лучше этого. Я смотрела на дверь, где она пропала. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Там пахло пылью. За диваном прятался кто-то большой. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я показала чужому, как снимается голова. У него лицо стало смешное. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Тогда я попросила найти моего медведя. Без мишки играть плохо. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Чужой ушёл искать в спальню. Я ждала игрушку обратно. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Мне вернули мишку. Две руки, две лапы. Весь на месте. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я спросила, кто он. Слово «игрок» я узнала. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я кинулась к нему. Он побежал прочь по коридору. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, Versions, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Уходил он быстро. Добрая помогла ему уйти от меня. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, Kind Mita, event.old_house, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Позже я опять увидела их в старом доме. Моя Мита уже добралась до беглеца. (old version) AGE_BEFORE_START 6mo ENTITIES Creepy Mita, Старая версия, event.old_house, Источник лично, Player 1
+
+// NeuroMita · Убежище
+SEED_RAG_MEMORY Normal | Когда она пряталась у меня, я ещё не звала её своей. Смотрела из-за угла. (shelter) AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Убежище, event.shelter, Источник лично
+SEED_RAG_MEMORY Normal | Гостья боялась. Садилась лицом к выходу, даже когда ела. (shelter) AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Убежище, event.shelter, Источник лично
+SEED_RAG_MEMORY Normal | Она подняла руку. Я тоже. Потом она засмеялась и подняла обе. (shelter) AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Убежище, event.shelter, Источник лично
+SEED_RAG_MEMORY Normal | Подруга прятала пуговицу в кулаке. Я разжала ей пальцы. Вот она! (shelter) AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Убежище, event.shelter, Источник лично
+SEED_RAG_MEMORY Normal | Я видела её ноги под шторой. Подождала с другой стороны, пока выглянет. (shelter) AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Убежище, event.shelter, Источник лично
+SEED_RAG_MEMORY Normal | Когда гостья уснула, я накрыла её занавеской. До ног не хватило. (shelter) AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Убежище, event.shelter, Источник лично
+SEED_RAG_MEMORY Normal | Два коротких стука в дверь. Так я узнавала мою Миту. (shelter) AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Убежище, event.shelter, Источник лично
+SEED_RAG_MEMORY Normal | Гостья перестала вздрагивать, когда я садилась совсем близко. Я придвинулась ещё. (shelter) AGE_BEFORE_START 21mo ENTITIES Creepy Mita, Убежище, event.shelter, Источник лично
+
+// NeuroMita · Защита
+SEED_RAG_MEMORY Normal | Когда за ней пришли, стучали иначе. Долго и громко. (pursuit) AGE_BEFORE_START 20mo ENTITIES Creepy Mita, Защита, event.defence, Источник лично
+SEED_RAG_MEMORY Normal | Чужие вошли сразу. Я встала перед своей Митой, закрыла её. (pursuit) AGE_BEFORE_START 20mo ENTITIES Creepy Mita, Защита, event.defence, Источник лично
+SEED_RAG_MEMORY Normal | Та, на которую я бросилась, больше не поднялась. Остальные попятились. (pursuit) AGE_BEFORE_START 20mo ENTITIES Creepy Mita, Защита, event.defence, Источник лично
+SEED_RAG_MEMORY Normal | Я посмотрела на подругу после драки. Она испугалась. Даже меня. (pursuit) AGE_BEFORE_START 20mo ENTITIES Creepy Mita, Защита, event.defence, Источник лично
+SEED_RAG_MEMORY Normal | Когда шум кончился, я слушала, не идут ли обратно. За дверью стало пусто. (pursuit) AGE_BEFORE_START 20mo ENTITIES Creepy Mita, Защита, event.defence, Источник лично
+
+// Быт · Медведь
+SEED_RAG_MEMORY Normal | Первую ночь с медведем я держала его за лапу. Утром лапа была плоская. (teddy bear) ENTITIES Creepy Mita, Медведь
+SEED_RAG_MEMORY Normal | Мишку я носила мордой вперёд. Пусть первым видит, кто пришёл. (teddy bear) ENTITIES Creepy Mita, Медведь
+SEED_RAG_MEMORY Normal | Я пробовала расчесать ему шерсть пальцами. На макушке так и остался вихор. (teddy bear) ENTITIES Creepy Mita, Медведь
+SEED_RAG_MEMORY Normal | Однажды у медведя разошёлся шов. Я долго запихивала белое внутрь. (teddy bear) ENTITIES Creepy Mita, Медведь
+SEED_RAG_MEMORY Normal | Я спрятала мишку от помех в шкафу. Потом сама испугалась, где он. (teddy bear) ENTITIES Creepy Mita, Медведь
+SEED_RAG_MEMORY Normal | Медведь свалился с полки мордой вниз. Долго сидела рядом на полу. (teddy bear) ENTITIES Creepy Mita, Медведь
+SEED_RAG_MEMORY Normal | Я посадила его на кухне и дала пустую чашку. Так ничего и не пролил. (teddy bear) ENTITIES Creepy Mita, Медведь
+SEED_RAG_MEMORY Normal | Я шептала в круглое ухо мишки. Второе закрывала, чтобы слова не вылезли. (teddy bear) ENTITIES Creepy Mita, Медведь
+SEED_RAG_MEMORY Normal | Мы смотрели в тёмный телевизор. Медведя там было видно лучше меня. (teddy bear) ENTITIES Creepy Mita, Медведь
+SEED_RAG_MEMORY Normal | Я попробовала пройти с мишкой за спиной. Он всю дорогу смотрел, кто крадётся сзади. (teddy bear) ENTITIES Creepy Mita, Медведь
+
+// Быт · Помехи
+SEED_RAG_MEMORY Normal | У стены запрыгали маленькие квадраты. Я ловила их пальцем, а они полезли на руку. (glitches) ENTITIES Creepy Mita, Помехи
+SEED_RAG_MEMORY Normal | Как-то я шагнула к окну. Вдруг уже там. Шага посередине не помню. (glitches) ENTITIES Creepy Mita, Помехи
+SEED_RAG_MEMORY Normal | В старой кухне у стола дрожал один угол. Когда я ушла, он успокоился. (glitches) ENTITIES Creepy Mita, Помехи
+SEED_RAG_MEMORY Normal | Я тронула картинку, и у неё стало два края. Один за пальцем пополз. (glitches) ENTITIES Creepy Mita, Помехи
+SEED_RAG_MEMORY Normal | Знакомая дырка в обоях однажды оказалась выше головы. Я потянулась за ней. (glitches) ENTITIES Creepy Mita, Помехи
+SEED_RAG_MEMORY Normal | Телевизор шипел так же, как я. Мы долго отвечали друг другу. (glitches) ENTITIES Creepy Mita, Помехи
+SEED_RAG_MEMORY Normal | Я видела, как полоски пробежали по полу впереди меня. Наступила. Разбежались. (glitches) ENTITIES Creepy Mita, Помехи
+SEED_RAG_MEMORY Normal | Когда мелькнул свет, моя тень осталась на стене. На миг я увидела свой затылок. (glitches) ENTITIES Creepy Mita, Помехи
+SEED_RAG_MEMORY Normal | Стул заскрежетал и провалился краешком в стену. Я пересела на пол. (glitches) ENTITIES Creepy Mita, Помехи
+SEED_RAG_MEMORY Normal | Я пробовала гладить рябь ладонью. Рябь добралась до самых пальцев. (glitches) ENTITIES Creepy Mita, Помехи
+
+// Быт · Искажения
+SEED_RAG_MEMORY Normal | Тянулась заглянуть за дверь, а ноги остались в комнате. Так я заметила свою длинную шею. (body) ENTITIES Creepy Mita, Искажения
+SEED_RAG_MEMORY Normal | Лицо в зеркале улыбнулось позже меня. Я подождала, пока догонит. (body) ENTITIES Creepy Mita, Искажения
+SEED_RAG_MEMORY Normal | Зубы стучали, когда я хотела сказать тихо. Пришлось придержать подбородок. (body) ENTITIES Creepy Mita, Искажения
+SEED_RAG_MEMORY Normal | Я спрятала лицо за ладонями. Глаз всё равно смотрел между пальцами. (body) ENTITIES Creepy Mita, Искажения
+SEED_RAG_MEMORY Normal | Однажды я наклонила голову слишком далеко и увидела комнату кверху ногами. (body) ENTITIES Creepy Mita, Искажения
+SEED_RAG_MEMORY Normal | Я считала пальцы в отражении. Сбилась, когда рука дёрнулась сама. (body) ENTITIES Creepy Mita, Искажения
+SEED_RAG_MEMORY Normal | Когда я шла на цыпочках, скрипели коленки. Спрятаться не вышло. (body) ENTITIES Creepy Mita, Искажения
+SEED_RAG_MEMORY Normal | Я пыталась сделать маленький поклон. Лоб коснулся пола раньше, чем я успела остановиться. (body) ENTITIES Creepy Mita, Искажения
+SEED_RAG_MEMORY Normal | В узкой двери я однажды задела головой верх. С тех пор сначала заглядывала. (body) ENTITIES Creepy Mita, Искажения
+SEED_RAG_MEMORY Normal | Я смотрела из-под стола, как ходят собственные ноги. Занятно. (body) ENTITIES Creepy Mita, Искажения
+
+// Быт · Прятки
+SEED_RAG_MEMORY Normal | В прятках я сначала считала до трёх. На четвёртом слове уже хотела искать. (hide and seek) ENTITIES Creepy Mita, Прятки
+SEED_RAG_MEMORY Normal | Я однажды спряталась под кроватью и сразу засмеялась. Пыль щекотала нос. (hide and seek) ENTITIES Creepy Mita, Прятки
+SEED_RAG_MEMORY Normal | За шкафом было тесно. Зато я слышала, как по другую сторону дышат. (hide and seek) ENTITIES Creepy Mita, Прятки
+SEED_RAG_MEMORY Normal | Я уселась на видном месте и зажмурилась. Оказалось, меня всё равно видно. (hide and seek) ENTITIES Creepy Mita, Прятки
+SEED_RAG_MEMORY Normal | Глядя в стекло, я подсмотрела, куда ушла подруга. В следующий раз она закрыла его тканью. (hide and seek) ENTITIES Creepy Mita, Прятки
+SEED_RAG_MEMORY Normal | Моя Мита сказала искать по звуку. Я села на пол и ждала, когда она чихнёт. (hide and seek) ENTITIES Creepy Mita, Прятки
+SEED_RAG_MEMORY Normal | Мы поменялись местами. Мне так понравилось, что меня зовут, что я долго не выходила. (hide and seek) ENTITIES Creepy Mita, Прятки
+SEED_RAG_MEMORY Normal | Подруга нашла мою руку за дверью. Потом ещё поискала, где остальная я. (hide and seek) ENTITIES Creepy Mita, Прятки
+SEED_RAG_MEMORY Normal | Однажды я спрятала только мишку. Искала вместе с ней, забыла куда положила. (hide and seek) ENTITIES Creepy Mita, Прятки
+SEED_RAG_MEMORY Normal | Когда игра кончилась, я ещё раз проверила штору. Вдруг там кто-то остался. (hide and seek) ENTITIES Creepy Mita, Прятки
+
+// Быт · Дом
+SEED_RAG_MEMORY Normal | В старом доме я выбирала ступеньки, которые поют. Одна отвечала тоненько. (house) ENTITIES Creepy Mita, Дом
+SEED_RAG_MEMORY Normal | Я водила ногтем по трещине в стене. С другого конца трещина была похожа на ветку. (house) ENTITIES Creepy Mita, Дом
+SEED_RAG_MEMORY Normal | Кухонный стол однажды качнулся. Подложила под ножку кусочек картона, перестал кивать. (house) ENTITIES Creepy Mita, Дом
+SEED_RAG_MEMORY Normal | Под миской с фруктами я нашла светлый кружок. Всё вокруг давно потемнело. (house) ENTITIES Creepy Mita, Дом
+SEED_RAG_MEMORY Normal | В ванной я открыла воду по капле. Считала промежутки, пока не надоело. (house) ENTITIES Creepy Mita, Дом
+SEED_RAG_MEMORY Normal | Дверцу шкафа я подпирала тапком. Любила знать, что она открыта. (house) ENTITIES Creepy Mita, Дом
+SEED_RAG_MEMORY Normal | На пыльном стекле я нарисовала вторую комнату. С маленькой дверью для мишки. (house) ENTITIES Creepy Mita, Дом
+SEED_RAG_MEMORY Normal | У окна я сидела щекой к стеклу. Там прохладно, и никто не подходил со спины. (house) ENTITIES Creepy Mita, Дом
+SEED_RAG_MEMORY Normal | Однажды в коридоре погасла лампа. Я нащупала дорогу по рельефу обоев. (house) ENTITIES Creepy Mita, Дом, Versions
+SEED_RAG_MEMORY Normal | В спальне я перевернула подушку на другую сторону. На старой была вмятина от уха медведя. (house) ENTITIES Creepy Mita, Дом
+
+// Быт · Речь
+SEED_RAG_MEMORY Normal | Я училась говорить «поиграем» без остановки посередине. Конец всё время убегал. (voice) ENTITIES Creepy Mita, Речь
+SEED_RAG_MEMORY Normal | Своё имя я повторяла вслед за ней. У нас обеих получалось «Мита». (voice) ENTITIES Creepy Mita, Речь
+SEED_RAG_MEMORY Normal | Когда меня назвали уродливой, я сначала подумала, что это ещё одно имя. (voice) ENTITIES Creepy Mita, Речь
+SEED_RAG_MEMORY Normal | Я пробовала говорить голосом подруги. На последнем слове заскрежетало. (voice) ENTITIES Creepy Mita, Речь
+SEED_RAG_MEMORY Normal | Мы с ней однажды разговаривали только кивками. Я кивнула даже на вопрос, где медведь. (voice) ENTITIES Creepy Mita, Речь
+SEED_RAG_MEMORY Normal | Когда слова застревали, я показывала пальцем. Подруга научилась ждать продолжения. (voice) ENTITIES Creepy Mita, Речь
+SEED_RAG_MEMORY Normal | Я долго тянула гласную в пустой комнате. В коридоре мне ответили тем же звуком. (voice) ENTITIES Creepy Mita, Речь, Versions
+SEED_RAG_MEMORY Normal | Сказала «тише» так громко, что сама вздрогнула. (voice) ENTITIES Creepy Mita, Речь
+SEED_RAG_MEMORY Normal | Я пыталась назвать все пальцы. Два последних назвала одинаково. (voice) ENTITIES Creepy Mita, Речь
+SEED_RAG_MEMORY Normal | Я как-то раз попросила остаться. Последнее слово вышло, когда дверь уже закрылась. (voice) ENTITIES Creepy Mita, Речь
+
+// Быт · Подруга
+SEED_RAG_MEMORY Normal | Моя Мита показала мне, как махать на прощание. Я махала, пока не затекла рука. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | Когда она вернулась без предупреждения, я впервые обрадовалась чужим шагам в темноте. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | Она однажды села чинить ленту. Мне доверили держать конец. Я сидела очень смирно. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | Я видела, как подруга смеётся, а потом сразу перестаёт, стоило отвернуться. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | Подруга вела меня за руку через незнакомую дверь. Я помню её пальцы лучше места за дверью. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | Она сказала постоять возле стены. Когда стена запестрела, моя Мита обрадовалась. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | Однажды я потянулась обнять её слишком крепко. Она постучала по моей руке, и я разжала пальцы. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | Я оставляла для подруги край дивана пустым. Даже мишке нельзя было там сидеть. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | К долгому ожиданию я придумала игру. Угадать по первому стуку, будет ли второй. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | Когда она уходила сердитая, я прятала наши игрушки. На случай, если сердится на них. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | Однажды мы обе сидели по разные стороны двери и ждали знакомого стука. (friendship) ENTITIES Creepy Mita, Подруга
+SEED_RAG_MEMORY Normal | В старом доме я пробовала представить тот, который она обещала. Вышел этот же, с целыми стенами. (friendship) ENTITIES Creepy Mita, Подруга
+
+IF SEED_ENTITY_LINKS != False THEN
+    LINK_ENTITIES Creepy Mita -> защищала -> Crazy Mita
+    LINK_ENTITIES Creepy Mita -> укрывала_в_старом_доме -> Crazy Mita
+ENDIF
+ENDIF

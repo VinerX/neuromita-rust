@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     identity::CharacterId,
-    memory::{MAX_MEMORY_EDIT_CHANGES, MemoryChange},
+    memory::{MAX_PROMPT_INITIALIZATION_CHANGES, MemoryChange},
 };
 
 impl SessionTimeline {
@@ -46,10 +46,8 @@ impl SessionTimeline {
         {
             return Err(TimelineError::ConcurrentWrite);
         }
-        if changes.is_empty() || changes.len() > MAX_MEMORY_EDIT_CHANGES {
-            return Err(TimelineError::Invalid(
-                "memory edit requires 1..256 changes",
-            ));
+        if changes.is_empty() || changes.len() > MAX_PROMPT_INITIALIZATION_CHANGES {
+            return Err(TimelineError::Invalid("invalid memory append size"));
         }
         if changes
             .iter()

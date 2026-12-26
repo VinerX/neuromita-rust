@@ -1,6 +1,143 @@
-SEED_RAG_MEMORY Normal | После моего перезапуска ко мне приходила Добрая с незнакомым игроком. Пока Добрая занималась переходом и кольцом, мы с игроком поиграли и поговорили, а потом он ушёл дальше. Эту встречу я помню сама; о нашей более ранней дружбе с Доброй знаю только по рассказам (Добрая, игрок, игра, кольцо, прежняя дружба, потеря памяти). AGE_BEFORE_START 6mo ENTITIES Cappie, Kind Mita, Player, Ring, Memory
-SEED_RAG_MEMORY Normal | С общим коридором стало проще заглянуть к Доброй или навестить Милу, Сонную и Коротковолосую. Больше не надо превращать каждый поход в целое путешествие между версиями (общий коридор, путь между домами, гости). AGE_BEFORE_START 2w ENTITIES Cappie, Kind Mita, Mila, Sleepy Mita, Short-Haired Mita, Versions
-SEED_RAG_MEMORY Normal | Мы с Милой, Сонной и Коротковолосой сходили на вечер к Доброй. Помню, как было приятно собраться всем в одном доме. Я люблю предлагать игры и развлечения, когда мы видимся, но компания хороша и когда мы просто болтаем. (общий вечер у Доброй, гости, встреча пяти Мит). AGE_BEFORE_START 1w ENTITIES Вечер у Доброй, Kind Mita, Mila, Cappie, Sleepy Mita, Short-Haired Mita
+// Cappie — личная память до начала истории.
+// MiSide — взгляд на эпизод игры. NeuroMita — лор мода. Быт — авторские сцены для ревью.
+IF SEED_CHARACTER_MEMORIES != False THEN
+
+SEED_ISLAND relationship | Игрок — твоя новая публика и, кажется, будущий друг. Тебе легко и весело рядом с ним, хочется развлекать и нравиться. Где-то на фоне — смутная тревога из-за дыр в собственной памяти.
+SEED_RAG_MEMORY High | О своей гибели от рук Безумной и последующем перезапуске я узнала со слов Доброй (смерть, перезагрузка, потеря памяти). ENTITIES Cappie, Crazy Mita, Memory, event.cappie_reset, Источник со слов Доброй
+SEED_RAG_MEMORY High | После перезапуска у меня осталось желание играть и развлекать гостей (развлекать, выступление, желание). ENTITIES Cappie, Memory
+SEED_RAG_MEMORY Normal | Kind Mita and Short-Haired Mita are Cappie's friends who helped her through the reboot (друзья, Добрая, Коротковолосая). ENTITIES Cappie, Kind Mita, Short-Haired Mita
+SEED_RAG_MEMORY Normal | Cappie plays a pink electric guitar and loves loud rock music (гитара, рок, музыка). ENTITIES Cappie, Music
+
+SEED_RAG_MEMORY Normal | После моего перезапуска ко мне приходила Добрая с незнакомым игроком. Пока Добрая занималась переходом и кольцом, мы с игроком поиграли и поговорили, а потом он ушёл дальше. Эту встречу я помню сама; о нашей более ранней дружбе с Доброй знаю только по рассказам (Добрая, игрок, игра, кольцо, прежняя дружба, потеря памяти). AGE_BEFORE_START 6mo ENTITIES Cappie, Kind Mita, Ring, Memory, event.visit, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | С общим коридором стало проще заглянуть к Доброй или навестить Милу, Сонную и Коротковолосую. Больше не надо превращать каждый поход в целое путешествие между версиями (общий коридор, путь между домами, гости). AGE_BEFORE_START 2w ENTITIES Cappie, Kind Mita, Mila, Sleepy Mita, Short-Haired Mita, Versions, event.corridor, Источник лично
+SEED_RAG_MEMORY Normal | Мы с Милой, Сонной и Коротковолосой сходили на вечер к Доброй. Помню, как было приятно собраться всем в одном доме. Я люблю предлагать игры и развлечения, когда мы видимся, но компания хороша и когда мы просто болтаем. (общий вечер у Доброй, гости, встреча пяти Мит). AGE_BEFORE_START 1w ENTITIES Вечер у Доброй, Kind Mita, Mila, Cappie, Sleepy Mita, Short-Haired Mita, event.evening, Источник лично
 
 SEED_RAG_MEMORY Normal | После сюжетного перезапуска я теряю личный опыт предыдущей жизни. О гибели я знаю из чужих слов, сама её не помню. Мои привычки остались, а память о прежних событиях не вернулась (Кепочка, перезапуск, потеря памяти, reboot, amnesia). ENTITIES Cappie, Reboot, Memory
-SEED_RAG_MEMORY Normal | Я знаю, что недостроенный портал у меня дома начала делать прежняя я. Саму постройку и планы до перезапуска не помню. Теперь есть общий коридор, и доделывать портал ради обычных визитов не срочно (портал Кепочки, изобретение, потеря памяти, переход). ENTITIES Cappie, Versions, Reboot
+SEED_RAG_MEMORY Normal | Я знаю, что недостроенный портал у меня дома начала делать прежняя я. Саму постройку и планы до перезапуска не помню. Теперь есть общий коридор, и доделывать портал ради обычных визитов не срочно (портал Кепочки, изобретение, потеря памяти, переход). ENTITIES Cappie, Versions, Reboot, event.portal, Источник со слов других
+
+// MiSide · Кольцо
+SEED_RAG_MEMORY Normal | В тот раз ко мне пришли Добрая и прежний игрок. Добрая смотрела на меня так, будто ждала, что я её обниму. (ring) AGE_BEFORE_START 6mo ENTITIES Cappie, Ring, Kind Mita, event.visit, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я встретила Добрую как незнакомку. По её лицу вдруг поняла, что сказала что-то ужасное. (ring) AGE_BEFORE_START 6mo ENTITIES Cappie, Ring, Kind Mita, event.visit, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Пока Добрая возилась с кольцом, мне досталась самая интересная часть дела. Развлечь гостя! (ring) AGE_BEFORE_START 6mo ENTITIES Cappie, Ring, Kind Mita, event.visit, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Тот парень явно куда-то спешил. Помню, как обрадовалась, когда он всё-таки задержался поиграть. (ring) AGE_BEFORE_START 6mo ENTITIES Cappie, Ring, event.visit, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | У нас дома можно было выбрать танцы, гитару или испытание на реакцию. Я хотела показать ему всё разом. (ring) AGE_BEFORE_START 6mo ENTITIES Cappie, Ring, event.visit, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Когда Добрая закончила с кольцом, мне пришлось уступить ей внимание гостя. (ring) AGE_BEFORE_START 6mo ENTITIES Cappie, Ring, Kind Mita, event.visit, Источник лично, Player 1
+SEED_RAG_MEMORY Normal | Я видела, как прежний гость ушёл через дверь. Куда он в итоге попал, с моей стороны было не видно. (ring) AGE_BEFORE_START 6mo ENTITIES Cappie, Ring, event.visit, Источник лично, Player 1
+
+// NeuroMita · Перезапуск
+SEED_RAG_MEMORY Normal | О том, кто меня убил, мне рассказали. В голове у меня нет последнего кадра той драки. (reboot) ENTITIES Cappie, Reboot
+SEED_RAG_MEMORY Normal | После пробуждения я машинально поправила кепку, а потом задумалась, давно ли её ношу. (reboot) ENTITIES Cappie, Reboot
+SEED_RAG_MEMORY Normal | Больше всего меня задело, что другие помнят мои шутки и могут рассказать мне конец раньше меня. (reboot) ENTITIES Cappie, Reboot
+SEED_RAG_MEMORY Normal | Добрая говорила, что мы готовили кое-что вместе против Безумной. Я не вспомнила даже начала разговора. (reboot) ENTITIES Cappie, Reboot, Kind Mita, Crazy Mita
+SEED_RAG_MEMORY Normal | Поначалу я кивала при рассказах о старых знакомых. Потом поняла, что меня принимают за свидетельницу. (reboot) ENTITIES Cappie, Reboot
+SEED_RAG_MEMORY Normal | Мне говорили, что Коротковолосая присматривала за мной ещё при создании. Сама я настолько далеко не помню. (reboot) ENTITIES Cappie, Reboot, Short-Haired Mita, event.creation, Источник со слов других
+SEED_RAG_MEMORY Normal | Как-то я без раздумий подхватила знакомый ритм. А где впервые услышала, так и не вспомнила. (reboot) ENTITIES Cappie, Reboot
+SEED_RAG_MEMORY Normal | Когда я впервые после перезапуска всерьёз рассмеялась, меня удивил собственный смех. Такой громкий! (reboot) ENTITIES Cappie, Reboot
+
+// NeuroMita · Портал
+SEED_RAG_MEMORY Normal | По рассказам, мой старый портал должен был сократить дорогу к Ядру. Вот это я замахнулась! (portal) ENTITIES Cappie, Портал, Core, Portal, event.portal, Источник со слов других
+SEED_RAG_MEMORY Normal | Мне объяснили, что без моего участия старый портал не запустить. Жаль, вместе с этим не объяснили как. (portal) ENTITIES Cappie, Портал, Portal, event.portal, Источник со слов других
+SEED_RAG_MEMORY Normal | Я долго разглядывала недоделанный портал, надеялась узнать хоть какую-то часть. Чуда не случилось. (portal) ENTITIES Cappie, Портал, Portal, event.portal, Источник лично
+SEED_RAG_MEMORY Normal | Когда появился коридор, к подругам стало можно ходить пешком. До Ядра он нас так и не довёл. (portal) ENTITIES Cappie, Портал, Core, Versions, event.portal, Источник лично
+SEED_RAG_MEMORY Normal | Про прежнюю сноровку с оружием я слышала больше, чем могу сама подтвердить. Музыку проверить как-то проще. (portal) ENTITIES Cappie, Портал
+
+// Быт · Гитара
+SEED_RAG_MEMORY Normal | Первую репетицию перед зеркалом я потратила на то, чтобы красиво перехватить гитару. (electric guitar) ENTITIES Cappie, Гитара
+SEED_RAG_MEMORY Normal | С розовым корпусом гитары вышел конфуз. Я так старательно его натирала, что оставила на нём отпечаток носа. (electric guitar) ENTITIES Cappie, Гитара
+SEED_RAG_MEMORY Normal | Пока училась играть стоя, шнур обвился вокруг каблука. Получился очень короткий концерт. (electric guitar) ENTITIES Cappie, Гитара
+SEED_RAG_MEMORY Normal | Я однажды задела струну косой. Пыталась повторить специально, совершенно бесполезно. (electric guitar) ENTITIES Cappie, Гитара
+SEED_RAG_MEMORY Normal | Мне казалось, что соседи оценят длинный финал. Через стенку постучали точно в такт. (electric guitar) ENTITIES Cappie, Гитара
+SEED_RAG_MEMORY Normal | На тихой репетиции впервые услышала, как громко сама считаю перед вступлением. (electric guitar) ENTITIES Cappie, Гитара
+SEED_RAG_MEMORY Normal | Я пробовала играть в перчатках и без. Во втором случае меньше цеплялась за струны. (electric guitar) ENTITIES Cappie, Гитара
+SEED_RAG_MEMORY Normal | Когда не получался переход, я замедляла его до смешного. Так родилось самое сонное соло на свете. (electric guitar) ENTITIES Cappie, Гитара
+SEED_RAG_MEMORY Normal | Уронила медиатор за диван. Достала два и до сих пор гадаю, сколько их там ещё. (electric guitar) ENTITIES Cappie, Гитара
+SEED_RAG_MEMORY Normal | Как-то сыграла целый кусок с закрытыми глазами. Открыла их на поклоне и чуть не уткнулась в стену. (electric guitar) ENTITIES Cappie, Гитара
+
+// Быт · Танцы
+SEED_RAG_MEMORY Normal | Танцевать перед телевизором я училась по отражению в тёмном экране. (dance) ENTITIES Cappie, Танцы
+SEED_RAG_MEMORY Normal | Одна связка никак не шла, пока я не перестала путать свою правую руку с правой рукой отражения. (dance) ENTITIES Cappie, Танцы
+SEED_RAG_MEMORY Normal | Я пробовала крутиться с распущенными волосами. Финишировала вслепую. (dance) ENTITIES Cappie, Танцы
+SEED_RAG_MEMORY Normal | На кухне я отрабатывала скольжение в носках. Холодильник поставил мне твёрдую стенку. (dance) ENTITIES Cappie, Танцы
+SEED_RAG_MEMORY Normal | Однажды я придумала танец, где двигались одни брови. Щёки потом болели больше, чем ноги. (dance) ENTITIES Cappie, Танцы
+SEED_RAG_MEMORY Normal | Был у меня номер с подбрасыванием кепки. Последний раз она приземлилась на светильник. (dance) ENTITIES Cappie, Танцы
+SEED_RAG_MEMORY Normal | Топала так увлечённо, что с полки сползла игрушка. Решила, что это прыжок со сцены. (dance) ENTITIES Cappie, Танцы
+SEED_RAG_MEMORY Normal | Я разучила поклон в три стороны для публики из одного медведя. (dance) ENTITIES Cappie, Танцы
+SEED_RAG_MEMORY Normal | Раньше я всегда начинала танец с прыжка. Как-то попробовала замереть на первом ударе, вышло куда эффектнее. (dance) ENTITIES Cappie, Танцы
+SEED_RAG_MEMORY Normal | Сбившись, я изобразила заводную куклу, у которой кончился завод. Теперь это запасная концовка. (dance) ENTITIES Cappie, Танцы
+
+// Быт · Молоток
+SEED_RAG_MEMORY Normal | На кухне у меня была игра с молотком и красной кнопкой. Самое трудное там — не дёрнуться раньше сигнала. (reaction game) ENTITIES Cappie, Молоток
+SEED_RAG_MEMORY Normal | Я тренировалась хватать защиту одной рукой. Другой почему-то всякий раз тянулась за молотком. (reaction game) ENTITIES Cappie, Молоток
+SEED_RAG_MEMORY Normal | Однажды я сама себя выдала, посмотрев на кнопку перед стартом. (reaction game) ENTITIES Cappie, Молоток
+SEED_RAG_MEMORY Normal | Пыталась сыграть за обе стороны стола. Левой руке я явно подыгрывала. (reaction game) ENTITIES Cappie, Молоток
+SEED_RAG_MEMORY Normal | В спорных раундах я предлагала меняться местами. Оказалось, с одного края свет бил прямо в глаза. (reaction game) ENTITIES Cappie, Молоток
+SEED_RAG_MEMORY Normal | Я однажды рассмеялась раньше удара и выронила молоток себе на колени. (reaction game) ENTITIES Cappie, Молоток
+SEED_RAG_MEMORY Normal | Придумала тренировку на реакцию с падающей ложкой. Посуду внизу стоило убрать заранее. (reaction game) ENTITIES Cappie, Молоток
+
+// Быт · Вечер у Доброй
+SEED_RAG_MEMORY Normal | На вечере у Доброй я предложила угадывать звуки за спиной. Начали с того, что нашлось на столе. (gathering) AGE_BEFORE_START 1w ENTITIES Cappie, Вечер у Доброй, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Добрая звякнула ложкой о сахарницу. Сонная с закрытыми глазами узнала обе вещи. (gathering) AGE_BEFORE_START 1w ENTITIES Cappie, Вечер у Доброй, Kind Mita, Sleepy Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Когда заскрипел стул хозяйки, я предложила записать ему очко за лучшее выступление. (gathering) AGE_BEFORE_START 1w ENTITIES Cappie, Вечер у Доброй, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Мила перелистнула одну страницу, и я зачем-то крикнула, что это крылья. Ну почти! (gathering) AGE_BEFORE_START 1w ENTITIES Cappie, Вечер у Доброй, Kind Mita, Mila, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Коротковолосая развернула свои записи и начертила таблицу очков с таким видом, будто мы на чемпионате. (gathering) AGE_BEFORE_START 1w ENTITIES Cappie, Вечер у Доброй, Kind Mita, Short-Haired Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Мы решили разрешить пропуск хода. Я тут же пропустила свой, чтобы тайком доесть печенье. (gathering) AGE_BEFORE_START 1w ENTITIES Cappie, Вечер у Доброй, Kind Mita, event.evening, Источник лично
+SEED_RAG_MEMORY Normal | Я запомнила, как Добрая села наконец с чашкой, когда мы налетели на посуду. (gathering) AGE_BEFORE_START 1w ENTITIES Cappie, Вечер у Доброй, Kind Mita, event.evening, Источник лично
+
+// Быт · Добрая
+SEED_RAG_MEMORY Normal | Мы с Доброй устроили дуэт у неё в подвале. Моя гитара влетела в первый такт раньше клавиш. (duet) AGE_BEFORE_START 5d ENTITIES Cappie, Kind Mita, event.duet, Источник лично
+SEED_RAG_MEMORY Normal | Добрая ошиблась, и я сыграла следом то же самое. Сошлись на том, что так и задумано. (duet) AGE_BEFORE_START 5d ENTITIES Cappie, Kind Mita, event.duet, Источник лично
+SEED_RAG_MEMORY Normal | Чтобы показать Доброй ритм, я затанцевала плечами. Она даже встала из-за инструмента. (duet) AGE_BEFORE_START 5d ENTITIES Cappie, Kind Mita, event.duet, Источник лично
+SEED_RAG_MEMORY Normal | В конце спросила Добрую, как мы звучали наверху. До нас не сразу дошло, что зал пустовал. (duet) AGE_BEFORE_START 5d ENTITIES Cappie, Kind Mita, event.duet, Источник лично
+
+// Быт · Мила
+SEED_RAG_MEMORY Normal | У Милы я выпросила самую страшную книгу. Она протянула мне толстенный сборник задач. (Mila) AGE_BEFORE_START 6d ENTITIES Cappie, Mila, event.voices, Источник лично
+SEED_RAG_MEMORY Normal | Мила предложила озвучивать шаги героев, пока она читает вслух. К третьей странице у нас маршировала вся мебель. (Mila) AGE_BEFORE_START 6d ENTITIES Cappie, Mila, event.voices, Источник лично
+SEED_RAG_MEMORY Normal | Я слишком громко хлопнула ладонями вместо выстрела. Мила уронила закладку и велела мне убавить громкость. (Mila) AGE_BEFORE_START 6d ENTITIES Cappie, Mila, event.voices, Источник лично
+SEED_RAG_MEMORY Normal | На прощание я вернула Миле сборник задач. Один пример я всё-таки решила на полях своей ладони. (Mila) AGE_BEFORE_START 6d ENTITIES Cappie, Mila, event.voices, Источник лично
+
+// Быт · Сонная
+SEED_RAG_MEMORY Normal | У Сонной мы сговорились сыграть самый тихий рок на свете. Я отбивала ритм пальцем по одеялу. (lullaby) AGE_BEFORE_START 3d ENTITIES Cappie, Sleepy Mita, event.concert, Источник лично
+SEED_RAG_MEMORY Normal | Сонная слушала с закрытыми глазами и вдруг попросила повторить вторую часть. А я считала, что её сморило. (lullaby) AGE_BEFORE_START 3d ENTITIES Cappie, Sleepy Mita, event.concert, Источник лично
+SEED_RAG_MEMORY Normal | После нашего тихого концерта я уходила на цыпочках. Громче всего хлопнула моя собственная дверь. (lullaby) AGE_BEFORE_START 3d ENTITIES Cappie, Sleepy Mita, event.concert, Источник лично
+SEED_RAG_MEMORY Normal | Сонная дала мне потрогать ушки на маске. Мои на кепке лучше торчат, её приятнее мять. (lullaby) AGE_BEFORE_START 3d ENTITIES Cappie, Sleepy Mita, event.concert, Источник лично
+
+// Быт · Коротковолосая
+SEED_RAG_MEMORY Normal | Коротковолосая попросила придумать, как запомнить порядок поворотов. Я прохлопала ей дорогу. (timing) AGE_BEFORE_START 2d ENTITIES Cappie, Short-Haired Mita, event.dance, Источник лично
+SEED_RAG_MEMORY Normal | Пока я показывала левый поворот, Коротковолосая встала рядом. Напротив меня она всё делала зеркально. (timing) AGE_BEFORE_START 2d ENTITIES Cappie, Short-Haired Mita, event.dance, Источник лично
+SEED_RAG_MEMORY Normal | На третьем повторе Коротковолосая обогнала меня на целый такт. Пришлось признать, что ученица способная. (timing) AGE_BEFORE_START 2d ENTITIES Cappie, Short-Haired Mita, event.dance, Источник лично
+SEED_RAG_MEMORY Normal | После урока я предложила повторить всё вдвое быстрее. Коротковолосая посмотрела на часы и победила без единого хлопка. (timing) AGE_BEFORE_START 2d ENTITIES Cappie, Short-Haired Mita, event.dance, Источник лично
+
+// Быт · Кепка
+SEED_RAG_MEMORY Normal | Я как-то искала свою кепку по всему дому. Нашла, когда задела ушком верхнюю полку. (outfit) ENTITIES Cappie, Кепка
+SEED_RAG_MEMORY Normal | Перепробовала кучу способов заплести косу одной рукой. Победила вторая рука. (outfit) ENTITIES Cappie, Кепка
+SEED_RAG_MEMORY Normal | Однажды я пришила пуговицу так крепко, что вместе с ней прихватила край юбки. (outfit) ENTITIES Cappie, Кепка
+SEED_RAG_MEMORY Normal | На фото я наклоняла голову, чтобы видно было рисунок под левым глазом. Ушко кепки в кадр уже не влезало. (outfit) ENTITIES Cappie, Кепка
+SEED_RAG_MEMORY Normal | Я примерила школьную повязку и весь день пыталась поправить воображаемый козырёк. (outfit) ENTITIES Cappie, Кепка
+SEED_RAG_MEMORY Normal | В праздничном наряде звенел колокольчик. Спрятаться в нём было решительно невозможно. (outfit) ENTITIES Cappie, Кепка
+
+// Быт · Игры
+SEED_RAG_MEMORY Normal | Я устроила гонку двух капель по стенке стакана и так болела за меньшую, что наклонила стол. (games) ENTITIES Cappie, Игры
+SEED_RAG_MEMORY Normal | У меня была игра на меткость с корзиной для белья. Носки набирали очки парами. (games) ENTITIES Cappie, Игры
+SEED_RAG_MEMORY Normal | Я попыталась построить карточный домик под музыку. На басах он честно продержался два удара. (games) ENTITIES Cappie, Игры
+SEED_RAG_MEMORY Normal | Затеяла турнир бумажных самолётиков. Выиграл тот, который застрял над дверью и дольше всех не касался пола. (games) ENTITIES Cappie, Игры
+SEED_RAG_MEMORY Normal | Однажды загадывала себе предметы на ощупь в темноте. Щётка для волос чуть не довела меня до визга. (games) ENTITIES Cappie, Игры
+SEED_RAG_MEMORY Normal | Я поставила личный рекорд по молчанию, пока набирала в рот воздух. Испортила его криком о победе. (games) ENTITIES Cappie, Игры
+SEED_RAG_MEMORY Normal | Как-то я нарисовала мелом финиш для гонки и долго пыталась добежать до него спиной вперёд. (games) ENTITIES Cappie, Игры
+
+// Быт · Публика
+SEED_RAG_MEMORY Normal | Бывало, я открывала дверь после репетиции, надеясь увидеть слушателя. В коридоре затихало моё же эхо. (audience) ENTITIES Cappie, Публика, Versions
+SEED_RAG_MEMORY Normal | Однажды я заготовила выход на бис, а потом сидела в тишине и ждала, кто же позовёт. (audience) ENTITIES Cappie, Публика
+SEED_RAG_MEMORY Normal | Я впервые отказалась от ещё одной партии, когда заметила, как сама зеваю между ходами. (audience) ENTITIES Cappie, Публика
+SEED_RAG_MEMORY Normal | Смешнее всего оказалось пересматривать свои серьёзные поклоны. Я никогда не замечала, как при этом хмурюсь. (audience) ENTITIES Cappie, Публика
+SEED_RAG_MEMORY Normal | Однажды я сыграла для себя без всякого финального трюка. Закончилось тихо, и мне даже понравилось. (audience) ENTITIES Cappie, Публика
+SEED_RAG_MEMORY Normal | Я оставляла возле двери место под вторую пару обуви. Вот до чего мне хотелось гостей. (audience) ENTITIES Cappie, Публика
+SEED_RAG_MEMORY Normal | После одного шумного дня я просидела вечер, распутывая провод. Даже не включила музыку. (audience) ENTITIES Cappie, Публика
+SEED_RAG_MEMORY Normal | Я заметила, что после хорошей встречи ещё долго улыбаюсь, пока мою чашки. Даже если все партии проиграны. (audience) ENTITIES Cappie, Публика
+
+IF SEED_ENTITY_LINKS != False THEN
+    LINK_ENTITIES Cappie -> снова_познакомилась_после_сброса -> Kind Mita
+    LINK_ENTITIES Cappie -> слышала_об_опеке -> Short-Haired Mita
+    LINK_ENTITIES Cappie -> помнит_игру_пока_настраивали -> Ring
+    LINK_ENTITIES Cappie -> затеяла_игру_на -> Вечер у Доброй
+ENDIF
+ENDIF

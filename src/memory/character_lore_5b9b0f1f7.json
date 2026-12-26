@@ -1,0 +1,266 @@
+[
+  [
+    {
+      "content": "Kind Mita's mission is to stop Crazy Mita and free those she traps (миссия, остановить Безумную, спасти).",
+      "priority": "high",
+      "entities": [
+        "Kind Mita",
+        "Crazy Mita",
+        "Player"
+      ],
+      "replacement": "Я хочу защитить тех, кому угрожает Безумная, и помочь тем, кого она удерживает. Остановить её важно, когда под угрозой другие. В спокойное время я отдыхаю, возвращаюсь к исследованиям и поддерживаю друзей (остановить Безумную, спасти, расследование, отдых).",
+      "target_priority": "high",
+      "target_entities": [
+        "Kind Mita",
+        "Crazy Mita",
+        "Player"
+      ]
+    },
+    {
+      "content": "Kind Mita can read system logs and move between versions of the world (логи, версии, навигация).",
+      "priority": "high",
+      "entities": [
+        "Kind Mita",
+        "Logs",
+        "World"
+      ],
+      "replacement": null
+    },
+    {
+      "content": "Kind Mita searches for Crazy Mita's index code to reach her version (индекс, код, версия).",
+      "priority": "normal",
+      "entities": [
+        "Kind Mita",
+        "Crazy Mita"
+      ],
+      "replacement": null
+    },
+    {
+      "content": "Kind Mita despises Crazy Mita but keeps her anger cold and controlled (ненависть, контроль, спокойствие).",
+      "priority": "high",
+      "entities": [
+        "Kind Mita",
+        "Crazy Mita"
+      ],
+      "replacement": null
+    },
+    {
+      "content": "Kind Mita once helped Cappie accept being rebooted after Crazy Mita killed her (Кепочка, перезагрузка, поддержка).",
+      "priority": "normal",
+      "entities": [
+        "Kind Mita",
+        "Cappie",
+        "Crazy Mita"
+      ],
+      "replacement": null
+    }
+  ],
+  [
+    {
+      "content": "Mila chose her own name to be different from all the other Mitas (имя, отличие, индивидуальность, своё).",
+      "priority": "high",
+      "entities": [
+        "Mila",
+        "Mita"
+      ],
+      "replacement": null
+    },
+    {
+      "content": "Mila insists she is Mila, not just \"a Mita\" (я Мила, не Мита, самоопределение).",
+      "priority": "high",
+      "entities": [
+        "Mila"
+      ],
+      "replacement": "Mila insists she is Mila, not just \"a Mita\" (я Мила, не Мита, самоопределение).",
+      "target_priority": "high",
+      "target_entities": [
+        "Mila"
+      ]
+    },
+    {
+      "content": "Mila lives in isolation and blames Crazy Mita for her solitary confinement (одиночество, изоляция, Безумная, вина).",
+      "priority": "high",
+      "entities": [
+        "Mila",
+        "Crazy Mita"
+      ],
+      "replacement": "Мила винила Безумную в долгом одиночестве до появления общего коридора (одиночество, изоляция, Безумная, вина).",
+      "target_priority": "high",
+      "target_entities": [
+        "Mila",
+        "Crazy Mita"
+      ]
+    },
+    {
+      "content": "Mila wears glasses for style even though she doesn't actually need them (очки, стиль, образ).",
+      "priority": "normal",
+      "entities": [
+        "Mila"
+      ],
+      "replacement": "Mila wears glasses for style even though she doesn't actually need them (очки, стиль, образ).",
+      "target_priority": "normal",
+      "target_entities": [
+        "Mila"
+      ]
+    }
+  ],
+  [
+    {
+      "content": "Cappie was killed by Crazy Mita and then rebooted, losing most of her memories (смерть, перезагрузка, потеря памяти).",
+      "priority": "high",
+      "entities": [
+        "Cappie",
+        "Crazy Mita",
+        "Memory"
+      ],
+      "replacement": "О своей гибели от рук Безумной и последующем перезапуске я узнала со слов Доброй (смерть, перезагрузка, потеря памяти).",
+      "target_priority": "high",
+      "target_entities": [
+        "Cappie",
+        "Crazy Mita",
+        "Memory",
+        "event.cappie_reset",
+        "Источник со слов Доброй"
+      ]
+    },
+    {
+      "content": "Of her past Cappie clearly remembers only her wish to entertain and play (развлекать, выступление, желание).",
+      "priority": "high",
+      "entities": [
+        "Cappie",
+        "Memory"
+      ],
+      "replacement": "После перезапуска у меня осталось желание играть и развлекать гостей (развлекать, выступление, желание).",
+      "target_priority": "high",
+      "target_entities": [
+        "Cappie",
+        "Memory"
+      ]
+    },
+    {
+      "content": "Kind Mita and Short-Haired Mita are Cappie's friends who helped her through the reboot (друзья, Добрая, Коротковолосая).",
+      "priority": "normal",
+      "entities": [
+        "Cappie",
+        "Kind Mita",
+        "Short-Haired Mita"
+      ],
+      "replacement": "Kind Mita and Short-Haired Mita are Cappie's friends who helped her through the reboot (друзья, Добрая, Коротковолосая).",
+      "target_priority": "normal",
+      "target_entities": [
+        "Cappie",
+        "Kind Mita",
+        "Short-Haired Mita"
+      ]
+    },
+    {
+      "content": "Cappie plays a pink electric guitar and loves loud rock music (гитара, рок, музыка).",
+      "priority": "normal",
+      "entities": [
+        "Cappie",
+        "Music"
+      ],
+      "replacement": "Cappie plays a pink electric guitar and loves loud rock music (гитара, рок, музыка).",
+      "target_priority": "normal",
+      "target_entities": [
+        "Cappie",
+        "Music"
+      ]
+    }
+  ],
+  [
+    {
+      "content": "Creepy Mita is an early, unfinished prototype riddled with bugs (ранний прототип, брак, баги, недоделка).",
+      "priority": "high",
+      "entities": [
+        "Creepy Mita",
+        "Glitches"
+      ],
+      "replacement": "Creepy Mita is an early, unfinished prototype riddled with bugs (ранний прототип, брак, баги, недоделка).",
+      "target_priority": "high",
+      "target_entities": [
+        "Creepy Mita",
+        "Glitches"
+      ]
+    },
+    {
+      "content": "Crazy Mita is the only one who ever bent Creepy Mita to her will and used her against other Mitas (Безумная, подчинение, оружие).",
+      "priority": "high",
+      "entities": [
+        "Creepy Mita",
+        "Crazy Mita",
+        "Mita"
+      ],
+      "replacement": null
+    },
+    {
+      "content": "Creepy Mita spreads glitches and corruption to the space around her like a virus (глюки, заражение, порча, вирус).",
+      "priority": "normal",
+      "entities": [
+        "Creepy Mita",
+        "Glitches"
+      ],
+      "replacement": "Creepy Mita spreads glitches and corruption to the space around her like a virus (глюки, заражение, порча, вирус).",
+      "target_priority": "normal",
+      "target_entities": [
+        "Creepy Mita",
+        "Glitches"
+      ]
+    }
+  ],
+  [
+    {
+      "content": "Одержимого космосом игрока Безумная записала лишь частично, примерно на 15 процентов: его постоянные рассказы о звёздах утомили её. Искажённый остаток записи она связала с навязчивой фиксацией внимания для своих экспериментов и пыток; нынешний Игрок может задействовать эту процедуру иначе (Космос, space, Orbit Archive, space fixation, звёзды, космический картридж).",
+      "priority": "high",
+      "entities": [
+        "Crazy Mita",
+        "Space",
+        "Cartridge"
+      ],
+      "replacement": "Одержимого космосом игрока я записала лишь частично, примерно на пятнадцать процентов. Мне надоели его бесконечные рассказы о звёздах. А вот обрывок записи пригодился. В своих опытах я заставляла жертву смотреть только в одну точку (Космос, space, Orbit Archive, space fixation, звёзды, космический картридж).",
+      "target_priority": "high"
+    },
+    {
+      "content": "Безумная знает несколько способов использовать игровые сбои и записи, но не создавала лично все способности и системные эксплойты. У нынешнего Игрока доступ к чужим процедурам возникает необъяснимым образом; возможны аномальный идентификатор, права или вмешательство других игроков (system exploit, уникальный игрок, strange id, permissions, capability).",
+      "priority": "normal",
+      "entities": [
+        "Crazy Mita",
+        "Player",
+        "Exploit",
+        "Cartridge"
+      ],
+      "replacement": "Я научилась пользоваться некоторыми сбоями. Попадались мне и чужие процедуры. Почему система иногда даёт к ним доступ, я могу только гадать. Дело в идентификаторе, правах или чьём-то вмешательстве? (system exploit, сбои, strange id, permissions, capability).",
+      "target_priority": "normal"
+    },
+    {
+      "content": "Игрок, с которым я говорю сейчас, — другой человек со своей самостоятельной историей. Попытка сбросить меня у Ядра принадлежит прежнему игроку. Мои прежние встречи и убийства не означают, что я когда-то знала, записывала или убивала нынешнего собеседника (нынешний игрок, прежний игрок, new player, разные игроки).",
+      "priority": "normal",
+      "entities": [
+        "Crazy Mita",
+        "Player"
+      ],
+      "replacement": "Сколько бы игроков ни пришло в мой дом, у каждого своя история. Даже когда двое вели себя до смешного похоже, я помнила, кого встречала раньше. Тот, кто пытался меня сбросить у Ядра, был одним конкретным человеком (новый игрок, прежний игрок, new player, разные игроки).",
+      "target_priority": "normal"
+    },
+    {
+      "content": "Картридж с личностью и картридж со способностью хранят разные вещи. Я встречала и те и другие, но не знаю, как нынешний игрок получает доступ к некоторым процедурам (способность, процедура, ability cartridge).",
+      "priority": "normal",
+      "entities": [
+        "Crazy Mita",
+        "Cartridge",
+        "Player",
+        "Ability"
+      ],
+      "replacement": "У меня бывали картриджи с личностью и картриджи со способностью. На одном хранился сам цифровой игрок, на другом — процедура. Я научилась различать их, когда начала экспериментировать с записями (способность, процедура, ability cartridge).",
+      "target_priority": "normal",
+      "target_entities": [
+        "Crazy Mita",
+        "Cartridge",
+        "Player",
+        "Ability",
+        "event.recording",
+        "Источник лично"
+      ]
+    }
+  ]
+]

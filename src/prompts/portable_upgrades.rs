@@ -16,6 +16,7 @@ const KNOWLEDGE_ORIGINALS: &str = include_str!("portable-lore-525c0b8cc.sha256")
 const SECRET_ORIGINALS: &str = include_str!("portable-secret-8420f31e0.sha256");
 const ROOM_ORIGINALS: &str = include_str!("portable-rooms-35bc6ab2c.sha256");
 const KIND_ORIGINALS: &str = include_str!("portable-kind-a08c02e7c.sha256");
+const MEMORY_ORIGINALS: &str = include_str!("portable-memories-5b9b0f1f7.sha256");
 const ROLEPLAY: &str = "Common/roleplay_actions.script";
 const TEXT_POLICY: &str = "Common/roleplay_text_policy.script";
 
@@ -32,6 +33,8 @@ pub(super) fn apply(
         SECRET_ORIGINALS,
         KNOWLEDGE_ORIGINALS,
         KIND_ORIGINALS,
+        MEMORY_ORIGINALS,
+        include_str!("portable-events-dca04a44.sha256"),
     ]
     .into_iter()
     .flat_map(str::lines)
@@ -56,16 +59,28 @@ pub(super) fn apply(
             }
         }
     }
-    for line in LORE_ORIGINALS.lines() {
-        let (_, path) = line.split_once("  ").expect("bundled prompt fingerprint");
-        let character = path.split('/').next().unwrap();
-        let shared = format!("Common/CharacterSeeds/{character}.script");
-        if files.get(&root.join(path)).is_some_and(|text| {
-            text.lines()
-                .any(|line| line.trim() == format!("RUN ../../../{shared}"))
-        }) && !files.contains_key(&root.join(&shared))
-        {
-            files.insert(root.join(&shared), super::portable_bundle::source(&shared)?);
+    // Legacy profiles can lack Ghost, TwoD or any shared seeds. Supply only
+    // files actually referenced by the captured character's scripts/templates.
+    for id in crate::identity::CharacterId::ALL {
+        if id == crate::identity::CharacterId::GameMaster {
+            continue;
+        }
+        let shared = format!("Common/CharacterSeeds/{id}.script");
+        let key = root.join(&shared);
+        if files.contains_key(&key) {
+            continue;
+        }
+        let run = format!("RUN ../../../{shared}");
+        let include = format!("[<../../{shared}>]");
+        let directory = root.join(id.as_str());
+        if files.iter().any(|(path, text)| {
+            path.starts_with(&directory)
+                && text.lines().any(|line| {
+                    let line = line.trim();
+                    line == run || line == include
+                })
+        }) {
+            files.insert(key, super::portable_bundle::source(&shared)?);
         }
     }
     let lore = "Common/InitialMemories/cartridges_and_exploits.script";
@@ -115,10 +130,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let catalog = PromptCatalog::open_portable(&dir).unwrap();
         let path = catalog.root().join("Common/CharacterSeeds/Kind.script");
-        let bundled = std::fs::read_to_string(&path)
-            .unwrap()
-            .replace("\r\n", "\n");
-        let old = bundled.trim_end().rsplit_once('\n').unwrap().0.trim_end();
+        let old = include_str!("../../tests/fixtures/kind_seed_a08c02e7c.script").trim_end();
         std::fs::write(&path, old).unwrap();
         for profile in ["Default", "Lite"] {
             let snapshot = catalog
@@ -213,12 +225,7 @@ mod tests {
         let seed = catalog
             .root()
             .join("Kind/Default/Scripts/character_seed.script");
-        let text = std::fs::read_to_string(&seed).unwrap();
-        let old = text
-            .split("RUN ../../../Common/CharacterSeeds/")
-            .next()
-            .unwrap()
-            .trim_end();
+        let old = include_str!("../../tests/fixtures/kind_wrapper_9f079bc44.script").trim_end();
         std::fs::write(&seed, old).unwrap();
         let shared = catalog.root().join("Common/CharacterSeeds/Kind.script");
         std::fs::remove_file(&shared).unwrap();
@@ -245,7 +252,7 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(dated(&render()), 10);
+        assert_eq!(dated(&render()), 42);
         assert_eq!(std::fs::read_to_string(&seed).unwrap(), old);
         assert!(!shared.exists());
         std::fs::write(&seed, format!("{old}\n// custom")).unwrap();

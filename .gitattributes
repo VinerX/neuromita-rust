@@ -9,6 +9,8 @@ vendor/** -text -eol
 assets/** -text -eol whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 future/gui-reference/** -text -eol
 Prompts/** binary -eol -whitespace
+# Review UTF-8 seed data as text without normalizing or auto-merging it.
+Prompts/Common/CharacterSeeds/*.script diff
 localization/python/** -text -eol whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 
 vendor-rune/** -text -eol

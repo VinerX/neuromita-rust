@@ -1,3 +1,5 @@
+[<../../Common/world_knowledge.script>]
+[<../../Common/CharacterSeeds/ShortHair.script>]
 [<Structural/response_structure.txt>]
 [<../../Common/Dialogue.txt>]
 [<../../Common/None.txt>]

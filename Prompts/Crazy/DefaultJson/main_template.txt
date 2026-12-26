@@ -1,3 +1,4 @@
+[<../../Common/CharacterSeeds/Crazy.script>]
 [<Scripts/init.script>]
 [<Structural/response_structure.txt>]
 [<../../Common/Dialogue.txt>]
