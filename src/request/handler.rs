@@ -245,6 +245,10 @@ impl MessageHandler {
             }
             Arc::new(runtime)
         });
+        context.player_relationship.time_ms = context
+            .runtime_context
+            .as_ref()
+            .and_then(|r| r.relationship_time_ms);
         let voice_options = destination.options(&settings, actor);
         let turn = context.turn;
         let mut acceptance = AcceptanceContext {

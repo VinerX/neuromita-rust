@@ -284,6 +284,7 @@ impl Connection {
                         "scene_directives_version": 1,
                         "relationship_version": 1,
                         "relationship_sync_version": 1,
+            "relationship_clock_version": 1,
                         "novel_protocol_version": crate::game_context::novel::VERSION,
                     }),
                 )
@@ -992,8 +993,29 @@ impl Task {
             );
             scene.map(str::to_owned)
         };
+        let relationships = scope.is_none()
+            && self.kind == "answer"
+            && self.is_player_reply()
+            && self
+                .context
+                .get("relationship_version")
+                .and_then(Value::as_u64)
+                == Some(1);
+        let relationship_time_ms = if relationships {
+            self.context
+                .get("relationship_time_ms")
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|ms| *ms <= i64::MAX as u64)
+                        .ok_or("invalid relationship clock")
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let context = GameRuntimeContext {
             revision: 1,
+            relationship_time_ms,
             scene_directives: if scope.is_none() {
                 self.directives
                     .for_turn(self.req_id, self.character, scene.as_deref())
@@ -1002,15 +1024,7 @@ impl Task {
             },
             scene,
             world,
-            capabilities: if scope.is_none()
-                && self.kind == "answer"
-                && self.is_player_reply()
-                && self
-                    .context
-                    .get("relationship_version")
-                    .and_then(Value::as_u64)
-                    == Some(1)
-            {
+            capabilities: if relationships {
                 vec![crate::relationships::CAPABILITY.to_owned()]
             } else {
                 Vec::new()
@@ -1879,7 +1893,17 @@ mod tests {
             task.game_context(None).unwrap().capabilities,
             vec![crate::relationships::CAPABILITY]
         );
+        task.context
+            .insert("relationship_time_ms".into(), json!(1250));
+        assert_eq!(
+            task.game_context(None).unwrap().relationship_time_ms,
+            Some(1250)
+        );
+        task.context
+            .insert("relationship_time_ms".into(), json!(-5));
+        assert!(task.game_context(None).is_err());
         task.sender = "Crazy".into();
+        assert_eq!(task.game_context(None).unwrap().relationship_time_ms, None);
         assert!(task.game_context(None).unwrap().capabilities.is_empty());
         task.sender = "Player".into();
         task.kind = "react".into();
@@ -2092,11 +2116,16 @@ mod tests {
             player_access: Some(PlayerAccess::accepted(
                 turn,
                 42,
-                PlayerPatch {
-                    label: Some("Friend".into()),
-                    summary: Some("private".into()),
-                    carry: Some(Permission::Deny),
-                    permissions: [("hug".to_owned(), Permission::Allow)].into(),
+                {
+                    let mut projection = crate::relationships::PlayerProjection::default();
+                    projection.state = PlayerPatch {
+                        label: Some("Friend".into()),
+                        summary: Some("private".into()),
+                        carry: Some(Permission::Deny),
+                        permissions: [("hug".to_owned(), Permission::Allow)].into(),
+                        ..Default::default()
+                    };
+                    projection
                 },
                 None,
             )),

@@ -168,7 +168,7 @@ fn action_permissions_are_independent_and_replay_only_visible_changes() {
 
 #[test]
 fn all_actions_fit_the_prompt_and_the_snapshot_without_the_summary() {
-    let schema = crate::relationships::schema();
+    let schema = crate::relationships::schema(false);
     let keys =
         schema["properties"]["relationships"]["properties"]["player"]["properties"]["permissions"]
             ["properties"]
@@ -477,6 +477,11 @@ fn sqlite_reopen_restores_relationship_and_reset_clears_projection() {
             &mut h,
             serde_json::json!({"label":"Friend","carry":"allow","permissions":{"hug":"once"}}),
         );
+        timed_update(
+            &mut h,
+            900,
+            serde_json::json!({"meal":{"decision":"allow","seconds":3}}),
+        );
         let mut t = h.timeline.lock().unwrap();
         let mut reserve = operation(&snapshot(&mut t), "hug");
         t.player_access_command(&reserve).unwrap();
@@ -491,6 +496,10 @@ fn sqlite_reopen_restores_relationship_and_reset_clears_projection() {
         );
         let (_, ctx) = prepare(&mut h);
         assert_eq!(ctx.player_relationship.state.carry, Some(Permission::Allow));
+        assert_eq!(
+            clock_snapshot(&mut h.timeline.lock().unwrap(), 3500)["timed"]["meal"]["until_ms"],
+            3900
+        );
         let mut timeline = h.timeline.lock().unwrap();
         let selection = timeline.selection();
         timeline
@@ -505,4 +514,164 @@ fn sqlite_reopen_restores_relationship_and_reset_clears_projection() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
+}
+
+fn timed_update(
+    h: &mut CharacterHandler,
+    now: u64,
+    temporary: serde_json::Value,
+) -> serde_json::Value {
+    let (request, mut ctx) = prepare(h);
+    ctx.player_relationship.time_ms = Some(now);
+    let response = h
+        .accept(
+            request,
+            negotiated(&mut ctx),
+            proposal(serde_json::json!({"temporary":temporary})),
+            ConversationAudience::private_to(CharacterId::Crazy),
+        )
+        .unwrap();
+    serde_json::to_value(response.player_access.unwrap()).unwrap()
+}
+
+fn clock_snapshot(t: &mut SessionTimeline, now: u64) -> serde_json::Value {
+    let query = serde_json::json!({"character":"Crazy","session":t.session().0,"branch":t.selection().branch_id.0,
+        "relationship_time_ms":now});
+    t.player_access_command(&query).unwrap()["player_access"].clone()
+}
+
+#[test]
+fn deadlines_use_the_original_game_clock_and_keep_the_base_rule() {
+    use serde_json::json;
+    let mut h = handler();
+    update(
+        &mut h,
+        json!({"carry":"deny","permissions":{"hug":"once","meal":"allow"}}),
+    );
+    let access = timed_update(
+        &mut h,
+        1250,
+        json!({
+            "carry":{"decision":"allow","seconds":60}, "hug":{"decision":"ask","seconds":2},
+            "meal":{"decision":"deny","seconds":20}
+        }),
+    );
+    assert_eq!(
+        access["timed"]["carry"],
+        json!({"decision":"allow","start_ms":1250,"until_ms":61250})
+    );
+    assert_eq!(access["carry"], "deny");
+    assert_eq!(access["permissions"]["hug"], "once");
+    {
+        let mut t = h.timeline.lock().unwrap();
+        let head = t.anchor();
+        assert_eq!(clock_snapshot(&mut t, 1250), access);
+        assert_eq!(clock_snapshot(&mut t, 3249), access);
+        let old = snapshot(&mut t);
+        assert!(old.get("timed").is_none());
+        assert_eq!(old["permissions"]["meal"], "deny");
+        let mut req = operation(&access, "hug");
+        assert!(t.player_access_command(&req).is_err());
+        for ms in [50, 1250, 3249] {
+            req["relationship_time_ms"] = json!(ms);
+            assert!(t.player_access_command(&req).is_err());
+        }
+        assert_eq!(head, t.anchor());
+        req["relationship_time_ms"] = json!(3250);
+        t.player_access_command(&req).unwrap();
+        req["phase"] = json!("confirm");
+        t.player_access_command(&req).unwrap();
+    }
+    let (_, mut ctx) = prepare(&mut h);
+    ctx.player_relationship.time_ms = Some(3250);
+    let prompt = ctx.player_relationship.prompt();
+    assert!(prompt.contains(r#""carry":"allow""#));
+    assert!(prompt.contains(r#""hug":"ask""#));
+    assert!(
+        ctx.player_relationship
+            .temporary_prompt()
+            .unwrap()
+            .contains("carry=58s")
+    );
+    ctx.player_relationship.time_ms = Some(61250);
+    assert!(ctx.player_relationship.temporary_prompt().is_none());
+    assert!(
+        ctx.player_relationship
+            .prompt()
+            .contains(r#""carry":"deny""#)
+    );
+    update(&mut h, json!({"carry":"ask"}));
+    let wire = clock_snapshot(&mut h.timeline.lock().unwrap(), 61250);
+    assert!(wire["timed"].get("carry").is_none());
+    assert_eq!(wire["permissions"]["hug"], "ask");
+}
+
+#[test]
+fn timed_rules_require_a_clock_and_one_valid_decision_per_action() {
+    use serde_json::json;
+    for rule in [
+        json!({"temporary":{"hug":{"decision":"once","seconds":1}}}),
+        json!({"temporary":{"carry":{"decision":"allow","seconds":0}}}),
+        json!({"temporary":{"all":{"decision":"ask","seconds":30}}}),
+        json!({"temporary":{"meal":{"decision":"deny","seconds":65536}}}),
+        json!({"temporary":{"meal":{"decision":"deny","seconds":-1}}}),
+        json!({"carry":"allow","temporary":{"carry":{"decision":"deny","seconds":5}}}),
+        json!({"permissions":{"hug":"allow"},"temporary":{"hug":{"decision":"deny","seconds":5}}}),
+    ] {
+        let body = json!({"segments":[{"text":"answer"}],"state_update":{"relationships":{"player":rule}}});
+        assert!(StructuredResponse::parse(&body.to_string()).is_err());
+    }
+    let mut h = handler();
+    let (request, mut ctx) = prepare(&mut h);
+    let head = h.timeline.lock().unwrap().anchor();
+    assert!(
+        h.accept(
+            request,
+            negotiated(&mut ctx),
+            proposal(json!({"temporary":{"hug":{"decision":"allow","seconds":1}}})),
+            ConversationAudience::private_to(CharacterId::Crazy)
+        )
+        .is_err()
+    );
+    assert_eq!(head, h.timeline.lock().unwrap().anchor());
+}
+
+#[test]
+fn all_timed_actions_fit_both_prompt_budgets_and_fork_discards_newer_changes() {
+    use serde_json::json;
+    let mut h = handler();
+    update(
+        &mut h,
+        json!({"label":char::from(92).to_string().repeat(40),"summary":"x".repeat(350)}),
+    );
+    let schema = crate::relationships::schema(true);
+    let keys=schema["properties"]["relationships"]["properties"]["player"]["properties"]["temporary"]["properties"].as_object().unwrap();
+    assert_eq!(keys.len(), 11);
+    let rules: serde_json::Map<String, serde_json::Value> = keys
+        .keys()
+        .map(|k| (k.clone(), json!({"decision":"allow","seconds":65535})))
+        .collect();
+    timed_update(&mut h, 500, json!(rules));
+    let (_, mut ctx) = prepare(&mut h);
+    ctx.player_relationship.time_ms = Some(500);
+    assert!(ctx.player_relationship.prompt().chars().count() <= 800);
+    assert!(
+        ctx.player_relationship
+            .temporary_prompt()
+            .unwrap()
+            .chars()
+            .count()
+            <= 300
+    );
+    let (input, _) = update(&mut h, json!({"carry":"deny"}));
+    let mut t = h.timeline.lock().unwrap();
+    assert!(clock_snapshot(&mut t, 1000)["timed"].get("carry").is_none());
+    let selection = t.selection();
+    let head = t.anchor().through;
+    t.fork_and_select_player_input(input, CharacterId::Crazy, BranchId::new(), selection, head)
+        .unwrap();
+    assert_eq!(
+        clock_snapshot(&mut t, 1000)["timed"]["carry"]["until_ms"],
+        65535500
+    );
 }

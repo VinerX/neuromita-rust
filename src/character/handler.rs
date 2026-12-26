@@ -1536,6 +1536,12 @@ impl CharacterHandler {
                     if context.player_relationship.is_none()
                         || relationship_patch.is_some()
                         || !patch.valid()
+                        || (!patch.temporary.is_empty()
+                            && context
+                                .player_relationship
+                                .as_ref()
+                                .and_then(|p| p.time_ms)
+                                .is_none())
                         || !current.view.message_by_event(cause).is_some_and(|m| {
                             m.kind == crate::timeline::domain::EventKind::PlayerMessage
                         })
@@ -1648,6 +1654,7 @@ impl CharacterHandler {
                     cause,
                     relationship_patch.cloned().unwrap_or_default(),
                     projection.initial_source,
+                    projection.time_ms,
                 ),
             ));
         }
@@ -1703,7 +1710,7 @@ impl CharacterHandler {
                 crate::relationships::PlayerAccess::accepted(
                     context.turn,
                     timeline.anchor().through,
-                    state.state,
+                    state,
                     relationship_patch,
                 )
             }),

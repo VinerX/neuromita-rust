@@ -161,6 +161,7 @@ pub(super) fn sections(
     }
     if crate::relationships::enabled(context) {
         parts.push(context.player_relationship.prompt());
+        parts.extend(context.player_relationship.temporary_prompt());
     }
     let mut state = current_state(now);
     append_gap(

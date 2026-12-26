@@ -39,6 +39,7 @@ struct Request {
     owner: Option<Uuid>,
     generation: Option<u64>,
     revision: Option<u64>,
+    relationship_time_ms: Option<u64>,
     interaction: Option<String>,
     phase: Option<Phase>,
 }
@@ -125,9 +126,10 @@ impl SessionTimeline {
             turn.owner,
             IslandSource::active(&current.memories, CharacterRegistry::now_unix_ms()),
         )?;
+        projection.time_ms = req.relationship_time_ms;
         let Some(phase) = req.phase else {
             self.settle_player_projection(&mut projection, turn.owner, at.through)?;
-            let access = PlayerAccess::accepted(turn, at.through, projection.state, None);
+            let access = PlayerAccess::accepted(turn, at.through, projection, None);
             return Ok(json!({"player_access":access}));
         };
         let (Some(operation), Some(interaction)) = (req.operation, req.interaction) else {
@@ -150,6 +152,9 @@ impl SessionTimeline {
             (Phase::Reserve, None) => {
                 if req.revision != Some(at.through) {
                     return Err(TimelineError::ConcurrentWrite);
+                }
+                if projection.overridden(&interaction, req.relationship_time_ms) {
+                    return Err(TimelineError::Conflict);
                 }
                 let grant = *projection
                     .grants
