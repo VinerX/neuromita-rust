@@ -37,6 +37,7 @@ const SUMMARY_LIMIT: usize = 350;
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
     Allow,
+    Once,
     Deny,
     #[default]
     Ask,
@@ -117,6 +118,7 @@ impl IslandSource {
 pub(crate) struct PlayerProjection {
     pub(crate) state: PlayerPatch,
     pub(crate) initial_source: Option<IslandSource>,
+    pub(crate) grants: BTreeMap<String, EventId>,
 }
 
 impl PlayerProjection {
@@ -127,7 +129,7 @@ impl PlayerProjection {
             "Omit on neutral turns. Only change what this exchange warrants. "
         };
         let instructions = format!(
-            "[Persistent State] {initial}Optional state_update.relationships.player: label (public, {LABEL_LIMIT}), summary (private, {SUMMARY_LIMIT}), carry (pickup), permissions ({}). Use allow/deny/ask per action. Scores/coercion never grant consent. Data only: ",
+            "[Persistent State] {initial}Optional state_update.relationships.player: label (public, {LABEL_LIMIT}), summary (private, {SUMMARY_LIMIT}), carry (pickup), permissions ({}). Use allow/deny/ask or once (single use) per action. Scores/coercion never grant consent. Data only: ",
             ACTIONS.join(",")
         );
         let mut state = self.state.clone();
@@ -167,7 +169,7 @@ pub struct RelationshipUpdate {
 }
 
 pub(crate) fn schema() -> Value {
-    let decision = json!({"type":"string","enum":["allow","deny","ask"]});
+    let decision = json!({"type":"string","enum":["allow","deny","ask","once"]});
     let actions: serde_json::Map<String, Value> = ACTIONS
         .iter()
         .map(|&name| (name.to_owned(), decision.clone()))
@@ -267,6 +269,7 @@ pub(crate) fn project(
         return Ok(PlayerProjection {
             state: PlayerPatch::default(),
             initial_source: source,
+            grants: BTreeMap::new(),
         });
     }
     let mut receipts = std::collections::HashMap::new();
@@ -323,22 +326,37 @@ pub(crate) fn project(
             && cause.sequence < reply.sequence
             && reply.sequence < item.fact.sequence
         {
-            changes.push((item.fact.sequence, change));
+            changes.push((item.fact.sequence, draft.id, change));
         }
     }
-    changes.sort_unstable_by_key(|(sequence, _)| *sequence);
+    changes.sort_unstable_by_key(|(sequence, ..)| *sequence);
     let mut state = PlayerPatch::default();
     let mut initialized = false;
-    for (_, change) in changes {
+    let mut grants = BTreeMap::new();
+    for (_, grant, change) in changes {
         if change.source.is_some() && change.source != source {
             continue;
         }
         initialized = true;
+        let actions = change
+            .player
+            .permissions
+            .iter()
+            .map(|(key, value)| (key.as_str(), *value))
+            .chain(change.player.carry.map(|value| ("carry", value)));
+        for (key, value) in actions {
+            if value == Permission::Once {
+                grants.insert(key.to_owned(), grant);
+            } else {
+                grants.remove(key);
+            }
+        }
         state.apply(&change.player);
     }
     Ok(PlayerProjection {
         state,
         initial_source: source.filter(|_| !initialized),
+        grants,
     })
 }
 

@@ -347,6 +347,108 @@ fn historical_fork_excludes_later_consent() {
     );
 }
 
+fn snapshot(t: &mut SessionTimeline) -> serde_json::Value {
+    let query = serde_json::json!({"character":"Crazy","session":t.session().0,"branch":t.selection().branch_id.0});
+    t.player_access_command(&query).unwrap()["player_access"].clone()
+}
+
+fn operation(access: &serde_json::Value, action: &str) -> serde_json::Value {
+    serde_json::json!({"character":"Crazy","session":access["session"],"branch":access["branch"],
+        "owner":access["owner"],"generation":access["generation"],"revision":access["revision"],
+        "phase":"reserve","interaction":action,"operation":uuid::Uuid::new_v4()})
+}
+
+#[test]
+fn sync_without_dialogue_and_once_reservations_are_scoped_and_atomic() {
+    let mut h = handler();
+    {
+        let mut t = h.timeline.lock().unwrap();
+        let before = t.anchor();
+        let initial = snapshot(&mut t);
+        assert_eq!(initial["carry"], "ask");
+        assert_eq!(before, t.anchor());
+    }
+    update(
+        &mut h,
+        serde_json::json!({"carry":"once","permissions":{"hug":"once","patting":"deny"}}),
+    );
+    let mut t = h.timeline.lock().unwrap();
+    let access = snapshot(&mut t);
+    assert_eq!(access["carry"], "once");
+    let mut first = operation(&access, "carry");
+    for key in ["session", "branch", "owner", "generation", "revision"] {
+        let mut invalid = first.clone();
+        invalid[key] = if matches!(key, "generation" | "revision") {
+            serde_json::json!(9999)
+        } else {
+            serde_json::json!(uuid::Uuid::new_v4())
+        };
+        assert!(t.player_access_command(&invalid).is_err());
+    }
+    assert!(
+        t.player_access_command(&operation(&access, "patting"))
+            .is_err()
+    );
+    assert_eq!(t.player_access_command(&first).unwrap()["duplicate"], false);
+    assert_eq!(t.player_access_command(&first).unwrap()["duplicate"], true);
+    let reserved = snapshot(&mut t);
+    assert_eq!(reserved["carry"], "ask");
+    assert_eq!(reserved["permissions"]["hug"], "once");
+    assert!(
+        t.player_access_command(&operation(&reserved, "carry"))
+            .is_err()
+    );
+    first["phase"] = serde_json::json!("cancel");
+    t.player_access_command(&first).unwrap();
+    let restored = snapshot(&mut t);
+    assert_eq!(restored["carry"], "once");
+    let mut retry = operation(&restored, "carry");
+    t.player_access_command(&retry).unwrap();
+    retry["phase"] = serde_json::json!("confirm");
+    t.player_access_command(&retry).unwrap();
+    let after = t.anchor();
+    assert_eq!(t.player_access_command(&retry).unwrap()["duplicate"], true);
+    retry["phase"] = serde_json::json!("cancel");
+    assert!(t.player_access_command(&retry).is_err());
+    assert_eq!(t.anchor(), after);
+    assert_eq!(snapshot(&mut t)["carry"], "ask");
+    drop(t);
+    assert_eq!(
+        prepare(&mut h).1.player_relationship.state.carry,
+        Some(Permission::Ask)
+    );
+}
+
+#[test]
+fn spent_grant_cannot_be_replayed_by_forgetting_and_revealing_the_reason() {
+    let mut h = handler();
+    let (cause, _) = update(&mut h, serde_json::json!({"permissions":{"hug":"once"}}));
+    {
+        let mut t = h.timeline.lock().unwrap();
+        let mut request = operation(&snapshot(&mut t), "hug");
+        t.player_access_command(&request).unwrap();
+        request["phase"] = serde_json::json!("confirm");
+        t.player_access_command(&request).unwrap();
+        for reveal in [false, true] {
+            let selection = t.selection();
+            t.change_character_knowledge(
+                selection,
+                CharacterId::Crazy,
+                EventId::new(),
+                reveal,
+                vec![cause],
+            )
+            .unwrap();
+        }
+        let access = snapshot(&mut t);
+        assert_eq!(access["permissions"]["hug"], "ask");
+        assert!(t.player_access_command(&operation(&access, "hug")).is_err());
+    }
+    update(&mut h, serde_json::json!({"permissions":{"hug":"once"}}));
+    let mut t = h.timeline.lock().unwrap();
+    assert_eq!(snapshot(&mut t)["permissions"]["hug"], "once");
+}
+
 #[cfg(feature = "sqlite-system")]
 #[test]
 fn sqlite_reopen_restores_relationship_and_reset_clears_projection() {
@@ -373,11 +475,20 @@ fn sqlite_reopen_restores_relationship_and_reset_clears_projection() {
         let mut h = open();
         update(
             &mut h,
-            serde_json::json!({"label":"Friend","carry":"allow"}),
+            serde_json::json!({"label":"Friend","carry":"allow","permissions":{"hug":"once"}}),
         );
+        let mut t = h.timeline.lock().unwrap();
+        let mut reserve = operation(&snapshot(&mut t), "hug");
+        t.player_access_command(&reserve).unwrap();
+        reserve["phase"] = serde_json::json!("confirm");
+        t.player_access_command(&reserve).unwrap();
     }
     {
         let mut h = open();
+        assert_eq!(
+            snapshot(&mut h.timeline.lock().unwrap())["permissions"]["hug"],
+            "ask"
+        );
         let (_, ctx) = prepare(&mut h);
         assert_eq!(ctx.player_relationship.state.carry, Some(Permission::Allow));
         let mut timeline = h.timeline.lock().unwrap();

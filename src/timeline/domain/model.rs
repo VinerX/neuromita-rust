@@ -111,6 +111,7 @@ pub enum EventKind {
     CharacterStateChanged,
     CharacterWorkingStateReplaced,
     CharacterRelationshipChanged,
+    PlayerPermissionTransition,
     CharacterVariablesChanged,
     CharacterMemoryChanged,
     ReminderScheduled,

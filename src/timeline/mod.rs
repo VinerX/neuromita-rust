@@ -62,6 +62,7 @@ pub(crate) mod memory_purge;
 #[cfg(test)]
 mod memory_purge_tests;
 pub mod message_actions;
+mod relationship_access;
 pub mod selection;
 mod session_command;
 pub(crate) use session_command::SessionCommand;

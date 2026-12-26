@@ -283,6 +283,7 @@ impl Connection {
                         "cartridge_protocol_version": cartridge::CartridgeSession::PROTOCOL_VERSION,
                         "scene_directives_version": 1,
                         "relationship_version": 1,
+                        "relationship_sync_version": 1,
                         "novel_protocol_version": crate::game_context::novel::VERSION,
                     }),
                 )
@@ -358,6 +359,13 @@ impl Connection {
             } => {
                 let result = if protocol_version != PROTOCOL_VERSION {
                     Err(TimelineError::Invalid("unsupported Unity session protocol"))
+                } else if command == "player_access" {
+                    hub.write(lease.connection, || {
+                        api.timeline
+                            .lock()
+                            .map_err(|_| TimelineError::Storage("timeline poisoned".into()))?
+                            .player_access_command(&wire)
+                    })
                 } else if command == "sandbox_observations"
                     && directives::contains_reserved_order(&wire)
                 {

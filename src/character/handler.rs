@@ -1377,13 +1377,16 @@ impl CharacterHandler {
         ]);
         let mut variables = variables;
         variables.extend(captured.variables.clone());
-        let player_relationship = crate::relationships::project(
+        let mut player_relationship = crate::relationships::project(
             &captured.known,
             &captured.view,
             turn.owner,
             crate::relationships::IslandSource::active(&captured.memories, now),
         )
         .map_err(|e| CharacterError::Internal(e.to_string()))?;
+        timeline
+            .settle_player_projection(&mut player_relationship, turn.owner, anchor.through)
+            .map_err(|e| CharacterError::Internal(e.to_string()))?;
         Ok(CharacterContext {
             player_relationship,
             character_id: self.character.id,
