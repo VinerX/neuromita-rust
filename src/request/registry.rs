@@ -808,6 +808,7 @@ mod tests {
         let event = EventId::new();
         record.finish(RequestOutcome::Success(AcceptedResponse {
             game_invite: None,
+            player_access: None,
             text: "reply".into(),
             segments: Vec::new().into(),
             effects: Vec::new().into(),

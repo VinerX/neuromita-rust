@@ -13,6 +13,7 @@ pub enum ResponseEffect {
     DescribeImage(crate::timeline::domain::ImageDescriptionTarget, String),
     ChangeCharacterState(CharacterStateDelta),
     ReplaceWorkingState(CharacterWorkingState),
+    UpdatePlayerRelationship(crate::relationships::PlayerPatch),
     MutateMemory(Vec<MemoryCommand>),
     /// Validated model-authored game commands, applied atomically with the reply.
     Game(Vec<ModelGameAction>),

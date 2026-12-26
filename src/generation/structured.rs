@@ -66,6 +66,8 @@ pub struct StructuredResponse {
     pub tool_call: Option<ToolCall>,
     pub custom_fields: Option<Map<String, Value>>,
     pub working_state: Option<WorkingState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_update: Option<crate::relationships::StateUpdate>,
 }
 
 impl StructuredResponse {
@@ -133,6 +135,15 @@ impl StructuredResponse {
     }
 
     pub(crate) fn validate_for(&self, mode: ResponseMode) -> Result<(), GenerationError> {
+        if let Some(update) = &self.state_update
+            && (mode == ResponseMode::GameMasterObservation
+                || self.tool_call.is_some()
+                || !update.relationships.player.valid())
+        {
+            return Err(GenerationError::Response(
+                "invalid relationship update".into(),
+            ));
+        }
         let has_spoken_text = !self.full_text().trim().is_empty();
         // Exact gameplay permits a deliberate silent action. Whitespace is a malformed
         // spoken turn and must go through the same bounded repair as missing speech.
@@ -433,6 +444,18 @@ impl StructuredResponse {
         }
         if let Some(state) = &self.working_state {
             effects.push(ResponseEffect::ReplaceWorkingState(state.clone()));
+        }
+        if let Some(update) = &self.state_update {
+            if executor != crate::game_context::GameExecutor::Unity
+                || !update.relationships.player.valid()
+            {
+                return Err(GenerationError::Response(
+                    "unsupported relationship update".into(),
+                ));
+            }
+            effects.push(ResponseEffect::UpdatePlayerRelationship(
+                update.relationships.player.clone(),
+            ));
         }
         let memory = self.memory_commands_with_policy(policy, links)?;
         if !memory.is_empty() {

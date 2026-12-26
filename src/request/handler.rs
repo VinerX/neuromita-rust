@@ -256,6 +256,8 @@ impl MessageHandler {
             game: context.game_key,
             game_guard: context.game_guard,
             memory_capacity: settings.values.memory.eviction_policy(),
+            player_relationship: crate::relationships::enabled(&context)
+                .then(|| context.player_relationship.clone()),
             require_current_history: settings.values.history_generation.mode
                 != HistoryGenerationMode::Off
                 || settings.values.history_generation.limit_without_retrieval,

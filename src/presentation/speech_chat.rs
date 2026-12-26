@@ -870,6 +870,7 @@ mod tests {
             },
             audio,
             game_invite: None,
+            player_access: None,
         }))
     }
 

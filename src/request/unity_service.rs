@@ -116,6 +116,7 @@ pub(crate) fn observation_request(
         reminders: Vec::new(),
         game: None,
         game_guard: None,
+        player_relationship: Default::default(),
         game_key: None,
         view: MitaView::from_known(turn.selection.branch_id, turn.context_head, character, &[]),
         current_input: instruction.into(),

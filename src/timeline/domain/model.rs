@@ -110,6 +110,7 @@ pub enum EventKind {
     CharacterObservation,
     CharacterStateChanged,
     CharacterWorkingStateReplaced,
+    CharacterRelationshipChanged,
     CharacterVariablesChanged,
     CharacterMemoryChanged,
     ReminderScheduled,
@@ -156,6 +157,7 @@ pub enum AppliedEffect {
     ImageDescribed(super::ImageDescriptionTarget, String),
     CharacterStateChanged(CharacterBehavior),
     CharacterWorkingStateReplaced(CharacterWorkingState),
+    RelationshipChanged(crate::relationships::RelationshipChange),
     CharacterVariablesChanged(std::collections::BTreeMap<String, Value>),
     CharacterMemoryChanged(MemoryChange),
     /// Sanitized public match fact committed together with the reply.

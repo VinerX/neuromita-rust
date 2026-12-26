@@ -1015,6 +1015,7 @@ impl SessionTimeline {
                             | EventKind::CharacterObservation
                             | EventKind::CharacterStateChanged
                             | EventKind::CharacterWorkingStateReplaced
+                            | EventKind::CharacterRelationshipChanged
                             | EventKind::CharacterVariablesChanged
                             | EventKind::CharacterMemoryChanged
                             | EventKind::UnityEvent
@@ -1988,6 +1989,7 @@ impl SessionTimeline {
                     fact.draft.kind,
                     EventKind::CharacterStateChanged
                         | EventKind::CharacterWorkingStateReplaced
+                        | EventKind::CharacterRelationshipChanged
                         | EventKind::CharacterVariablesChanged
                         | EventKind::CharacterMemoryChanged
                 )
@@ -2130,6 +2132,7 @@ impl SessionTimeline {
                     fact.draft.kind,
                     EventKind::CharacterStateChanged
                         | EventKind::CharacterWorkingStateReplaced
+                        | EventKind::CharacterRelationshipChanged
                         | EventKind::CharacterVariablesChanged
                         | EventKind::CharacterMemoryChanged
                         | EventKind::GameAction
@@ -3405,6 +3408,22 @@ impl SessionTimeline {
                         })?,
                     );
                     drafts.push(change);
+                }
+                AppliedEffect::RelationshipChanged(change) => {
+                    let Some(cause) = cause else {
+                        return Err(domain::TimelineError::Invalid(
+                            "relationship requires player input",
+                        ));
+                    };
+                    if !matches!(intent, TurnIntent::Reply(_))
+                        || self.store.event(self.branch, cause)?.draft.kind
+                            != EventKind::PlayerMessage
+                    {
+                        return Err(domain::TimelineError::Invalid(
+                            "invalid player relationship cause",
+                        ));
+                    }
+                    drafts.push(change.draft(turn, id)?);
                 }
                 AppliedEffect::CharacterWorkingStateReplaced(state) => {
                     if !state.is_valid() {

@@ -1685,6 +1685,7 @@ mod live_http_tests {
             game: None,
             game_key: None,
             game_guard: None,
+            player_relationship: Default::default(),
         }
     }
 

@@ -119,6 +119,7 @@ pub struct AcceptedResponse {
     pub audio: Option<AudioArtifact>,
     /// Follow-up reaction requested by an accepted match action.
     pub game_invite: Option<ReactionInvite>,
+    pub player_access: Option<crate::relationships::PlayerAccess>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +133,7 @@ pub(crate) struct AcceptanceContext {
     pub game_guard: Option<EventId>,
     /// Reject changes to the evidence available to this observer during generation.
     pub require_current_history: bool,
+    pub player_relationship: Option<crate::relationships::PlayerProjection>,
     pub memory_capacity: Option<crate::memory::EvictionPolicy>,
 }
 
@@ -1375,7 +1377,15 @@ impl CharacterHandler {
         ]);
         let mut variables = variables;
         variables.extend(captured.variables.clone());
+        let player_relationship = crate::relationships::project(
+            &captured.known,
+            &captured.view,
+            turn.owner,
+            crate::relationships::IslandSource::active(&captured.memories, now),
+        )
+        .map_err(|e| CharacterError::Internal(e.to_string()))?;
         Ok(CharacterContext {
+            player_relationship,
             character_id: self.character.id,
             variables,
             description: Arc::clone(&self.character.description),
@@ -1416,7 +1426,7 @@ impl CharacterHandler {
             .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
         self.assert_owner_turn(&timeline, context.turn)?;
         let current_at = timeline.anchor();
-        if context.require_current_history
+        if (context.require_current_history || context.player_relationship.is_some())
             && (context.anchor.through != context.turn.context_head
                 || context.anchor.branch_id != context.turn.selection.branch_id.0
                 || !timeline
@@ -1486,6 +1496,7 @@ impl CharacterHandler {
             stress: self.character.state.stress,
         };
         let mut effects = Vec::with_capacity(proposed.effects().len());
+        let mut relationship_patch = None;
         let mut current_memories = current.memories;
         let first_hits: Vec<_> = context
             .retrieved_facts
@@ -1514,6 +1525,23 @@ impl CharacterHandler {
                     crate::timeline::character_projection::validate_character_variables(changed)
                         .map_err(CharacterError::InvalidMemory)?;
                     effects.push(AppliedEffect::CharacterVariablesChanged(changed.clone()));
+                }
+                ResponseEffect::UpdatePlayerRelationship(patch) => {
+                    let TurnIntent::Reply(cause) = context.intent else {
+                        return Err(stale("relationship_cause"));
+                    };
+                    if context.player_relationship.is_none()
+                        || relationship_patch.is_some()
+                        || !patch.valid()
+                        || !current.view.message_by_event(cause).is_some_and(|m| {
+                            m.kind == crate::timeline::domain::EventKind::PlayerMessage
+                        })
+                    {
+                        return Err(CharacterError::Internal(
+                            "unavailable player relationship update".into(),
+                        ));
+                    }
+                    relationship_patch = Some(patch);
                 }
                 ResponseEffect::ReplaceWorkingState(state) => {
                     effects.push(AppliedEffect::CharacterWorkingStateReplaced(state.clone()));
@@ -1595,6 +1623,31 @@ impl CharacterHandler {
             .iter()
             .any(|effect| matches!(effect, ResponseEffect::Game(_)));
         effects.extend(game_effects);
+        let player_relationship = context.player_relationship;
+        if let Some(projection) = &player_relationship
+            && (relationship_patch.is_some() || projection.initial_source.is_some())
+        {
+            let TurnIntent::Reply(cause) = context.intent else {
+                return Err(stale("relationship_cause"));
+            };
+            if projection.initial_source.is_some()
+                && projection.initial_source
+                    != crate::relationships::IslandSource::active(
+                        &current_memories,
+                        CharacterRegistry::now_unix_ms(),
+                    )
+            {
+                return Err(stale("relationship_source"));
+            }
+            effects.push(AppliedEffect::RelationshipChanged(
+                crate::relationships::RelationshipChange::player(
+                    context.turn.owner,
+                    cause,
+                    relationship_patch.cloned().unwrap_or_default(),
+                    projection.initial_source,
+                ),
+            ));
+        }
         let persisted_segments = proposed
             .segments()
             .iter()
@@ -1643,6 +1696,14 @@ impl CharacterHandler {
             bridge.wake.notify_one();
         }
         Ok(AcceptedResponse {
+            player_access: player_relationship.map(|state| {
+                crate::relationships::PlayerAccess::accepted(
+                    context.turn,
+                    timeline.anchor().through,
+                    state.state,
+                    relationship_patch,
+                )
+            }),
             state_after: self.character.state.clone(),
             text: Arc::clone(proposed.text()),
             segments: Arc::from(proposed.segments()),
@@ -1793,6 +1854,7 @@ fn state_at(
 
 #[cfg(test)]
 mod turn_tests {
+    mod relationships;
     use super::*;
     use crate::generation::ProposedResponse;
     use crate::timeline::domain::{BranchId, EventDraft, EventKind};
@@ -2008,6 +2070,7 @@ mod turn_tests {
             game: context.game_key,
             game_guard: context.game_guard,
             require_current_history: false,
+            player_relationship: None,
             memory_capacity: None,
             retrieved_facts: Vec::new(),
         }

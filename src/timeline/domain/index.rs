@@ -148,6 +148,7 @@ impl<'a> AppendIndex<'a> {
                 | EventKind::CharacterMemoryChanged
                 | EventKind::CharacterStateChanged
                 | EventKind::CharacterWorkingStateReplaced
+                | EventKind::CharacterRelationshipChanged
                 | EventKind::CharacterVariablesChanged
                 | EventKind::ReminderScheduled
                 | EventKind::ReminderUpdated
@@ -169,6 +170,24 @@ impl<'a> AppendIndex<'a> {
             EventKind::CharacterStateChanged => {
                 if !payload::<CharacterBehavior>(draft, "state")?.is_valid() {
                     return Err(TimelineError::Invalid("invalid character behavior"));
+                }
+            }
+            EventKind::CharacterRelationshipChanged => {
+                let change: crate::relationships::RelationshipChange =
+                    payload(draft, "relationship")?;
+                change.validate()?;
+                if !self.knows(character, change.cause)?
+                    || self.kind(change.cause)? != Some(EventKind::PlayerMessage)
+                {
+                    return Err(TimelineError::Invalid("unknown relationship cause"));
+                }
+                let [link] = draft.links.as_slice() else {
+                    return Err(TimelineError::Invalid("relationship requires a reply"));
+                };
+                if link.relation != super::CausalRelation::CausedBy
+                    || self.kind(link.event_id)? != Some(EventKind::CharacterMessage)
+                {
+                    return Err(TimelineError::Invalid("invalid relationship reply"));
                 }
             }
             EventKind::CharacterWorkingStateReplaced => {

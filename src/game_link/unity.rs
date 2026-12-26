@@ -282,6 +282,7 @@ impl Connection {
                         "local_install_discovery": cfg!(windows) && hub.owns(lease.connection),
                         "cartridge_protocol_version": cartridge::CartridgeSession::PROTOCOL_VERSION,
                         "scene_directives_version": 1,
+                        "relationship_version": 1,
                         "novel_protocol_version": crate::game_context::novel::VERSION,
                     }),
                 )
@@ -993,7 +994,19 @@ impl Task {
             },
             scene,
             world,
-            capabilities: Vec::new(),
+            capabilities: if scope.is_none()
+                && self.kind == "answer"
+                && self.is_player_reply()
+                && self
+                    .context
+                    .get("relationship_version")
+                    .and_then(Value::as_u64)
+                    == Some(1)
+            {
+                vec![crate::relationships::CAPABILITY.to_owned()]
+            } else {
+                Vec::new()
+            },
             executor: GameExecutor::Unity,
             hardcore_scope: scope,
             current_observation: None,
@@ -1404,6 +1417,24 @@ impl Task {
             timeline
                 .assert_gameplay_ready()
                 .map_err(|error| error.to_string())?;
+            if context
+                .capabilities
+                .iter()
+                .any(|name| name == crate::relationships::CAPABILITY)
+            {
+                let matches_id = |field: &str, expected: Uuid| {
+                    self.context
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                        == Some(expected)
+                };
+                if !matches_id("relationship_session", timeline.session().0)
+                    || !matches_id("relationship_branch", timeline.selection().branch_id.0)
+                {
+                    return Err("relationship scope is stale".into());
+                }
+            }
             if matches!(self.kind.as_str(), "answer" | "react")
                 && context.executor == GameExecutor::Unity
                 && context.hardcore_scope.is_none()
@@ -1665,6 +1696,9 @@ impl TaskRoute {
             ) = &snapshot.state
         {
             frame["body"]["data"]["character_stats"] = character_stats(&response.state_after);
+            if let Some(access) = &response.player_access {
+                frame["body"]["result"]["player_access"] = json!(access);
+            }
         }
         (frame, staged)
     }
@@ -1825,6 +1859,23 @@ mod tests {
             "sender":"Player", "participants":["Kind","Crazy"], "data":data
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn relationships_v1_requires_player_answer_and_negotiation() {
+        let mut task = reaction_task(json!({}));
+        task.kind = "answer".into();
+        assert!(task.game_context(None).unwrap().capabilities.is_empty());
+        task.context.insert("relationship_version".into(), json!(1));
+        assert_eq!(
+            task.game_context(None).unwrap().capabilities,
+            vec![crate::relationships::CAPABILITY]
+        );
+        task.sender = "Crazy".into();
+        assert!(task.game_context(None).unwrap().capabilities.is_empty());
+        task.sender = "Player".into();
+        task.kind = "react".into();
+        assert!(task.game_context(None).unwrap().capabilities.is_empty());
     }
 
     #[test]
@@ -1990,11 +2041,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_gameplay_keeps_validated_actions_without_redirecting_speech() {
-        let session = Uuid::new_v4();
+    async fn relationships_and_validated_actions_respect_exact_gameplay_scope() {
+        use crate::relationships::{Permission, PlayerAccess, PlayerPatch};
+        use crate::timeline::{
+            domain::BranchId,
+            selection::{TimelineSelection, TimelineTurn},
+        };
         let request = RequestId::new();
         let event = EventId::new();
         let branch = Uuid::new_v4();
+        let turn = TimelineTurn::fixture(
+            TimelineSelection {
+                branch_id: BranchId(branch),
+                generation: 3,
+            },
+            CharacterId::Kind,
+            1,
+            0,
+            Some(event),
+        );
+        let session = turn.owner.session.0;
         let segment: crate::turn::ResponseSegment = serde_json::from_value(json!({
             "text": "Of course.",
             "target": "Cappie",
@@ -2015,6 +2081,16 @@ mod tests {
             },
             audio: None,
             game_invite: None,
+            player_access: Some(PlayerAccess::accepted(
+                turn,
+                42,
+                PlayerPatch {
+                    label: Some("Friend".into()),
+                    summary: Some("private".into()),
+                    carry: Some(Permission::Deny),
+                },
+                None,
+            )),
         };
         let snapshot = RequestSnapshot {
             metadata: crate::request::RequestMetadata {
@@ -2043,6 +2119,14 @@ mod tests {
             "epoch": 2
         });
         let hardcore = route.update(&snapshot).await.0;
+        assert_eq!(
+            sandbox["body"]["result"]["player_access"],
+            json!({
+                "version": 1, "session": session, "branch": branch, "owner": turn.owner.actor.0,
+                "generation": 3, "revision": 42, "label": "Friend", "carry": "deny"
+            })
+        );
+        assert!(hardcore["body"]["result"].get("player_access").is_none());
         assert!(hardcore["body"]["data"].get("character_stats").is_none());
         assert!(hardcore["body"]["result"].get("character_stats").is_none());
         assert_eq!(

@@ -1008,6 +1008,7 @@ mod tests {
             game: None,
             game_key: None,
             game_guard: None,
+            player_relationship: Default::default(),
         };
         (context, ids)
     }
@@ -1359,6 +1360,7 @@ mod tests {
             game: None,
             game_key: None,
             game_guard: None,
+            player_relationship: Default::default(),
         };
         let template = GeminiTemplate::google(
             "test-model",

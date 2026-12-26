@@ -2616,6 +2616,7 @@ async fn same_branch_character_handle_acceptance_survives_post_commit_cancel() {
         game: context.game_key,
         game_guard: context.game_guard,
         require_current_history: false,
+        player_relationship: None,
         memory_capacity: None,
         retrieved_facts: Vec::new(),
     };

@@ -29,6 +29,7 @@ pub mod music;
 pub mod preset_transfer;
 pub mod prompt_contract;
 pub mod prompts;
+pub mod relationships;
 pub mod reminder_contract;
 pub mod retrieval_contract;
 // Administrative workflows are contract-tested; an authenticated control route is not yet wired.

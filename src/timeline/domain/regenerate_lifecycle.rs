@@ -205,6 +205,7 @@ pub(crate) fn validate_same_branch_admission(
                 fact.draft.kind,
                 EventKind::CharacterStateChanged
                     | EventKind::CharacterWorkingStateReplaced
+                    | EventKind::CharacterRelationshipChanged
                     | EventKind::CharacterVariablesChanged
                     | EventKind::CharacterMemoryChanged
                     | EventKind::GameAction

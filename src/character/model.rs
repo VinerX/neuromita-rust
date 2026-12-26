@@ -191,6 +191,7 @@ pub struct CharacterContext {
     pub(crate) turn: TimelineTurn,
     pub(crate) game_key: Option<crate::identity::EventId>,
     pub(crate) game_guard: Option<crate::identity::EventId>,
+    pub(crate) player_relationship: crate::relationships::PlayerProjection,
 }
 
 impl CharacterContext {

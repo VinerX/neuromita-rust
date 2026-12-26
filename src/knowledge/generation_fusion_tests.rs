@@ -104,6 +104,7 @@ fn corpus() -> (CharacterContext, EventId) {
         view,
         game_key: None,
         game_guard: None,
+        player_relationship: Default::default(),
     };
     context.working_state.focus = "focus ".repeat(150);
     (context, current)

@@ -90,6 +90,7 @@ fn fixture() -> (CharacterContext, HistoryWindow, EventId, EventId) {
         view,
         game_key: None,
         game_guard: None,
+        player_relationship: Default::default(),
     };
     (context, window, current, origin)
 }

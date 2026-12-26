@@ -1980,6 +1980,7 @@ mod tests {
         let audio_bytes: Arc<[u8]> = vec![91u8; 16].into();
         let response = AcceptedResponse {
             game_invite: None,
+            player_access: None,
             text: Arc::from("credential-value response"),
             segments: Vec::new().into(),
             effects: Vec::new().into(),
