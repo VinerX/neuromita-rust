@@ -1,6 +1,8 @@
-# Rune desktop migration — first cutover
+# Rune desktop development
 
-The default Cargo features now use Rune, not Slint. The old Slint source is retained for reference and explicit `--no-default-features --features sqlite-system,gui,mcp` builds; its full legacy build is not validated by this cutover.
+Rune is the desktop frontend. Run Cargo from the repository root to use the vendored dependencies. Local dev and test builds use Cargo incremental compilation for the core and binaries. Release builds keep the Cargo default. CI can disable the cache with `CARGO_INCREMENTAL=0`.
+
+On Windows with PowerShell 7, run `./scripts/build-rune-dev.ps1` for repeated UI edits. It uses Rust 1.100.0, the Cargo debug cache and rust-lld for the final executable. Pass `-NoCache` to disable incremental compilation for that invocation. Use `-Linker msvc` to compare linkers independently. Compare the same edit on the same power plan after dependencies are ready. Time cache creation and unchanged rebuilds separately.
 
 The native GUI owns an existing `DesktopRuntime` and launcher controller. `desktop-common` contains the shared protocol and adapters; the Rune state projects Core updates. Actions are dispatched through the existing command channel. No second application service is introduced. `--ui-preview` deliberately runs isolated mock data and does not resolve a portable profile, start Core/AI workers, or execute launcher commands. It is not a fallback for normal startup.
 
@@ -11,9 +13,9 @@ cargo +1.100.0 build --locked --offline --bin neuromita
 .\target\debug\neuromita.exe --ui-preview --script scripts/rune-ui/locale.json --snap english.png --tree english.json --size 1120x680 --scale 1 --settle --fps 10 --at 1.1
 ```
 
-All semantic colors are defined in `theme.rs`; localization declarations live in `strings.rs`. UI changes not introducing strings do not invalidate localization generation. Live language changes await the Core settings persistence acknowledgement, then rebuild the view in place. Preview language changes are synchronous and exercise the same view localization without writing settings.
+Semantic colors live in `theme.rs`. Declare active UI text in the sources registered in `localization/sources.json`. When retiring a declaration that still has translations, move its exact ID and source text to `localization/retained.json` as a pair. When reusing the ID in a view, remove the retained pair in the same change. Run `cargo +1.100.0 test --locked --offline --test localization` to check the catalog. Live language changes await the Core settings persistence acknowledgement, then rebuild the view in place. Preview language changes are synchronous and exercise the same view localization without writing settings.
 
-Home/About/desktop shell are the first visual slice. Settings, Releases, Sandbox, AI Hub and onboarding have partial real adapters. Gallery, Wiki and Logs are explicit migration placeholders. Settings model management, full voice capture, AI Hub installation/configuration and other old views remain to be ported before feature parity. No Windows run has been certified by this slice.
+Use `cargo +1.100.0 test --locked --offline --test rune_resource_features --test rune_model_operations --test rune_engine_speech_features` for resource pages, model operations and speech controls. Use the regular executable with an isolated `--data-dir` to verify startup, model loading and shutdown. Preview timings only cover the renderer and its fixture. For gameplay acceptance record the executable hash and the Unity project, scene and Play Mode result.
 
 ## Preset deletion in a compact workspace
 

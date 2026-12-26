@@ -119,18 +119,18 @@ impl State {
 
     pub(in crate::desktop) fn voice_set_choices(&self) -> Vec<Choice<VoiceSetReference>> {
         let mut choices = self.model_catalog().voice_choices();
-        if self.preview && choices.is_empty() {
-            if let Some(reference) = self
+        if self.preview
+            && choices.is_empty()
+            && let Some(reference) = self
                 .settings
                 .as_ref()
                 .and_then(|s| s.values.speech.voice_set.as_ref())
-            {
-                choices.push(Choice {
-                    key: format!("{}@{}", reference.id, reference.revision),
-                    title: "Ru VoiceSet, ru, 1.0.0".into(),
-                    reference: reference.clone(),
-                });
-            }
+        {
+            choices.push(Choice {
+                key: format!("{}@{}", reference.id, reference.revision),
+                title: "Ru VoiceSet, ru, 1.0.0".into(),
+                reference: reference.clone(),
+            });
         }
         choices
     }

@@ -10,13 +10,6 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn expected(self) -> SpeechSessionPhase {
-        match self {
-            Self::StartStopped => SpeechSessionPhase::Stopped,
-            Self::StartFailed => SpeechSessionPhase::Failed,
-            Self::StopListening => SpeechSessionPhase::Listening,
-        }
-    }
     pub fn start(self) -> bool {
         self != Self::StopListening
     }

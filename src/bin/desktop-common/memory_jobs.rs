@@ -1,51 +1,11 @@
-use super::contracts::{CharacterMemoryAction, GraphPreviewReport, Update};
+use super::contracts::{CharacterMemoryAction, Update};
 use super::receipt_task::TicketTasks;
-use neuromita::{
-    character::{CharacterId, CharacterMemorySnapshot},
-    knowledge::maintenance::GraphMaintenanceMode,
-    memory::{MemoryCommand, MemoryId},
-    presentation::GuiPresenter,
-};
+use neuromita::{character::CharacterId, memory::MemoryId, presentation::GuiPresenter};
+#[cfg(test)]
+use neuromita::{character::CharacterMemorySnapshot, memory::MemoryCommand};
 use std::future::Future;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-struct MemoryWatch {
-    updates: mpsc::Receiver<Update>,
-    task: tokio::task::JoinHandle<()>,
-    closed: bool,
-}
-impl MemoryWatch {
-    fn start(api: &GuiPresenter, character: CharacterId) -> Result<Self, String> {
-        let mut observer = api
-            .characters
-            .observe_memories(character, Default::default())
-            .map_err(|e| e.to_string())?;
-        let (send, updates) = mpsc::channel(1);
-        let task = tokio::spawn(async move {
-            loop {
-                let (update, failed) = match observer.next().await {
-                    Ok(page) => (Update::Memory(Box::new(page)), false),
-                    Err(error) => (Update::MemoryError(error.to_string()), true),
-                };
-                if send.send(update).await.is_err() || failed {
-                    break;
-                }
-            }
-        });
-        Ok(Self {
-            updates,
-            task,
-            closed: false,
-        })
-    }
-}
-impl Drop for MemoryWatch {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
 
 type RecallResult = Result<Option<String>, String>;
 
@@ -71,25 +31,28 @@ impl Recalls {
 
 pub(super) struct MemoryJobs<'a> {
     api: &'a GuiPresenter,
-    watch: MemoryWatch,
     recalls: Recalls,
     stop: CancellationToken,
 }
 
 impl<'a> MemoryJobs<'a> {
-    pub(super) fn new(api: &'a GuiPresenter, stop: &CancellationToken) -> Result<Self, String> {
-        Ok(Self {
+    pub(super) fn new(api: &'a GuiPresenter, stop: &CancellationToken) -> Self {
+        Self {
             api,
-            watch: MemoryWatch::start(api, CharacterId::Crazy)?,
             recalls: Recalls::default(),
             stop: stop.child_token(),
-        })
+        }
     }
 
-    pub(super) async fn select(&mut self, character: CharacterId) -> Result<(), String> {
-        self.api.graph.reset().await;
-        self.watch = MemoryWatch::start(self.api, character)?;
-        Ok(())
+    pub(super) async fn shutdown(&mut self, grace: std::time::Duration, publish: &impl Fn(Update)) {
+        self.stop.cancel();
+        self.recalls.tasks.abort_all();
+        self.recalls
+            .tasks
+            .drain(grace, |ticket, result| {
+                publish(Update::MemoryRecallResult(ticket, result))
+            })
+            .await;
     }
 
     pub(super) async fn character_memory(
@@ -104,42 +67,7 @@ impl<'a> MemoryJobs<'a> {
         publish(Update::CharacterMemory(ticket, character, result));
     }
 
-    pub(super) async fn graph_preview(
-        &self,
-        request_id: Uuid,
-        selected: CharacterId,
-        memory_id: MemoryId,
-        mode: GraphMaintenanceMode,
-        publish: &impl Fn(Update),
-    ) {
-        let result = self
-            .api
-            .graph
-            .preview(request_id, selected, memory_id, mode)
-            .await
-            .map(|review| GraphPreviewReport {
-                count: review.relation_count,
-                relations: review.relations,
-            });
-        publish(Update::GraphPreviewResult(request_id, result));
-    }
-
-    pub(super) async fn graph_apply(
-        &self,
-        request_id: Uuid,
-        selected: CharacterId,
-        publish: &impl Fn(Update),
-    ) {
-        publish(Update::GraphApplyResult(
-            request_id,
-            self.api.graph.apply(request_id, selected).await,
-        ));
-    }
-
-    pub(super) async fn graph_abort(&self, request_id: Uuid) {
-        self.api.graph.abort(request_id).await;
-    }
-
+    #[cfg(test)]
     pub(super) async fn edit(
         &self,
         edit_id: Uuid,
@@ -175,19 +103,12 @@ impl<'a> MemoryJobs<'a> {
         });
     }
 
-    pub(super) async fn next(&mut self) -> Update {
-        loop {
-            tokio::select! {
-                result = self.watch.updates.recv(), if !self.watch.closed => {
-                    if let Some(update) = result { return update; }
-                    self.watch.closed = true;
-                }
-                result = self.recalls.next(), if self.recalls.busy() => {
-                    if let Some(update) = result { return update; }
-                }
-                else => std::future::pending::<()>().await,
-            }
-        }
+    pub(super) fn busy(&self) -> bool {
+        self.recalls.busy()
+    }
+
+    pub(super) async fn next(&mut self) -> Option<Update> {
+        self.recalls.next().await
     }
 }
 

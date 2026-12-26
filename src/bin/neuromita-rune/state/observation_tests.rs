@@ -536,6 +536,7 @@ fn rune_reactivity_background_catalog_and_receipts_reach_owners_without_root_reb
             ..Default::default()
         }),
         Update::TelegramAuth {
+            runtime: neuromita::telegram_admin::TelegramRuntime::Ready,
             phase: 3,
             status: "authorized".into(),
         },
@@ -1347,10 +1348,10 @@ fn rune_reactivity_native_update_owner_admits_only_current_phase() {
     );
     assert!(rt.state.update_ui.can_download());
     assert_eq!(rt.stats.rebuilds, before);
-    rt.update_if(|s, _| {
-        s.download_update();
-        false
-    });
+    rt.update(|s, _| s.download_update());
+    settle(&mut rt);
+    assert!(contains(&rt, "Обновление приложения"));
+    let downloading = rt.stats.rebuilds;
     let Command::DownloadNativeUpdate(download) = rx.try_recv().unwrap() else {
         panic!("expected download command")
     };
@@ -1362,6 +1363,7 @@ fn rune_reactivity_native_update_owner_admits_only_current_phase() {
         rt.state.update_ui.pending(),
         Some(Operation::Download(download))
     );
+    assert_eq!(rt.stats.rebuilds, downloading);
     let receipt = D::Verified {
         tag: "v9.0.0".into(),
         asset_name: "fixture.zip".into(),
@@ -1373,11 +1375,15 @@ fn rune_reactivity_native_update_owner_admits_only_current_phase() {
         &mut rt,
         Update::NativeUpdateDownloaded(download, Ok(receipt.clone())),
     );
-    rt.update_if(|s, _| {
+    assert_eq!(rt.stats.rebuilds, downloading + 1);
+    assert!(!contains(&rt, "Обновление приложения"));
+    rt.update(|s, _| {
         s.review_update();
         s.prepare_update();
-        false
     });
+    settle(&mut rt);
+    assert!(contains(&rt, "Обновление приложения"));
+    let preparing = rt.stats.rebuilds;
     let Command::PrepareNativeUpdate(ticket, actual) = rx.try_recv().unwrap() else {
         panic!("expected prepare command")
     };
@@ -1390,6 +1396,7 @@ fn rune_reactivity_native_update_owner_admits_only_current_phase() {
         &mut rt,
         Update::NativeUpdatePrepared(uuid::Uuid::new_v4(), Err("wrong ticket".into())),
     );
+    assert_eq!(rt.stats.rebuilds, preparing);
     assert_eq!(
         rt.state.update_ui.pending(),
         Some(Operation::Prepare(ticket))
@@ -1399,7 +1406,8 @@ fn rune_reactivity_native_update_owner_admits_only_current_phase() {
         Update::NativeUpdatePrepared(ticket, Err("background prepare failure".into())),
     );
     assert_eq!(rt.state.update_ui.pending(), None);
-    assert_eq!(rt.stats.rebuilds, before);
+    assert_eq!(rt.stats.rebuilds, preparing + 1);
+    assert!(!contains(&rt, "Обновление приложения"));
     assert_eq!(
         rt.state.update_ui.error(),
         Some("background prepare failure")
@@ -2292,6 +2300,7 @@ fn rune_reactivity_cloud_watch_cannot_settle_or_retarget_commands() {
     publish(
         &mut rt,
         Update::TelegramAuth {
+            runtime: neuromita::telegram_admin::TelegramRuntime::Ready,
             phase: 3,
             status: "hidden telegram".into(),
         },
@@ -3566,6 +3575,7 @@ fn rune_telegram_password_is_masked_until_explicit_reveal() {
     publish(
         &mut rt,
         Update::TelegramAuth {
+            runtime: neuromita::telegram_admin::TelegramRuntime::Ready,
             phase: 2,
             status: "password".into(),
         },
@@ -3630,6 +3640,7 @@ fn rune_reactivity_telegram_and_settings_receipts_mounted_matrix() {
     publish(
         &mut rt,
         Update::TelegramAuth {
+            runtime: neuromita::telegram_admin::TelegramRuntime::Ready,
             phase: 1,
             status: "pending".into(),
         },
@@ -3654,6 +3665,7 @@ fn rune_reactivity_telegram_and_settings_receipts_mounted_matrix() {
     publish(
         &mut rt,
         Update::TelegramAuth {
+            runtime: neuromita::telegram_admin::TelegramRuntime::Ready,
             phase: 2,
             status: "code".into(),
         },
@@ -3663,6 +3675,7 @@ fn rune_reactivity_telegram_and_settings_receipts_mounted_matrix() {
     publish(
         &mut rt,
         Update::TelegramAuth {
+            runtime: neuromita::telegram_admin::TelegramRuntime::Ready,
             phase: 3,
             status: "authorized".into(),
         },
@@ -3673,6 +3686,7 @@ fn rune_reactivity_telegram_and_settings_receipts_mounted_matrix() {
     publish(
         &mut rt,
         Update::TelegramAuth {
+            runtime: neuromita::telegram_admin::TelegramRuntime::Ready,
             phase: 3,
             status: "authorized".into(),
         },
@@ -3680,6 +3694,7 @@ fn rune_reactivity_telegram_and_settings_receipts_mounted_matrix() {
     publish(
         &mut rt,
         Update::TelegramAuth {
+            runtime: neuromita::telegram_admin::TelegramRuntime::Ready,
             phase: 3,
             status: "authorized again".into(),
         },
@@ -6755,6 +6770,56 @@ fn settings_tab_actions_reject_previous_mount_after_return() {
         s.settings_navigation().unwrap().active,
         Tab::Section(SettingsArea::Asr)
     );
+}
+
+#[test]
+fn logs_background_work_follows_owners_and_keeps_cancellation_visible() {
+    use super::activity::Activity;
+    use crate::desktop::resource_state::LogsIntent;
+    let mut s = State::fixture();
+    s.navigate(Page::Logs);
+    let ticket = uuid::Uuid::new_v4();
+    assert!(s.beat_ui.begin(ticket, true));
+    let mut rt = runtime(s);
+    let download = |active| Update::NativeDownloadStatus {
+        summary: "fixture".into(),
+        percent: 5,
+        active,
+        cancel_target: None,
+    };
+    publish(&mut rt, download(true));
+    settle(&mut rt);
+    assert!(rt.presented("logs-job-model").is_some());
+    assert!(rt.presented("logs-job-beats").is_some());
+    super::api_acceptance::Screenshots::new().capture(&mut rt, "logs-background");
+    let binding = rt.state.logs_read().unwrap().binding;
+    publish(&mut rt, download(false));
+    settle(&mut rt);
+    assert!(rt.presented("logs-job-model").is_none());
+    let mut tx = rune::Tx::default();
+    rt.state
+        .logs_intent(binding, LogsIntent::Activity(Activity::Model), &mut tx);
+    assert_eq!(rt.state.mount().page(), Some(Page::Logs));
+    assert!(rt.state.beat_ui.cancellation_requested(ticket));
+    assert!(
+        rt.state
+            .activities()
+            .contains(&Some(Activity::StoppingBeats))
+    );
+    rt.state
+        .logs_intent(binding, LogsIntent::Activity(Activity::Beats), &mut tx);
+    assert_eq!(rt.state.mount().page(), Some(Page::Logs));
+    rt.state.logs_intent(
+        binding,
+        LogsIntent::Activity(Activity::StoppingBeats),
+        &mut tx,
+    );
+    assert_eq!(
+        rt.state.mount().settings(),
+        Some(Tab::Section(SettingsArea::Games))
+    );
+    assert!(rt.state.beat_cache_mounted());
+    assert_eq!(rt.state.beat_ui.ticket(), Some(ticket));
 }
 
 #[test]

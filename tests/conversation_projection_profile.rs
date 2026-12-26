@@ -286,7 +286,11 @@ async fn persistent_group_effect_profile() {
             let end = (ordinal + 128).min(target);
             let mut drafts = Vec::new();
             while ordinal < end {
-                let speaker = if ordinal % 4 == 0 { crazy } else { kind };
+                let speaker = if ordinal.is_multiple_of(4) {
+                    crazy
+                } else {
+                    kind
+                };
                 let mut player = EventDraft::new(EventKind::PlayerMessage);
                 player.actor = Some("player".into());
                 player.observers.extend([crazy, kind]);

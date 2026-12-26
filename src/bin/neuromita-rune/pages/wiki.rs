@@ -4,17 +4,10 @@ use super::super::{
     theme::*,
     wiki_state::WikiIntent,
 };
+use neuromita::localization::i18n;
 use neuromita::onboarding::wiki;
 use rune::{El, ScrollSpec, col, row};
 use rune_kit::Markdown;
-
-fn local(s: &State, ru: &str, en: &str) -> String {
-    if s.locale.as_str() == "ru" {
-        ru.into()
-    } else {
-        en.into()
-    }
-}
 
 pub(in crate::desktop) fn view(s: &State) -> El {
     let Some(read) = s.wiki_read() else {
@@ -98,7 +91,7 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                 .child(
                     button(
                         "wiki-back",
-                        local(s, "Назад", "Back"),
+                        s.t(i18n("rune.guide.prev", "Назад")),
                         std::convert::identity,
                     )
                     .disabled(!read.can_back)
@@ -110,7 +103,7 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                 .child(
                     button(
                         "wiki-forward",
-                        local(s, "Вперёд", "Forward"),
+                        s.t(i18n("rune.library.wiki.forward", "Вперёд")),
                         std::convert::identity,
                     )
                     .disabled(!read.can_forward)
@@ -160,7 +153,6 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                     .padding(20.0)
                     .scroll(ScrollSpec {
                         stick_bottom: false,
-                        ..Default::default()
                     })
                     .child(article),
             ),

@@ -211,6 +211,19 @@ impl SingleFileActivator {
             Err(error) => return Err(error.into()),
         }
         let attempt = (|| -> Result<(), ActivationError> {
+            let journal = ActivationJournal {
+                target_name: self.target_name.clone(),
+                previous_size: old_size,
+                previous_sha256: old_digest,
+                next_size: artifact.size(),
+                next_sha256: artifact.sha256().to_owned(),
+                health_nonce: None,
+            };
+            let journal_bytes = serde_json::to_vec(&journal)?;
+            crate::portable::space::require(
+                &workspace,
+                artifact.size() + journal_bytes.len() as u64,
+            )?;
             let candidate = workspace.join(CANDIDATE);
             let mut input = File::open(artifact.path())?;
             let mut output = OpenOptions::new()
@@ -223,19 +236,11 @@ impl SingleFileActivator {
             output.sync_all()?;
             drop(output);
             verify(&candidate, artifact.size(), artifact.sha256(), "candidate")?;
-            let journal = ActivationJournal {
-                target_name: self.target_name.clone(),
-                previous_size: old_size,
-                previous_sha256: old_digest,
-                next_size: artifact.size(),
-                next_sha256: artifact.sha256().to_owned(),
-                health_nonce: None,
-            };
             let mut file = OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(workspace.join(JOURNAL))?;
-            file.write_all(&serde_json::to_vec(&journal)?)?;
+            file.write_all(&journal_bytes)?;
             file.sync_all()?;
             sync_directory(&workspace)?;
             Ok(())

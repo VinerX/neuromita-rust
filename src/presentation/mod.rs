@@ -46,6 +46,7 @@ mod settings;
 mod speech;
 pub(crate) mod speech_capture;
 mod speech_chat;
+pub(crate) use speech_chat::PlaybackSources;
 pub use speech_chat::{SpeechChatPresenter, SpeechDraftSnapshot, SpeechReview};
 
 pub use characters::{

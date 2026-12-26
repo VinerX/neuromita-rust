@@ -97,16 +97,16 @@ fn execution_receipt_uses_admitted_origin_not_the_current_model_browser() {
     let mut owner = HubOperations::default();
     let ticket = begin(
         &mut owner,
-        Pending::Execution,
+        Pending::Inference,
         Some(ModelOrigin::from_request(&request(&first, "shared"))),
     );
     assert!(
         owner
-            .take_worker(ticket, WorkerCompletion::Execution("other"))
+            .take_worker(ticket, WorkerCompletion::Configuration(&first, "other"))
             .is_none()
     );
     let receipt = owner
-        .take_worker(ticket, WorkerCompletion::Execution("shared"))
+        .take_worker(ticket, WorkerCompletion::Configuration(&first, "shared"))
         .unwrap();
     let origin = receipt.origin().unwrap();
     assert_eq!(origin.key(), &first);
@@ -124,12 +124,12 @@ fn configuration_and_weight_review_require_exact_archive_and_request() {
     let ticket = begin(&mut owner, Pending::Inference, Some(origin.clone()));
     assert!(
         owner
-            .take_worker(ticket, WorkerCompletion::Configuration(&stale))
+            .take_worker(ticket, WorkerCompletion::Configuration(&stale, "model"))
             .is_none()
     );
     assert!(
         owner
-            .take_worker(ticket, WorkerCompletion::Configuration(&first))
+            .take_worker(ticket, WorkerCompletion::Configuration(&first, "model"))
             .is_some()
     );
     let ticket = begin(&mut owner, Pending::Review, Some(origin));

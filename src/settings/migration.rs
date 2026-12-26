@@ -154,6 +154,20 @@ impl PythonSettingsMigration {
         bytes: &[u8],
         current: &StoredSettings,
     ) -> Result<PythonSettingsPreview, SettingsTransferError> {
+        let preview = self.preview_fields(bytes, current)?;
+        if preview.imported_keys.is_empty() {
+            return Err(SettingsTransferError::NotFullSettingsTransfer(
+                "no supported Python settings keys were found".into(),
+            ));
+        }
+        Ok(preview)
+    }
+
+    pub(super) fn preview_fields(
+        &self,
+        bytes: &[u8],
+        current: &StoredSettings,
+    ) -> Result<PythonSettingsPreview, SettingsTransferError> {
         if bytes.len() > 8 * 1024 * 1024 {
             return Err(SettingsTransferError::InvalidValue(
                 "Python settings exceed the 8 MiB import limit".into(),
@@ -576,11 +590,6 @@ impl PythonSettingsMigration {
                 }
             }
             imported_keys.push(key.clone());
-        }
-        if imported_keys.is_empty() {
-            return Err(SettingsTransferError::NotFullSettingsTransfer(
-                "no supported Python settings keys were found".into(),
-            ));
         }
         proposed
             .settings

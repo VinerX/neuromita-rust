@@ -1,6 +1,6 @@
 use super::{
     contracts::{Command, InspectorOutcome, Update},
-    receipt_task::{ReceiptKey, ReceiptTask, UNKNOWN_OUTCOME},
+    receipt_task::{ReceiptKey, ReceiptTask},
 };
 use neuromita::character::CharacterId;
 use std::{future::Future, time::Duration};
@@ -63,26 +63,14 @@ impl<'a> InspectorJobs<'a> {
 
     pub(super) async fn shutdown(&mut self, grace: Duration, publish: &impl Fn(Update)) {
         self.inbox.close();
-        match tokio::time::timeout(grace, self.write.complete()).await {
-            Ok(Some(update)) => publish(update),
-            Ok(None) => {}
-            Err(_) => {
-                let pending = std::mem::replace(&mut self.write, ReceiptTask::new());
-                if let Some(ticket) = pending.active() {
-                    publish(ticket.failed(UNKNOWN_OUTCOME.into()));
-                }
-            }
-        }
-        while let Ok(command) = self.inbox.try_recv() {
-            if let Command::CharacterInspector(ticket, character, _) = command {
-                publish(InspectorTicket(ticket, character).failed("Desktop stopped".into()));
-            }
-        }
+        self.write.shutdown(grace, publish).await;
+        super::command_bus::close_inbox(self.inbox, publish);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::receipt_task::UNKNOWN_OUTCOME;
     use super::super::{
         command_bus::DesktopCommands,
         contracts::{InspectorAction, SpeechHold},

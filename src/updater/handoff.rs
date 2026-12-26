@@ -186,6 +186,7 @@ fn prepare_helper(activator: &SingleFileActivator) -> Result<PathBuf, HandoffErr
     let temporary = directory.join(format!("{}.tmp", Uuid::new_v4()));
     let copied = (|| -> io::Result<()> {
         let mut source = fs::File::open(activator.target_path())?;
+        crate::portable::space::require(&directory, source.metadata()?.len())?;
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)

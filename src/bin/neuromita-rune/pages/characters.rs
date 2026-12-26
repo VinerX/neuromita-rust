@@ -162,16 +162,26 @@ fn info(title: String, value: &str) -> El {
                 .wrap(),
         )
 }
-fn character_select(
-    s: &State,
+struct CharacterSelect<'a> {
     choice: Choice,
-    key: &str,
+    key: &'a str,
     title: String,
     value: String,
-    current: Option<&str>,
-    options: impl IntoIterator<Item = SelectOption>,
+    current: Option<&'a str>,
+    options: Vec<SelectOption>,
     enabled: bool,
-) -> Select {
+}
+
+fn character_select(s: &State, field: CharacterSelect<'_>) -> Select {
+    let CharacterSelect {
+        choice,
+        key,
+        title,
+        value,
+        current,
+        options,
+        enabled,
+    } = field;
     let epoch = s.character_surface_epoch();
     sk::form_select(
         key,
@@ -210,13 +220,15 @@ fn prompt(s: &State, layer: &mut Vec<El>) -> El {
         .or(ui.draft().prompt_set.as_deref());
     let select = character_select(
         s,
-        Choice::Prompt,
-        "characters-prompt",
-        title.clone(),
-        value,
-        current,
-        options,
-        editable(s) && available,
+        CharacterSelect {
+            choice: Choice::Prompt,
+            key: "characters-prompt",
+            title: title.clone(),
+            value,
+            current,
+            options: options.collect(),
+            enabled: editable(s) && available,
+        },
     )
     .on_choose(move |s: &mut State, id, _| {
         s.character_choose_prompt(epoch, id.to_owned());
@@ -369,13 +381,15 @@ fn preset(s: &State, choice: Choice, title: String, layer: &mut Vec<El>) -> El {
     }
     let select = character_select(
         s,
-        choice,
-        key,
-        title.clone(),
-        preset_text(s, selected),
-        Some(&current),
-        options,
-        editable(s),
+        CharacterSelect {
+            choice,
+            key,
+            title: title.clone(),
+            value: preset_text(s, selected),
+            current: Some(&current),
+            options,
+            enabled: editable(s),
+        },
     )
     .on_choose(move |s: &mut State, id, _| {
         let value = if id == "active" {
@@ -782,7 +796,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                             if let Some(h) = s.history_at(scope)
                                 && h.detailed
                             {
-                                h.filter.replace_text(&format!("request_id={}", request.0));
+                                h.filter.replace_text(format!("request_id={}", request.0));
                             }
                         })
                         .build(),
@@ -1056,11 +1070,7 @@ pub fn view(s: &State, layer: &mut Vec<El>) -> El {
             .handle_size(9.0)
             .divider_color(rune::Color::TRANSPARENT)
             .active_color(c(SETTINGS_BUTTON_HOVER))
-            .label(if s.locale.as_str() == "ru" {
-                "Изменить ширину панелей"
-            } else {
-                "Resize panels"
-            })
+            .label(s.t(i18n("rune.panels.resize-panels", "Изменить ширину панелей")))
             .tab_stop(true)
             .on_change(move |s: &mut State, ratio| s.character_resize_at(epoch, ratio))
             .build(&sk::form_kit())

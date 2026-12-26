@@ -156,7 +156,7 @@ pub struct OpenAiPresetDefinition {
 
 #[derive(Clone)]
 pub struct OpenAiTemplate {
-    definition: OpenAiPresetDefinition,
+    definition: Arc<OpenAiPresetDefinition>,
     endpoint: reqwest::Url,
     key: Option<Arc<str>>,
 }
@@ -256,7 +256,7 @@ impl OpenAiTemplate {
             ));
         }
         Ok(Self {
-            definition,
+            definition: Arc::new(definition),
             endpoint,
             key: key.map(Arc::from),
         })
@@ -292,7 +292,7 @@ impl OpenAiProvider {
         let mode = input.response_mode();
         let mut template = template;
         if mode == ResponseMode::GameMasterObservation {
-            template.definition.options.stream = false;
+            Arc::make_mut(&mut template.definition).options.stream = false;
         }
         let dialect = if template.definition.protocol == OpenAiProtocol::Responses {
             super::live_multimodal::LiveDialect::OpenAiResponses
@@ -469,7 +469,7 @@ struct EncodedRequest {
 }
 
 fn encode_virtual(messages: &[PromptMessage], template: &mut OpenAiTemplate) -> EncodedRequest {
-    template.definition.options.stream = false;
+    Arc::make_mut(&mut template.definition).options.stream = false;
     let (prompt, body) = encode(
         messages.to_vec(),
         vec![None; messages.len()],

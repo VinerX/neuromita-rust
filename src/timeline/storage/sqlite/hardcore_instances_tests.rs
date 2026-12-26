@@ -66,6 +66,22 @@ fn start() -> (Run, SqliteTimelineRepository) {
     )
 }
 
+#[test]
+fn sandbox_observations_cannot_write_into_the_active_hardcore_run() {
+    let (run, mut repo) = start();
+    let before = repo.world(run.a.branch_id).unwrap();
+    let packet = json!({
+        "operation_id":Uuid::new_v4(), "session_id":run.a.session_id.0,
+        "expected_branch_id":run.a.branch_id.0, "observer_character_id":"Kind",
+        "events":[{"event_id":Uuid::new_v4(),"occurred_at_unix_ms":1,"text":"blocked"}]
+    });
+    assert!(
+        repo.unity_session_command("sandbox_observations", packet)
+            .is_err()
+    );
+    assert_eq!(repo.world(run.a.branch_id).unwrap(), before);
+}
+
 fn wire(s: &HardcoreTurnScope) -> Value {
     json!({"session_id":s.session_id.0,"expected_branch_id":s.branch_id.0,"actor_id":s.actor_instance_id,"template_id":s.character_id})
 }
@@ -381,12 +397,16 @@ fn exact_scopes_never_fall_back_to_a_sibling() {
             .is_err()
     );
     assert!(
-        repo.unity_admit_game_scope(CharacterId::Kind, None)
+        repo.unity_admit_game_scope(CharacterId::Kind, None, repo.selection().unwrap().unwrap())
             .is_err()
     );
     assert!(
-        repo.unity_admit_game_scope(CharacterId::Crazy, Some(&run.b))
-            .is_err()
+        repo.unity_admit_game_scope(
+            CharacterId::Crazy,
+            Some(&run.b),
+            repo.selection().unwrap().unwrap()
+        )
+        .is_err()
     );
     let mut wrong = run.b.clone();
     wrong.character_id = CharacterId::Crazy;
@@ -472,6 +492,336 @@ fn open_session(run: &Run) -> SessionTimeline {
         root: run.a.branch_id,
     })
     .unwrap()
+}
+
+#[test]
+fn sandbox_cannot_use_an_active_hardcore_binding_for_memory_writes() {
+    let (run, mut repo) = start();
+    bind(&mut repo, &run.a);
+    bind(&mut repo, &run.b);
+    let main = open_session(&run);
+    let mut sandbox = main.sandbox_view().unwrap();
+    let id = run.a.character_id;
+    let selection = sandbox.selection();
+    let at = sandbox.anchor();
+    let epoch = sandbox.admission(id, selection).unwrap().context_epoch;
+    let change = serde_json::from_value(memory("sandbox only").payload["change"].clone()).unwrap();
+    let changes = [change];
+    let before = repo.enumeration_revision().unwrap();
+    for actor in [&run.a, &run.b] {
+        assert!(sandbox.assert_game_scope(id, Some(actor)).is_err());
+        assert!(
+            sandbox
+                .append_character_memory_changes(id, selection, at, epoch, &changes, Some(actor))
+                .is_err()
+        );
+    }
+    assert_eq!(repo.enumeration_revision().unwrap(), before);
+    assert_eq!(sandbox.anchor(), at);
+    sandbox.assert_game_scope(id, None).unwrap();
+    sandbox
+        .append_character_memory_changes(id, selection, at, epoch, &changes, None)
+        .unwrap();
+    assert_eq!(sandbox.anchor().through, at.through + 1);
+    assert!(memories(&repo, &run.a).is_empty());
+    assert!(memories(&repo, &run.b).is_empty());
+}
+
+#[test]
+fn hardcore_shared_append_rejects_foreign_witness_and_cause_atomically() {
+    let (run, mut repo) = start();
+    bind(&mut repo, &run.a);
+    bind(&mut repo, &run.b);
+    let neighbour = HardcoreTurnScope {
+        actor_instance_id: Uuid::new_v4().to_string(),
+        character_id: CharacterId::Crazy,
+        ..run.a.clone()
+    };
+    let mut main = open_session(&run);
+    let selection = main.selection();
+    let source = EventId::new();
+    assert!(
+        main.publish_player_message(neighbour.character_id, source, "unbound".into())
+            .is_err()
+    );
+    bind(&mut repo, &neighbour);
+    main.publish_player_message(neighbour.character_id, source, "secret".into())
+        .unwrap();
+    let before = repo.world(run.a.branch_id).unwrap();
+    let revision = repo.enumeration_revision().unwrap();
+    let mut shared = observation("shared");
+    shared.observers.insert(neighbour.character_id);
+    let mut linked = observation("foreign link");
+    linked.links.push(crate::timeline::domain::CausalLink {
+        relation: crate::timeline::domain::CausalRelation::CausedBy,
+        event_id: source,
+    });
+    let guard = AppendGuard {
+        selection_generation: selection.generation,
+        context: Some((run.a.character_id, 0, None)),
+        accepted_reply_revision: None,
+    };
+    for rejected in [shared, linked] {
+        assert_eq!(
+            repo.append_guarded(
+                run.a.branch_id,
+                main.anchor().through,
+                "batch",
+                json!({}),
+                vec![memory("not committed"), rejected],
+                guard
+            ),
+            Err(TimelineError::Conflict)
+        );
+    }
+    assert_eq!(repo.enumeration_revision().unwrap(), revision);
+    assert_eq!(repo.world(run.a.branch_id).unwrap(), before);
+    assert!(memories(&repo, &run.a).is_empty());
+    repo.append_guarded(
+        run.a.branch_id,
+        main.anchor().through,
+        "batch",
+        json!({}),
+        vec![memory("accepted")],
+        guard,
+    )
+    .unwrap();
+    assert_eq!(memories(&repo, &run.a), ["accepted"]);
+    assert!(memories(&repo, &run.b).is_empty());
+    assert!(memories(&repo, &neighbour).is_empty());
+}
+
+#[test]
+fn primary_reaction_rejects_unrelated_identity_before_reconnect() {
+    use crate::reminder_contract::{
+        DueSpec, LocalTimePolicy, ReminderChange, ReminderKind, RepeatRule, TimeZoneId, UtcInstant,
+    };
+    use crate::timeline::reminder::{ReminderProjection, change_draft};
+
+    let (run, mut repo) = start();
+    bind(&mut repo, &run.a);
+    bind(&mut repo, &run.b);
+    let mut main = open_session(&run);
+    let selection = main.selection();
+    let mut event = SemanticEvent::new(EventKind::UnityEvent, [run.a.character_id]);
+    event.payload.insert("text".into(), json!("observed"));
+    let before = repo.enumeration_revision().unwrap();
+    let wrong = SemanticBatch::new(
+        format!("unity:react:{}", Uuid::new_v4()),
+        vec![event.clone()],
+    );
+    assert_eq!(
+        main.ingest_semantic_events(selection, wrong),
+        Err(TimelineError::Conflict)
+    );
+    assert_eq!(repo.enumeration_revision().unwrap(), before);
+    let batch = SemanticBatch::new(format!("unity:react:{}", event.id.0), vec![event]);
+    main.ingest_semantic_events(selection, batch).unwrap();
+
+    let character = run.a.character_id;
+    let now = UtcInstant::parse_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let mut reminders = ReminderProjection::empty(selection.branch_id, character);
+    let record = reminders
+        .apply_create(
+            character,
+            ReminderKind::Reminder,
+            "only the primary actor".into(),
+            DueSpec::after(std::time::Duration::from_secs(60)).unwrap(),
+            RepeatRule::Once,
+            LocalTimePolicy::LENIENT,
+            &TimeZoneId::utc(),
+            now,
+        )
+        .unwrap();
+    let key = format!("reminder-create:{}", record.id);
+    let draft = change_draft(&ReminderChange::Scheduled(record), None, now).unwrap();
+    let sibling = repo.hardcore_actor_view(&run.b).unwrap();
+    let head = main.anchor().through;
+    let revision = repo.enumeration_revision().unwrap();
+    assert!(
+        repo.append_hardcore_instance(&sibling, &key, vec![draft.clone()])
+            .is_err()
+    );
+    let mut shared = draft.clone();
+    shared.observers.insert(CharacterId::Crazy);
+    assert_eq!(
+        main.append_reminder_facts(selection, head, &key, vec![shared]),
+        Err(TimelineError::Conflict)
+    );
+    assert_eq!(repo.enumeration_revision().unwrap(), revision);
+    main.append_reminder_facts(selection, head, &key, vec![draft])
+        .unwrap();
+    transition(
+        &mut repo,
+        "reconnect",
+        json!({
+            "kind":"resume", "expected_branch_id":run.a.branch_id.0, "snapshot":run.checkpoint,
+        }),
+    );
+    assert_eq!(texts(&repo, &run.a), ["observed"]);
+    assert!(repo.hardcore_actor_view(&run.b).unwrap().known().is_empty());
+    let resumed = open_session(&run);
+    let facts = resumed.reminder_facts(resumed.selection()).unwrap();
+    let restored = ReminderProjection::from_facts(selection.branch_id, character, &facts).unwrap();
+    assert_eq!(restored.reminder_views(), reminders.reminder_views());
+}
+
+#[test]
+fn reconnect_checks_source_session_and_revokes_both_old_views() {
+    let (run, mut repo) = start();
+    bind(&mut repo, &run.a);
+    let main = open_session(&run);
+    let mut sandbox = main.sandbox_view().unwrap();
+    let selection = main.selection();
+    let sandbox_head = sandbox.anchor();
+    let before = repo.enumeration_revision().unwrap();
+    let mut request = json!({
+        "kind":"resume", "operation_id":Uuid::new_v4(), "expected_branch_id":run.a.branch_id.0,
+        "expected_source_session_id":sandbox.session().0, "snapshot":run.checkpoint,
+    });
+    assert!(
+        repo.unity_session_command("reconnect", request.clone())
+            .is_err()
+    );
+    assert_eq!(repo.enumeration_revision().unwrap(), before);
+    assert_eq!(repo.selection().unwrap(), Some(selection));
+    main.assert_game_scope(run.a.character_id, Some(&run.a))
+        .unwrap();
+    sandbox.assert_sandbox_write().unwrap();
+    request["expected_source_session_id"] = json!(run.a.session_id.0);
+    repo.unity_session_command("reconnect", request.clone())
+        .unwrap();
+    drop(repo);
+    let mut repo = SqliteTimelineRepository::open(&run.path).unwrap();
+    for command in ["commit", "ack"] {
+        repo.unity_session_command(command, json!({"operation_id":request["operation_id"]}))
+            .unwrap();
+    }
+    assert_eq!(
+        main.assert_game_scope(run.a.character_id, Some(&run.a)),
+        Err(TimelineError::ConcurrentWrite)
+    );
+    assert_eq!(
+        sandbox.assert_sandbox_write(),
+        Err(TimelineError::ConcurrentWrite)
+    );
+    assert!(
+        sandbox
+            .publish_player_message(run.a.character_id, EventId::new(), "stale".into())
+            .is_err()
+    );
+    assert_eq!(sandbox.anchor(), sandbox_head);
+    let current = open_session(&run);
+    assert_ne!(current.selection(), selection);
+    current
+        .assert_game_scope(run.a.character_id, Some(&run.a))
+        .unwrap();
+    current
+        .sandbox_view()
+        .unwrap()
+        .assert_sandbox_write()
+        .unwrap();
+}
+
+#[test]
+fn direct_selection_and_fork_cannot_bypass_joint_hardcore_transition() {
+    let (run, mut repo) = start();
+    let main = open_session(&run);
+    let sandbox = main.sandbox_view().unwrap().selection().branch_id;
+    let sandbox_head = repo.branch(sandbox).unwrap().head_sequence;
+    let selection = main.selection();
+    let branch = run.a.branch_id;
+    let checkpoint = repo.world(branch).unwrap().last().unwrap().draft.id;
+    let child = BranchId::new();
+    let before = repo.enumeration_revision().unwrap();
+    assert!(repo.fork(branch, checkpoint, child).is_err());
+    assert!(
+        repo.fork_and_select_checkpoint(
+            branch,
+            main.anchor().through,
+            checkpoint,
+            child,
+            selection
+        )
+        .is_err()
+    );
+    assert!(repo.select_branch(sandbox, Some(selection)).is_err());
+    assert_eq!(
+        repo.append(
+            sandbox,
+            sandbox_head,
+            "stale-owner",
+            json!({}),
+            vec![observation("late")]
+        ),
+        Err(TimelineError::ConcurrentWrite)
+    );
+    assert_eq!(repo.branch(sandbox).unwrap().head_sequence, sandbox_head);
+    assert_eq!(repo.branch(child), Err(TimelineError::NotFound));
+    assert_eq!(repo.selection().unwrap(), Some(selection));
+    assert_eq!(repo.enumeration_revision().unwrap(), before);
+    transition(
+        &mut repo,
+        "prepare",
+        json!({
+            "kind":"select_branch", "expected_branch_id":branch.0,
+            "target_branch_id":sandbox.0, "snapshot":run.checkpoint,
+        }),
+    );
+    let selected = repo.selection().unwrap().unwrap();
+    assert_eq!(selected.branch_id, sandbox);
+    assert!(repo.select_branch(branch, Some(selected)).is_err());
+    assert_eq!(repo.selection().unwrap(), Some(selected));
+    repo.append(
+        sandbox,
+        sandbox_head,
+        "stale-owner",
+        json!({}),
+        vec![observation("current")],
+    )
+    .unwrap();
+}
+
+#[test]
+fn private_memory_projection_distinguishes_siblings_with_identical_event_boundaries() {
+    use crate::timeline::memory_expiry::SharedMemoryProjection;
+
+    let (run, mut repo) = start();
+    let sibling = HardcoreTurnScope {
+        actor_instance_id: Uuid::new_v4().to_string(),
+        ..run.b.clone()
+    };
+    bind(&mut repo, &run.a);
+    let common = observation("same external event");
+    for (actor, text) in [(&run.b, "second"), (&sibling, "third")] {
+        bind(&mut repo, actor);
+        let snapshot = repo.hardcore_actor_view(actor).unwrap();
+        repo.append_hardcore_instance(&snapshot, "note", vec![memory(text), common.clone()])
+            .unwrap();
+    }
+    let main = open_session(&run);
+    let cache = SharedMemoryProjection::default();
+    for (actor, expected) in [(&run.b, "second"), (&sibling, "third"), (&run.b, "second")] {
+        let (owner, private) = main
+            .for_game_scope(actor.character_id, Some(actor))
+            .unwrap()
+            .unwrap();
+        let turn = private
+            .capture_turn(actor.character_id, None, private.anchor())
+            .unwrap();
+        assert_eq!(owner.key(), turn.owner);
+        let records = cache.snapshot(&private, turn).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].content.to_string(), expected);
+    }
+    let (_, stale) = main
+        .for_game_scope(run.b.character_id, Some(&run.b))
+        .unwrap()
+        .unwrap();
+    repo.unity_session_command("hardcore_actor_death", death(&run.b, Uuid::new_v4()))
+        .unwrap();
+    assert!(stale.selected_world_snapshot().is_err());
+    assert_eq!(memories(&repo, &sibling), ["third"]);
 }
 
 #[test]

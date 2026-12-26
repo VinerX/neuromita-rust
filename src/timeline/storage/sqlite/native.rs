@@ -8,6 +8,39 @@ use super::storage;
 
 pub(super) struct Connection(rusqlite::Connection);
 
+#[derive(Clone, Default)]
+pub(super) struct SessionReader(std::sync::Arc<std::sync::Mutex<Option<Connection>>>);
+
+impl SessionReader {
+    pub(super) fn checkout(&self, path: &Path) -> Result<Connection, TimelineError> {
+        let idle = self
+            .0
+            .lock()
+            .map_err(|_| storage("session reader poisoned"))?
+            .take();
+        match idle {
+            Some(reader) => Ok(reader),
+            None => Connection::open_read_only(path),
+        }
+    }
+
+    pub(super) fn release(&self, reader: Connection) -> Result<(), TimelineError> {
+        let mut idle = self
+            .0
+            .lock()
+            .map_err(|_| storage("session reader poisoned"))?;
+        if idle.is_none() {
+            *idle = Some(reader);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_idle_connection(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+}
+
 impl Connection {
     pub(super) fn open(path: &Path) -> Result<Self, TimelineError> {
         let connection = rusqlite::Connection::open_with_flags(

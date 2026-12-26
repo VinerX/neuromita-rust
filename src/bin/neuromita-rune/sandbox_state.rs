@@ -565,6 +565,32 @@ impl State {
         self.open_request_diagnostics(request, super::sandbox_diagnostics::Section::Prompt);
     }
 
+    pub(super) fn visible_diagnostic_reply(
+        &self,
+        id: neuromita::request::RequestId,
+    ) -> Option<crate::desktop_common::contracts::DiagnosticReply> {
+        use crate::desktop_common::contracts::DiagnosticReply;
+        if self.personal.active {
+            let (_, thread) = self.personal.current()?;
+            let snapshot = thread.history.as_deref()?;
+            return DiagnosticReply::from_history(snapshot, id, false, |message| {
+                thread.rows.includes(message, &snapshot.participants)
+            });
+        }
+        let snapshot = self.chat().conversation().snapshot()?;
+        DiagnosticReply::from_history(snapshot, id, true, |message| {
+            self.chat_message_visible(snapshot, message)
+        })
+    }
+
+    pub(super) fn reconcile_diagnostic_reply(&mut self) {
+        if let Some(reply) = self.sandbox_ui.diagnostics.reply()
+            && self.visible_diagnostic_reply(reply.request) != Some(reply)
+        {
+            self.sandbox_ui.diagnostics = Default::default();
+        }
+    }
+
     pub(super) fn open_request_diagnostics(
         &mut self,
         request: Option<neuromita::request::RequestId>,
@@ -575,15 +601,7 @@ impl State {
         }
         let origin = self.origin().expect("connected sandbox");
         let ticket = Uuid::new_v4();
-        let target = request.and_then(|id| {
-            let snapshot = self.chat().conversation().snapshot()?;
-            crate::desktop_common::contracts::DiagnosticReply::from_history(
-                snapshot,
-                id,
-                true,
-                |message| self.chat_message_visible(snapshot, message),
-            )
-        });
+        let target = request.and_then(|id| self.visible_diagnostic_reply(id));
         let missing = target.is_none()
             && (request.is_some()
                 || self.game_history_read_only()
@@ -592,7 +610,9 @@ impl State {
         if missing || self.dispatch(Command::DiagnosticView(origin, ticket, target)) {
             self.sandbox_ui.set_inspector_tab(InspectorTab::Debug);
             self.sandbox_ui.set_inspector_open(false);
-            self.sandbox_ui.diagnostics.begin_at(ticket, section);
+            self.sandbox_ui
+                .diagnostics
+                .begin_at(ticket, section, target);
             if missing {
                 self.sandbox_ui.diagnostics.observe(ticket, None);
             }

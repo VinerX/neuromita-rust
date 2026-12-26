@@ -108,6 +108,28 @@ impl<K: ReceiptKey> ReceiptTask<K> {
         self.active
     }
 
+    pub(super) fn blocking(key: K, work: impl FnOnce() -> Update + Send + 'static) -> Self {
+        let mut tasks = JoinSet::new();
+        tasks.spawn_blocking(work);
+        Self {
+            active: Some(key),
+            tasks,
+        }
+    }
+
+    pub(super) async fn shutdown(&mut self, grace: std::time::Duration, publish: &impl Fn(Update)) {
+        let Some(key) = self.active else { return };
+        match tokio::time::timeout(grace, self.complete()).await {
+            Ok(Some(update)) => publish(update),
+            Ok(None) => {}
+            Err(_) => {
+                // A running blocking write may still finish. Retire its receiver exactly once.
+                *self = Self::new();
+                publish(key.failed(UNKNOWN_OUTCOME.into()));
+            }
+        }
+    }
+
     /// Returns an immediate terminal receipt for a conflicting command. An identical in-flight
     /// command has already been admitted and must not prematurely complete its original receipt.
     pub(super) fn start(
@@ -201,6 +223,76 @@ impl<K: ReceiptKey> LatestTask<K> {
     }
 }
 
+/// Concurrent admitted work; completion carries the exact key registered at spawn.
+/// Dropping the owner aborts outstanding async tasks through JoinSet.
+pub(super) struct TicketTasks<K, T> {
+    tasks: JoinSet<Result<T, String>>,
+    keys: HashMap<tokio::task::Id, K>,
+}
+impl<K, T: Send + 'static> Default for TicketTasks<K, T> {
+    fn default() -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            keys: HashMap::new(),
+        }
+    }
+}
+impl<K, T: Send + 'static> TicketTasks<K, T> {
+    pub(super) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.keys.values()
+    }
+    pub(super) fn busy(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+    pub(super) fn start(
+        &mut self,
+        key: K,
+        work: impl Future<Output = Result<T, String>> + Send + 'static,
+    ) {
+        let id = self.tasks.spawn(work).id();
+        self.register(id, key);
+    }
+    pub(super) fn start_blocking(
+        &mut self,
+        key: K,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) {
+        let id = self.tasks.spawn_blocking(work).id();
+        self.register(id, key);
+    }
+    fn register(&mut self, id: tokio::task::Id, key: K) {
+        assert!(self.keys.insert(id, key).is_none(), "live task ID reused");
+    }
+    pub(super) fn abort_all(&mut self) {
+        self.tasks.abort_all();
+    }
+    pub(super) async fn drain(
+        &mut self,
+        grace: std::time::Duration,
+        mut publish: impl FnMut(K, Result<T, String>),
+    ) {
+        let deadline = tokio::time::Instant::now() + grace;
+        while let Ok(Some((key, result))) = tokio::time::timeout_at(deadline, self.complete()).await
+        {
+            publish(key, result);
+        }
+        for key in std::mem::take(self).keys.into_values() {
+            publish(key, Err(UNKNOWN_OUTCOME.into()));
+        }
+    }
+    pub(super) async fn complete(&mut self) -> Option<(K, Result<T, String>)> {
+        let (id, result) = match self.tasks.join_next_with_id().await? {
+            Ok((id, result)) => (id, result),
+            Err(error) => (error.id(), Err(error.to_string())),
+        };
+        let key = self
+            .keys
+            .remove(&id)
+            .expect("owned task must have an exact receipt key");
+        Some((key, result))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +336,31 @@ mod tests {
         assert!(
             matches!(slot.complete().await, Some(Update::DatasetExported(ticket, Err(e))) if ticket == second && e == "next operation")
         );
+    }
+
+    #[tokio::test]
+    async fn receipt_task_stalled_blocking_write_finishes_only_once_at_shutdown() {
+        let ticket = Uuid::new_v4();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let (done, ended) = tokio::sync::oneshot::channel();
+        let mut task = ReceiptTask::blocking(DatasetOperation::Export(ticket), move || {
+            entered.send(()).unwrap();
+            let _ = stalled.recv_timeout(std::time::Duration::from_secs(5));
+            done.send(()).unwrap();
+            Update::DatasetExported(ticket, Err("late".into()))
+        });
+        started.await.unwrap();
+        let updates = std::cell::RefCell::new(Vec::new());
+        let publish = |update| updates.borrow_mut().push(update);
+        task.shutdown(std::time::Duration::ZERO, &publish).await;
+        assert!(!task.busy());
+        release.send(()).unwrap();
+        ended.await.unwrap();
+        task.shutdown(std::time::Duration::ZERO, &publish).await;
+        assert!(task.complete().await.is_none());
+        assert!(matches!(updates.borrow().as_slice(),
+            [Update::DatasetExported(id, Err(error))] if *id == ticket && error == UNKNOWN_OUTCOME));
     }
 
     #[tokio::test]
@@ -340,61 +457,5 @@ mod tests {
             matches!(voice.complete().await, Some(Update::VoiceSetAt(ticket, Err(e))) if ticket == c && e.contains("panicked"))
         );
         assert!(!worker.busy() && !voice.busy());
-    }
-}
-
-/// Concurrent admitted work; completion carries the exact key registered at spawn.
-/// Dropping the owner aborts outstanding async tasks through JoinSet.
-pub(super) struct TicketTasks<K, T> {
-    tasks: JoinSet<Result<T, String>>,
-    keys: HashMap<tokio::task::Id, K>,
-}
-impl<K, T: Send + 'static> Default for TicketTasks<K, T> {
-    fn default() -> Self {
-        Self {
-            tasks: JoinSet::new(),
-            keys: HashMap::new(),
-        }
-    }
-}
-impl<K, T: Send + 'static> TicketTasks<K, T> {
-    pub(super) fn keys(&self) -> impl Iterator<Item = &K> {
-        self.keys.values()
-    }
-    pub(super) fn busy(&self) -> bool {
-        !self.tasks.is_empty()
-    }
-    pub(super) fn start(
-        &mut self,
-        key: K,
-        work: impl Future<Output = Result<T, String>> + Send + 'static,
-    ) {
-        let id = self.tasks.spawn(work).id();
-        self.register(id, key);
-    }
-    pub(super) fn start_blocking(
-        &mut self,
-        key: K,
-        work: impl FnOnce() -> Result<T, String> + Send + 'static,
-    ) {
-        let id = self.tasks.spawn_blocking(work).id();
-        self.register(id, key);
-    }
-    fn register(&mut self, id: tokio::task::Id, key: K) {
-        assert!(self.keys.insert(id, key).is_none(), "live task ID reused");
-    }
-    pub(super) fn abort_all(&mut self) {
-        self.tasks.abort_all();
-    }
-    pub(super) async fn complete(&mut self) -> Option<(K, Result<T, String>)> {
-        let (id, result) = match self.tasks.join_next_with_id().await? {
-            Ok((id, result)) => (id, result),
-            Err(error) => (error.id(), Err(error.to_string())),
-        };
-        let key = self
-            .keys
-            .remove(&id)
-            .expect("owned task must have an exact receipt key");
-        Some((key, result))
     }
 }

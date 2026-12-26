@@ -1,6 +1,72 @@
 use super::*;
 
 #[test]
+#[ignore = "headless Rune round trips with a deliberately stalled HTTP peer"]
+fn settings_round_trip_while_model_discovery_is_waiting() {
+    use crate::desktop::settings_state::Edit;
+    use neuromita::generation::{PresetProtocol, SecretKey, preset_probe::PresetProbe};
+    let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+    let profile =
+        Profile(std::env::temp_dir().join(format!("rune-probe-latency-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir(&profile.0).unwrap();
+    let (mut rt, rx) = open_with_capture(&profile, None);
+    tap(&mut rt, "api-add");
+    wait_for(&mut rt, &rx, |s| {
+        s.api_ui.selected.is_some() && !s.api_ui.busy() && s.settings.is_some()
+    });
+    let id = rt.state.api_ui.selected.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let commands = rt.state.runtime.as_ref().unwrap().commands.clone();
+    let mut measure = |label: &str| {
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let next = !rt.state.settings.as_ref().unwrap().values.voice.in_launcher;
+            let start = Instant::now();
+            rt.update(|s, _| s.edit_settings(Edit::VoiceInChat(next)));
+            assert!(rt.state.settings_ui.pending.is_some());
+            let deadline = start + Duration::from_secs(10);
+            while rt.state.settings_ui.pending.is_some()
+                || rt.state.settings.as_ref().unwrap().values.voice.in_launcher != next
+            {
+                let event = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                assert!(
+                    !matches!(event, Update::PresetChecked(41, _)),
+                    "probe already finished"
+                );
+                if event.rune_route().is_some() {
+                    rt.update_if(|s, tx| s.apply_rendered(event, tx));
+                }
+            }
+            let receipt = start.elapsed().as_micros();
+            rt.frame(0.016);
+            samples.push((receipt, start.elapsed().as_micros()));
+        }
+        let percentiles = |mut values: Vec<u128>| {
+            values.sort_unstable();
+            (values[9], values[18], values[19])
+        };
+        eprintln!(
+            "{label} receipt_us={:?} frame_us={:?} (p50,p95,max)",
+            percentiles(samples.iter().map(|s| s.0).collect()),
+            percentiles(samples.iter().map(|s| s.1).collect())
+        );
+    };
+    measure("idle");
+    let probe = PresetProbe {
+        protocol: PresetProtocol::Gemini,
+        endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
+        key: Some(SecretKey::new("fixture-key")),
+    };
+    commands
+        .try_send(Command::CheckPreset(41, id, probe))
+        .unwrap();
+    let _stalled = accept_probe_stream(&listener);
+    measure("waiting");
+}
+
+#[test]
 fn desktop_core_queues_updates_before_first_frame_only_for_consented_profiles() {
     let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
     let profile =

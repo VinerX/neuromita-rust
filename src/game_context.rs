@@ -74,6 +74,14 @@ fn unity_invitation(command: &str) -> Option<&'static str> {
 
 pub use crate::identity::HardcoreTurnScope;
 
+/// One Unity request owns the ordered directives. Only GameLink admits them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneDirectives {
+    pub(crate) recipient: crate::identity::CharacterId,
+    pub(crate) scene: Option<String>,
+    pub(crate) instructions: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GameRuntimeContext {
@@ -92,6 +100,8 @@ pub struct GameRuntimeContext {
     pub current_observation: Option<crate::identity::EventId>,
     #[serde(skip)]
     pub interim_tool_speech: bool,
+    #[serde(skip)]
+    pub scene_directives: Option<Box<SceneDirectives>>,
 }
 
 impl GameRuntimeContext {

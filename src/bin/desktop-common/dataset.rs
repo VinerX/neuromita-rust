@@ -202,11 +202,12 @@ impl DatasetJobs {
             })
     }
 
-    pub(super) async fn shutdown(&mut self) {
-        // Blocking dataset writes cannot be aborted; finish the admitted operation before Core stops.
-        if self.busy() {
-            let _ = self.complete().await;
-        }
+    pub(super) async fn shutdown(
+        &mut self,
+        grace: std::time::Duration,
+        publish: &impl Fn(super::contracts::Update),
+    ) {
+        self.tasks.shutdown(grace, publish).await;
     }
 }
 
@@ -246,7 +247,14 @@ mod tests {
         assert!(
             matches!(jobs.export(other, None, ExportFormat::ShareGpt, root.join("out.jsonl"), root.join("records"), Default::default()), Some(Update::DatasetExported(id, Err(_))) if id == other)
         );
-        jobs.shutdown().await;
+        let receipts = std::cell::RefCell::new(Vec::new());
+        jobs.shutdown(std::time::Duration::from_secs(5), &|u| {
+            receipts.borrow_mut().push(u)
+        })
+        .await;
+        assert!(
+            matches!(receipts.borrow().as_slice(), [Update::Dataset(id, Ok(_))] if *id == first)
+        );
         assert!(!jobs.busy());
         assert_eq!(
             FineTuneSettings::load(&root.join("finetune.json")).unwrap(),

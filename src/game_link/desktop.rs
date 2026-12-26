@@ -260,10 +260,10 @@ impl Session<'_> {
                 generation,
                 cancelled,
             } => {
-                if generation == 0 || active && cancelled {
-                    return Err("invalid capture state".into());
-                }
-                if active {
+                let action = unity_speech::HoldAction::from_wire(active, cancelled)
+                    .filter(|_| generation != 0)
+                    .ok_or("invalid capture state")?;
+                if action == unity_speech::HoldAction::Press {
                     turn::fence(api, self.selection)?;
                     if policy.ignore_requests
                         || (self.speaking && settings.values.speech.asr.pause_while_speaking)
@@ -278,8 +278,7 @@ impl Session<'_> {
                         &connection.stop,
                         self.id.clone(),
                         generation,
-                        active,
-                        cancelled,
+                        action,
                     )
                     .await;
             }

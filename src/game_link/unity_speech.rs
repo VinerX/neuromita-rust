@@ -39,6 +39,24 @@ pub(super) struct ManualCapture {
     active: Option<Capture>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoldAction {
+    Press,
+    Release,
+    Cancel,
+}
+
+impl HoldAction {
+    pub(super) fn from_wire(active: bool, cancelled: bool) -> Option<Self> {
+        match (active, cancelled) {
+            (true, false) => Some(Self::Press),
+            (false, false) => Some(Self::Release),
+            (false, true) => Some(Self::Cancel),
+            (true, true) => None,
+        }
+    }
+}
+
 struct Capture {
     key: CaptureKey,
     activity: watch::Sender<Option<Instant>>,
@@ -149,8 +167,7 @@ impl ManualCapture {
         connection: &CancellationToken,
         session: String,
         generation: u64,
-        pressed: bool,
-        cancelled: bool,
+        action: HoldAction,
     ) {
         if generation <= self.generation {
             return;
@@ -166,7 +183,7 @@ impl ManualCapture {
                 .as_ref()
                 .is_some_and(|capture| capture.activity.borrow().is_some());
             self.active.take();
-            if pressed && !cancelled && interrupted {
+            if action == HoldAction::Press && interrupted {
                 deliver(
                     output,
                     connection,
@@ -175,7 +192,7 @@ impl ManualCapture {
                 return;
             }
         }
-        if cancelled {
+        if action == HoldAction::Cancel {
             self.active.take();
             deliver(
                 output,
@@ -188,7 +205,7 @@ impl ManualCapture {
             );
             return;
         }
-        if !pressed {
+        if action == HoldAction::Release {
             deliver(output, connection, ack(&session, generation, false, None));
             if let Some(capture) = self
                 .active
@@ -297,18 +314,18 @@ impl ManualCapture {
             connection,
             key.status("listening", true, 1, 0, None),
         );
-        let task = tokio::spawn(observe_capture(
-            key.clone(),
+        let task = tokio::spawn(observe_capture(CaptureObservation {
+            key: key.clone(),
             buffer,
             input,
             observer,
             stamp,
-            updates,
-            stop.clone(),
-            output.clone(),
-            connection.clone(),
-            settings,
-        ));
+            activity: updates,
+            stop: stop.clone(),
+            output: output.clone(),
+            connection: connection.clone(),
+            settings_updates: settings,
+        }));
         self.active = Some(Capture {
             key,
             activity,
@@ -318,18 +335,32 @@ impl ManualCapture {
     }
 }
 
-async fn observe_capture(
+struct CaptureObservation {
     key: CaptureKey,
     buffer: Arc<TranscriptBuffer>,
     input: CaptureInput,
-    mut observer: watch::Receiver<SpeechSessionObservation>,
+    observer: watch::Receiver<SpeechSessionObservation>,
     stamp: SpeechSessionStamp,
-    mut activity: watch::Receiver<Option<Instant>>,
+    activity: watch::Receiver<Option<Instant>>,
     stop: CancellationToken,
     output: mpsc::Sender<Value>,
     connection: CancellationToken,
-    mut settings_updates: watch::Receiver<Arc<SettingsSnapshot>>,
-) {
+    settings_updates: watch::Receiver<Arc<SettingsSnapshot>>,
+}
+
+async fn observe_capture(observation: CaptureObservation) {
+    let CaptureObservation {
+        key,
+        buffer,
+        input,
+        mut observer,
+        stamp,
+        mut activity,
+        stop,
+        output,
+        connection,
+        mut settings_updates,
+    } = observation;
     let _stop_capture = stop.clone().drop_guard();
     let mut allow_auto = input.preferences.instant_send;
     let error = loop {
@@ -412,6 +443,10 @@ mod tests {
             delayed_send: false,
             ..Default::default()
         };
+        values.speech.asr_model = Some(crate::settings::SpeechModelReference::rust(
+            "first",
+            "a".repeat(64),
+        ));
         let input = CaptureInput::new(&values.speech);
         let mut snapshot = SettingsSnapshot {
             closed: false,
@@ -438,22 +473,22 @@ mod tests {
             session.send_replace(observation);
         }
         let connection = CancellationToken::new();
-        observe_capture(
-            CaptureKey {
+        observe_capture(CaptureObservation {
+            key: CaptureKey {
                 session: "test".into(),
                 press: 1,
                 id: Uuid::new_v4(),
             },
-            Arc::new(TranscriptBuffer(Mutex::new("draft".into()))),
+            buffer: Arc::new(TranscriptBuffer(Mutex::new("draft".into()))),
             input,
             observer,
             stamp,
             activity,
-            connection.child_token(),
-            out,
+            stop: connection.child_token(),
+            output: out,
             connection,
-            updates,
-        )
+            settings_updates: updates,
+        })
         .await;
         let mut frames = Vec::new();
         while let Ok(frame) = received.try_recv() {
@@ -485,6 +520,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_final_survives_language_edit_for_another_recognizer() {
+        for stopped_first in [true, false] {
+            let frames = released_frames(true, stopped_first, |s| {
+                s.values
+                    .speech
+                    .asr
+                    .model_languages
+                    .insert("other".into(), "ru".into());
+            })
+            .await;
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0]["text"], "draft");
+            assert_eq!(frames[1]["phase"], "completed");
+        }
+    }
+
+    #[tokio::test]
     async fn manual_final_rejects_stale_input_even_when_already_stopped() {
         let changes: [fn(&mut SettingsSnapshot); 6] = [
             |s| s.closed = true,
@@ -500,8 +552,9 @@ mod tests {
             |s| {
                 s.values
                     .speech
-                    .asr_model_options
-                    .insert("fixture".into(), json!(true));
+                    .asr
+                    .model_languages
+                    .insert("first".into(), "ru".into());
             },
         ];
         for change in changes {

@@ -128,10 +128,10 @@ impl PreparedNativeUpdate {
 
 impl Drop for PreparedNativeUpdate {
     fn drop(&mut self) {
-        if let Some(activator) = self.activator.take() {
-            if let Err(error) = activator.discard_prepared() {
-                tracing::error!(%error, "unable to discard unconsumed native update preparation");
-            }
+        if let Some(activator) = self.activator.take()
+            && let Err(error) = activator.discard_prepared()
+        {
+            tracing::error!(%error, "unable to discard unconsumed native update preparation");
         }
     }
 }

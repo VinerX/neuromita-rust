@@ -8,6 +8,12 @@ use crate::{
     identity::CharacterId,
 };
 
+#[derive(Default)]
+pub(crate) struct CaptureTools {
+    pub ffmpeg: std::path::PathBuf,
+    pub ffplay: std::path::PathBuf,
+}
+
 enum CaptureTrigger<'a> {
     Configured,
     VoiceActivity,
@@ -38,16 +44,14 @@ impl SharedSpeechCapture {
         &self,
         character: CharacterId,
         selection_revision: u64,
-        ffmpeg: std::path::PathBuf,
-        ffplay: std::path::PathBuf,
+        tools: CaptureTools,
         voice_activity: bool,
         expected: Option<SpeechSessionStamp>,
         hold: Option<uuid::Uuid>,
     ) -> Result<(), String> {
         self.start_destination(
             self.transcripts.destination(character, selection_revision),
-            ffmpeg,
-            ffplay,
+            tools,
             if voice_activity {
                 CaptureTrigger::VoiceActivity
             } else {
@@ -78,8 +82,7 @@ impl SharedSpeechCapture {
         }
         self.start_destination(
             destination,
-            Default::default(),
-            Default::default(),
+            CaptureTools::default(),
             if hold.is_some() {
                 CaptureTrigger::GameHold(input)
             } else {
@@ -95,8 +98,7 @@ impl SharedSpeechCapture {
     async fn start_destination(
         &self,
         destination: Arc<dyn crate::audio::session::SpeechConversation>,
-        ffmpeg: std::path::PathBuf,
-        ffplay: std::path::PathBuf,
+        tools: CaptureTools,
         trigger: CaptureTrigger<'_>,
         expected: Option<SpeechSessionStamp>,
         hold: Option<uuid::Uuid>,
@@ -132,6 +134,7 @@ impl SharedSpeechCapture {
             .recognizer
             .as_ref()
             .ok_or("ASR worker has not been activated")?;
+        let CaptureTools { ffmpeg, ffplay } = tools;
         let ffmpeg = if ffmpeg.as_os_str().is_empty() {
             self.audio_input.ffmpeg().unwrap_or_default()
         } else {

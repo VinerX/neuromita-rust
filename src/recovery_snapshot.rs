@@ -4,14 +4,14 @@
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs, io,
     path::{Component, Path, PathBuf},
 };
 
 use uuid::Uuid;
 
 use crate::{
+    portable::file_publication::write_new_private,
     recovery_inventory::{self, InventoryError, RecoveryInventory},
     timeline::storage::SqliteTimelineRepository,
 };
@@ -106,20 +106,6 @@ fn must_not_exist(path: &Path) -> Result<(), InventoryError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), InventoryError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
@@ -250,6 +236,102 @@ fn publish_stage(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotOperation {
+    Create,
+    Restore,
+}
+
+/// Read-only estimate. Only known filenames and sizes are exposed, never content or hashes.
+#[derive(Debug, serde::Serialize)]
+pub struct SnapshotPreview {
+    pub operation: SnapshotOperation,
+    pub included_bytes: std::collections::BTreeMap<String, u64>,
+    pub missing_optional_config_files: Vec<String>,
+    pub unverified_owners: Vec<String>,
+    pub complete_dataset_recovery: bool,
+    pub may_contain_credentials: bool,
+    pub estimated_bytes: u64,
+    pub available_bytes: u64,
+    pub shortfall_bytes: u64,
+}
+
+struct Plan {
+    parent: PathBuf,
+    inventory: RecoveryInventory,
+    manifest: String,
+    preview: SnapshotPreview,
+}
+
+impl Plan {
+    fn prepare(
+        operation: SnapshotOperation,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<Self, InventoryError> {
+        let parent = destination_parent_outside_source(source, destination)?;
+        let (inventory, manifest) = match operation {
+            SnapshotOperation::Create => {
+                let inventory = recovery_inventory::inspect(source)?;
+                let manifest = recovery_inventory::json(&inventory)?;
+                (inventory, manifest)
+            }
+            SnapshotOperation::Restore => (verify(source)?, String::new()),
+        };
+        let mut included_bytes = inventory
+            .config_files
+            .iter()
+            .map(|config| (config.path.clone(), config.bytes))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        // VACUUM INTO can compact SQLite. The size estimate is not a reservation.
+        let timeline = &inventory.timeline.path;
+        included_bytes.insert(
+            timeline.clone(),
+            fs::symlink_metadata(source.join(timeline))?.len(),
+        );
+        if matches!(operation, SnapshotOperation::Create) {
+            included_bytes.insert(MANIFEST_NAME.into(), manifest.len() as u64);
+        }
+        let estimated_bytes = included_bytes.values().try_fold(0_u64, |sum, &bytes| {
+            sum.checked_add(bytes).ok_or(InventoryError::TooLarge)
+        })?;
+        let available_bytes = crate::portable::space::available(&parent)?;
+        let preview = SnapshotPreview {
+            operation,
+            included_bytes,
+            missing_optional_config_files: inventory.missing_optional_config_files.clone(),
+            unverified_owners: inventory.unverified_owners.clone(),
+            complete_dataset_recovery: inventory.complete_dataset_recovery,
+            may_contain_credentials: !inventory.config_files.is_empty(),
+            estimated_bytes,
+            available_bytes,
+            shortfall_bytes: estimated_bytes.saturating_sub(available_bytes),
+        };
+        Ok(Self {
+            parent,
+            inventory,
+            manifest,
+            preview,
+        })
+    }
+
+    fn ensure_space(&self) -> Result<(), InventoryError> {
+        Ok(crate::portable::space::check(
+            self.preview.estimated_bytes,
+            self.preview.available_bytes,
+        )?)
+    }
+}
+
+pub fn preview(
+    operation: SnapshotOperation,
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+) -> Result<SnapshotPreview, InventoryError> {
+    Ok(Plan::prepare(operation, source.as_ref(), destination.as_ref())?.preview)
+}
+
 fn copy_known_configs(
     source: &Path,
     target: &Path,
@@ -267,7 +349,7 @@ fn copy_known_configs(
             &source.join(filename),
             recovery_inventory::MAX_JSON_BYTES,
         )?;
-        write_new(&target.join(filename), &bytes)?;
+        write_new_private(&target.join(filename), &bytes)?;
     }
     Ok(())
 }
@@ -297,8 +379,13 @@ fn restore_with_hooks(
     after_stage_verified: impl FnOnce() -> Result<(), InventoryError>,
     sync_parent: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<RecoveryInventory, InventoryError> {
-    let parent = destination_parent_outside_source(snapshot, destination)?;
-    let expected = verify(snapshot)?;
+    let plan = Plan::prepare(SnapshotOperation::Restore, snapshot, destination)?;
+    plan.ensure_space()?;
+    let Plan {
+        parent,
+        inventory: expected,
+        ..
+    } = plan;
     let mut stage = Stage::new(&parent)?;
     let restored = SqliteTimelineRepository::restore_verified_backup_into_new_database(
         snapshot.join("timeline.sqlite3"),
@@ -348,9 +435,14 @@ fn create_with_hooks(
     after_stage_verified: impl FnOnce() -> Result<(), InventoryError>,
     sync_parent: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<RecoveryInventory, InventoryError> {
-    let parent = destination_parent_outside_source(root, destination)?;
-
-    let before = recovery_inventory::inspect(root)?;
+    let plan = Plan::prepare(SnapshotOperation::Create, root, destination)?;
+    plan.ensure_space()?;
+    let Plan {
+        parent,
+        inventory: before,
+        manifest,
+        ..
+    } = plan;
     let mut stage = Stage::new(&parent)?;
     let receipt = SqliteTimelineRepository::create_verified_backup(
         root.join("timeline.sqlite3"),
@@ -367,10 +459,7 @@ fn create_with_hooks(
     if recovery_inventory::inspect(&stage.path)? != before {
         return Err(InventoryError::Changed);
     }
-    write_new(
-        &stage.path.join(MANIFEST_NAME),
-        recovery_inventory::json(&before)?.as_bytes(),
-    )?;
+    write_new_private(&stage.path.join(MANIFEST_NAME), manifest.as_bytes())?;
     if verify(&stage.path)? != before {
         return Err(InventoryError::Changed);
     }
@@ -432,6 +521,34 @@ mod tests {
             "{\"secret\":true}"
         );
         assert!(create(&fixture.root, &fixture.destination).is_err());
+    }
+
+    #[test]
+    fn late_disk_full_never_publishes_and_retry_restores_exact_inventory() {
+        let fixture = Fixture::new();
+        let expected = recovery_inventory::inspect(&fixture.root).unwrap();
+        let full = || Err(InventoryError::Io(io::ErrorKind::StorageFull.into()));
+        let snapshot = &fixture.destination;
+        let result = create_with_hooks(&fixture.root, snapshot, full, sync_directory);
+        assert!(
+            matches!(result, Err(InventoryError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert!(!snapshot.exists());
+        assert_eq!(fs::read_dir(&fixture.parent).unwrap().count(), 1);
+        assert_eq!(create(&fixture.root, snapshot).unwrap(), expected);
+        let restored = fixture.parent.join("restored");
+        let result = restore_with_hooks(snapshot, &restored, full, sync_directory);
+        assert!(
+            matches!(result, Err(InventoryError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert!(!restored.exists());
+        assert_eq!(fs::read_dir(&fixture.parent).unwrap().count(), 2);
+        assert_eq!(restore_into_new(snapshot, &restored).unwrap(), expected);
+        assert_eq!(
+            recovery_inventory::inspect(&fixture.root).unwrap(),
+            expected
+        );
+        assert_eq!(verify(snapshot).unwrap(), expected);
     }
 
     #[test]

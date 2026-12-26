@@ -56,7 +56,7 @@ pub(super) fn panel(s: &State, v: &AppSettings, stamp: StandardStamp) -> El {
         combinations = combinations.child(
             sk::button_enabled(
                 &format!("rag-combination-{id}"),
-                label.into(),
+                label,
                 None,
                 current == next,
                 available,
@@ -100,7 +100,7 @@ pub(super) fn panel(s: &State, v: &AppSettings, stamp: StandardStamp) -> El {
                 .child(
                     sk::button_enabled(
                         &format!("rag-profile-delete-{index}"),
-                        local(s, "Удалить", "Delete"),
+                        s.t(i18n("rune.standard.rag-profiles.delete", "Удалить")),
                         None,
                         false,
                         editable,
@@ -113,9 +113,12 @@ pub(super) fn panel(s: &State, v: &AppSettings, stamp: StandardStamp) -> El {
                 ),
         );
     }
-    let label = local(s, "Профиль поиска", "Search profile");
-    panel.child(sk::field_row(label.clone(),sk::line_edit_opt(draft,"rag-profile-name",&label,local(s,"Название профиля","Profile name"),editable,move |s:&mut State|s.rag_name_at(stamp))))
-        .child(sk::button_enabled("rag-profile-save",local(s,"Сохранить текущие параметры поиска","Save current search settings"),None,false,save,std::convert::identity)
+    let label = s.t(i18n(
+        "rune.standard.rag-profiles.search-profile",
+        "Профиль поиска",
+    ));
+    panel.child(sk::field_row(label.clone(),sk::line_edit_opt(draft,"rag-profile-name",&label,s.t(i18n("rune.standard.rag-profiles.profile-name", "Название профиля")),editable,move |s:&mut State|s.rag_name_at(stamp))))
+        .child(sk::button_enabled("rag-profile-save",s.t(i18n("rune.standard.rag-profiles.save-current-search-settings", "Сохранить текущие параметры поиска")),None,false,save,std::convert::identity)
         .on_press(move|s:&mut State|s.rag_profiles_at(stamp,current,&name,Action::Save)).build())
-        .child(sk::hint(local(s,"Профиль хранит методы поиска, лимиты, контекст запроса и продолжение темы. Модели выбираются отдельно.","Profiles store retrieval methods, limits, query context and topic continuity. Models are selected separately." )).wrap())
+        .child(sk::hint(s.t(i18n("rune.standard.rag-profiles.description", "Профиль хранит методы поиска, лимиты, контекст запроса и продолжение темы. Модели выбираются отдельно."))).wrap())
 }

@@ -431,6 +431,7 @@ impl HistoryRows {
     pub fn visible_len(&self, show: bool, selected: bool) -> usize {
         self.rows.measure().count(show, selected)
     }
+    #[cfg(test)]
     pub fn row(&self, show: bool, index: usize) -> HistoryRow<'_> {
         self.visible_row(show, false, index)
     }

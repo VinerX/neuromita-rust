@@ -1,7 +1,10 @@
 //! Cloud voice presentation owner. No transport, window or renderer dependency.
 use neuromita::{
     character::CharacterId,
-    remote_voice::{MODEL_IDS, RemoteVoiceConfig, RemoteVoiceConfiguration, RemoteVoicePreset},
+    remote_voice::{
+        MODEL_IDS, RemoteVoiceConfig, RemoteVoiceConfiguration, RemoteVoicePreset,
+        RemoteVoiceReadiness,
+    },
 };
 use rune::{SecretInput, TextEdit};
 use uuid::Uuid;
@@ -109,6 +112,7 @@ impl CloudVoiceEditor {
     pub fn pending(&self) -> bool {
         self.pending.is_some()
     }
+    #[cfg(test)]
     pub fn revision(&self) -> Option<u64> {
         self.revision
     }
@@ -201,6 +205,10 @@ impl CloudVoiceEditor {
     #[cfg(test)]
     pub fn pending_ticket(&self) -> Option<Uuid> {
         self.pending
+    }
+    pub fn readiness(&self, character: Option<CharacterId>) -> Option<RemoteVoiceReadiness> {
+        self.revision?;
+        Some(self.remote.as_ref()?.readiness(character))
     }
     #[cfg(test)]
     pub fn remote_fixture(&self) -> Option<&RemoteVoiceConfig> {
@@ -349,6 +357,38 @@ impl CloudVoiceEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_voice_status_ignores_drafts_and_expires_on_disconnect() {
+        let mut editor = CloudVoiceEditor::default();
+        let character = Some(CharacterId::Kind);
+        assert_eq!(editor.readiness(character), None);
+        let mut config = RemoteVoiceConfig::default();
+        config.presets[0].api_key = "fixture".into();
+        config.presets[0]
+            .character_voice_ids
+            .insert(CharacterId::Kind, "a".repeat(32));
+        editor.observe(
+            RemoteVoiceConfiguration {
+                revision: 1,
+                config,
+                phase: "idle".into(),
+                busy: false,
+            },
+            "",
+        );
+        editor.api_key.replace_str("");
+        assert_eq!(
+            editor.readiness(character),
+            Some(RemoteVoiceReadiness::Configured)
+        );
+        assert_eq!(
+            editor.readiness(None),
+            Some(RemoteVoiceReadiness::MissingVoice)
+        );
+        editor.interrupted("shutdown");
+        assert_eq!(editor.readiness(character), None);
+    }
 
     #[test]
     fn secret_voice_draft_only_materializes_key_for_presenter_command() {

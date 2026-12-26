@@ -17,6 +17,7 @@ async fn private_objective_stays_out_of_speech_and_silent_reactions_skip_voice()
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
     let mut game = db.start_with_catalog(true).await;
+    crate::enable_fixture_tts();
     SettingsApi::edit::<VoiceSettings>(|s| s.in_game = true).unwrap();
     let (a, b) = game.pair().await;
     for (actor, text) in [(&a, "No thanks"), (&b, "")] {

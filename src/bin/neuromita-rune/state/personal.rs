@@ -332,15 +332,7 @@ impl State {
         else {
             return;
         };
-        let Some(request) = self.personal.current().and_then(|(_, thread)| {
-            let snapshot = thread.history.as_deref()?;
-            crate::desktop_common::contracts::DiagnosticReply::from_history(
-                snapshot,
-                request,
-                false,
-                |message| thread.rows.includes(message, &snapshot.participants),
-            )
-        }) else {
+        let Some(request) = self.visible_diagnostic_reply(request) else {
             return;
         };
         // A missing archive must never fall back to the live character's latest trace.
@@ -350,9 +342,11 @@ impl State {
             ticket,
             Some(request),
         )) {
-            self.sandbox_ui
-                .diagnostics
-                .begin_at(ticket, crate::desktop::sandbox_diagnostics::Section::Prompt);
+            self.sandbox_ui.diagnostics.begin_at(
+                ticket,
+                crate::desktop::sandbox_diagnostics::Section::Prompt,
+                Some(request),
+            );
         }
     }
 

@@ -55,6 +55,7 @@ impl Peer {
 struct Access {
     turn: TimelineTurn,
     exact: Option<HardcoreTurnScope>,
+    game_master_enabled: bool,
 }
 
 impl Access {
@@ -88,7 +89,11 @@ impl Access {
             .and_then(|_| timeline.assert_selection(timeline.selection()))
             .and_then(|_| timeline.capture_turn(character, None, timeline.anchor()))
             .map_err(|error| error.to_string())?;
-        Ok(Self { turn, exact })
+        Ok(Self {
+            turn,
+            exact,
+            game_master_enabled: settings.values.dialogue.game_master_enabled,
+        })
     }
 
     fn current(&self, api: &GameLinkServices) -> bool {
@@ -200,6 +205,13 @@ pub(in crate::game_link) struct Hub {
     state: Mutex<State>,
     observation: Arc<AsyncMutex<()>>,
     shutdown: CancellationToken,
+}
+
+struct DeliveryAttempt {
+    id: Uuid,
+    uid: Uuid,
+    durable: bool,
+    connection: Uuid,
 }
 
 impl Hub {
@@ -476,10 +488,12 @@ impl Hub {
                 api.clone(),
                 job,
                 route.clone(),
-                id,
-                uid,
-                durable,
-                lease.connection,
+                DeliveryAttempt {
+                    id,
+                    uid,
+                    durable,
+                    connection: lease.connection,
+                },
             ));
         }
         Ok(())
@@ -489,13 +503,16 @@ impl Hub {
         &self,
         api: &GameLinkServices,
         session: Uuid,
-        task: Task,
+        mut task: Task,
         wire: &Value,
         route: &mut TaskRoute,
     ) -> Result<(Authority, Job, bool), String> {
         let id = task.req_id;
         let scope = task.exact_scope()?;
         let access = Access::capture(api, task.character, scope.clone())?;
+        if scope.is_none() {
+            task.extract_directives(access.game_master_enabled);
+        }
         if scope.is_some() {
             route.data["hardcore_actor_memory"] = task.context["hardcore_actor_memory"].clone();
         }
@@ -622,11 +639,14 @@ impl Hub {
         api: Arc<GameLinkServices>,
         job: Job,
         route: TaskRoute,
-        id: Uuid,
-        uid: Uuid,
-        durable: bool,
-        connection: Uuid,
+        attempt: DeliveryAttempt,
     ) {
+        let DeliveryAttempt {
+            id,
+            uid,
+            durable,
+            connection,
+        } = attempt;
         let mut generation_failed = false;
         let outcome = tokio::select! {
             biased;

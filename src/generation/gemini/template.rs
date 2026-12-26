@@ -63,7 +63,7 @@ pub struct GeminiTemplate {
     api_key: Arc<str>,
     settings: GenerationSettings,
     transforms: Vec<crate::generation::MessageTransform>,
-    options: super::GeminiRequestOptions,
+    options: Arc<super::GeminiRequestOptions>,
 }
 
 impl fmt::Debug for GeminiTemplate {
@@ -130,7 +130,7 @@ impl GeminiTemplate {
             api_key: Arc::from(api_key),
             settings,
             transforms: Vec::new(),
-            options: super::GeminiRequestOptions::default(),
+            options: Arc::default(),
         })
     }
 
@@ -148,7 +148,7 @@ impl GeminiTemplate {
         options: super::GeminiRequestOptions,
     ) -> Result<Self, PresetError> {
         options.validate()?;
-        self.options = options;
+        self.options = Arc::new(options);
         Ok(self)
     }
     pub fn options(&self) -> &super::GeminiRequestOptions {

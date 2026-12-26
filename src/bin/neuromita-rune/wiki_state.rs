@@ -6,6 +6,7 @@ use super::{
     state::{Page, State},
 };
 use neuromita::{
+    localization::i18n,
     onboarding::wiki::{self, WikiLink, WikiSettingsSection},
     settings::SettingsArea,
 };
@@ -93,14 +94,6 @@ impl State {
     }
 }
 
-fn local(s: &State, ru: &str, en: &str) -> String {
-    if s.locale.as_str() == "ru" {
-        ru.into()
-    } else {
-        en.into()
-    }
-}
-
 fn article_language(s: &State) -> &'static str {
     if s.wiki_ui
         .russian(s.locale.as_str().eq_ignore_ascii_case("ru"))
@@ -133,11 +126,11 @@ fn show_article(
             .section(anchor)
             .map(|section| (section.id, format!("wiki-anchor-{}", section.anchor)))
         else {
-            s.wiki_ui.set_error(Some(local(
-                s,
+            let error = s.t(i18n(
+                "rune.library.wiki.section-not-found",
                 "Раздел в этой статье не найден.",
-                "Section not found in this article.",
-            )));
+            ));
+            s.wiki_ui.set_error(Some(error));
             return;
         };
         (Some(section), target)
@@ -160,11 +153,10 @@ fn settings(s: &mut State, tx: &mut Tx, section: WikiSettingsSection) {
         Screen => SettingsArea::Images,
     });
     if !s.open_wiki_settings(tab, section == ModelsRag, tx) {
-        let error = local(
-            s,
+        let error = s.t(i18n(
+            "rune.library.wiki.section-hidden",
             "Раздел скрыт. Включите его в общих настройках.",
-            "This section is hidden. Enable it in General settings.",
-        );
+        ));
         s.wiki_ui.set_error(Some(error));
     }
 }
@@ -189,11 +181,11 @@ fn open(s: &mut State, target: &str, tx: &mut Tx) {
             }
         }
         Err(_) => {
-            s.wiki_ui.set_error(Some(local(
-                s,
+            let error = s.t(i18n(
+                "rune.library.wiki.link-unavailable",
                 "Эта ссылка недоступна во встроенной Вики.",
-                "This link is not available in the bundled Wiki.",
-            )));
+            ));
+            s.wiki_ui.set_error(Some(error));
         }
     }
 }

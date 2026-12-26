@@ -19,8 +19,8 @@ use crate::{
     },
     settings::{
         AppSettings, InstalledWorkerReference, NativeKnowledgeSelection, NativeKnowledgeSettings,
-        NativeWorkerSettings, SettingsOwner, WorkerConversionCommit, WorkerExecutionPreference,
-        WorkerVoiceConversionEdit,
+        SettingsDomain, SettingsOwner, SettingsSnapshot, WorkerConversionCommit,
+        WorkerExecutionPreference, WorkerVoiceConversionEdit,
     },
 };
 
@@ -83,14 +83,24 @@ enum WeightCheck {
 
 struct CatalogObservation {
     hardware: super::system_hardware::SystemHardware,
-    settings: Option<AppSettings>,
+    settings: Option<Arc<SettingsSnapshot>>,
     cuda_ready: bool,
     nvrtc_ready: bool,
     tensorrt: Option<TensorRtRuntime>,
     ready: HashMap<AiService, AiModelIdentity>,
 }
 
+struct RecipeEntryOptions {
+    preserve_execution: bool,
+    recommended: bool,
+    archive_cached: bool,
+}
+
 impl CatalogObservation {
+    fn profile(&self) -> Option<&AppSettings> {
+        self.settings.as_ref().map(|snapshot| &snapshot.values)
+    }
+
     fn populate_execution(&self, plan: &mut WorkerPackagePlan) {
         plan.cuda_ready = self.cuda_ready;
         plan.nvrtc_ready = self.nvrtc_ready;
@@ -101,7 +111,7 @@ impl CatalogObservation {
         {
             plan.tensorrt.clone_from(&self.tensorrt);
         }
-        if let Some(preferences) = self.settings.as_ref().and_then(|settings| {
+        if let Some(preferences) = self.profile().and_then(|settings| {
             settings
                 .native_workers
                 .for_package(&plan.package.package_id)
@@ -138,6 +148,7 @@ pub(crate) struct NativeSynthesisRequest<'a> {
     pub voice_set: Option<&'a super::voice_set::VoiceSetReference>,
     pub rvc_model: Option<&'a InstalledWorkerReference>,
     pub voice_conversion: bool,
+    pub(super) inference: Option<&'a super::native_worker_speech::TtsInference>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1059,7 +1070,7 @@ impl AiHubNativeService {
         let settings = self
             .settings
             .as_ref()
-            .map(|owner| owner.snapshot_all().map(|snapshot| snapshot.values.clone()))
+            .map(|owner| owner.snapshot_all())
             .transpose()
             .map_err(|error| error.to_string())?;
         let hardware = tokio::task::spawn_blocking(super::system_hardware::SystemHardware::detect)
@@ -1071,7 +1082,7 @@ impl AiHubNativeService {
         let tensorrt = native_worker_runtime::installed_tensorrt(&runtime).or_else(|| {
             settings
                 .as_ref()
-                .and_then(|profile| profile.tensorrt.0.clone())
+                .and_then(|profile| profile.values.tensorrt.0.clone())
                 .filter(|runtime_choice| runtime_choice.arguments(&runtime).is_ok())
         });
         let mut ready = HashMap::new();
@@ -1291,8 +1302,7 @@ impl AiHubNativeService {
         for receipt in &mut receipts {
             receipt.selected = current
                 && observed
-                    .settings
-                    .as_ref()
+                    .profile()
                     .is_some_and(|settings| receipt.is_selected(settings));
             receipt.worker_ready = current
                 && observed.ready.get(&receipt.service).is_some_and(|model| {
@@ -1321,7 +1331,7 @@ impl AiHubNativeService {
             receipt.weights_ready = result.is_ok();
             receipt.verification_error = result.err();
         }
-        if let Some(settings) = &observed.settings {
+        if let Some(settings) = observed.profile() {
             plan.inference_options = plan
                 .models
                 .iter()
@@ -1394,6 +1404,10 @@ impl AiHubNativeService {
             .worker_transaction
             .try_lock()
             .map_err(|_| "Worker installation is busy")?;
+        let revision = settings
+            .snapshot_all()
+            .map_err(|error| error.to_string())?
+            .revision;
         let plan = self.worker_package_plan(package_id, archive_sha256).await?;
         if !plan.package.is_active(&self.worker_package_root()) {
             return Err("Worker package is not current".into());
@@ -1404,11 +1418,19 @@ impl AiHubNativeService {
         let choice = plan.execution_preference(backend, gpu_luid)?;
         let resolved = plan.resolve_execution(choice);
         settings
-            .edit::<NativeWorkerSettings>(|settings| {
-                settings.set(package_id.into(), model_id.into(), choice);
-            })
+            .commit_worker_configuration(
+                revision,
+                package_id,
+                model_id,
+                Some(choice),
+                Vec::new(),
+                WorkerConversionCommit::default(),
+            )
             .map_err(|error| error.to_string())?;
-        settings.flush().await.map_err(|error| error.to_string())?;
+        settings
+            .flush_domain(SettingsDomain::Machine)
+            .await
+            .map_err(|error| error.to_string())?;
         Ok(resolved)
     }
 
@@ -1499,7 +1521,10 @@ impl AiHubNativeService {
                 },
             )
             .map_err(|error| error.to_string())?;
-        settings.flush().await.map_err(|error| error.to_string())?;
+        settings
+            .flush_domain(SettingsDomain::Machine)
+            .await
+            .map_err(|error| error.to_string())?;
         self.worker_package_plan(&request.package_id, &request.archive_sha256)
             .await
     }
@@ -1509,7 +1534,6 @@ impl AiHubNativeService {
         request: &WorkerModelRequest,
         edit: crate::settings::WorkerInferenceEdit,
     ) -> Result<WorkerPackagePlan, String> {
-        use crate::settings::WorkerInferenceSettings;
         let settings = self
             .settings
             .as_ref()
@@ -1518,6 +1542,10 @@ impl AiHubNativeService {
             .worker_transaction
             .try_lock()
             .map_err(|_| "Worker installation is busy")?;
+        let revision = settings
+            .snapshot_all()
+            .map_err(|error| error.to_string())?
+            .revision;
         let plan = self
             .worker_package_plan(&request.package_id, &request.archive_sha256)
             .await?;
@@ -1532,13 +1560,19 @@ impl AiHubNativeService {
             return Err("Worker model is not listed in the official package".into());
         }
         settings
-            .edit_checked::<WorkerInferenceSettings>(|options| {
-                options
-                    .edit(&request.package_id, &request.model_id, edit)
-                    .map_err(crate::settings::SettingsError::Validation)
-            })
+            .commit_worker_configuration(
+                revision,
+                &request.package_id,
+                &request.model_id,
+                None,
+                vec![edit],
+                WorkerConversionCommit::default(),
+            )
             .map_err(|error| error.to_string())?;
-        settings.flush().await.map_err(|error| error.to_string())?;
+        settings
+            .flush_domain(SettingsDomain::Machine)
+            .await
+            .map_err(|error| error.to_string())?;
         self.worker_package_plan(&request.package_id, &request.archive_sha256)
             .await
     }
@@ -1668,9 +1702,11 @@ impl AiHubNativeService {
             &metadata,
             &model_ids,
             &requests,
-            preserve_execution,
-            false,
-            false,
+            RecipeEntryOptions {
+                preserve_execution,
+                recommended: false,
+                archive_cached: false,
+            },
             &mut runtimes,
         )?];
         let mut pending_rvc = None;
@@ -1713,9 +1749,11 @@ impl AiHubNativeService {
                     &metadata,
                     &model_ids,
                     &BTreeMap::new(),
-                    true,
-                    true,
-                    cached,
+                    RecipeEntryOptions {
+                        preserve_execution: true,
+                        recommended: true,
+                        archive_cached: cached,
+                    },
                     &mut runtimes,
                 )?);
             } else {
@@ -1843,11 +1881,14 @@ impl AiHubNativeService {
         metadata: &PackageMetadata,
         model_ids: &[String],
         retained: &BTreeMap<String, WorkerModelRequest>,
-        preserve_execution: bool,
-        recommended: bool,
-        archive_cached: bool,
+        options: RecipeEntryOptions,
         runtimes: &mut Vec<WorkerRecipeRuntime>,
     ) -> Result<WorkerRecipeEntry, String> {
+        let RecipeEntryOptions {
+            preserve_execution,
+            recommended,
+            archive_cached,
+        } = options;
         use super::native_worker_package::WorkerBackendDependency;
         let backend = plan
             .installation_backend()
@@ -2259,10 +2300,8 @@ impl AiHubNativeService {
         .await;
         let published = result.is_ok();
         let mut failures = result.err().into_iter().collect::<Vec<_>>();
-        if published {
-            if let Err(error) = worker_store::finish(&root, &previous.package_id) {
-                failures.push(format!("staging cleanup failed: {error}"));
-            }
+        if published && let Err(error) = worker_store::finish(&root, &previous.package_id) {
+            failures.push(format!("staging cleanup failed: {error}"));
         }
         drop(indexed);
         // Re-open only sessions actually retired by this cutover. Hold their
@@ -3366,22 +3405,21 @@ impl AiHubNativeService {
             .as_ref()
             .ok_or("RVC requires profile settings")?;
         let observed = self.observe_catalog().await?;
-        let speech = &observed
+        let revision = observed
             .settings
             .as_ref()
             .ok_or("RVC requires profile settings")?
-            .speech;
-        let active = speech.tts_model.as_ref();
-        let previous = speech.conversion_for(target).cloned();
+            .revision;
         let (reference, suggestion) = self
             .rvc_selection_candidate(&observed, target, requested)
             .await?;
-        if previous.as_ref() != Some(&reference) || suggestion.is_some() {
-            settings
-                .commit_rvc_selection(active, target, previous, reference.clone(), suggestion)
-                .map_err(|error| error.to_string())?;
-        }
-        settings.flush().await.map_err(|error| error.to_string())?;
+        settings
+            .commit_rvc_selection(revision, target, &reference, suggestion)
+            .map_err(|error| error.to_string())?;
+        settings
+            .flush_domain(SettingsDomain::Machine)
+            .await
+            .map_err(|error| error.to_string())?;
         Ok(reference)
     }
 
@@ -3391,10 +3429,7 @@ impl AiHubNativeService {
         target: Option<&AiModelIdentity>,
         requested: Option<&InstalledWorkerReference>,
     ) -> Result<(InstalledWorkerReference, Option<WorkerExecutionPreference>), String> {
-        let settings = observed
-            .settings
-            .as_ref()
-            .ok_or("RVC requires profile settings")?;
+        let settings = observed.profile().ok_or("RVC requires profile settings")?;
         let mut candidates = Vec::new();
         for plan in self.rvc_plans(observed).await? {
             for receipt in &plan.service_installations {
@@ -3909,27 +3944,25 @@ impl AiHubNativeService {
         expected: Option<NativeKnowledgeSelection>,
         next: Option<NativeKnowledgeSelection>,
     ) -> Result<(), String> {
-        let _transition = self.knowledge_transition.lock().await;
-        if self.stop.is_cancelled() {
-            return Err("Native AI Hub is stopping".into());
-        }
         let settings = self
             .settings
             .as_ref()
             .ok_or("Knowledge selection requires a profile")?;
+        let before = settings.snapshot_all().map_err(|e| e.to_string())?;
+        if before.values.native_knowledge.0 != expected {
+            return Err("Knowledge selection changed; refresh and retry".into());
+        }
+        let revision = before.revision;
+        let _transition = self.knowledge_transition.lock().await;
+        if self.stop.is_cancelled() {
+            return Err("Native AI Hub is stopping".into());
+        }
         NativeKnowledgeSettings(next.clone())
             .validate()
             .map_err(|e| e.to_string())?;
-        if settings
-            .snapshot_all()
-            .map_err(|e| e.to_string())?
-            .values
-            .native_knowledge
-            .0
-            != expected
-        {
-            return Err("Knowledge selection changed; refresh and retry".into());
-        }
+        settings
+            .check_knowledge_selection(revision, next.as_ref())
+            .map_err(|e| e.to_string())?;
         if let Some(selection) = &next {
             self.validate_knowledge_selection(selection).await?;
         }
@@ -3958,7 +3991,7 @@ impl AiHubNativeService {
             self.stop_semantic_workers().await?;
             let replacement = self.build_knowledge(runtime, next.clone()).await?;
             settings
-                .commit_native_knowledge(expected.clone(), next.clone())
+                .commit_native_knowledge(revision, next.as_ref())
                 .map_err(|error| error.to_string())?;
             Ok::<_, String>(replacement)
         }
@@ -3968,9 +4001,12 @@ impl AiHubNativeService {
                 state.current = Some(replacement);
                 state.selection = next;
                 state.failure = None;
-                settings.flush().await.map_err(|error| {
-                    format!("Knowledge is active, but settings persistence failed: {error}")
-                })
+                settings
+                    .flush_domain(SettingsDomain::Machine)
+                    .await
+                    .map_err(|error| {
+                        format!("Knowledge is active, but settings persistence failed: {error}")
+                    })
             }
             Err(error) => {
                 if let Err(cleanup) = self.stop_semantic_workers().await {
@@ -4156,18 +4192,13 @@ impl AiHubNativeService {
                 RvcTtsExtension, TtsExtensionContext, Wav2WavTtsExtension,
             };
             use super::voice_set::VoiceSet;
-            let options = self
-                .settings
-                .as_ref()
-                .map(|settings| settings.snapshot::<crate::settings::WorkerInferenceSettings>())
-                .transpose()
-                .map_err(|error| error.to_string())?
-                .map(|snapshot| snapshot.value.options(indexed.family(), request.model_id))
-                .unwrap_or_default();
+            let inference = request
+                .inference
+                .ok_or("No indexed TTS adapter for this package")?;
             let kind = indexed.reference_kind();
             let conversion = indexed.requires_conversion(request.voice_conversion);
             if kind.is_none() && !conversion {
-                return indexed.synthesize(request, None, &options).await;
+                return indexed.synthesize(request, None, inference).await;
             }
             let character = request
                 .character
@@ -4201,18 +4232,14 @@ impl AiHubNativeService {
             .map_err(|error| error.to_string())??;
             let volume = request.volume_percent;
             if let Some(voice) = voice {
-                let model = match request.rvc_model {
-                    Some(reference) => reference.clone(),
-                    None => self.ensure_rvc_selection(None).await?,
-                };
+                let model = request
+                    .rvc_model
+                    .ok_or("RVC engine is not selected")?
+                    .clone();
                 let mut source = request;
                 source.volume_percent = 100;
-                let pitch = if indexed.family() == "silero-tts" {
-                    options.voice(source.model_id, character).pitch
-                } else {
-                    0
-                };
-                let audio = indexed.synthesize(source, reference, &options).await?;
+                let pitch = inference.pitch();
+                let audio = indexed.synthesize(source, reference, inference).await?;
                 let converted = RvcTtsExtension(self.clone())
                     .infer(
                         audio,
@@ -4228,7 +4255,7 @@ impl AiHubNativeService {
                     .map_err(|error| error.to_string())?;
                 return super::native_worker_speech::scale_volume(converted, volume);
             }
-            return indexed.synthesize(request, reference, &options).await;
+            return indexed.synthesize(request, reference, inference).await;
         }
         if request.voice_conversion || !is_manifest_key(request.source_key) {
             return Err("Selected publisher TTS worker is not running".into());
@@ -4894,6 +4921,77 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn queued_knowledge_selection_rejects_changed_execution_before_loading_weights() {
+        use crate::settings::{
+            MemorySettingsRepository, SettingsConfig, SettingsError, SettingsLifecycle,
+            SettingsSource,
+        };
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let settings = lifecycle.owner();
+        let root = std::env::temp_dir().join(format!("queued-semantic-{}", Uuid::new_v4()));
+        let owner = AiHubNativeService::with_profile_settings(
+            root.clone(),
+            ServiceWorkerRegistry::new(),
+            InstallationOwner::new(root.join("AIData")),
+            Some(settings.clone()),
+        );
+        let runtime = KnowledgeRuntime::for_test(Arc::new(KnowledgeRetrieval::lexical()));
+        let selection = NativeKnowledgeSelection {
+            embedding: InstalledWorkerReference {
+                model_id: "embedding".into(),
+                package_id: "semantic".into(),
+            },
+            cache_entries: 128,
+            fusion: crate::knowledge::retrieval_fusion::FusionMode::VectorOnly,
+            reranker: None,
+        };
+        let guard = owner.knowledge_transition.lock().await;
+        let expected = settings.snapshot_all().unwrap().revision;
+        let pending = owner.apply_knowledge_selection(&runtime, None, Some(selection));
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("transition bypassed the lock: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        settings
+            .commit_worker_configuration(
+                expected,
+                "semantic",
+                "embedding",
+                Some(WorkerExecutionPreference {
+                    backend: NativeBackend::Cpu,
+                    gpu: None,
+                }),
+                vec![],
+                WorkerConversionCommit::default(),
+            )
+            .unwrap();
+        drop(guard);
+        let actual = settings.snapshot_all().unwrap().revision;
+        assert_eq!(
+            pending.await.unwrap_err(),
+            SettingsError::Conflict { expected, actual }.to_string()
+        );
+        assert!(runtime.read().await.unwrap().is_lexical());
+        assert!(
+            settings
+                .snapshot_all()
+                .unwrap()
+                .values
+                .native_knowledge
+                .0
+                .is_none()
+        );
+        owner.shutdown().await;
+    }
 
     #[tokio::test]
     async fn invalid_semantic_selection_preserves_live_runtime_and_cannot_bypass_owner() {

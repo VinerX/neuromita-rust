@@ -110,7 +110,9 @@ fn valid_model_id(id: &str) -> bool {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct NativeWorkerSettings(BTreeMap<String, BTreeMap<String, WorkerExecutionPreference>>);
+pub struct NativeWorkerSettings(
+    pub(super) BTreeMap<String, BTreeMap<String, WorkerExecutionPreference>>,
+);
 
 impl NativeWorkerSettings {
     pub fn for_package(

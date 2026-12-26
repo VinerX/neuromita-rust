@@ -454,10 +454,10 @@ impl<P: MessagePayload, S: Visibility> MessageFold<P, S> {
                 }
             }
             self.hidden.remove(&target);
-            if let Some(original) = self.known.get(&target) {
-                if self.visible.insert(target) || revised {
-                    changed(target, original, true);
-                }
+            if let Some(original) = self.known.get(&target)
+                && (self.visible.insert(target) || revised)
+            {
+                changed(target, original, true);
             }
         }
         false

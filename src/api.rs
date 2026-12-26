@@ -592,6 +592,16 @@ impl SettingsApi {
     pub fn snapshot<T: SettingsSection>() -> Result<SectionSnapshot<T>, SettingsError> {
         Self::owner()?.snapshot()
     }
+    /// Reject changes to T, including changes reverted since the caller's snapshot.
+    pub fn check_unchanged<T: SettingsSection>(revision: u64) -> Result<(), SettingsError> {
+        Self::owner()?.check_sections_since(revision, &[crate::settings::SectionKey::of::<T>()])
+    }
+    pub(crate) fn edit_at<T: SettingsSection>(
+        revision: u64,
+        edit: impl FnOnce(&mut T),
+    ) -> Result<SectionSnapshot<T>, SettingsError> {
+        Self::owner()?.edit_section(Some(revision), edit)
+    }
     pub fn persistence_for(
         domain: crate::settings::SettingsDomain,
     ) -> Result<crate::settings::PersistenceState, SettingsError> {

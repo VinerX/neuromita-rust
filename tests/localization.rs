@@ -22,6 +22,40 @@ fn generated_template_is_a_valid_untranslated_catalog() {
 
 #[path = "../localization/extract.rs"]
 mod extract;
+#[path = "../localization/id.rs"]
+mod id;
+
+#[test]
+fn retained_declarations_are_checked_against_live_sources() {
+    let root = TempDirectory::new();
+    let loc = root.0.join("localization");
+    fs::create_dir(&loc).unwrap();
+    let sources = loc.join("sources.json");
+    let declarations = loc.join("retained.json");
+    let view = loc.join("view.rs");
+    fs::write(
+        &sources,
+        r#"["localization/retained.json","localization/view.rs"]"#,
+    )
+    .unwrap();
+    fs::write(&view, r#"i18n("menu.title", "Меню")"#).unwrap();
+    fs::write(&declarations, r#"[["menu.old","Раньше"]]"#).unwrap();
+    let all = extract::extract_sources(&root.0).unwrap();
+    assert_eq!(all["menu.old"], "Раньше");
+    assert_eq!(all["menu.title"], "Меню");
+    for bad in [
+        r#"[["menu.title","Другое"]]"#,
+        r#"[["bad..id","A"]]"#,
+        r#"[["menu.old",""]]"#,
+    ] {
+        fs::write(&declarations, bad).unwrap();
+        assert!(extract::extract_sources(&root.0).is_err());
+    }
+    for file in [sources, declarations, view] {
+        fs::remove_file(file).unwrap();
+    }
+    fs::remove_dir(loc).unwrap();
+}
 
 fn catalog(sources: &[(&str, &str)]) -> Localizer {
     Localizer::from_sources(
@@ -60,6 +94,22 @@ fn imported_catalogs_support_all_bundled_languages_and_context_override() {
         localizer.resolve(&LocaleId::english(), &welcome).unwrap(),
         "Welcome!"
     );
+}
+
+#[test]
+fn all_rune_declarations_are_included_in_the_compiled_catalog() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let catalog: serde_json::Value =
+        serde_json::from_str(&source_template_json().unwrap()).unwrap();
+    let mut declared = BTreeMap::new();
+    extract::visit(&root.join("src/bin/neuromita-rune"), &mut declared).unwrap();
+    for (id, source) in declared {
+        assert_eq!(
+            catalog[&id]["source"].as_str(),
+            Some(source.as_str()),
+            "check localization/sources.json for {id}"
+        );
+    }
 }
 
 #[test]
@@ -275,11 +325,15 @@ fn extraction_skips_comments_and_preserves_unicode_raw_strings_and_conflict_erro
         let c = i18n("message.unicode", "\u{0410}");
         let d = i18n("message.trailing", "Запятая",);
         let e = i18n("message.escape", "\\u{{0410}}");
+        let unrelated = b"\xff";
+        let f = i18n("message.ascii", "a\x20b\n\"c\"");
     "###,
         &mut messages,
     )
     .unwrap();
-    assert_eq!(messages.len(), 5);
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages["message.ascii"], "a b\n\"c\"");
+    assert!(extract::extract_text(r#"i18n("message.bad", "\xff")"#, &mut messages).is_err());
     assert_eq!(messages["message.escape"], "\\u{{0410}}");
     assert_eq!(messages["message.unicode"], "А");
     assert_eq!(messages["message.raw"], "Текст \"в кавычках\"");

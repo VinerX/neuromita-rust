@@ -1,8 +1,6 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
-#[path = "id.rs"]
-mod id;
-use id::valid_id;
+use super::id::valid_id;
 
 pub fn extract_sources(root: &Path) -> Result<BTreeMap<String, String>, String> {
     let mut messages = BTreeMap::new();
@@ -11,12 +9,23 @@ pub fn extract_sources(root: &Path) -> Result<BTreeMap<String, String>, String> 
     )
     .map_err(|e| e.to_string())?;
     for source in roots {
-        visit(&root.join(source), &mut messages)?;
+        let path = root.join(source);
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let declarations: Vec<(String, String)> =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            for (id, source) in declarations {
+                register(&mut messages, &id, &source)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+        } else {
+            visit(&path, &mut messages)?;
+        }
     }
     Ok(messages)
 }
 
-fn visit(path: &Path, messages: &mut BTreeMap<String, String>) -> Result<(), String> {
+pub(crate) fn visit(path: &Path, messages: &mut BTreeMap<String, String>) -> Result<(), String> {
     if path.is_dir() {
         for entry in fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
             visit(&entry.map_err(|e| e.to_string())?.path(), messages)?;
@@ -32,40 +41,58 @@ pub fn extract_text(text: &str, messages: &mut BTreeMap<String, String>) -> Resu
     let tokens = tokens(text)?;
     for window in tokens.windows(6) {
         if let [
-            Token::Ident(name),
+            Token::Ident("i18n"),
             Token::Punct('('),
             Token::String(id),
             Token::Punct(','),
             Token::String(source),
             Token::Punct(')' | ','),
         ] = window
-            && name == "i18n"
         {
-            if !valid_id(id) {
-                return Err(format!("invalid localization ID {id:?}"));
-            }
-            if source.is_empty() {
-                return Err(format!("empty source for {id}"));
-            }
-            if let Some(previous) = messages.insert(id.clone(), source.clone())
-                && previous != *source
-            {
-                return Err(format!(
-                    "conflicting sources for {id}: {previous:?} / {source:?}"
-                ));
-            }
+            register(messages, &id.decode()?, &source.decode()?)?;
         }
     }
     Ok(())
 }
 
-enum Token {
-    Ident(String),
-    String(String),
+fn register(messages: &mut BTreeMap<String, String>, id: &str, source: &str) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err(format!("invalid localization ID {id:?}"));
+    }
+    if source.is_empty() {
+        return Err(format!("empty source for {id}"));
+    }
+    if let Some(previous) = messages.insert(id.to_owned(), source.to_owned())
+        && previous != source
+    {
+        return Err(format!(
+            "conflicting sources for {id}: {previous:?} / {source:?}"
+        ));
+    }
+    Ok(())
+}
+
+enum Token<'a> {
+    Ident(&'a str),
+    String(Literal<'a>),
     Punct(char),
 }
 
-fn tokens(text: &str) -> Result<Vec<Token>, String> {
+enum Literal<'a> {
+    Raw(&'a str),
+    Quoted(&'a str),
+}
+
+impl Literal<'_> {
+    fn decode(&self) -> Result<String, String> {
+        match self {
+            Self::Raw(value) => Ok(value.replace("\r\n", "\n")),
+            Self::Quoted(value) => decode_string(&value.replace("\r\n", "\n")),
+        }
+    }
+}
+
+fn tokens(text: &str) -> Result<Vec<Token<'_>>, String> {
     let bytes = text.as_bytes();
     let mut result = Vec::new();
     let mut pos = 0;
@@ -98,7 +125,7 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
             pos = end;
         } else if bytes[pos] == b'r' && raw_string_end(bytes, pos).is_some() {
             let (start, end, next) = raw_string_end(bytes, pos).unwrap();
-            result.push(Token::String(text[start..end].into()));
+            result.push(Token::String(Literal::Raw(&text[start..end])));
             pos = next;
         } else if bytes[pos] == b'"' {
             let start = pos;
@@ -115,15 +142,14 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
             if pos >= bytes.len() {
                 return Err("unterminated string literal".into());
             }
+            result.push(Token::String(Literal::Quoted(&text[start + 1..pos])));
             pos += 1;
-            let value = decode_string(&text[start..pos])?;
-            result.push(Token::String(value));
         } else if bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_' {
             let start = pos;
             while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
                 pos += 1;
             }
-            result.push(Token::Ident(text[start..pos].into()));
+            result.push(Token::Ident(&text[start..pos]));
         } else {
             if !bytes[pos].is_ascii_whitespace() {
                 result.push(Token::Punct(bytes[pos] as char));
@@ -190,23 +216,33 @@ fn decode_string(value: &str) -> Result<String, String> {
                     }
                 }
                 let code = u32::from_str_radix(&digits, 16).map_err(|e| e.to_string())?;
-                let character = char::from_u32(code).ok_or("invalid Unicode escape")?;
-                let json =
-                    serde_json::to_string(&character.to_string()).map_err(|e| e.to_string())?;
-                normalized.push_str(&json[1..json.len() - 1]);
+                normalized.push(char::from_u32(code).ok_or("invalid Unicode escape")?);
             }
-            '0' => normalized.push_str("\\u0000"),
-            '\'' => normalized.push('\''),
+            'x' => {
+                let mut digit = || {
+                    chars
+                        .next()
+                        .and_then(|c| c.to_digit(16))
+                        .ok_or("invalid byte escape")
+                };
+                let byte = digit()? * 16 + digit()?;
+                if byte > 0x7f {
+                    return Err("non-ASCII escape in string literal".into());
+                }
+                normalized.push(char::from(byte as u8));
+            }
+            '0' => normalized.push('\0'),
+            'n' => normalized.push('\n'),
+            'r' => normalized.push('\r'),
+            't' => normalized.push('\t'),
+            '\\' | '\'' | '"' => normalized.push(escaped),
             '\n' => {
                 while chars.peek().is_some_and(|c| c.is_whitespace()) {
                     chars.next();
                 }
             }
-            c => {
-                normalized.push('\\');
-                normalized.push(c);
-            }
+            _ => return Err("invalid string escape".into()),
         }
     }
-    serde_json::from_str(&normalized).map_err(|e| e.to_string())
+    Ok(normalized)
 }

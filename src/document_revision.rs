@@ -102,47 +102,35 @@ impl DocumentRevisionApi {
     }
 
     /// Only trusted application callers may change the admitted settings section.
-    /// The replacement is compare-and-swap: a stale Settings revision never wins.
+    /// The Documents section must be unchanged since the caller's revision.
     /// Call SettingsApi::flush if durable persistence is required before reporting completion.
     pub fn activate(
         receipt: &DocumentRevisionReceipt,
         expected_settings_revision: u64,
     ) -> Result<SectionSnapshot<DocumentGenerationSettings>, DocumentRevisionError> {
         Self::verify(receipt)?;
-        let current = SettingsApi::snapshot::<DocumentGenerationSettings>()?;
-        if current.revision != expected_settings_revision {
-            return Err(SettingsError::Conflict {
-                expected: expected_settings_revision,
-                actual: current.revision,
-            }
-            .into());
-        }
-        let mut next = current.value;
-        next.sources.insert(
-            receipt.character,
-            DocumentGenerationSource {
-                root: receipt.root.clone(),
-                index: receipt.index.clone(),
+        let source = DocumentGenerationSource {
+            root: receipt.root.clone(),
+            index: receipt.index.clone(),
+        };
+        Ok(SettingsApi::edit_at::<DocumentGenerationSettings>(
+            expected_settings_revision,
+            |next| {
+                next.sources.insert(receipt.character, source);
             },
-        );
-        Ok(SettingsApi::replace(expected_settings_revision, next)?)
+        )?)
     }
 
     pub fn deactivate(
         character: CharacterId,
         expected_settings_revision: u64,
     ) -> Result<SectionSnapshot<DocumentGenerationSettings>, DocumentRevisionError> {
-        let current = SettingsApi::snapshot::<DocumentGenerationSettings>()?;
-        if current.revision != expected_settings_revision {
-            return Err(SettingsError::Conflict {
-                expected: expected_settings_revision,
-                actual: current.revision,
-            }
-            .into());
-        }
-        let mut next = current.value;
-        next.sources.remove(&character);
-        Ok(SettingsApi::replace(expected_settings_revision, next)?)
+        Ok(SettingsApi::edit_at::<DocumentGenerationSettings>(
+            expected_settings_revision,
+            |next| {
+                next.sources.remove(&character);
+            },
+        )?)
     }
 
     /// Never changes the active selection, even when its index is missing or invalid.

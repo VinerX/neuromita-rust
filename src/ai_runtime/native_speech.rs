@@ -274,6 +274,7 @@ mod tests {
 
 use super::{
     native_service::AiHubNativeService,
+    native_worker_speech::TtsInference,
     service_workers::{ServiceInferencePermit, ServiceModel, ServiceWorkerRegistry},
 };
 use crate::{
@@ -292,6 +293,7 @@ trait TtsWorker: Send + Sync {
         &'a self,
         model: &'a SpeechModelReference,
         speech: &'a SpeechSettings,
+        inference: Option<&'a TtsInference>,
         permit: &'a ServiceInferencePermit<'_>,
         text: Arc<str>,
         options: VoiceOptions,
@@ -346,6 +348,7 @@ impl TtsWorker for RustTtsWorker {
         &'a self,
         model: &'a SpeechModelReference,
         speech: &'a SpeechSettings,
+        inference: Option<&'a TtsInference>,
         permit: &'a ServiceInferencePermit<'_>,
         text: Arc<str>,
         options: VoiceOptions,
@@ -355,15 +358,9 @@ impl TtsWorker for RustTtsWorker {
                 return Err(VoiceError::Unavailable);
             }
             let revision = model.source_key().ok_or(VoiceError::Unavailable)?;
-            let voice = options
-                .character
-                .and_then(|character| speech.tts.character_voice_ids.get(&character))
-                .map(String::as_str)
-                .filter(|voice| !voice.is_empty())
-                .or_else(|| {
-                    let default = speech.tts.default_voice_id.as_str();
-                    (!default.is_empty()).then_some(default)
-                })
+            let voice = speech
+                .tts
+                .local_voice_for(options.character)
                 .unwrap_or(&options.voice);
             self.0
                 .synthesize_speech(
@@ -379,6 +376,7 @@ impl TtsWorker for RustTtsWorker {
                         voice_set: speech.voice_set.as_ref(),
                         rvc_model: speech.rvc_model.as_ref(),
                         voice_conversion: speech.rvc_enabled_for(model),
+                        inference,
                     },
                 )
                 .await
@@ -435,11 +433,7 @@ impl AsrWorker for RustAsrWorker {
             let revision = model.source_key().ok_or_else(|| {
                 SpeechSessionError::Asr("native model revision is missing".into())
             })?;
-            let language = speech
-                .asr
-                .model_languages
-                .get(&model.model_id)
-                .map_or("auto", String::as_str);
+            let language = speech.asr.language_for(&model.model_id);
             self.0
                 .transcribe_speech(permit, &model.model_id, revision, wav, language)
                 .await
@@ -479,27 +473,9 @@ impl RoutedSpeechVoice {
         self.live = live.map(Arc::downgrade).unwrap_or_default();
         self
     }
-
-    fn ensure_selection_unchanged(&self, speech: &SpeechSettings) -> Result<(), VoiceError> {
-        let current = self
-            .settings
-            .snapshot_all()
-            .map_err(|error| VoiceError::Generation(error.to_string()))?;
-        if current.values.speech.model_for(super::AiService::Tts)
-            != speech.model_for(super::AiService::Tts)
-            || current.values.speech.tts != speech.tts
-            || current.values.speech.tts_model_options != speech.tts_model_options
-            || current.values.speech.voice_set != speech.voice_set
-            || current.values.speech.rvc_model != speech.rvc_model
-            || speech.tts_model.as_ref().is_some_and(|model| {
-                current.values.speech.rvc_enabled_for(model) != speech.rvc_enabled_for(model)
-            })
-        {
-            return Err(VoiceError::Unavailable);
-        }
-        Ok(())
-    }
 }
+
+use crate::settings::speech_input::{same_execution, same_tts_execution};
 
 impl VoiceProvider for RoutedSpeechVoice {
     fn synthesize(&self, text: Arc<str>, options: VoiceOptions) -> VoiceFuture<'_> {
@@ -509,9 +485,34 @@ impl VoiceProvider for RoutedSpeechVoice {
                 .snapshot_all()
                 .map_err(|error| VoiceError::Generation(error.to_string()))?;
             let speech = &saved.values.speech;
-            if speech.tts.backend != TtsBackend::Local {
+            let actor = options.character;
+            if saved.closed || !speech.tts.enabled {
+                return Err(VoiceError::Unavailable);
+            }
+            let local = speech.tts.backend == TtsBackend::Local;
+            let inference = if local {
+                TtsInference::resolve(&saved.values, actor)
+            } else {
+                None
+            };
+            let ensure_current = || {
+                let current = self
+                    .settings
+                    .snapshot_all()
+                    .map_err(|error| VoiceError::Generation(error.to_string()))?;
+                if current.closed
+                    || !speech.same_synthesis_input(&current.values.speech, actor)
+                    || (local
+                        && (inference != TtsInference::resolve(&current.values, actor)
+                            || !same_tts_execution(&saved.values, &current.values)))
+                {
+                    return Err(VoiceError::Unavailable);
+                }
+                Ok(())
+            };
+            if !local {
                 let audio = self.nonlocal.synthesize(text, options).await?;
-                self.ensure_selection_unchanged(speech)?;
+                ensure_current()?;
                 return Ok(audio);
             }
             let selected = speech
@@ -525,39 +526,36 @@ impl VoiceProvider for RoutedSpeechVoice {
                 self.registry.connect(
                     ServiceModel {
                         service: super::AiService::Tts,
-                        model: selected.clone().into(),
+                        model: selected.clone(),
                     },
                     Arc::clone(worker),
                 )
             };
-            let binding = match connect() {
-                Ok(binding) => binding,
-                Err(_) if speech.tts.enabled && speech.tts.local_lazy_init => {
-                    // The watcher serializes first requests with preload and manual starts.
-                    // Acquire the inference permit only after it has published the worker.
-                    self.live
-                        .upgrade()
-                        .ok_or(VoiceError::Unavailable)?
-                        .load_on_demand(selected.clone())
-                        .await
-                        .map_err(|_| VoiceError::Unavailable)?;
-                    self.ensure_selection_unchanged(speech)?;
-                    connect().map_err(|_| VoiceError::Unavailable)?
-                }
-                Err(_) => return Err(VoiceError::Unavailable),
-            };
+            // A registry claim also exists during startup and after a transport failure.
+            if speech.tts.local_lazy_init
+                && let Some(live) = self.live.upgrade()
+                && !live.tts_ready(&saved.values).await
+            {
+                live.load_on_demand(selected.clone())
+                    .await
+                    .map_err(|_| VoiceError::Unavailable)?;
+                ensure_current()?;
+            }
+            let binding = connect().map_err(|_| VoiceError::Unavailable)?;
             let call = binding.begin().await.map_err(|_| VoiceError::Unavailable)?;
+            ensure_current()?;
             let audio = call
                 .dispatch(call.backend().synthesize(
                     &selected,
                     speech,
+                    inference.as_ref(),
                     call.permit(),
                     text,
                     options,
                 ))
                 .await
                 .map_err(|_| VoiceError::Unavailable)??;
-            self.ensure_selection_unchanged(speech)?;
+            ensure_current()?;
             Ok(audio)
         })
     }
@@ -586,12 +584,14 @@ impl RoutedSpeechTranscriber {
 impl SpeechTranscriber for RoutedSpeechTranscriber {
     fn recover_stream(&self) -> SpeechFuture<'_, ()> {
         Box::pin(async move {
+            let mut updates = self.settings.subscribe();
             let saved = self
                 .settings
                 .snapshot_all()
                 .map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
             let speech = &saved.values.speech;
-            if !speech.asr.enabled
+            if saved.closed
+                || !speech.asr.enabled
                 || speech.asr.recognition_mode != crate::settings::AsrRecognitionMode::Streaming
             {
                 return Err(SpeechSessionError::Asr(
@@ -605,7 +605,25 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 .worker
                 .as_ref()
                 .ok_or_else(|| SpeechSessionError::Asr("ASR worker unavailable".into()))?;
-            worker.recover(&model).await
+            let recovery = worker.recover(&model);
+            tokio::pin!(recovery);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = updates.changed() => {
+                        let current = updates.borrow_and_update().clone();
+                        let next = &current.values.speech;
+                        if changed.is_err() || current.closed || !next.asr.enabled
+                            || next.asr_model != speech.asr_model
+                            || next.asr.recognition_mode != speech.asr.recognition_mode
+                            || !same_execution(&saved.values, &current.values, &model)
+                        {
+                            return Err(SpeechSessionError::Asr("ASR selection changed during recovery".into()));
+                        }
+                    }
+                    result = &mut recovery => return result,
+                }
+            }
         })
     }
 
@@ -709,10 +727,10 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 .settings
                 .snapshot_all()
                 .map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
-            if current.values.speech.model_for(super::AiService::Asr) != Some(model)
+            if current.values.speech.asr_model.as_ref() != Some(&model)
+                || !same_execution(&saved.values, &current.values, &model)
                 || current.closed
-                || !current.values.speech.asr.same_capture_input(&speech.asr)
-                || current.values.speech.asr_model_options != speech.asr_model_options
+                || !speech.asr.same_capture_input(&current.values.speech)
             {
                 return Err(SpeechSessionError::Asr(
                     "ASR selection changed during streaming".into(),
@@ -745,7 +763,7 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 .connect(
                     ServiceModel {
                         service: super::AiService::Asr,
-                        model: selected.clone().into(),
+                        model: selected.clone(),
                     },
                     Arc::clone(worker),
                 )
@@ -767,9 +785,9 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 .map_err(|error| SpeechSessionError::Asr(error.to_string()))?;
             if current.values.speech.model_for(super::AiService::Asr)
                 != speech.model_for(super::AiService::Asr)
+                || !same_execution(&saved.values, &current.values, &selected)
                 || current.closed
-                || !current.values.speech.asr.same_capture_input(&speech.asr)
-                || current.values.speech.asr_model_options != speech.asr_model_options
+                || !speech.asr.same_capture_input(&current.values.speech)
             {
                 return Err(SpeechSessionError::Asr(
                     "ASR model selection changed during inference".into(),
@@ -792,12 +810,110 @@ mod routing_tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[tokio::test]
+    async fn pending_asr_recovery_ignores_other_workers_and_stops_on_model_switch() {
+        struct PendingAsr;
+        impl AsrWorker for PendingAsr {
+            fn recover<'a>(&'a self, _: &'a SpeechModelReference) -> SpeechFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+
+            fn transcribe<'a>(
+                &'a self,
+                _: &'a SpeechModelReference,
+                _: &'a SpeechSettings,
+                _: &'a ServiceInferencePermit<'_>,
+                _: &'a [u8],
+            ) -> SpeechFuture<'a, Transcript> {
+                panic!("recovery must not replay capture")
+            }
+        }
+        let mut settings = AppSettings::initial_profile();
+        let first = SpeechModelReference::rust("gigaam_v3_ctc", "gigaam-v3");
+        settings
+            .speech
+            .select_model(AiService::Asr, Some(first.clone()))
+            .unwrap();
+        settings.speech.asr.enabled = true;
+        settings.speech.asr.recognition_mode = crate::settings::AsrRecognitionMode::Streaming;
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(settings),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let mut routed =
+            RoutedSpeechTranscriber::new(owner.clone(), None, ServiceWorkerRegistry::new());
+        routed.worker = Some(Arc::new(PendingAsr));
+        let mut recovery = routed.recover_stream();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(recovery.as_mut().poll(&mut cx).is_pending());
+        owner
+            .edit_checked::<SpeechSettings>(|speech| {
+                speech.select_model(
+                    AiService::Tts,
+                    Some(SpeechModelReference::rust("v5_ru", "silero-tts")),
+                )
+            })
+            .unwrap();
+        assert!(recovery.as_mut().poll(&mut cx).is_pending());
+        owner
+            .commit_speech_selection(
+                AiService::Asr,
+                Some(first),
+                Some(SpeechModelReference::rust("whisper_large_v3", "whisper")),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            recovery.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(SpeechSessionError::Asr(_)))
+        ));
+    }
+
+    #[test]
+    fn tts_execution_tracks_only_selected_model_and_enabled_conversion() {
+        use crate::settings::{InstalledWorkerReference, WorkerExecutionPreference};
+        let mut settings = AppSettings::initial_profile();
+        let model = SpeechModelReference::rust("v5_ru", "silero-tts");
+        settings
+            .speech
+            .select_model(AiService::Tts, Some(model.clone()))
+            .unwrap();
+        settings.speech.rvc_model = Some(InstalledWorkerReference {
+            package_id: "rvc-v2".into(),
+            model_id: "engine".into(),
+        });
+        let mut next = settings.clone();
+        let cpu = WorkerExecutionPreference {
+            backend: crate::ai_contract::NativeBackend::Cpu,
+            gpu: None,
+        };
+        next.native_workers
+            .set("silero-tts".into(), "v3_en".into(), cpu);
+        next.native_workers
+            .set("rvc-v2".into(), "engine".into(), cpu);
+        assert!(same_tts_execution(&settings, &next));
+        settings.speech.set_rvc_enabled(&model, true).unwrap();
+        next.speech.set_rvc_enabled(&model, true).unwrap();
+        assert!(!same_tts_execution(&settings, &next));
+        settings
+            .native_workers
+            .set("rvc-v2".into(), "engine".into(), cpu);
+        assert!(same_tts_execution(&settings, &next));
+        next.native_workers
+            .set("silero-tts".into(), "v5_ru".into(), cpu);
+        assert!(!same_tts_execution(&settings, &next));
+    }
+
     struct CountedTts(Arc<AtomicUsize>);
     impl TtsWorker for CountedTts {
         fn synthesize<'a>(
             &'a self,
             model: &'a SpeechModelReference,
             _speech: &'a SpeechSettings,
+            _inference: Option<&'a TtsInference>,
             _permit: &'a ServiceInferencePermit<'_>,
             text: Arc<str>,
             _options: VoiceOptions,

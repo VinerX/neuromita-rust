@@ -74,11 +74,9 @@ impl UpdaterJobs {
             })
     }
 
-    pub(super) async fn shutdown(&mut self) {
+    pub(super) async fn shutdown(&mut self, grace: std::time::Duration, publish: &impl Fn(Update)) {
         self.stop.cancel();
-        if self.busy() {
-            let _ = self.complete().await;
-        }
+        self.tasks.shutdown(grace, publish).await;
     }
 }
 
@@ -131,7 +129,13 @@ mod tests {
                 })
                 .is_none()
         );
-        jobs.shutdown().await;
+        let receipts = std::cell::RefCell::new(Vec::new());
+        jobs.shutdown(std::time::Duration::from_secs(5), &|u| {
+            receipts.borrow_mut().push(u)
+        })
+        .await;
+        assert!(matches!(receipts.borrow().as_slice(),
+            [Update::NativeUpdateChecked(id, Err(error))] if *id == first && error == "cancelled"));
         assert!(!jobs.busy());
         drop(jobs);
         assert!(token.is_cancelled());

@@ -92,12 +92,57 @@ impl RuntimeSnapshot {
     }
 }
 
+impl crate::audio::controller::AsrReadiness for tokio::sync::watch::Receiver<RuntimeSnapshot> {
+    fn is_ready(&self, model_id: &str, revision: &str) -> bool {
+        self.borrow()
+            .services
+            .get(&AiService::Asr)
+            .is_some_and(|status| {
+                status.phase == RuntimePhase::ModelReady
+                    && status.active_model.as_ref().is_some_and(|active| {
+                        active.plugin_id == model_id
+                            && active.asset_revision.as_deref() == Some(revision)
+                    })
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ai_runtime::native_model::{
         NativeBackend, NativeFailure, NativeModelSnapshot, NativePhase,
     };
+
+    #[test]
+    fn capture_admission_requires_live_asr_identity_and_revision() {
+        use crate::audio::controller::AsrReadiness;
+        let (updates, observed) = tokio::sync::watch::channel(RuntimeSnapshot::default());
+        assert!(!observed.is_ready("model", "v1"));
+        let set = |phase| {
+            updates.send_modify(|current| {
+                current.services.insert(
+                    AiService::Asr,
+                    ServiceRuntimeStatus {
+                        phase,
+                        active_model: Some(LoadedModel {
+                            plugin_id: "model".into(),
+                            asset_revision: Some("v1".into()),
+                        }),
+                        ..Default::default()
+                    },
+                );
+            });
+        };
+        set(RuntimePhase::Starting);
+        assert!(!observed.is_ready("model", "v1"));
+        set(RuntimePhase::ModelReady);
+        assert!(observed.is_ready("model", "v1"));
+        assert!(!observed.is_ready("other", "v1"));
+        assert!(!observed.is_ready("model", "v2"));
+        set(RuntimePhase::Failed);
+        assert!(!observed.is_ready("model", "v1"));
+    }
 
     #[test]
     fn native_projection_never_reports_failed_or_starting_model_as_ready() {

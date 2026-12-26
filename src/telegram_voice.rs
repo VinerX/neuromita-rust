@@ -23,6 +23,8 @@ pub enum TelegramError {
     InvalidCode,
     ExpiredCode,
     InvalidPassword,
+    PythonUnavailable,
+    TelethonUnavailable,
     Unavailable,
     Network,
     Timeout,

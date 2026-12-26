@@ -192,16 +192,13 @@ impl MessageHandler {
             .dialogue
             .roleplay_mode
             .for_speaker(message.character_id());
-        let voice_settings = settings.values.voice.clone();
-        let profile = message.character_id().runtime_profile();
-        let voice_enabled = profile.voice_enabled
-            && match message.source() {
-                RequestSource::Presenter
-                | RequestSource::Scheduler
-                | RequestSource::GameFollowUp => voice_settings.in_launcher,
-                RequestSource::Client(_) => voice_settings.in_launcher,
-                RequestSource::Game(_) => voice_settings.in_game,
-            };
+        let actor = message.character_id();
+        let profile = actor.runtime_profile();
+        let destination = if matches!(message.source(), RequestSource::Game(_)) {
+            VoiceDestination::Game
+        } else {
+            VoiceDestination::Launcher
+        };
         let prepared = tokio::select! {
             biased;
             _ = record.cancellation.cancelled() => { record.finish_cancelled(); return; }
@@ -242,12 +239,13 @@ impl MessageHandler {
                 return;
             }
         };
-        context.runtime_context = message.game_context().cloned().map(Arc::new);
-        let voice_options = voice_enabled.then_some(VoiceOptions {
-            voice: voice_settings.voice,
-            character: Some(record.snapshot().metadata.character_id),
-            volume: voice_settings.volume,
+        context.runtime_context = message.game_context().cloned().map(|mut runtime| {
+            if !settings.values.dialogue.game_master_enabled {
+                runtime.scene_directives = None;
+            }
+            Arc::new(runtime)
         });
+        let voice_options = destination.options(&settings, actor);
         let turn = context.turn;
         let mut acceptance = AcceptanceContext {
             retrieved_facts: Vec::new(),
@@ -258,7 +256,7 @@ impl MessageHandler {
             game: context.game_key,
             game_guard: context.game_guard,
             memory_capacity: settings.values.memory.eviction_policy(),
-            require_exact_timeline_prefix: settings.values.history_generation.mode
+            require_current_history: settings.values.history_generation.mode
                 != HistoryGenerationMode::Off
                 || settings.values.history_generation.limit_without_retrieval,
         };
@@ -286,12 +284,12 @@ impl MessageHandler {
             .filter(|_| !self.isolated_history && exact.is_none() && profile.knowledge_enabled)
             .cloned()
             .map(|source| (message.character_id(), source));
+        let turn_epoch = acceptance.turn.context_epoch;
         let context_invalidated = || async {
             if let Some(scope) = exact {
                 self.characters.wait_for_actor_change(owner, scope).await;
             } else {
-                context_epoch_changed(self.context_updates.clone(), acceptance.turn.context_epoch)
-                    .await;
+                context_epoch_changed(self.context_updates.clone(), turn_epoch).await;
             }
         };
         let mut topic = None;
@@ -365,13 +363,15 @@ impl MessageHandler {
                         let tail = history_policy.query_tail.unwrap_or(crate::settings::HistoryQueryTail {
                             messages: 0, ..Default::default()
                         });
-                        let (query, _) = LlmConversation::history_query(&context, &window, focus, Some(tail), question);
+                        let (query, _, budget) = LlmConversation::history_query(&context, &window, focus, Some(tail), question);
                         record.history_route(HistoryRoute::Private);
                         let mut trace = HistorySelection::new(history_policy, window.archived_count());
+                        trace.query_budget = Some(Box::new(budget));
                         let mut total_us = None;
+                        let retrieval = GenerationRetrieval::new(&context, &window, &query, history_policy);
                         let result = crate::knowledge::history_selection::timed(&mut total_us,
                             select_private_generation(&mut trace, |stage| record.retrieval_stage(Some(stage)),
-                                &self.knowledge, &context, &window, &query, history_policy, topic.as_mut())).await;
+                                &self.knowledge, retrieval, topic.as_mut())).await;
                         trace.timing.total_us = total_us;
                         record.retrieval_stage(None);
                         validate().await?;
@@ -430,9 +430,12 @@ impl MessageHandler {
                     }
                     let question = topic.as_ref().and_then(|topic| topic.previous_question());
                     let tail = history_policy.query_tail.or_else(|| question.map(|_| Default::default()));
-                    let (query, compact_history) = match history_window.as_ref() {
-                        Some(window) => LlmConversation::history_query(&context, window, focus, tail, question),
-                        None => (LlmConversation::memory_query(&context), None),
+                    let (query, compact_history, query_budget) = match history_window.as_ref() {
+                        Some(window) => {
+                            let (query, compact, budget) = LlmConversation::history_query(&context, window, focus, tail, question);
+                            (query, compact, Some(Box::new(budget)))
+                        }
+                        None => (LlmConversation::memory_query(&context), None, None),
                     };
                     let searchable = if history_policy.mode == HistoryGenerationMode::Off || history_policy.search_memory {
                         context.memories.as_slice()
@@ -457,11 +460,11 @@ impl MessageHandler {
                         record.history_route(if joint_search { HistoryRoute::Joint } else { HistoryRoute::Separate });
                         let mut trace = HistorySelection::new(history_policy, window.archived_count());
                         trace.timing = timing;
+                        trace.query_budget = query_budget;
                         if trace.archived == 0 { trace.outcome = Selection::EmptyArchive; }
                         if joint_semantic {
                             let joint = knowledge.select_joint_semantic_generation(
                                 retrieval,
-                                history_policy.mode.keyword(),
                                 topic.as_mut(),
                                 context.turn,
                                 &mut trace,
@@ -519,23 +522,25 @@ impl MessageHandler {
                                 )))?;
                                 reservation = joint.reservation;
                                 selected = joint.text;
-                            } else if let Some(evidence) = render_archived_history_evidence(
+                            } else {
+                                let evidence = render_archived_history_evidence(
                                 context.character_id, &context.view, window, &history_result,
                                 usize::from(history_policy.max_results),
                                 usize::from(history_policy.max_content_chars),
-                            ).map_err(|error| GenerationError::Retrieval(format!(
-                                "history evidence rejected: {error}"
-                            )))? {
-                                match &mut selected {
-                                    Some(text) => { text.push('\n'); text.push_str(&evidence); }
-                                    None => selected = Some(evidence),
+                                ).map_err(|error| GenerationError::Retrieval(format!(
+                                    "history evidence rejected: {error}"
+                                )))?;
+                                trace.separate_history(&history_result);
+                                if let Some(evidence) = evidence {
+                                    match &mut selected {
+                                        Some(text) => { text.push('\n'); text.push_str(&evidence); }
+                                        None => selected = Some(evidence),
+                                    }
                                 }
                             }
                         }
-                        if joint_search {
-                            trace.timing.total_us = Some(started.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
-                            game_selection = Some(trace);
-                        }
+                        trace.timing.total_us = Some(started.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
+                        game_selection = Some(trace);
                     }
                     drop(lease);
                     if let Some(source) = settings.values.document_generation.sources.get(&context.character_id) {
@@ -693,102 +698,6 @@ impl MessageHandler {
             let spoken = roleplay.speech(text);
             (!spoken.trim().is_empty()).then_some((options, spoken))
         });
-        let voice_attempted = speech.is_some();
-        let voice_result = match speech {
-            None => {
-                tracing::debug!("voice synthesis skipped");
-                Ok(None)
-            }
-            Some((options, text)) => {
-                if !record.generating_voice() {
-                    self.finish_dataset_outcome(
-                        &record,
-                        &capture,
-                        None,
-                        SampleOutcome::CancelledBeforeAccept,
-                    );
-                    record.finish_cancelled();
-                    return;
-                }
-                tracing::info!("voice synthesis started");
-                let voice = Arc::clone(&self.voice);
-                let mut voice_task =
-                    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                        voice.synthesize(text, options).await
-                    }));
-                let result = tokio::select! {
-                    biased;
-                    _ = record.cancellation.cancelled() => {
-                        voice_task.abort();
-                        let _ = voice_task.await;
-                        self.finish_dataset_outcome(
-                            &record,
-                            &capture,
-                            None,
-                            SampleOutcome::CancelledBeforeAccept,
-                        );
-                        record.finish_cancelled();
-                        return;
-                    }
-                    _ = stop.cancelled() => {
-                        voice_task.abort();
-                        let _ = voice_task.await;
-                        self.finish_dataset_outcome(
-                            &record,
-                            &capture,
-                            None,
-                            SampleOutcome::CancelledBeforeAccept,
-                        );
-                        record.cancel_with_reason(CancelReason::Shutdown);
-                        record.finish_cancelled();
-                        return;
-                    }
-                    _ = selection_changed(self.selection_updates.clone(), acceptance.turn.selection) => {
-                        voice_task.abort();
-                        let _ = voice_task.await;
-                        self.finish_dataset_outcome(
-                            &record,
-                            &capture,
-                            None,
-                            SampleOutcome::CancelledBeforeAccept,
-                        );
-                        record.cancel_with_reason(CancelReason::SelectionChanged);
-                        record.finish_cancelled();
-                        return;
-                    }
-                    _ = context_invalidated() => {
-                        voice_task.abort();
-                        let _ = voice_task.await;
-                        self.finish_dataset_outcome(
-                            &record,
-                            &capture,
-                            None,
-                            SampleOutcome::CancelledBeforeAccept,
-                        );
-                        record.cancel_with_reason(CancelReason::ContextChanged);
-                        record.finish_cancelled();
-                        return;
-                    }
-                    result = &mut voice_task => result,
-                };
-                match result {
-                    Ok(Ok(audio)) => {
-                        tracing::info!(bytes = audio.bytes.len(), "voice synthesis completed");
-                        Ok(Some(audio))
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!("voice synthesis failed; see request diagnostics");
-                        Err(error)
-                    }
-                    Err(error) => Err(VoiceError::Generation(format!(
-                        "voice worker stopped: {error}"
-                    ))),
-                }
-            }
-        };
-        if voice_attempted {
-            record.voice_finished();
-        }
         if !record.begin_accepting() {
             self.finish_dataset_outcome(
                 &record,
@@ -799,10 +708,7 @@ impl MessageHandler {
             record.finish_cancelled();
             return;
         }
-        let (audio, voice_error) = match voice_result {
-            Ok(audio) => (audio, None),
-            Err(error) => (None, Some(error)),
-        };
+        let turn_selection = acceptance.turn.selection;
         let mut accepted = match character
             .accept(id, acceptance, proposed, message.audience().clone())
             .await
@@ -813,16 +719,6 @@ impl MessageHandler {
                     .lock()
                     .expect("topic mailbox")
                     .accept(turn, event_id, topic);
-                self.finish_dataset_outcome(
-                    &record,
-                    &capture,
-                    Some(event_id),
-                    if voice_error.is_some() {
-                        SampleOutcome::AcceptedVoiceFailed
-                    } else {
-                        SampleOutcome::Accepted
-                    },
-                );
                 response
             }
             Err(error) => {
@@ -854,6 +750,88 @@ impl MessageHandler {
         {
             tracing::warn!(%error, "game follow-up reaction was not admitted");
         }
+        let same_target = |current: &crate::settings::SettingsSnapshot| {
+            destination.current(actor, &settings, current)
+        };
+        let speech = speech.and_then(|(options, text)| {
+            let updates = self.admission.upgrade()?.observe_delivery_settings()?;
+            let active = same_target(&updates.borrow());
+            active.then_some((options, text, updates))
+        });
+        let voice_attempted = speech.is_some();
+        let voice_result = match speech {
+            None => {
+                tracing::debug!("voice synthesis skipped");
+                Ok(None)
+            }
+            Some((options, text, mut updates)) => {
+                record.generating_voice(accepted.event_id);
+                tracing::info!("voice synthesis started");
+                let voice = Arc::clone(&self.voice);
+                let mut voice_task =
+                    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                        voice.synthesize(text, options).await
+                    }));
+                let result = tokio::select! {
+                    biased;
+                    _ = record.cancellation.cancelled() => None,
+                    _ = stop.cancelled() => {
+                        record.cancel_with_reason(CancelReason::Shutdown);
+                        None
+                    }
+                    _ = selection_changed(self.selection_updates.clone(), turn_selection) => {
+                        record.cancel_with_reason(CancelReason::SelectionChanged);
+                        None
+                    }
+                    _ = context_invalidated() => {
+                        record.cancel_with_reason(CancelReason::ContextChanged);
+                        None
+                    }
+                    _ = updates.wait_for(|current| !same_target(current)) => None,
+                    result = &mut voice_task => Some(result),
+                };
+                match result {
+                    None => {
+                        voice_task.abort();
+                        let _ = voice_task.await;
+                        Ok(None)
+                    }
+                    Some(_) if !same_target(&updates.borrow()) => Ok(None),
+                    Some(result) => match result {
+                        Ok(Ok(audio)) => {
+                            tracing::info!(bytes = audio.bytes.len(), "voice synthesis completed");
+                            Ok(Some(audio))
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!("voice synthesis failed; see request diagnostics");
+                            Err(error)
+                        }
+                        Err(error) => Err(VoiceError::Generation(format!(
+                            "voice worker stopped: {error}"
+                        ))),
+                    },
+                }
+            }
+        };
+        let voice_result = if voice_attempted && record.voice_finished() {
+            Ok(None)
+        } else {
+            voice_result
+        };
+        let (audio, voice_error) = match voice_result {
+            Ok(audio) => (audio, None),
+            Err(error) => (None, Some(error)),
+        };
+        self.finish_dataset_outcome(
+            &record,
+            &capture,
+            Some(accepted.event_id),
+            if voice_error.is_some() {
+                SampleOutcome::AcceptedVoiceFailed
+            } else {
+                SampleOutcome::Accepted
+            },
+        );
         accepted.audio = audio;
         let outcome = match voice_error {
             Some(error) => RequestOutcome::VoiceGenerationFailed {

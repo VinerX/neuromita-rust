@@ -109,6 +109,11 @@ pub(in crate::desktop) fn microphone_button(
     active: bool,
     toggle: TxHandler,
 ) -> El {
+    let title = if active {
+        title
+    } else {
+        format!("{title} (VAD)")
+    };
     icon_button(key, title, '\u{f130}', 32.0, enabled, active)
         .on_press(toggle)
         .build()

@@ -1,9 +1,12 @@
-use super::contracts::Update;
+use super::{
+    contracts::Update,
+    receipt_task::{ReceiptKey, ReceiptTask},
+};
 use neuromita::{
     game_link::{BeatCacheView, GameLinkHandle},
     music::batch::BatchSummary,
 };
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -13,12 +16,23 @@ type Outcome = (
     Result<BeatCacheView, String>,
 );
 
-struct ActiveBeat {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BeatOperation {
     ticket: Uuid,
     index: bool,
+}
+
+impl ReceiptKey for BeatOperation {
+    fn failed(self, reason: String) -> Update {
+        BeatJobs::rejection(self.ticket, self.index, reason)
+    }
+}
+
+struct ActiveBeat {
+    ticket: Uuid,
     cancel: CancellationToken,
     progress: watch::Receiver<Progress>,
-    task: JoinHandle<Outcome>,
+    task: ReceiptTask<BeatOperation>,
 }
 
 pub(super) struct BeatJobs {
@@ -67,7 +81,7 @@ impl BeatJobs {
         None
     }
 
-    fn rejection(ticket: Uuid, index: bool, error: String) -> Update {
+    pub(super) fn rejection(ticket: Uuid, index: bool, error: String) -> Update {
         Update::BeatFinished(ticket, index.then(|| Err(error.clone())), Err(error))
     }
 
@@ -80,13 +94,15 @@ impl BeatJobs {
         debug_assert!(self.active.is_none());
         let cancel = self.stop.child_token();
         let (send, progress) = watch::channel(None);
-        let task = tokio::task::spawn_blocking({
+        let task = ReceiptTask::blocking(BeatOperation { ticket, index }, {
             let cancel = cancel.clone();
-            move || work(cancel, send)
+            move || {
+                let (result, view) = work(cancel, send);
+                Update::BeatFinished(ticket, result, view)
+            }
         });
         self.active = Some(ActiveBeat {
             ticket,
-            index,
             cancel,
             progress,
             task,
@@ -94,10 +110,10 @@ impl BeatJobs {
     }
 
     pub(super) fn cancel(&self, ticket: Uuid) {
-        if let Some(active) = &self.active {
-            if active.ticket == ticket {
-                active.cancel.cancel();
-            }
+        if let Some(active) = &self.active
+            && active.ticket == ticket
+        {
+            active.cancel.cancel();
         }
     }
 
@@ -114,21 +130,18 @@ impl BeatJobs {
                 }
                 // The worker has closed its progress channel. Wait for the same task;
                 // a closed watch must not starve completion in the outer select.
-                (&mut active.task).await
+                active.task.complete().await
             }
-            result = &mut active.task => result,
+            result = active.task.complete() => result,
         };
-        let active = self.active.take().expect("admitted beat operation");
-        Some(match result {
-            Ok((result, view)) => Update::BeatFinished(active.ticket, result, view),
-            Err(error) => Self::rejection(active.ticket, active.index, error.to_string()),
-        })
+        self.active = None;
+        result
     }
 
-    pub(super) async fn shutdown(&mut self) {
+    pub(super) async fn shutdown(&mut self, grace: std::time::Duration, publish: &impl Fn(Update)) {
         self.stop.cancel();
-        if let Some(active) = self.active.take() {
-            let _ = active.task.await;
+        if let Some(mut active) = self.active.take() {
+            active.task.shutdown(grace, publish).await;
         }
     }
 }
@@ -217,7 +230,14 @@ mod tests {
             send.send(()).unwrap();
             (None, Err("fixture".into()))
         });
-        jobs.shutdown().await;
+        let receipts = std::cell::RefCell::new(Vec::new());
+        jobs.shutdown(std::time::Duration::from_secs(5), &|u| {
+            receipts.borrow_mut().push(u)
+        })
+        .await;
+        assert!(
+            matches!(receipts.borrow().as_slice(), [Update::BeatFinished(id, None, Err(_))] if *id == first)
+        );
         assert!(receive.try_recv().is_ok());
         assert!(!jobs.busy());
         assert!(!stop.is_cancelled());

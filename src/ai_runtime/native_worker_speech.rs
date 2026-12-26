@@ -15,6 +15,98 @@ use super::{
     voice_set::{ReferenceKind, ResolvedAudioReference},
 };
 
+pub(super) use crate::settings::speech_input::TtsInference;
+
+#[test]
+fn tts_inference_restores_actor_pitch_and_model_parameters_after_restart() {
+    use crate::{
+        ai_runtime::AiService::Tts,
+        identity::CharacterId::{Crazy, Kind},
+        settings::{
+            AppSettings, InferenceParameter, SileroVoice, SpeechModelReference, WorkerInferenceEdit,
+        },
+    };
+    let mut profile = AppSettings::initial_profile();
+    let ru = SpeechModelReference::rust("v5_ru", "silero-tts");
+    let en = SpeechModelReference::rust("v3_en", "silero-tts");
+    let f5 = SpeechModelReference::rust("f5_tts_ru", "f5-tts");
+    let voice = SileroVoice {
+        speaker: "aidar".into(),
+        pitch: -6,
+    };
+    profile
+        .worker_inference
+        .edit(
+            "silero-tts",
+            "v5_ru",
+            WorkerInferenceEdit::SileroVoice(Kind, voice.clone()),
+        )
+        .unwrap();
+    profile.speech.select_model(Tts, Some(ru.clone())).unwrap();
+    let resolve = |profile: &AppSettings| TtsInference::resolve(profile, Some(Kind)).unwrap();
+    assert_eq!(resolve(&profile).pitch(), 0);
+    profile.speech.set_rvc_enabled(&ru, true).unwrap();
+    assert_eq!(resolve(&profile), TtsInference::Silero(voice.clone()));
+    profile
+        .worker_inference
+        .edit(
+            "silero-tts",
+            "v5_ru",
+            WorkerInferenceEdit::SileroVoice(
+                Crazy,
+                SileroVoice {
+                    speaker: "baya".into(),
+                    pitch: 7,
+                },
+            ),
+        )
+        .unwrap();
+    assert_eq!(resolve(&profile), TtsInference::Silero(voice.clone()));
+    profile.speech.select_model(Tts, Some(en.clone())).unwrap();
+    profile.speech.tts.local_language = "en".into();
+    let english = resolve(&profile);
+    assert!(
+        matches!(&english, TtsInference::Silero(v) if v.speaker.starts_with("en_") && v.pitch == 0)
+    );
+    profile.speech.select_model(Tts, Some(f5.clone())).unwrap();
+    for (field, value) in [
+        (InferenceParameter::Steps, 24),
+        (InferenceParameter::Seed, 81),
+    ] {
+        profile
+            .worker_inference
+            .edit(
+                "f5-tts",
+                "f5_tts_ru",
+                WorkerInferenceEdit::Parameter(field, value),
+            )
+            .unwrap();
+    }
+    let mut loaded: AppSettings =
+        serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
+    assert_eq!(
+        resolve(&loaded),
+        TtsInference::Diffusion {
+            steps: 24,
+            seed: 81
+        }
+    );
+    loaded.speech.select_model(Tts, Some(ru)).unwrap();
+    assert_eq!(loaded.speech.tts.local_language, "ru");
+    assert_eq!(resolve(&loaded), TtsInference::Silero(voice));
+    loaded.speech.select_model(Tts, Some(en)).unwrap();
+    assert_eq!(loaded.speech.tts.local_language, "en");
+    assert_eq!(resolve(&loaded), english);
+    loaded.speech.select_model(Tts, Some(f5)).unwrap();
+    assert_eq!(
+        resolve(&loaded),
+        TtsInference::Diffusion {
+            steps: 24,
+            seed: 81
+        }
+    );
+}
+
 pub(super) struct IndexedSpeechSession {
     worker: Mutex<Option<IndexedWorkerSession>>,
     choice: NativeRevisionChoice,
@@ -230,7 +322,7 @@ impl IndexedSpeechSession {
         &self,
         request: NativeSynthesisRequest<'_>,
         reference: Option<ResolvedAudioReference>,
-        options: &crate::settings::WorkerInferenceOptions,
+        inference: &TtsInference,
     ) -> Result<AudioArtifact, String> {
         self.check(request.model_id, request.source_key)?;
         if request.text.is_empty()
@@ -242,28 +334,26 @@ impl IndexedSpeechSession {
         }
         let mut guard = self.worker.lock().await;
         let worker = guard.as_mut().ok_or("Indexed TTS worker stopped")?;
-        use crate::settings::InferenceParameter;
-        let (result, sample_rate, version, output) = match self.family.as_str() {
-            "silero-tts" => {
-                let voice = request
-                    .character
-                    .map(|character| options.voice(request.model_id, character))
-                    .unwrap_or_default();
+        let (result, sample_rate, version, output) = match inference {
+            TtsInference::Silero(voice) => {
                 let (speaker, rate) = worker.silero_source_speaker(&voice.speaker).await?;
                 let payload = json!({"silero_version":1,"input":{"kind":"text","text":request.text},"speaker":speaker,"sample_rate":rate});
                 (worker.infer(payload).await, rate, "silero_version", "audio")
             }
-            "fish-speech-1.5" | "f5-tts" | "omnivoice" => {
+            TtsInference::Fish { .. } | TtsInference::Diffusion { .. } => {
                 let reference = reference.ok_or("VoiceSet reference audio is missing")?;
                 let mut payload = json!({"tts_version":1,"text":request.text,"reference_text":reference.transcript});
-                let rate = if self.family == "fish-speech-1.5" {
-                    payload["max_new_tokens"] =
-                        json!(options.value(InferenceParameter::TokenLimit));
-                    44100
-                } else {
-                    payload["steps"] = json!(options.value(InferenceParameter::Steps));
-                    payload["seed"] = json!(options.value(InferenceParameter::Seed));
-                    24000
+                let rate = match inference {
+                    TtsInference::Fish { token_limit } => {
+                        payload["max_new_tokens"] = json!(token_limit);
+                        44100
+                    }
+                    TtsInference::Diffusion { steps, seed } => {
+                        payload["steps"] = json!(steps);
+                        payload["seed"] = json!(seed);
+                        24000
+                    }
+                    TtsInference::Silero(_) => unreachable!(),
                 };
                 (
                     worker.infer_wav(payload, "reference", &reference.wav).await,
@@ -272,7 +362,6 @@ impl IndexedSpeechSession {
                     "output",
                 )
             }
-            _ => return Err("No indexed TTS adapter for this package".into()),
         };
         self.observed.send_replace(worker.snapshot());
         let result = result?;
@@ -381,16 +470,15 @@ impl IndexedSpeechSession {
             if worker.snapshot().phase != super::native_model::NativePhase::Failed {
                 worker.invalidate_asr_stream().await;
             }
-        } else if result.is_err() {
-            if tokio::time::timeout(
+        } else if result.is_err()
+            && tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 worker.asr_stream_command("stream_cancel", json!({"stream_id":id})),
             )
             .await
             .map_or(true, |result| result.is_err())
-            {
-                worker.invalidate_asr_stream().await;
-            }
+        {
+            worker.invalidate_asr_stream().await;
         }
         self.observed.send_replace(worker.snapshot());
         result

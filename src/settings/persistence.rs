@@ -9,6 +9,11 @@ pub enum SettingsDomain {
 
 macro_rules! domains {
     ($($domain:ident => [$($field:ident),+]),+ $(,)?) => {
+        macro_rules! section_domain {
+            $($(($field) => { $crate::settings::SettingsDomain::$domain };)+)+
+        }
+        pub(super) use section_domain;
+
         impl SettingsDomain {
             const ALL: &[Self] = &[$(Self::$domain),+];
             fn differs(self, a: &AppSettings, b: &AppSettings) -> bool {
@@ -40,6 +45,23 @@ impl SettingsDomain {
 }
 
 impl SettingsOwner {
+    /// A partial publication may have saved this entire domain despite a failure elsewhere.
+    pub(crate) async fn flush_domain(&self, domain: SettingsDomain) -> Result<(), SettingsError> {
+        match self.flush().await {
+            Err(_) if matches!(self.persistence_for(domain)?, PersistenceState::Saved(_)) => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(crate) async fn replace_and_flush<T: SettingsSection>(
+        &self,
+        revision: u64,
+        value: T,
+    ) -> Result<(), SettingsError> {
+        self.replace(revision, value)?;
+        self.flush_domain(T::DOMAIN).await
+    }
+
     pub(crate) fn persistence_for(
         &self,
         domain: SettingsDomain,
@@ -220,6 +242,88 @@ mod tests {
             }
             self.store.save(value)
         }
+    }
+
+    #[tokio::test]
+    async fn presenter_acknowledges_saved_preferences_while_device_and_full_flush_fail() {
+        let repository = Arc::new(RefuseDevice::default());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        lifecycle.persist().await.unwrap();
+        let owner = lifecycle.owner();
+        let presenter = crate::presentation::SettingsPresenter::for_test(owner.clone());
+        repository.fail.store(true, Ordering::SeqCst);
+        owner
+            .edit::<SpeechSettings>(|s| s.asr.device_id = "test-mic".into())
+            .unwrap();
+        let (saved, publication) = tokio::join!(
+            biased;
+            presenter.interface.save_language(Language::English),
+            lifecycle.persist()
+        );
+        assert!(publication.is_err());
+        saved.unwrap();
+        assert!(owner.flush_domain(SettingsDomain::Machine).await.is_err());
+        assert!(owner.flush().await.is_err());
+        assert_eq!(
+            repository.load().unwrap().settings.interface.language,
+            Language::English
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_import_rejects_stale_hardware_and_retries_all_domains_together() {
+        let repository = Arc::new(RefuseDevice::default());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        lifecycle.persist().await.unwrap();
+        let baseline = repository.load().unwrap();
+        let owner = lifecycle.owner();
+        let mut incoming = baseline.clone();
+        incoming.settings.interface.language = Language::English;
+        incoming.settings.speech.asr.pause_while_speaking =
+            !baseline.settings.speech.asr.pause_while_speaking;
+        let transfer = SettingsTransfer::new(incoming).unwrap();
+        let edited = owner
+            .edit::<SpeechSettings>(|s| s.asr.device_id = "test-mic".into())
+            .unwrap();
+        assert!(matches!(
+            owner.import(baseline.revision, transfer.clone()),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert_eq!(
+            owner.snapshot_all().unwrap().values.interface,
+            baseline.settings.interface
+        );
+        let applied = owner.import(edited.revision, transfer).unwrap();
+        assert_eq!(applied.revision, edited.revision + 1);
+        assert_eq!(applied.values.speech.asr.device_id, "test-mic");
+        assert_eq!(applied.values.interface.language, Language::English);
+        assert_ne!(
+            applied.values.speech.asr.pause_while_speaking,
+            baseline.settings.speech.asr.pause_while_speaking
+        );
+        repository.fail.store(true, Ordering::SeqCst);
+        assert!(lifecycle.persist().await.is_err());
+        assert_eq!(repository.load().unwrap(), baseline);
+        assert!(
+            owner
+                .flush_domain(SettingsDomain::Preferences)
+                .await
+                .is_err()
+        );
+        repository.fail.store(false, Ordering::SeqCst);
+        owner.request_save().unwrap();
+        lifecycle.persist().await.unwrap();
+        assert_eq!(repository.load().unwrap().settings, applied.values);
     }
 
     #[tokio::test]

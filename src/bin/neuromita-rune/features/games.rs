@@ -50,6 +50,7 @@ impl WindowState {
     pub fn character(&self) -> Option<CharacterId> {
         self.scope.map(|scope| scope.character)
     }
+    #[cfg(test)]
     pub fn pending(&self) -> Option<Uuid> {
         self.pending
     }

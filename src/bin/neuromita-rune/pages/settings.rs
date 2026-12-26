@@ -8,6 +8,7 @@ use super::super::{
     strings as tr,
     theme::*,
 };
+use super::standard::ControlToggle;
 use neuromita::localization::i18n;
 use neuromita::{
     ai_runtime::AiService,
@@ -141,7 +142,7 @@ fn tabs(s: &State, nav: &SettingsNavigation) -> El {
                                 .scroll_x()
                                 .on_layout_tx(move |s: &mut State, _, tx| {
                                     if s.admits_mount(lease) {
-                                        tx.scroll_into_view(&format!(
+                                        tx.scroll_into_view(format!(
                                             "settings-tab-{}",
                                             active.key()
                                         ));
@@ -262,26 +263,23 @@ pub(super) fn structured_display(s: &State, v: &AppSettings, key_prefix: &str) -
 
 pub(super) fn chat_visibility(s: &State, v: &AppSettings, key: &str, timestamps: bool) -> El {
     let presentation = v.interface.chat_presentation;
-    let ru = s.locale.as_str() == "ru";
     let (title, on, action) = if timestamps {
         let observed = presentation.show_timestamps;
         (
-            if ru {
-                "Показывать метки времени"
-            } else {
-                "Show timestamps"
-            },
+            s.t(i18n(
+                "rune.display-options.show-timestamps",
+                "Показывать метки времени",
+            )),
             observed,
             ControlEdit::ChatTimestamps { observed },
         )
     } else {
         let observed = presentation.show_system_messages;
         (
-            if ru {
-                "Показывать системные сообщения"
-            } else {
-                "Show system messages"
-            },
+            s.t(i18n(
+                "rune.display-options.show-system-messages",
+                "Показывать системные сообщения",
+            )),
             observed,
             ControlEdit::ChatSystem { observed },
         )
@@ -297,11 +295,11 @@ pub(super) fn chat_visibility(s: &State, v: &AppSettings, key: &str, timestamps:
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(sk::ink(title).wrap()),
+                .child(sk::ink(title.clone()).wrap()),
         )
         .child(sk::switch_control(
             key,
-            title.into(),
+            title,
             on,
             s.standard_editable() && binding.is_some(),
             move |s| s.chat_visibility_at(binding, action),
@@ -399,13 +397,15 @@ fn general(s: &State, v: &AppSettings) -> El {
         let on = tab.visible(Some(v));
         visibility = visibility.child(super::standard::control_toggle(
             s,
-            &format!("settings-visible-{}", tab.key()),
-            s.t(tab.title()),
-            None,
-            on,
-            true,
-            StandardSurface::Visibility,
-            ControlEdit::Visibility { area, observed: on },
+            ControlToggle {
+                key: &format!("settings-visible-{}", tab.key()),
+                title: s.t(tab.title()),
+                description: None,
+                on,
+                enabled: true,
+                surface: StandardSurface::Visibility,
+                edit: ControlEdit::Visibility { area, observed: on },
+            },
         ));
     }
     let saved = match s.settings.as_ref().map(|v| &v.persistence) {
@@ -450,26 +450,30 @@ fn general(s: &State, v: &AppSettings) -> El {
                 .gap(12.0)
                 .child(super::standard::control_toggle(
                     s,
-                    "settings-hide-private",
-                    s.t(tr::ref_settings_general_hide_private()),
-                    Some(s.t(tr::ref_settings_general_hide_private_note())),
-                    v.interface.hide_private,
-                    true,
-                    StandardSurface::Privacy,
-                    ControlEdit::HidePrivate {
-                        observed: v.interface.hide_private,
+                    ControlToggle {
+                        key: "settings-hide-private",
+                        title: s.t(tr::ref_settings_general_hide_private()),
+                        description: Some(s.t(tr::ref_settings_general_hide_private_note())),
+                        on: v.interface.hide_private,
+                        enabled: true,
+                        surface: StandardSurface::Privacy,
+                        edit: ControlEdit::HidePrivate {
+                            observed: v.interface.hide_private,
+                        },
                     },
                 ))
                 .child(super::standard::control_toggle(
                     s,
-                    "settings-request-archive",
-                    s.t(tr::request_archive_title()),
-                    Some(s.t(tr::request_archive_note())),
-                    v.request_archive.enabled,
-                    true,
-                    StandardSurface::Privacy,
-                    ControlEdit::RequestArchive {
-                        observed: v.request_archive.enabled,
+                    ControlToggle {
+                        key: "settings-request-archive",
+                        title: s.t(tr::request_archive_title()),
+                        description: Some(s.t(tr::request_archive_note())),
+                        on: v.request_archive.enabled,
+                        enabled: true,
+                        surface: StandardSurface::Privacy,
+                        edit: ControlEdit::RequestArchive {
+                            observed: v.request_archive.enabled,
+                        },
                     },
                 ))
                 .child(archive_retention(s, v)),
@@ -495,45 +499,47 @@ fn general(s: &State, v: &AppSettings) -> El {
                 .gap(10.0)
                 .child(super::standard::control_toggle(
                     s,
-                    "settings-general-launcher-voice",
-                    s.t(tr::ref_settings_voice_launcher()),
-                    None,
-                    v.voice.in_launcher,
-                    true,
-                    StandardSurface::Chat,
-                    ControlEdit::ChatVoice {
-                        observed: v.voice.in_launcher,
+                    ControlToggle {
+                        key: "settings-general-launcher-voice",
+                        title: s.t(tr::ref_settings_voice_launcher()),
+                        description: None,
+                        on: v.voice.in_launcher,
+                        enabled: true,
+                        surface: StandardSurface::Chat,
+                        edit: ControlEdit::ChatVoice {
+                            observed: v.voice.in_launcher,
+                        },
                     },
                 ))
                 .child(super::standard::control_toggle(
                     s,
-                    "settings-general-game-voice",
-                    s.t(tr::ref_settings_voice_game()),
-                    None,
-                    v.voice.in_game,
-                    true,
-                    StandardSurface::Chat,
-                    ControlEdit::GameVoice {
-                        observed: v.voice.in_game,
+                    ControlToggle {
+                        key: "settings-general-game-voice",
+                        title: s.t(tr::ref_settings_voice_game()),
+                        description: None,
+                        on: v.voice.in_game,
+                        enabled: true,
+                        surface: StandardSurface::Chat,
+                        edit: ControlEdit::GameVoice {
+                            observed: v.voice.in_game,
+                        },
                     },
                 ))
                 .child(super::standard::number(
                     s,
                     super::super::standard_state::Number::ChatFont,
-                    if s.locale.as_str() == "ru" {
-                        "Размер шрифта чата".into()
-                    } else {
-                        "Chat font size".into()
-                    },
+                    s.t(i18n(
+                        "rune.display-options.chat-font-size",
+                        "Размер шрифта чата",
+                    )),
                 ))
                 .child(super::standard::number(
                     s,
                     super::super::standard_state::Number::BubbleWidth,
-                    if s.locale.as_str() == "ru" {
-                        "Макс. ширина пузыря (0 = без ограничения)".into()
-                    } else {
-                        "Max bubble width (0 = unlimited)".into()
-                    },
+                    s.t(i18n(
+                        "rune.display-options.max-bubble-width-0-unlimited",
+                        "Макс. ширина пузыря (0 = без ограничения)",
+                    )),
                 ))
                 .child(chat_visibility(s, v, "settings-chat-timestamps", true))
                 .child(chat_visibility(s, v, "settings-chat-system", false))
@@ -780,11 +786,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
     let scope = s.voice_scope();
     let navigation_scope = s.voice_surface_scope();
     let methods = RadioGroup::new("settings-voice-methods")
-        .label(if s.locale.as_str() == "ru" {
-            "Способ озвучки"
-        } else {
-            "Voice backend"
-        })
+        .label(s.t(i18n("rune.display-options.voice-backend", "Способ озвучки")))
         .orientation(rune::Orientation::Horizontal)
         .disabled(scope.is_none())
         .container(

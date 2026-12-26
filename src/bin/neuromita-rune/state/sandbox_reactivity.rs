@@ -198,11 +198,22 @@ fn sandbox_read_only_request_context_follows_the_visible_assistant_reply() {
 
     state.sandbox_diagnostics();
 
+    let Command::DiagnosticView(actual_origin, ticket, Some(id)) = commands.try_recv().unwrap()
+    else {
+        panic!("expected a scoped reply")
+    };
     assert!(
-        matches!(commands.try_recv().unwrap(), Command::DiagnosticView(actual_origin, _, Some(id))
-        if actual_origin == origin && id.request == expected && id.author == CharacterId::Kind && id.live_selection.is_some())
+        actual_origin == origin
+            && id.request == expected
+            && id.author == CharacterId::Kind
+            && id.live_selection.is_some()
     );
     assert!(state.sandbox_ui.diagnostics.open);
+    let mut cleared = snapshot(2, 4, vec![], vec![]);
+    cleared.read_only = true;
+    state.observe_conversation(origin, cleared).unwrap();
+    assert!(!state.sandbox_ui.diagnostics.open);
+    assert!(!state.apply(Update::DiagnosticView(origin, ticket, None)));
 }
 
 #[test]
@@ -216,13 +227,15 @@ fn sandbox_shows_last_reply_context_tokens_without_opening_debug() {
     state.navigate(Page::Sandbox);
     let origin = state.origin().unwrap();
     let mut next = snapshot(1, 1, vec![], vec![message(1, MessageRole::Assistant)]);
-    let mut usage = neuromita::request::UsageTrace::default();
-    usage.actual = Some(neuromita::request::ActualUsage {
-        input_tokens: Some(1234),
-        output_tokens: Some(56),
-        total_tokens: Some(1290),
-        cached_input_tokens: Some(700),
-    });
+    let usage = neuromita::request::UsageTrace {
+        actual: Some(neuromita::request::ActualUsage {
+            input_tokens: Some(1234),
+            output_tokens: Some(56),
+            total_tokens: Some(1290),
+            cached_input_tokens: Some(700),
+        }),
+        ..Default::default()
+    };
     next.latest_usage = Some(usage);
     assert!(state.observe_conversation(origin, next).is_some());
     let mut rt = Runtime::new(
@@ -1074,6 +1087,7 @@ fn game_request_progress_tracks_text_and_voice_without_sandbox_actions() {
             game,
             ProcessingStage::GeneratingVoice {
                 text: "Ответ".into(),
+                event_id: EventId::new(),
             },
             true,
         ),

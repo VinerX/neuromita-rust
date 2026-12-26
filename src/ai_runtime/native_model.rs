@@ -28,6 +28,7 @@ const MAX_INLINE_PCM_SAMPLES: u64 = 160_000;
 const MAX_SPEECH_FRAME_BYTES: usize = 24 * 1024 * 1024;
 const MAX_WORKER_ERROR_CHARS: usize = 2048;
 pub(crate) const WORKER_PRECOMPILE_DEADLINE: Duration = Duration::from_secs(180);
+const EXTENDED_SPEECH_DEADLINE: Duration = Duration::from_secs(180);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 pub use crate::ai_contract::NativeBackend;
@@ -298,10 +299,10 @@ async fn drain_worker_stderr(mut stderr: ChildStderr, summary: Arc<Mutex<WorkerS
     loop {
         match stderr.read(&mut buffer).await {
             Ok(0) | Err(_) => {
-                if let Ok(mut summary) = summary.lock() {
-                    if summary.len > 0 {
-                        summary.finish_line();
-                    }
+                if let Ok(mut summary) = summary.lock()
+                    && summary.len > 0
+                {
+                    summary.finish_line();
                 }
                 break;
             }
@@ -387,6 +388,22 @@ pub struct NativeModelProcess {
     stderr: Arc<Mutex<WorkerStderr>>,
 }
 
+// A dropped request may have written a partial frame or left a reply in stdout.
+struct PendingExchange<'a> {
+    process: &'a mut NativeModelProcess,
+    completed: bool,
+}
+
+impl Drop for PendingExchange<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.process.phase = NativePhase::Failed;
+            self.process.last_failure = Some(NativeFailure::Protocol);
+            let _ = self.process.child.start_kill();
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum VendorWorkerContract {
     Beats,
@@ -417,15 +434,36 @@ fn worker_deadline(
         }
         ("warmup", Some(VendorWorkerContract::Rvc))
         | ("warmup" | "infer", Some(VendorWorkerContract::F5)) => {
-            request_timeout.max(Duration::from_secs(180))
+            request_timeout.max(EXTENDED_SPEECH_DEADLINE)
+        }
+        ("infer", Some(VendorWorkerContract::Rvc)) if backend == NativeBackend::Cpu => {
+            request_timeout.max(EXTENDED_SPEECH_DEADLINE)
         }
         ("warmup" | "infer", Some(VendorWorkerContract::FishSpeech))
             if backend == NativeBackend::Trt =>
         {
-            request_timeout.max(Duration::from_secs(180))
+            request_timeout.max(EXTENDED_SPEECH_DEADLINE)
         }
         _ => request_timeout,
     }
+}
+
+#[test]
+fn cpu_voice_conversion_uses_the_extended_inference_budget_only_when_needed() {
+    let ordinary = Duration::from_secs(45);
+    let deadline = |cmd, backend, timeout| {
+        worker_deadline(cmd, Some(VendorWorkerContract::Rvc), backend, timeout)
+    };
+    assert_eq!(
+        deadline("infer", NativeBackend::Cpu, ordinary),
+        EXTENDED_SPEECH_DEADLINE
+    );
+    let longer = EXTENDED_SPEECH_DEADLINE + Duration::from_secs(1);
+    assert_eq!(deadline("infer", NativeBackend::Cpu, longer), longer);
+    for backend in [NativeBackend::Wgpu, NativeBackend::Cuda] {
+        assert_eq!(deadline("infer", backend, ordinary), ordinary);
+    }
+    assert_eq!(deadline("status", NativeBackend::Cpu, ordinary), ordinary);
 }
 
 #[test]
@@ -893,11 +931,15 @@ impl NativeModelProcess {
             session_id = %self.session_id, %request_id, model = %self.launch.model_id,
             backend = self.launch.backend.as_str(), command, ?stream_id, ?packet_index, ?pcm_transport, deadline_ms = deadline.as_millis() as u64);
         use tracing::Instrument as _;
+        let mut pending = PendingExchange {
+            process: self,
+            completed: false,
+        };
         let result = timeout(
             deadline,
             exchange(
-                &mut self.stdin,
-                &mut self.stdout,
+                &mut pending.process.stdin,
+                &mut pending.process.stdout,
                 command,
                 payload,
                 limit,
@@ -906,8 +948,10 @@ impl NativeModelProcess {
             ),
         )
         .instrument(span)
-        .await
-        .unwrap_or(Err(NativeModelError::Timeout {
+        .await;
+        pending.completed = true;
+        drop(pending);
+        let result = result.unwrap_or(Err(NativeModelError::Timeout {
             operation: command,
             deadline,
             stage,

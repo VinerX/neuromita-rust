@@ -1,6 +1,9 @@
 //! Application-owned speech transcript composition and submission.
 //! Rune and MCP are views/controllers of the same Presenter, not event owners.
 
+mod replay;
+use replay::{Replay, ReplayEngine};
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
@@ -54,6 +57,50 @@ pub(super) enum PlaybackScope {
     Personal(CancellationToken),
 }
 
+pub(super) enum PlaybackJob {
+    Reply(PlaybackScope, RequestHandle),
+    ApiReply(PlaybackScope, RequestHandle, replay::ApiPlayback),
+    Replay(Replay),
+}
+
+pub(crate) struct PlaybackSources {
+    pub voice: Arc<dyn crate::voice::VoiceProvider>,
+    pub catalog: Option<watch::Receiver<crate::remote_voice::RemoteVoiceAdminSnapshot>>,
+}
+
+#[derive(Clone)]
+pub(super) struct PlaybackQueue {
+    sender: mpsc::Sender<PlaybackJob>,
+    catalog: Option<watch::Receiver<crate::remote_voice::RemoteVoiceAdminSnapshot>>,
+}
+
+impl PlaybackQueue {
+    pub(super) fn reply(&self, scope: PlaybackScope, handle: &RequestHandle) {
+        let job = match self.catalog.as_ref() {
+            Some(catalog)
+                if handle.record.admitted_settings().values.speech.tts.backend
+                    == crate::settings::TtsBackend::Api =>
+            {
+                let Some(guard) = replay::ApiPlayback::capture(
+                    catalog.clone(),
+                    handle.snapshot().metadata.character_id,
+                ) else {
+                    return;
+                };
+                PlaybackJob::ApiReply(scope, handle.clone(), guard)
+            }
+            _ => PlaybackJob::Reply(scope, handle.clone()),
+        };
+        if let Err(error) = self.sender.try_send(job) {
+            tracing::warn!(
+                request_id = %handle.id(),
+                %error,
+                "chat playback queue rejected request"
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SpeechChatPresenter {
     state: Arc<Mutex<DraftState>>,
@@ -65,7 +112,7 @@ pub struct SpeechChatPresenter {
     conversation: super::ConversationPresenter,
     settings: Arc<SettingsPresenter>,
     stop: CancellationToken,
-    playback: mpsc::Sender<(PlaybackScope, RequestHandle)>,
+    playback: PlaybackQueue,
     group: GroupDialogue,
 }
 
@@ -76,6 +123,7 @@ impl SpeechChatPresenter {
         selection: Arc<ChatSelectionPresenter>,
         settings: Arc<SettingsPresenter>,
         transcripts: Arc<SpeechTranscriptHub>,
+        sources: PlaybackSources,
         stop: CancellationToken,
     ) -> Self {
         let (updates, _) = watch::channel(SpeechDraftSnapshot {
@@ -86,8 +134,8 @@ impl SpeechChatPresenter {
         let (playback, receive_playback) = mpsc::channel(32);
         tokio::spawn(run_chat_playback(
             receive_playback,
+            ReplayEngine::new(conversation.clone(), sources.voice),
             selection.observe(),
-            settings.clone(),
             stop.clone(),
             NativePlayback,
         ));
@@ -101,7 +149,10 @@ impl SpeechChatPresenter {
             conversation,
             settings,
             stop: stop.clone(),
-            playback,
+            playback: PlaybackQueue {
+                sender: playback,
+                catalog: sources.catalog,
+            },
             group: GroupDialogue::new(),
         };
         let mut incoming = transcripts.bind_final_consumer();
@@ -526,7 +577,7 @@ impl SpeechChatPresenter {
         {
             return;
         }
-        self.queue_playback(PlaybackScope::Game(expected), handle);
+        self.playback.reply(PlaybackScope::Game(expected), handle);
     }
 
     pub fn play_personal_reply(
@@ -540,17 +591,8 @@ impl SpeechChatPresenter {
             && roster.contains(snapshot.metadata.character_id)
             && !visible.is_cancelled()
         {
-            self.queue_playback(PlaybackScope::Personal(visible), handle);
-        }
-    }
-
-    fn queue_playback(&self, scope: PlaybackScope, handle: &RequestHandle) {
-        if let Err(error) = self.playback.try_send((scope, handle.clone())) {
-            tracing::warn!(
-                request_id = %handle.id(),
-                %error,
-                "chat playback queue rejected request"
-            );
+            self.playback
+                .reply(PlaybackScope::Personal(visible), handle);
         }
     }
 
@@ -670,9 +712,9 @@ impl SpeechChatPresenter {
 }
 
 async fn run_chat_playback(
-    mut jobs: mpsc::Receiver<(PlaybackScope, RequestHandle)>,
+    mut jobs: mpsc::Receiver<PlaybackJob>,
+    replay: ReplayEngine,
     mut selected: watch::Receiver<ChatScope>,
-    settings: Arc<SettingsPresenter>,
     stop: CancellationToken,
     playback: impl AudioPlayback,
 ) {
@@ -682,25 +724,38 @@ async fn run_chat_playback(
             _ = stop.cancelled() => return,
             job = jobs.recv() => job,
         };
-        let Some((expected, handle)) = job else {
-            return;
+        let (expected, handle, mut api) = match job {
+            None => return,
+            Some(PlaybackJob::Reply(scope, handle)) => (scope, handle, None),
+            Some(PlaybackJob::ApiReply(scope, handle, guard)) => (scope, handle, Some(guard)),
+            Some(PlaybackJob::Replay(job)) => {
+                replay.run(job, &mut selected, &stop, &playback).await;
+                continue;
+            }
         };
         let id = handle.id();
+        let game_history = matches!(&expected, PlaybackScope::Game(_));
         let action = async {
             match handle.wait().await {
                 Ok(snapshot) => {
-                    play_chat_result(
-                        &playback,
-                        id,
-                        &snapshot.state,
-                        settings.voice.in_launcher.get(),
-                        stop.child_token(),
-                    )
-                    .await;
+                    replay
+                        .play_original(&handle, &snapshot, game_history, &stop, &playback)
+                        .await;
                 }
                 Err(error) => {
                     tracing::warn!(request_id = %id, %error, "chat reply observation failed")
                 }
+            }
+        };
+        let action = async {
+            if let Some(guard) = api.as_mut() {
+                tokio::select! {
+                    biased;
+                    _ = guard.invalidated() => {}
+                    _ = action => {}
+                }
+            } else {
+                action.await;
             }
         };
         let completed = match expected {
@@ -1244,10 +1299,10 @@ mod tests {
         let mut watch = gui.speech_chat.observe_group();
         let turn = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if let Some(turn) = watch.borrow_and_update().clone() {
-                    if !turn.busy() {
-                        break turn;
-                    }
+                if let Some(turn) = watch.borrow_and_update().clone()
+                    && !turn.busy()
+                {
+                    break turn;
                 }
                 watch.changed().await.unwrap();
             }
@@ -1291,10 +1346,11 @@ mod tests {
             .unwrap();
         let retried = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if let Some(next) = watch.borrow_and_update().clone() {
-                    if next.attempt != turn.attempt && !next.busy() {
-                        break next;
-                    }
+                if let Some(next) = watch.borrow_and_update().clone()
+                    && next.attempt != turn.attempt
+                    && !next.busy()
+                {
+                    break next;
                 }
                 watch.changed().await.unwrap();
             }

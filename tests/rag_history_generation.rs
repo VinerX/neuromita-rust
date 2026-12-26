@@ -519,6 +519,58 @@ fn generation_history_defaults_off_and_rejects_invalid_budgets() {
 }
 
 #[tokio::test]
+async fn private_conversations_can_finish_in_reverse_order_with_history_enabled() {
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(
+        settings.revision,
+        HistoryGenerationSettings {
+            mode: HistoryGenerationMode::Keyword,
+            ..settings.value
+        },
+    )
+    .unwrap();
+    let ask = |id, text: &str| {
+        let input = ChatApi::publish_message(id, UserInput::new(text.into()).unwrap()).unwrap();
+        ChatApi::reply(ReplyRequest::new(id, input, RequestSource::Presenter)).unwrap()
+    };
+    let first = ask(CharacterId::Crazy, "Private question about tea");
+    let tea = next_call(&mut calls).await;
+    assert!(tea.input.history_window.is_some());
+    let second = ask(CharacterId::Kind, "Private question about coffee");
+    let coffee = next_call(&mut calls).await;
+    for (call, reply, request) in [(coffee, "Coffee", second), (tea, "Tea", first)] {
+        call.reply.send(reply.into()).unwrap();
+        let result = timeout(Duration::from_secs(5), request.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                result.state,
+                RequestState::Finished(RequestOutcome::Success(_))
+            ),
+            "{:?}",
+            result.state
+        );
+    }
+    for id in [CharacterId::Crazy, CharacterId::Kind] {
+        assert_eq!(
+            app.character(id)
+                .unwrap()
+                .state()
+                .await
+                .unwrap()
+                .accepted_replies,
+            1
+        );
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn timeline_change_before_provider_reply_rejects_selected_history_at_acceptance() {
     let _lock = ONE_APP.lock().await;
     let (tx, mut calls) = mpsc::unbounded_channel();
@@ -1412,7 +1464,12 @@ async fn separate_vector_memory_and_keyword_history_do_not_claim_a_joint_ranking
         1
     );
     assert_eq!(context.history_route, Some(HistoryRoute::Separate));
-    assert!(context.history_selection.is_none());
+    let history = context.history_selection.unwrap();
+    assert!(history.query_budget.is_some());
+    assert!(history.timing.total_us.is_some());
+    assert!(history.candidates.iter().all(|hit| hit.history));
+    assert!(history.candidates.iter().any(|hit| hit.id == archived.0
+        && hit.decision == neuromita::knowledge::history_selection::Decision::Included));
 }
 
 #[tokio::test]

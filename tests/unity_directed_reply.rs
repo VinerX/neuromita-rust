@@ -141,6 +141,13 @@ fn preset(deadline: Duration) -> GenerationPreset {
     ))
 }
 
+fn enable_fixture_tts() {
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::SpeechSettings>(|s| {
+        s.tts.enabled = true;
+    })
+    .unwrap();
+}
+
 fn config(sender: mpsc::UnboundedSender<LlmCall>) -> ApplicationConfig {
     config_with_provider(Arc::new(ControlledProvider(sender)))
 }
@@ -1716,6 +1723,7 @@ async fn unity_novel_negotiates_protocol_and_preserves_visual_dialogue() {
         settings.mode = HistoryGenerationMode::Keyword
     })
     .unwrap();
+    enable_fixture_tts();
     SettingsApi::edit::<VoiceSettings>(|settings| settings.in_game = true).unwrap();
 
     let mut old = None;
@@ -2137,8 +2145,171 @@ async fn import_silero_voice(app: &ApplicationLifecycle) -> neuromita::settings:
     undo
 }
 
-async fn prepare_silero(app: &ApplicationLifecycle) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SileroStart {
+    Manual,
+    OnDemand,
+    Preload,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated local Silero v5_ru installation in NEUROMITA_TEST_SILERO_ROOT"]
+async fn silero_first_turn_modes_share_one_worker_and_reuse_it_for_warm_speech() {
     use neuromita::ai_runtime::{AiService, runtime_status::RuntimePhase};
+    use neuromita::settings::{SettingsApi, VoiceSettings};
+
+    fn submit(id: CharacterId) -> neuromita::request::RequestHandle {
+        let input =
+            ChatApi::publish_message(id, UserInput::new("Скажи привет".into()).unwrap()).unwrap();
+        ChatApi::reply(ReplyRequest::new(id, input, RequestSource::Presenter)).unwrap()
+    }
+
+    async fn verify(handle: neuromita::request::RequestHandle, expect_audio: bool) {
+        let state = timeout(Duration::from_secs(120), handle.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        match &state.state {
+            RequestState::Finished(RequestOutcome::Success(reply)) if expect_audio => {
+                let wav = &reply
+                    .audio
+                    .as_ref()
+                    .expect("expected an audio artifact")
+                    .bytes;
+                assert!(wav.len() > 44 && wav.starts_with(b"RIFF"));
+                eprintln!(
+                    "{} bytes, {} Hz",
+                    wav.len(),
+                    u32::from_le_bytes(wav[24..28].try_into().unwrap())
+                );
+            }
+            RequestState::Finished(RequestOutcome::VoiceGenerationFailed {
+                response,
+                error: neuromita::voice::VoiceError::Unavailable,
+            }) if !expect_audio => {
+                assert_eq!(response.text.as_ref(), "Привет.");
+                assert!(response.audio.is_none());
+            }
+            RequestState::Finished(RequestOutcome::VoiceGenerationFailed { error, .. }) => {
+                panic!("synthesis failed: {error:?}")
+            }
+            _ => panic!("unexpected reply outcome"),
+        }
+    }
+
+    let _lock = TEST_LOCK.lock().await;
+    let root = std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_SILERO_ROOT").unwrap());
+    assert!(
+        root.join("AIData/WorkerPackages/silero-tts/package.json")
+            .is_file()
+    );
+    assert!(!root.join("UserData").exists());
+    for mode in [
+        SileroStart::Manual,
+        SileroStart::OnDemand,
+        SileroStart::Preload,
+    ] {
+        let (sent, mut calls) = mpsc::unbounded_channel();
+        let app = ApplicationLifecycle::start(config(sent).with_ai_hub_install_root(root.clone()))
+            .await
+            .unwrap();
+        SettingsApi::edit::<VoiceSettings>(|s| s.in_launcher = true).unwrap();
+        configure_silero(mode);
+        if mode == SileroStart::Preload {
+            wait_silero(&app).await;
+        } else {
+            assert_eq!(
+                app.presenter()
+                    .ai_runtime
+                    .refresh_status()
+                    .await
+                    .service(AiService::Tts)
+                    .phase,
+                RuntimePhase::Stopped
+            );
+        }
+        if mode == SileroStart::Manual {
+            let cold = submit(CharacterId::Crazy);
+            timeout(Duration::from_secs(5), calls.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .reply
+                .send("Привет.".into())
+                .unwrap();
+            verify(cold, false).await;
+            assert_eq!(
+                app.presenter()
+                    .ai_runtime
+                    .refresh_status()
+                    .await
+                    .service(AiService::Tts)
+                    .phase,
+                RuntimePhase::Stopped
+            );
+            let presenter = app.presenter();
+            presenter
+                .ai_runtime
+                .start_local_tts(&presenter.settings)
+                .unwrap();
+            wait_silero(&app).await;
+        }
+        let began = std::time::Instant::now();
+        let a = submit(CharacterId::Crazy);
+        let b = submit(CharacterId::Kind);
+        for _ in 0..2 {
+            timeout(Duration::from_secs(5), calls.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .reply
+                .send("Привет.".into())
+                .unwrap();
+        }
+        tokio::join!(verify(a, true), verify(b, true));
+        let generation = app
+            .presenter()
+            .ai_runtime
+            .refresh_status()
+            .await
+            .service(AiService::Tts)
+            .generation
+            .unwrap();
+        eprintln!(
+            "{mode:?} concurrent replies {:?}, worker {generation}",
+            began.elapsed()
+        );
+        let began = std::time::Instant::now();
+        let warm = submit(CharacterId::Kind);
+        timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .reply
+            .send("Привет.".into())
+            .unwrap();
+        verify(warm, true).await;
+        assert_eq!(
+            app.presenter()
+                .ai_runtime
+                .refresh_status()
+                .await
+                .service(AiService::Tts)
+                .generation,
+            Some(generation)
+        );
+        eprintln!("{mode:?} warm reply {:?}", began.elapsed());
+        app.shutdown().await.unwrap();
+    }
+}
+
+async fn prepare_silero(app: &ApplicationLifecycle) {
+    configure_silero(SileroStart::Preload);
+    wait_silero(app).await;
+}
+
+fn configure_silero(mode: SileroStart) {
+    use neuromita::ai_runtime::AiService;
     use neuromita::settings::{SettingsApi, SpeechModelReference, SpeechSettings, TtsBackend};
     SettingsApi::edit::<neuromita::settings::NativeWorkerSettings>(|settings| {
         *settings = serde_json::from_value(json!({
@@ -2155,9 +2326,14 @@ async fn prepare_silero(app: &ApplicationLifecycle) {
         .unwrap();
         s.tts.enabled = true;
         s.tts.backend = TtsBackend::Local;
-        s.tts.local_auto_load = true;
+        s.tts.local_auto_load = mode == SileroStart::Preload;
+        s.tts.local_lazy_init = mode == SileroStart::OnDemand;
     })
     .unwrap();
+}
+
+async fn wait_silero(app: &ApplicationLifecycle) {
+    use neuromita::ai_runtime::{AiService, runtime_status::RuntimePhase};
     let start = std::time::Instant::now();
     loop {
         let status = app
@@ -2301,6 +2477,8 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
         .unwrap();
     if live {
         prepare_silero(&app).await;
+    } else if voiced {
+        enable_fixture_tts();
     }
     SettingsApi::edit::<ToolSettings>(|tools| {
         tools.enabled = true;

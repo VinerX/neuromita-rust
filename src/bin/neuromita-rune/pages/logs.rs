@@ -5,14 +5,62 @@ use super::super::{
     state::{Page, State},
     theme::*,
 };
+use neuromita::localization::i18n;
 use rune::{El, TextStyle, col, row};
-fn local(s: &State, ru: &str, en: &str) -> String {
-    if s.locale.as_str() == "ru" {
-        ru.into()
-    } else {
-        en.into()
+
+fn background(s: &State, binding: super::super::resource_state::LogsBinding) -> Option<El> {
+    use super::super::state::activity::Activity;
+    let active = s.activities();
+    if active.iter().all(Option::is_none) {
+        return None;
     }
+    let heading = s.t(i18n("rune.logs.jobs.title", "Фоновые задачи"));
+    let mut list = row()
+        .key("logs-jobs")
+        .w_full()
+        .items_center()
+        .flex_wrap()
+        .gap(8.0)
+        .child(label(heading, 13.0, 650.0, MUTED));
+    for activity in active.into_iter().flatten() {
+        let (key, caption) = match activity {
+            Activity::Model => (
+                "logs-job-model",
+                i18n("rune.logs.jobs.model", "Модели и голоса"),
+            ),
+            Activity::Update => (
+                "logs-job-update",
+                i18n("rune.logs.jobs.update", "Обновление приложения"),
+            ),
+            Activity::Beats => (
+                "logs-job-beats",
+                i18n("rune.logs.jobs.beats", "Индексация музыки"),
+            ),
+            Activity::StoppingBeats => (
+                "logs-job-beats-stop",
+                i18n("rune.logs.jobs.beats-stop", "Отмена индексации…"),
+            ),
+            Activity::Export => (
+                "logs-job-export",
+                i18n("rune.logs.jobs.export", "Экспорт данных"),
+            ),
+            Activity::Profile => (
+                "logs-job-profile",
+                i18n("rune.logs.jobs.profile", "Перенос настроек"),
+            ),
+        };
+        list = list.child(
+            button(key, s.t(caption), std::convert::identity)
+                .disabled(!s.can_open_activity(activity))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.logs_intent(binding, LogsIntent::Activity(activity), tx)
+                })
+                .build(),
+        );
+    }
+    Some(list)
 }
+
 pub fn view(s: &State) -> El {
     let Some(u) = s.logs_read() else {
         return rune::el();
@@ -26,11 +74,10 @@ pub fn view(s: &State) -> El {
             header(
                 s,
                 Page::Logs,
-                local(
-                    s,
+                s.t(i18n(
+                    "rune.library.logs.subtitle",
                     "Живой журнал текущего сеанса · до 500 строк · каждые 2 с",
-                    "Live session log · up to 500 lines · every 2 s",
-                ),
+                )),
             )
             .grow(1.0)
             .min_w(0.0),
@@ -38,7 +85,7 @@ pub fn view(s: &State) -> El {
         .child(
             button(
                 "logs-refresh",
-                local(s, "Обновить", "Refresh"),
+                s.t(i18n("rune.refresh", "Обновить")),
                 std::convert::identity,
             )
             .disabled(u.loading || u.path.is_none())
@@ -50,7 +97,7 @@ pub fn view(s: &State) -> El {
         .child(
             button(
                 "logs-copy",
-                local(s, "Копировать", "Copy"),
+                s.t(i18n("rune.diagnostics.copy", "Копировать")),
                 std::convert::identity,
             )
             .disabled(u.error.is_some() || u.empty)
@@ -62,7 +109,7 @@ pub fn view(s: &State) -> El {
         .child(
             button(
                 "logs-sandbox-debug",
-                local(s, "Диагностика", "Diagnostics"),
+                s.t(i18n("rune.library.logs.diagnostics", "Диагностика")),
                 std::convert::identity,
             )
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -73,7 +120,7 @@ pub fn view(s: &State) -> El {
         .child(
             button(
                 "logs-folder",
-                local(s, "Папка логов", "Logs folder"),
+                s.t(i18n("rune.library.logs.folder", "Папка логов")),
                 std::convert::identity,
             )
             .disabled(u.path.and_then(|p| p.parent()).is_none())
@@ -86,9 +133,12 @@ pub fn view(s: &State) -> El {
         label(error, 13.0, 400.0, DANGER).wrap()
     } else if u.empty {
         body(if u.loading {
-            local(s, "Чтение журнала…", "Reading log…")
+            s.t(i18n("rune.library.logs.reading", "Чтение журнала…"))
         } else {
-            local(s, "В журнале пока нет записей.", "No log entries yet.")
+            s.t(i18n(
+                "rune.library.logs.empty",
+                "В журнале пока нет записей.",
+            ))
         })
     } else {
         let k = kit();
@@ -112,6 +162,7 @@ pub fn view(s: &State) -> El {
         .gap(16.0)
         .fill(c(BACKGROUND))
         .child(top)
+        .children(background(s, binding))
         .children(
             u.path
                 .map(|p| label(p.display().to_string(), 12.0, 400.0, SUBTLE).wrap_anywhere()),

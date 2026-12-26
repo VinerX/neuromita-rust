@@ -22,6 +22,20 @@ fn decode(p: &Value) -> Turn {
     Turn::decode(p).unwrap().unwrap()
 }
 
+#[test]
+fn only_player_answers_retain_the_current_cartridge_insertion_for_retry() {
+    let mut p = packet();
+    assert_eq!(decode(&p).player_insertion(), Some("synthetic"));
+    p["sender"] = json!("Kind");
+    assert_eq!(decode(&p).player_insertion(), None);
+    p["sender"] = json!("player");
+    p["type"] = json!("continue");
+    assert_eq!(decode(&p).player_insertion(), None);
+    p["type"] = json!("answer");
+    p["context"]["cartridge"]["session"] = json!("reinserted");
+    assert_eq!(decode(&p).player_insertion(), Some("reinserted"));
+}
+
 fn spoken(text: &str) -> StructuredResponse {
     StructuredResponse::spoken(text)
 }

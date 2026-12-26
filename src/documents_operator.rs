@@ -132,6 +132,20 @@ fn load_receipt(path: &PathBuf) -> Result<DocumentRevisionReceipt, String> {
     serde_json::from_slice(&bytes).map_err(|_| "invalid Documents revision receipt JSON".into())
 }
 
+fn confirm_documents(revision: u64) -> Result<(), String> {
+    let saved = SettingsApi::snapshot_all().map_err(|error| error.to_string())?;
+    if saved
+        .persisted_revision
+        .is_none_or(|persisted| persisted < revision)
+    {
+        return Err(format!(
+            "запись настроек документов {revision} на диск не подтверждена"
+        ));
+    }
+    SettingsApi::check_unchanged::<DocumentGenerationSettings>(revision)
+        .map_err(|error| error.to_string())
+}
+
 fn check_durable_revision(expected_revision: u64) -> Result<(), String> {
     let saved = SettingsApi::snapshot_all().map_err(|error| error.to_string())?;
     if saved.revision != expected_revision || saved.persisted_revision != Some(expected_revision) {
@@ -240,16 +254,16 @@ pub async fn run(line: &str) -> Result<String, String> {
                     activated.revision
                 ));
             }
-            check_durable_revision(activated.revision)?;
             let actual =
                 tokio::task::spawn_blocking(move || DocumentRevisionApi::status(character))
                     .await
                     .map_err(|error| error.to_string())?
                     .map_err(|error| error.to_string())?;
-            if !matches!(actual, DocumentRevisionStatus::Ready { settings_revision, revision } if settings_revision == activated.revision && revision == check)
+            if !matches!(actual, DocumentRevisionStatus::Ready { revision, .. } if revision == check)
             {
                 return Err("ревизия сохранена, но источник уже изменился; выполните inspect и повторную переиндексацию".into());
             }
+            confirm_documents(activated.revision)?;
             Ok(format!(
                 "Documents {character}: ревизия {} активирована и подтверждённо сохранена",
                 activated.revision
@@ -267,16 +281,7 @@ pub async fn run(line: &str) -> Result<String, String> {
                     deactivated.revision
                 ));
             }
-            check_durable_revision(deactivated.revision)?;
-            let snapshot = SettingsApi::snapshot::<DocumentGenerationSettings>()
-                .map_err(|error| error.to_string())?;
-            if snapshot.value.sources.contains_key(&character)
-                || snapshot.revision != deactivated.revision
-            {
-                return Err(
-                    "настройки конкурентно изменились после отключения; выполните inspect".into(),
-                );
-            }
+            confirm_documents(deactivated.revision)?;
             Ok(format!(
                 "Documents {character}: отключено и подтверждённо сохранено (revision {})",
                 deactivated.revision

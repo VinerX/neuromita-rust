@@ -245,7 +245,6 @@ impl KnowledgeRetrieval {
     pub(crate) async fn select_joint_semantic_generation(
         &self,
         retrieval: generation_fusion::GenerationRetrieval<'_>,
-        history_fusion: bool,
         topic: Option<&mut continuity::Topic>,
         turn: crate::timeline::selection::TimelineTurn,
         trace: &mut history_selection::HistorySelection,
@@ -256,14 +255,7 @@ impl KnowledgeRetrieval {
             return Err(generation_fusion::GenerationFusionError::InvalidEvidence);
         };
         generation_fusion::select_semantic_generation(
-            retriever,
-            *fusion,
-            retrieval,
-            history_fusion,
-            topic,
-            turn,
-            trace,
-            progress,
+            retriever, *fusion, retrieval, topic, turn, trace, progress,
         )
         .await
     }
@@ -337,6 +329,13 @@ impl KnowledgeRetrieval {
             KnowledgeMode::Semantic { retriever, .. } => {
                 retriever.refresh_authoritative(character, turn, memories)
             }
+        }
+    }
+
+    pub(crate) fn tracks_character(&self, character: CharacterId) -> bool {
+        match &self.mode {
+            KnowledgeMode::Lexical => false,
+            KnowledgeMode::Semantic { retriever, .. } => retriever.tracks_character(character),
         }
     }
 

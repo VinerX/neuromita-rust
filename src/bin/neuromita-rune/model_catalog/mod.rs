@@ -154,7 +154,7 @@ impl Package {
         )
     }
 
-    fn project(plan: &WorkerPackagePlan) -> Self {
+    pub(super) fn project(plan: &WorkerPackagePlan) -> Self {
         let id = &plan.package.package_id;
         let models = plan
             .models
@@ -385,21 +385,6 @@ impl ModelCatalog {
         true
     }
 
-    pub(super) fn save_execution(
-        &mut self,
-        key: &Key,
-        id: &str,
-        execution: (NativeBackend, Option<String>, bool),
-    ) {
-        if let Some(model) = self
-            .packages
-            .iter_mut()
-            .find(|p| &p.key == key)
-            .and_then(|p| p.models.iter_mut().find(|m| m.id == id))
-        {
-            model.execution = Some(execution);
-        }
-    }
     pub(super) fn replace_catalog(&mut self, catalog: &IndexedCatalog) -> bool {
         let projected = UnifiedHubCatalog::from_indexed(catalog);
         let mut cards: Vec<Card> = projected
@@ -508,8 +493,7 @@ impl ModelCatalog {
         self.voice_inventory = Some(result);
         true
     }
-    pub(super) fn replace_plan(&mut self, plan: &WorkerPackagePlan) -> Option<Key> {
-        let p = Package::project(plan);
+    pub(super) fn replace_package(&mut self, p: Package) -> Option<Key> {
         let key = p.key.clone();
         if !self
             .cards

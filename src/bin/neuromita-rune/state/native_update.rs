@@ -90,6 +90,7 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     pub fn update_busy(&self) -> bool {
         self.update_ui.busy()
     }

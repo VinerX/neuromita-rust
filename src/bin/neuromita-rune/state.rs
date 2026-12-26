@@ -16,6 +16,7 @@ use neuromita::{
 use rune::AppHandle;
 use std::sync::Arc;
 
+pub(super) mod activity;
 #[path = "state/routing.rs"]
 mod routing;
 #[path = "state/shell.rs"]
@@ -547,12 +548,13 @@ impl State {
         }
     }
     pub fn t(&self, text: LocalizedText) -> String {
-        self.catalog
-            .resolve(&self.locale, &text)
-            .unwrap_or_else(|e| {
-                tracing::warn!(id=text.id(),error=%e,"Rune localization fallback");
-                text.source().to_owned()
-            })
+        self.translate_for(&self.locale, text)
+    }
+    pub(super) fn translate_for(&self, locale: &LocaleId, text: LocalizedText) -> String {
+        self.catalog.resolve(locale, &text).unwrap_or_else(|e| {
+            tracing::warn!(id=text.id(),error=%e,"Rune localization fallback");
+            text.source().to_owned()
+        })
     }
     pub(super) fn close_settings_popups(&mut self) {
         self.update_ui.close_review();
@@ -620,10 +622,10 @@ impl State {
                 .messages
                 .thumbnails
                 .begin(ticket, fence, key);
-        } else if self.sandbox_ui.thumbnail_retry.waiting() {
-            if let Some(handle) = &self.handle {
-                handle.wake();
-            }
+        } else if self.sandbox_ui.thumbnail_retry.waiting()
+            && let Some(handle) = &self.handle
+        {
+            handle.wake();
         }
     }
 
@@ -736,6 +738,12 @@ impl State {
         self.origin() == Some(o)
     }
     fn apply_rendered(&mut self, event: Update, tx: &mut rune::Tx) -> bool {
+        let previous = (self.mount().page() == Some(Page::Logs)).then(|| self.activities());
+        let changed = self.apply_page_update(event, tx);
+        changed || previous.is_some_and(|before| before != self.activities())
+    }
+
+    fn apply_page_update(&mut self, event: Update, tx: &mut rune::Tx) -> bool {
         // Settings/Images shares the Sandbox capture gate even while Sandbox itself is hidden.
         let Some(route) = event.rune_route() else {
             return false;
@@ -873,6 +881,7 @@ impl State {
         main_changed || camera_changed
     }
 
+    #[cfg(test)]
     fn apply(&mut self, update: Update) -> bool {
         let Some(route) = update.rune_route() else {
             return false;
@@ -915,12 +924,12 @@ impl State {
                 self.local_control = Some(next);
             }
             Update::Personal(receipt) => {
-                let wrong_mode = self.t(neuromita::localization::i18n(
-                    "rune.history.unavailable",
-                    "История выбранного режима недоступна.",
-                ));
-                return self.personal.receive(receipt, wrong_mode)
-                    && self.mount().page() == Some(Page::Sandbox);
+                let wrong_mode = self.t(strings::history_unavailable());
+                if !self.personal.receive(receipt, wrong_mode) {
+                    return false;
+                }
+                self.reconcile_diagnostic_reply();
+                return self.mount().page() == Some(Page::Sandbox);
             }
             Update::Connecting => {
                 if matches!(self.connection, Connection::Connecting) {
@@ -1141,13 +1150,16 @@ impl State {
                 return self.telegram_ui.prefill_if_empty(values);
             }
             Update::TransitionTelegram(None) => {
-                self.notice = Some(neuromita::localization::i18n(
-                    "rune.python.telegram-source-changed",
-                    "Проверьте папку Python и повторите импорт Telegram в настройках.",
-                ));
+                self.notice = Some(strings::telegram_source_changed());
             }
-            Update::TelegramAuth { phase, status } => {
-                return self.telegram_ui.observe_telegram_auth(phase, status);
+            Update::TelegramAuth {
+                phase,
+                status,
+                runtime,
+            } => {
+                return self
+                    .telegram_ui
+                    .observe_telegram_auth(phase, status, runtime);
             }
             Update::RemoteVoiceObserved(v) => return self.cloud_voice_ui.observe(v),
             Update::RemoteVoiceReceipt(ticket, result) => {
@@ -1327,6 +1339,22 @@ impl State {
                 return self.observe_group_action_error(origin, attempt, error)
                     && self.mount().page() == Some(Page::Sandbox);
             }
+            Update::VoiceReplayFinished(ticket, origin, result) => {
+                if !self.accepts(origin)
+                    || self
+                        .sandbox_ui
+                        .messages
+                        .replay
+                        .as_ref()
+                        .is_none_or(|job| job.ticket != ticket)
+                {
+                    return false;
+                }
+                self.sandbox_ui.messages.replay = None;
+                if let Err(error) = result {
+                    self.error = Some(error);
+                }
+            }
             Update::ChatError(o, e) => {
                 if !self.accepts(o) {
                     return false;
@@ -1407,7 +1435,10 @@ impl State {
                     return false;
                 }
             }
-            _ => unreachable!("ignored desktop update reached Rune state"),
+            #[cfg(test)]
+            Update::MemorySaved(..) | Update::MemoryEditError(..) => {
+                unreachable!("fixture memory update reached Rune state")
+            }
         }
         if route.thumbnails {
             self.queue_thumbnail();
@@ -1418,10 +1449,10 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         self.ptt.cancel();
-        if let Some(mut owner) = self.launcher_owner.take() {
-            if let Err(e) = owner.shutdown() {
-                tracing::warn!(error=%e,"launcher shutdown failed");
-            }
+        if let Some(mut owner) = self.launcher_owner.take()
+            && let Err(e) = owner.shutdown()
+        {
+            tracing::warn!(error=%e,"launcher shutdown failed");
         }
         drop(self.runtime.take());
     }
@@ -2273,10 +2304,7 @@ mod api_acceptance {
                 .map(|route| route.games),
             Some(GameRefresh::None)
         );
-        assert_eq!(
-            Update::McpConfiguration(Default::default()).rune_route(),
-            None
-        );
+        assert_eq!(Update::MemorySaved(uuid::Uuid::new_v4()).rune_route(), None);
         use crate::desktop_common::contracts::game::{Completion, Observation, Scope};
         for kind in [Kind::Chess, Kind::SeaBattle] {
             let scope = Scope {
@@ -3524,7 +3552,10 @@ mod api_acceptance {
         rt.frame(0.016);
         tap(&mut rt, "settings-language-folder");
         assert!(directory.is_dir());
-        assert_eq!(*opener.paths.lock().unwrap(), [directory.clone()]);
+        assert_eq!(
+            *opener.paths.lock().unwrap(),
+            std::slice::from_ref(&directory)
+        );
         assert!(rt.find("settings-language-folder-error").is_none());
         assert!(
             rt.take_path_requests().is_empty(),
@@ -5428,6 +5459,8 @@ mod api_acceptance {
                 "owner":{"session":uuid::Uuid::new_v4(),"actor":uuid::Uuid::new_v4()},
                 "history_selection":{
                     "mode":"fusion","active_limit":5,"archived":12,"limit":1,
+                    "query_budget":{"limit":1500,"used":216,"input":24,"reaction":0,"focus":34,"event":0,"history":114,"description":40,
+                        "exclusions":{"outside_window":2,"current":1,"non_dialogue":3,"wrong_role":1,"empty":0,"over_slots":2}},
                     "native_vectors":true,"reranked":2,"outcome":"Selected",
                     "timing":{"total_us":2501310,"model_wait_us":1995000,"query_us":50200,"documents_us":201000,"rerank_us":250000},
                     "candidates":[
@@ -5779,7 +5812,7 @@ mod api_acceptance {
             }
             let index = frame_index.get();
             frame_index.set(index + 1);
-            if group && index % 4 != 0 {
+            if group && !index.is_multiple_of(4) {
                 return;
             }
             if let Some((gpu, renderer, target, out)) = video {
@@ -11315,12 +11348,19 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             CharacterId::Kind
         );
         assert_eq!(rt.state.selection, Some(active));
+        assert!(!rt.state.character_debug_mounted());
+        scroll(&mut rt, "settings-section-characters-debug");
+        tap(&mut rt, "settings-section-characters-debug");
+        assert!(rt.state.character_debug_mounted());
         wait_for(&mut rt, &rx, |s| {
             s.characters_ui
                 .debug
                 .as_ref()
                 .is_some_and(|(id, _, _)| *id == CharacterId::Kind)
         });
+        scroll(&mut rt, "settings-section-characters-debug");
+        tap(&mut rt, "settings-section-characters-debug");
+        scroll(&mut rt, "characters-reload");
         let fixture_set = profile.0.join("Prompts/Kind/FixturePack");
         std::fs::create_dir_all(&fixture_set).unwrap();
         std::fs::write(fixture_set.join("main_template.txt"), "fixture prompt").unwrap();
@@ -12887,7 +12927,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         ));
         tap(&mut rt, "hub-confirm-cancel");
         assert_eq!(rt.state.hub.browser().model_id(), Some("f5_tts_ru"));
-        tap(&mut rt, &"hub-rvc-toggle-f5-tts".to_owned());
+        tap(&mut rt, "hub-rvc-toggle-f5-tts");
         assert!(commands.try_recv().is_err());
         assert!(
             rt.state
@@ -15255,6 +15295,66 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             .find(|r| r.id == id)
             .unwrap();
         assert_eq!(record.routing.as_ref(), Some(&expected));
+    }
+
+    #[test]
+    fn shutdown_retires_stalled_catalog_probe_and_releases_the_profile() {
+        use neuromita::generation::{PresetProtocol, SecretKey, preset_probe::PresetProbe};
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let profile = Profile(
+            std::env::temp_dir().join(format!("rune-shutdown-probe-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&profile.0).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut rt, rx) = open_with_capture(&profile, None);
+        tap(&mut rt, "api-add");
+        wait_for(&mut rt, &rx, |s| {
+            s.api_ui.selected.is_some() && !s.api_ui.busy()
+        });
+        let id = rt.state.api_ui.selected.unwrap();
+        let probe = PresetProbe {
+            protocol: PresetProtocol::Gemini,
+            endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
+            key: Some(SecretKey::new("fixture-key")),
+        };
+        let runtime = rt.state.runtime.take().unwrap();
+        runtime
+            .commands
+            .try_send(Command::CheckPreset(41, id, probe))
+            .unwrap();
+        let _stalled = accept_probe_stream(&listener);
+        let started = Instant::now();
+        drop(runtime);
+        let elapsed = started.elapsed();
+        eprintln!("desktop shutdown with unanswered local probe: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(20));
+        let mut receipts = 0;
+        let mut stopped = false;
+        for update in rx.try_iter() {
+            match update {
+                Update::PresetChecked(41, result) => {
+                    assert!(!stopped && result.is_err());
+                    receipts += 1;
+                }
+                Update::Stopped => stopped = true,
+                _ => {}
+            }
+        }
+        assert_eq!(receipts, 1);
+        assert!(stopped);
+        drop(rt);
+        let (reopened, _) = open_with_capture(&profile, None);
+        assert!(
+            reopened
+                .state
+                .api_ui
+                .catalog
+                .as_ref()
+                .unwrap()
+                .records
+                .iter()
+                .any(|r| r.id == id)
+        );
     }
 
     fn accept_probe_stream(listener: &TcpListener) -> std::net::TcpStream {

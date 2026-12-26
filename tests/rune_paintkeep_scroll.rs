@@ -65,8 +65,13 @@ fn item(p: &Probe, i: usize) -> El {
     card = match p.kind {
         0 => card.fill(BG).radius(12.0).border(1.0, BORDER),
         1 => card.shape_with(|_, _| {
+            #[expect(
+                clippy::approx_constant,
+                reason = "Preserve the exact subpixel coordinate of the scroll regression fixture"
+            )]
+            const VERTEX_Y: f32 = 3.14159;
             Shape::new().triangles(
-                vec![[8.125, 3.14159], [172.2, 5.13], [50.81, 33.71]],
+                vec![[8.125, VERTEX_Y], [172.2, 5.13], [50.81, 33.71]],
                 vec![BG],
             )
         }),

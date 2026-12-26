@@ -48,16 +48,27 @@ fn text_field(
             .child(col().grow(1.0).min_w(0.0).child(input)),
     )
 }
-fn secret_field(
-    s: &State,
-    input: &rune::SecretInput,
-    key: &str,
+struct SecretFieldSpec<'a> {
+    key: &'a str,
     title: String,
     hint: String,
     enabled: bool,
     toggle: bool,
+}
+
+fn secret_field(
+    s: &State,
+    input: &rune::SecretInput,
+    spec: SecretFieldSpec<'_>,
     access: impl for<'a> Fn(&'a mut State) -> Option<&'a mut rune::SecretInput> + Clone + 'static,
 ) -> El {
+    let SecretFieldSpec {
+        key,
+        title,
+        hint,
+        enabled,
+        toggle,
+    } = spec;
     let secret = sk::secret_line(
         input,
         key,
@@ -117,11 +128,13 @@ fn field(
         secret_field(
             s,
             s.telegram().secret(f),
-            key,
-            title,
-            hint,
-            enabled,
-            f != Field::Code,
+            SecretFieldSpec {
+                key,
+                title,
+                hint,
+                enabled,
+                toggle: f != Field::Code,
+            },
             move |s| s.telegram_secret_at(scope, f),
         )
     } else {
@@ -137,6 +150,15 @@ fn field(
     }
 }
 pub fn telegram(s: &State, v: &AppSettings) -> (El, El) {
+    use neuromita::telegram_admin::TelegramRuntime;
+    let runtime = s.t(match s.telegram().runtime() {
+        TelegramRuntime::Unchecked => tr::ref_voice_telegram_runtime_unchecked(),
+        TelegramRuntime::SidecarMissing => tr::ref_voice_telegram_runtime_bridge_missing(),
+        TelegramRuntime::PythonUnavailable => tr::ref_voice_telegram_runtime_python_failed(),
+        TelegramRuntime::PythonStarted => tr::ref_voice_telegram_runtime_python_started(),
+        TelegramRuntime::TelethonUnavailable => tr::ref_voice_telegram_runtime_telethon_failed(),
+        TelegramRuntime::Ready => tr::ref_voice_telegram_runtime_ready(),
+    });
     let p = &v.speech.tts;
     let scope = s.telegram_scope();
     let editable = scope.is_some();
@@ -337,6 +359,7 @@ pub fn telegram(s: &State, v: &AppSettings) -> (El, El) {
                 DANGER
             },
         ))
+        .child(sk::hint(runtime))
         .child(sk::hint(s.t(tr::ref_voice_telegram_hint())));
     (left, right)
 }
@@ -440,7 +463,7 @@ fn character_tabs(s: &State, read: &CloudVoiceRead<'_>, enabled: bool, animate: 
     let shift = (first as f32 - position) * TAB_PITCH;
     let active_x = (first..end)
         .contains(&selected_index)
-        .then(|| 16.0 + (selected_index as f32 - position) * TAB_PITCH);
+        .then_some(16.0 + (selected_index as f32 - position) * TAB_PITCH);
     let scope = s.cloud_scope();
     let binding = read.portrait_binding;
     let nav_scope = scope;
@@ -730,21 +753,6 @@ fn character_tabs(s: &State, read: &CloudVoiceRead<'_>, enabled: bool, animate: 
         )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn portrait_slots_reserve_arrows_and_keep_tabs_within_contour() {
-        for width in [340.0, 500.0, 690.0, 1000.0] {
-            let count = 15;
-            let slots = portrait_slots(width, count);
-            assert!(slots > 0 && slots <= count);
-            assert!(16.0 + (slots - 1) as f32 * TAB_PITCH + 104.0 <= width - 19.0);
-        }
-        assert_eq!(portrait_slots(1600.0, 15), 15);
-    }
-}
-
 pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
     let read = s.cloud_read();
     let scope = s.cloud_scope();
@@ -907,11 +915,13 @@ pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
         .child(secret_field(
             s,
             read.key,
-            "settings-cloud-key",
-            s.t(tr::ref_voice_api_key()),
-            s.t(tr::ref_voice_api_key_hint()),
-            enabled,
-            true,
+            SecretFieldSpec {
+                key: "settings-cloud-key",
+                title: s.t(tr::ref_voice_api_key()),
+                hint: s.t(tr::ref_voice_api_key_hint()),
+                enabled,
+                toggle: true,
+            },
             move |s| s.cloud_key_at(scope),
         ))
         .child(sk::field_row(model_title, selector))
@@ -980,4 +990,19 @@ pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
         .child(sk::hint(read.status.to_owned()))
         .child(sk::hint(s.t(tr::ref_voice_api_paid())));
     (left, right)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn portrait_slots_reserve_arrows_and_keep_tabs_within_contour() {
+        for width in [340.0, 500.0, 690.0, 1000.0] {
+            let count = 15;
+            let slots = portrait_slots(width, count);
+            assert!(slots > 0 && slots <= count);
+            assert!(16.0 + (slots - 1) as f32 * TAB_PITCH + 104.0 <= width - 19.0);
+        }
+        assert_eq!(portrait_slots(1600.0, 15), 15);
+    }
 }

@@ -84,9 +84,22 @@ pub(super) struct MessageUi {
     pub replies: std::collections::HashMap<EventId, ReplyRead>,
     pub thumbnails: super::sandbox_thumbnails::Thumbnails,
     pub menu: SessionSlot<(EventId, usize, PointerPress)>,
+    pub replay: Option<VoiceReplay>,
     pub record: SessionSlot<EventId>,
     pub edit: SessionSlot<MessageEdit>,
     pub image: SessionSlot<MessageImage>,
+}
+
+pub(super) struct VoiceReplay {
+    pub ticket: Uuid,
+    pub event: EventId,
+    pub stop: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for VoiceReplay {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 pub(super) struct ReplyRead {
@@ -114,6 +127,7 @@ pub(super) struct MessageImage {
 
 impl MessageUi {
     pub fn selection_changed(&mut self) {
+        self.replay = None;
         self.replies.clear();
         self.hidden_through = None;
         self.retire_epoch();
@@ -261,11 +275,13 @@ pub(super) struct MessageMenuRead {
     pub copy_text: String,
     pub can_edit: bool,
     pub can_hide: bool,
+    pub replaying: Option<bool>,
     pub diagnostic_request: Option<neuromita::request::RequestId>,
 }
 
 pub(super) enum MessageMenuIntent {
     Close,
+    ReplayVoice(bool),
     Copy(String),
     Record,
     Edit,

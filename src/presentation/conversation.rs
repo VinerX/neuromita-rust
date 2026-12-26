@@ -628,6 +628,13 @@ impl PersonalSandboxPresenter {
     }
 }
 
+struct SnapshotMetadata {
+    settings: Arc<SettingsSnapshot>,
+    preset: Option<PresetId>,
+    preset_name: Option<String>,
+    model: Result<String, PresetCatalogError>,
+}
+
 #[derive(Clone)]
 pub struct ConversationPresenter {
     chat: ChatPresenter,
@@ -1387,7 +1394,12 @@ impl ConversationPresenter {
         let fence = self.capture_fence()?;
         let projection = self.scoped_history_at(scope, fence).await?;
         let character = scope.selection.character;
-        let (settings, preset, preset_name, model) = self.snapshot_metadata(character)?;
+        let SnapshotMetadata {
+            settings,
+            preset,
+            preset_name,
+            model,
+        } = self.snapshot_metadata(character)?;
         let group = scope.roster.is_group().then(|| GroupConversation {
             roster: scope.roster,
             turn: turn.filter(|turn| {
@@ -1453,13 +1465,57 @@ impl ConversationPresenter {
         let fence = self.capture_fence().ok()?;
         let view = self.chat.latest_diagnostic_view(character)?;
         let context = view.context.as_ref()?;
+        let current = self
+            .timeline
+            .lock()
+            .ok()?
+            .current_primary_turn(character)
+            .ok()?;
         if view.request.character != character
+            || current.selection != fence.selection
+            || current.context_head != fence.at.through
+            || context.owner != Some(current.owner)
+            || context.through < current.context_epoch
             || context.branch_id != fence.at.branch_id
             || context.through > fence.at.through
         {
             return None;
         }
-        self.require_history_fence(fence).ok()?;
+        // Hiding messages changes the visible projection without advancing the context epoch.
+        use crate::request::{DiagnosticOutcome, TurnIntent};
+        let input = match view.request.intent {
+            TurnIntent::Reply(event) => Some(event),
+            TurnIntent::React(_) | TurnIntent::Initiate => None,
+        };
+        let (accepted, event_id) = match &view.outcome {
+            Some(DiagnosticOutcome::Success { event_id }) => (true, Some(*event_id)),
+            Some(DiagnosticOutcome::PartialError { .. }) => (true, None),
+            Some(DiagnosticOutcome::AcceptedElsewhere { .. }) => return None,
+            _ => (false, None),
+        };
+        if input.is_some() || accepted {
+            let history = self.launcher_history_at(fence.at).ok()?;
+            if let Some(event) = input
+                && !history
+                    .messages
+                    .iter()
+                    .rev()
+                    .any(|message| message.event_id == event)
+            {
+                return None;
+            }
+            if accepted
+                && !history.messages.iter().rev().any(|message| {
+                    message.role == MessageRole::Assistant
+                        && event_id.is_none_or(|id| id == message.event_id.0)
+                        && message.speaker.as_deref() == Some(character.as_str())
+                        && message.diagnostic_request() == Some(RequestId(view.request.id))
+                })
+            {
+                return None;
+            }
+            self.require_history_fence(fence).ok()?;
+        }
         Some(view)
     }
 
@@ -2042,15 +2098,7 @@ impl ConversationPresenter {
     fn snapshot_metadata(
         &self,
         character: CharacterId,
-    ) -> Result<
-        (
-            Arc<SettingsSnapshot>,
-            Option<PresetId>,
-            Option<String>,
-            Result<String, PresetCatalogError>,
-        ),
-        ConversationError,
-    > {
+    ) -> Result<SnapshotMetadata, ConversationError> {
         let settings = self.settings.snapshot_all()?;
         let (preset, _, resolved) = self.presets.assigned_model(character, None);
         let model = resolved
@@ -2064,7 +2112,12 @@ impl ConversationPresenter {
                 .get(&id)
                 .map(|record| record.name.clone())
         });
-        Ok((settings, preset, preset_name, model))
+        Ok(SnapshotMetadata {
+            settings,
+            preset,
+            preset_name,
+            model,
+        })
     }
 
     fn read_only_at(&self, fence: TimelineFence) -> Result<bool, ConversationError> {
@@ -2098,7 +2151,12 @@ impl ConversationPresenter {
         let history = LauncherHistoryCache::default()
             .read(&saved, at)
             .map_err(|error| error.to_string())?;
-        let (settings, preset, preset_name, model) = self
+        let SnapshotMetadata {
+            settings,
+            preset,
+            preset_name,
+            model,
+        } = self
             .snapshot_metadata(character)
             .map_err(|error| error.to_string())?;
         Ok(ConversationSnapshot {
@@ -2132,7 +2190,12 @@ impl ConversationPresenter {
         let requests = self.chat.snapshot();
         let fence = self.capture_fence()?;
         let view = self.characters.context(character, fence.at).await?;
-        let (settings, preset, preset_name, model) = self.snapshot_metadata(character)?;
+        let SnapshotMetadata {
+            settings,
+            preset,
+            preset_name,
+            model,
+        } = self.snapshot_metadata(character)?;
         let messages = view.view.messages();
         let actionable_messages = messages.iter().map(|m| m.event_id).collect();
         let latest_usage = self.latest_visible_usage(messages.iter());

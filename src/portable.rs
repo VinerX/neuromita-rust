@@ -11,6 +11,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod file_publication;
+pub(crate) mod space;
 
 /// Publication has happened in both cases. An unconfirmed durability result
 /// must not be interpreted as permission to roll back dependent state.

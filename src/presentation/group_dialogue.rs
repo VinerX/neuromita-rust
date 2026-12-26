@@ -1,9 +1,12 @@
 //! One bounded, selection-fenced desktop group turn. Timeline remains the only message owner.
-use super::{ChatScope, ChatSelectionPresenter, ConversationPresenter, speech_chat::PlaybackScope};
+use super::{
+    ChatScope, ChatSelectionPresenter, ConversationPresenter,
+    speech_chat::{PlaybackQueue, PlaybackScope},
+};
 use crate::{
     character::CharacterId,
     identity::{EventId, RequestId},
-    request::{RequestHandle, RequestOutcome, RequestState, TimelineFence},
+    request::{RequestOutcome, RequestState, TimelineFence},
     timeline::selection::TimelineSelection,
 };
 use std::sync::{Arc, Mutex};
@@ -44,6 +47,13 @@ impl GroupTurn {
     pub fn busy(&self) -> bool {
         matches!(self.phase, GroupPhase::Waiting | GroupPhase::Running)
     }
+}
+
+struct GroupTurnPlan {
+    scope: ChatScope,
+    input: EventId,
+    fence: TimelineFence,
+    members: Vec<CharacterId>,
 }
 
 #[derive(Clone)]
@@ -87,7 +97,7 @@ impl GroupDialogue {
         conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>,
         stop: CancellationToken,
-        playback: tokio::sync::mpsc::Sender<(PlaybackScope, RequestHandle)>,
+        playback: PlaybackQueue,
         publish: impl FnOnce() -> Result<(EventId, TimelineFence), String>,
     ) -> Result<EventId, String> {
         if !scope.roster.is_group() {
@@ -101,10 +111,12 @@ impl GroupDialogue {
         let (input, fence) = publish()?;
         self.launch(
             &mut active,
-            scope,
-            input,
-            fence,
-            members,
+            GroupTurnPlan {
+                scope,
+                input,
+                fence,
+                members,
+            },
             conversation,
             selection,
             stop,
@@ -120,7 +132,7 @@ impl GroupDialogue {
         conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>,
         stop: CancellationToken,
-        playback: tokio::sync::mpsc::Sender<(PlaybackScope, RequestHandle)>,
+        playback: PlaybackQueue,
     ) -> Result<(), String> {
         let mut active = self.active.lock().expect("group turn mutex poisoned");
         if active.is_some() {
@@ -135,10 +147,12 @@ impl GroupDialogue {
         let (fence, members) = conversation.group_retry_plan(&previous)?;
         self.launch(
             &mut active,
-            scope,
-            previous.input,
-            fence,
-            members,
+            GroupTurnPlan {
+                scope,
+                input: previous.input,
+                fence,
+                members,
+            },
             conversation,
             selection,
             stop,
@@ -150,15 +164,18 @@ impl GroupDialogue {
     fn launch(
         &self,
         active: &mut Option<CancellationToken>,
-        scope: ChatScope,
-        input: EventId,
-        fence: TimelineFence,
-        members: Vec<CharacterId>,
+        plan: GroupTurnPlan,
         conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>,
         stop: CancellationToken,
-        playback: tokio::sync::mpsc::Sender<(PlaybackScope, RequestHandle)>,
+        playback: PlaybackQueue,
     ) {
+        let GroupTurnPlan {
+            scope,
+            input,
+            fence,
+            members,
+        } = plan;
         let cancel = stop.child_token();
         *active = Some(cancel.clone());
         let turn = GroupTurn {
@@ -187,7 +204,7 @@ impl GroupDialogue {
         conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>,
         cancel: CancellationToken,
-        playback: tokio::sync::mpsc::Sender<(PlaybackScope, RequestHandle)>,
+        playback: PlaybackQueue,
     ) {
         let mut selected = selection.observe();
         selected.borrow_and_update();
@@ -227,11 +244,7 @@ impl GroupDialogue {
             };
             turn.request = Some(handle.id());
             turn.phase = GroupPhase::Running;
-            if let Err(error) =
-                playback.try_send((PlaybackScope::Game(turn.scope.selection), handle.clone()))
-            {
-                tracing::warn!(%error,"group playback queue rejected request");
-            }
+            playback.reply(PlaybackScope::Game(turn.scope.selection), &handle);
             self.updates.send_replace(Some(turn.clone()));
             // A cancellation stops remaining speakers, but an already accepting request must
             // reach its real terminal state rather than being presented as rolled back.

@@ -137,13 +137,7 @@ pub(crate) fn select_lexical_generation(
     topic: Option<&mut super::continuity::Topic>,
     trace: &mut HistorySelection,
 ) -> Result<RenderedSelection, GenerationFusionError> {
-    let combined = lexical_candidates(
-        retrieval,
-        history,
-        history_method,
-        trace.mode == crate::settings::HistoryGenerationMode::KeywordFts,
-    )?;
-    trace.capture(&combined);
+    let combined = lexical_candidates(retrieval, history, history_method, trace)?;
     render_generation_selection(retrieval, combined, topic, None, Some(trace))
 }
 
@@ -162,15 +156,18 @@ pub(crate) async fn select_private_generation(
     trace: &mut HistorySelection,
     progress: impl Fn(super::history_selection::RetrievalStage),
     runtime: &super::runtime::KnowledgeRuntime,
-    context: &crate::character::CharacterContext,
-    window: &HistoryWindow,
-    query: &str,
-    policy: crate::settings::HistoryGenerationSettings,
+    retrieval: GenerationRetrieval<'_>,
     topic: Option<&mut super::continuity::Topic>,
 ) -> Result<RenderedSelection, GenerationFusionError> {
     use crate::settings::HistoryGenerationMode;
 
-    let retrieval = GenerationRetrieval::new(context, window, query, policy);
+    let GenerationRetrieval {
+        window,
+        query,
+        policy,
+        islands,
+        ..
+    } = retrieval;
     let empty_archive = window.archived_count() == 0;
     if empty_archive {
         trace.outcome = Selection::EmptyArchive;
@@ -185,7 +182,7 @@ pub(crate) async fn select_private_generation(
         }
         return Ok(RenderedSelection {
             reservation: Default::default(),
-            text: render_memory_islands(&context.memory_islands),
+            text: render_memory_islands(islands),
             uses_archive: false,
         });
     }
@@ -199,11 +196,7 @@ pub(crate) async fn select_private_generation(
         }
         HistoryGenerationMode::Keyword
         | HistoryGenerationMode::Fts
-        | HistoryGenerationMode::KeywordFts => {
-            let hits = private_lexical(trace, retrieval, policy.mode)?;
-            trace.capture(&hits);
-            hits
-        }
+        | HistoryGenerationMode::KeywordFts => private_lexical(trace, retrieval, policy.mode)?,
         HistoryGenerationMode::Off => return Err(GenerationFusionError::InvalidEvidence),
     };
     render_generation_selection(retrieval, combined, topic, None, Some(trace))
@@ -245,19 +238,14 @@ fn private_lexical(
         ),
         _ => return Ok(Vec::new()),
     };
-    lexical_candidates(
-        retrieval,
-        &history,
-        method,
-        mode == HistoryGenerationMode::KeywordFts,
-    )
+    lexical_candidates(retrieval, &history, method, trace)
 }
 
 fn lexical_candidates(
     retrieval: GenerationRetrieval<'_>,
     history: &HistorySearchResult,
     history_method: RetrievalMethod,
-    include_fts: bool,
+    trace: &mut HistorySelection,
 ) -> Result<Vec<FusedHit>, GenerationFusionError> {
     let GenerationRetrieval {
         character,
@@ -330,14 +318,14 @@ fn lexical_candidates(
             hits: history_hits,
         },
     ];
-    if include_fts {
+    if retrieval.policy.mode == crate::settings::HistoryGenerationMode::KeywordFts {
         add_fts(retrieval, &mut buckets)?;
     }
     let nonempty = buckets
         .into_iter()
         .filter(|bucket| !bucket.hits.is_empty())
         .collect::<Vec<_>>();
-    let combined = fuse_weighted(
+    let mut combined = fuse_weighted(
         character,
         &nonempty,
         FusionConfig {
@@ -346,12 +334,15 @@ fn lexical_candidates(
             } else {
                 FusionMode::Union
             },
-            limit: config.limit,
+            limit: MAX_JOINT_SOURCES,
             minimum_graph: 0,
         },
         retrieval.policy.method_weights,
     )?;
 
+    // Keep rejected ranks in diagnostics without passing them to topic continuity or rendering.
+    trace.capture(&combined);
+    combined.truncate(config.limit);
     Ok(combined)
 }
 
@@ -441,7 +432,6 @@ pub(crate) async fn select_semantic_generation(
     retriever: &SemanticMemoryRetriever,
     memory_mode: FusionMode,
     retrieval: GenerationRetrieval<'_>,
-    history_fusion: bool,
     topic: Option<&mut super::continuity::Topic>,
     turn: crate::timeline::selection::TimelineTurn,
     trace: &mut HistorySelection,
@@ -505,7 +495,7 @@ pub(crate) async fn select_semantic_generation(
             memory_scores,
             history_scores,
             memory_mode,
-            history_fusion,
+            history_fusion: retrieval.policy.mode.keyword(),
             include_fts: trace.mode.fts(),
             minimum_cosine: None,
             limit: config.limit.max(rerank_limit),
@@ -801,3 +791,7 @@ fn render_generation_selection(
         uses_archive: !history.hits.is_empty(),
     })
 }
+
+#[cfg(test)]
+#[path = "generation_fusion_tests.rs"]
+mod tests;

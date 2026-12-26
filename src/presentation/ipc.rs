@@ -343,8 +343,9 @@ pub(super) fn request_status_json(row: &super::RequestView) -> Value {
         }
         _ => None,
     };
-    let (state, stage, outcome, event_id) = match &row.snapshot.state {
-        RequestState::Pending => ("pending", None, None, None),
+    let event_id = row.snapshot.accepted_reply().map(|(id, _)| id);
+    let (state, stage, outcome) = match &row.snapshot.state {
+        RequestState::Pending => ("pending", None, None),
         RequestState::Processing(stage) => {
             let stage = match stage {
                 ProcessingStage::GeneratingText => "generating_text",
@@ -352,19 +353,17 @@ pub(super) fn request_status_json(row: &super::RequestView) -> Value {
                 ProcessingStage::GeneratingVoice { .. } => "generating_voice",
                 ProcessingStage::Accepting { .. } => "accepting",
             };
-            ("processing", Some(stage), None, None)
+            ("processing", Some(stage), None)
         }
-        RequestState::Cancelled => ("cancelled", None, None, None),
+        RequestState::Cancelled => ("cancelled", None, None),
         RequestState::Finished(result) => {
-            let (outcome, event_id) = match result {
-                RequestOutcome::Success(response) => ("success", Some(response.event_id)),
-                RequestOutcome::VoiceGenerationFailed { response, .. } => {
-                    ("voice_error", Some(response.event_id))
-                }
-                RequestOutcome::TextGenerationFailed(_) => ("text_error", None),
-                RequestOutcome::InternalError(_) => ("internal_error", None),
+            let outcome = match result {
+                RequestOutcome::Success(_) => "success",
+                RequestOutcome::VoiceGenerationFailed { .. } => "voice_error",
+                RequestOutcome::TextGenerationFailed(_) => "text_error",
+                RequestOutcome::InternalError(_) => "internal_error",
             };
-            ("finished", None, Some(outcome), event_id)
+            ("finished", None, Some(outcome))
         }
     };
     json!({

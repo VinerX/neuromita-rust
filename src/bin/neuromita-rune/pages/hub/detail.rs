@@ -10,6 +10,7 @@ use crate::desktop::{
     model_catalog::{Model, Package, Receipt},
     settings_kit as sk,
 };
+use neuromita::localization::i18n;
 use neuromita::{
     ai_runtime::AiService,
     character::{CharacterId, character_definition},
@@ -50,17 +51,29 @@ fn backend_icon(s: &State, backend: neuromita::ai_runtime::native_model::NativeB
         .center()
         .child(sk::glyph(glyph, 13.0, MUTED))
 }
-fn selector(
-    s: &State,
+struct SelectorSpec<'a> {
     menu: DetailMenu,
     key: &'static str,
     title: String,
-    current: Option<&str>,
+    current: Option<&'a str>,
     options: Vec<OptionRow>,
     width: f32,
-    layer: &mut Vec<El>,
+}
+
+fn selector(
+    s: &State,
+    spec: SelectorSpec<'_>,
     choose: impl Fn(&mut State, &str) + Clone + 'static,
+    layer: &mut Vec<El>,
 ) -> El {
+    let SelectorSpec {
+        menu,
+        key,
+        title,
+        current,
+        options,
+        width,
+    } = spec;
     use rune_kit::headless::{Button, Listbox, ListboxItem};
     let enabled = !s.hub.locked() && options.iter().any(|o| o.enabled || o.install.is_some());
     let open = s.hub.browser().detail_menu() == Some(menu) && enabled;
@@ -311,14 +324,16 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
             .then_some(m);
     let select = selector(
         s,
-        DetailMenu::Model,
-        "hub-model",
-        s.t(tr::hub_model()),
-        Some(&m.id),
-        options,
-        320.0,
-        layer,
+        SelectorSpec {
+            menu: DetailMenu::Model,
+            key: "hub-model",
+            title: s.t(tr::hub_model()),
+            current: Some(&m.id),
+            options,
+            width: 320.0,
+        },
         |s, id| s.hub.select_model(id.into()),
+        layer,
     );
     row()
         .key("hub-model-section")
@@ -357,11 +372,10 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
         }))
         .children(
             (!m.readiness.weights_ready && !m.automatic_download).then(|| {
-                let reason = if s.locale.as_str() == "ru" {
-                    "Релиз не содержит ссылок для загрузки"
-                } else {
-                    "Release has no download sources"
-                };
+                let reason = s.t(i18n(
+                    "rune.package.release-has-no-download-sources",
+                    "Релиз не содержит ссылок для загрузки",
+                ));
                 label(reason, 11.0, 500.0, MUTED).wrap().max_w(160.0)
             }),
         )
@@ -478,13 +492,14 @@ fn execution(s: &State, p: &Package, layer: &mut Vec<El>) -> El {
     } else {
         selector(
             s,
-            DetailMenu::Backend,
-            "hub-backend",
-            s.t(tr::hub_backend()),
-            s.hub.browser().backend_id().map(|b| b.as_str()),
-            options,
-            290.0,
-            layer,
+            SelectorSpec {
+                menu: DetailMenu::Backend,
+                key: "hub-backend",
+                title: s.t(tr::hub_backend()),
+                current: s.hub.browser().backend_id().map(|b| b.as_str()),
+                options,
+                width: 290.0,
+            },
             |s, id| {
                 let backend = s
                     .hub
@@ -495,6 +510,7 @@ fn execution(s: &State, p: &Package, layer: &mut Vec<El>) -> El {
                     s.hub.choose_backend(backend);
                 }
             },
+            layer,
         )
     };
     let mut result = group("hub-execution", s.t(tr::hub_execution())).child(line(
@@ -517,17 +533,20 @@ fn execution(s: &State, p: &Package, layer: &mut Vec<El>) -> El {
             } else {
                 selector(
                     s,
-                    DetailMenu::Gpu,
-                    "hub-gpu",
-                    s.t(tr::hub_gpu()),
-                    s.hub.browser().gpu_id(),
-                    b.adapters
-                        .iter()
-                        .map(|(id, name)| OptionRow::new(id, name))
-                        .collect(),
-                    290.0,
-                    layer,
+                    SelectorSpec {
+                        menu: DetailMenu::Gpu,
+                        key: "hub-gpu",
+                        title: s.t(tr::hub_gpu()),
+                        current: s.hub.browser().gpu_id(),
+                        options: b
+                            .adapters
+                            .iter()
+                            .map(|(id, name)| OptionRow::new(id, name))
+                            .collect(),
+                        width: 290.0,
+                    },
                     |s, id| s.hub.choose_gpu(id),
+                    layer,
                 )
             };
             result = result.child(line(s.t(tr::hub_gpu()), None, gpu).key("hub-gpu-section"));
@@ -625,37 +644,41 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
     if let Some(controls) = controls {
         let character = selector(
             s,
-            DetailMenu::Character,
-            "hub-character",
-            s.t(tr::hub_character()),
-            Some(s.hub.browser().voice_character().as_str()),
-            CharacterId::ALL
-                .into_iter()
-                .filter(|id| id.runtime_profile().voice_enabled)
-                .map(|id| OptionRow::new(id.as_str(), s.t(character_definition(id).name)))
-                .collect(),
-            220.0,
-            layer,
+            SelectorSpec {
+                menu: DetailMenu::Character,
+                key: "hub-character",
+                title: s.t(tr::hub_character()),
+                current: Some(s.hub.browser().voice_character().as_str()),
+                options: CharacterId::ALL
+                    .into_iter()
+                    .filter(|id| id.runtime_profile().voice_enabled)
+                    .map(|id| OptionRow::new(id.as_str(), s.t(character_definition(id).name)))
+                    .collect(),
+                width: 220.0,
+            },
             |s, id| {
                 if let Some(id) = CharacterId::parse(id) {
                     s.hub.change_voice_character(id);
                 }
             },
+            layer,
         );
         let speaker = selector(
             s,
-            DetailMenu::Speaker,
-            "hub-speaker",
-            s.t(tr::hub_speaker()),
-            s.hub.browser().voice_speaker(),
-            controls
-                .speakers()
-                .iter()
-                .map(|v| OptionRow::new(v, v))
-                .collect(),
-            220.0,
-            layer,
+            SelectorSpec {
+                menu: DetailMenu::Speaker,
+                key: "hub-speaker",
+                title: s.t(tr::hub_speaker()),
+                current: s.hub.browser().voice_speaker(),
+                options: controls
+                    .speakers()
+                    .iter()
+                    .map(|v| OptionRow::new(v, v))
+                    .collect(),
+                width: 220.0,
+            },
             |s, id| s.hub.choose_speaker(id),
+            layer,
         );
         let pitch_range = controls.pitch_range();
         let range = format!("{} – {}", pitch_range.start(), pitch_range.end());

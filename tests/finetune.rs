@@ -23,7 +23,7 @@ use neuromita::{
         ProviderTemplate, ProviderUsage, ResponseGenerator, StructuredResponse,
         gemini::{GeminiProvider, GeminiTemplate, GenerationSettings},
     },
-    request::{CancelResult, RequestOutcome, RequestState},
+    request::{CancelReason, CancelResult, RequestOutcome, RequestState},
     timeline::ContextPosition,
     voice::{AudioArtifact, VoiceError, VoiceFuture, VoiceOptions, VoiceProvider},
 };
@@ -252,7 +252,7 @@ fn fixture_http_error(status: u16) -> GenerationFixture {
 }
 
 struct VoiceCall {
-    _reply: oneshot::Sender<Result<AudioArtifact, VoiceError>>,
+    reply: oneshot::Sender<Result<AudioArtifact, VoiceError>>,
 }
 
 struct ControlledVoice(mpsc::UnboundedSender<VoiceCall>);
@@ -262,7 +262,7 @@ impl VoiceProvider for ControlledVoice {
         Box::pin(async move {
             let (reply, receive) = oneshot::channel();
             self.0
-                .send(VoiceCall { _reply: reply })
+                .send(VoiceCall { reply })
                 .map_err(|_| VoiceError::Unavailable)?;
             receive.await.map_err(|_| VoiceError::Unavailable)?
         })
@@ -504,6 +504,10 @@ async fn provider_capture_is_delivered_independently_and_records_outcomes() {
     assert_eq!(accepted_only.matched, 2);
     assert_eq!(not_accepted.matched, 2);
 
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::SpeechSettings>(|s| {
+        s.tts.enabled = true;
+    })
+    .unwrap();
     presenter.settings.voice.in_launcher.set(true).unwrap();
     let cancelled = presenter
         .chat
@@ -516,11 +520,14 @@ async fn provider_capture_is_delivered_independently_and_records_outcomes() {
         .unwrap();
     let speech = next(&mut voices).await;
     assert_eq!(cancelled.cancel(), CancelResult::Requested);
-    drop(speech);
+    let result = done(&cancelled).await;
+    assert_eq!(result.cancel_reason, Some(CancelReason::User));
     assert!(matches!(
-        done(&cancelled).await.state,
-        RequestState::Cancelled
+        &result.state,
+        RequestState::Finished(RequestOutcome::Success(response))
+            if response.audio.is_none() && response.text.as_ref() == "cancel provider text"
     ));
+    assert!(speech.reply.is_closed());
     flush(&app).await;
     let cancelled_sample = store
         .list(&SampleFilters::default(), 20)
@@ -529,10 +536,7 @@ async fn provider_capture_is_delivered_independently_and_records_outcomes() {
         .into_iter()
         .find(|sample| sample.request_id == Some(cancelled.id()))
         .unwrap();
-    assert_eq!(
-        cancelled_sample.outcome,
-        Some(SampleOutcome::CancelledBeforeAccept)
-    );
+    assert_eq!(cancelled_sample.outcome, Some(SampleOutcome::Accepted));
     presenter.settings.voice.in_launcher.set(false).unwrap();
 
     let partial = presenter
@@ -746,11 +750,15 @@ async fn actual_wire_request_and_prevalidation_response_are_captured() {
     let call = next(&mut calls).await;
     assert!(call.path.contains(":generateContent?key=fixture-secret "));
     let actual_contents = call.body["contents"].clone();
-    assert_eq!(actual_contents[0]["role"], "user");
-    assert_eq!(
-        actual_contents[0]["parts"][0]["text"],
-        "actual wire request"
-    );
+    let (input, preceding) = actual_contents.as_array().unwrap().split_last().unwrap();
+    assert_eq!(input["role"], "user");
+    assert_eq!(input["parts"][0]["text"], "actual wire request");
+    assert!(preceding.iter().any(|message| {
+        message["role"] == "model"
+            && message["parts"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("[Current State]"))
+    }));
     assert_eq!(
         actual_contents
             .to_string()
@@ -758,7 +766,6 @@ async fn actual_wire_request_and_prevalidation_response_are_captured() {
             .count(),
         1
     );
-    assert!(actual_contents.to_string().contains("[Current State]"));
     assert!(
         (call.body["generationConfig"]["temperature"]
             .as_f64()
@@ -1603,6 +1610,10 @@ async fn stalled_storage_does_not_block_completion_cancel_or_shutdown() {
     ));
     assert!(collector.delivery_status().pending > 0);
 
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::SpeechSettings>(|s| {
+        s.tts.enabled = true;
+    })
+    .unwrap();
     app.presenter()
         .settings
         .voice
@@ -1621,15 +1632,16 @@ async fn stalled_storage_does_not_block_completion_cancel_or_shutdown() {
         .unwrap();
     let speech = next(&mut voices).await;
     assert_eq!(cancelled.cancel(), CancelResult::Requested);
+    let result = timeout(Duration::from_millis(150), cancelled.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.cancel_reason, Some(CancelReason::User));
     assert!(matches!(
-        timeout(Duration::from_millis(150), cancelled.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        RequestState::Cancelled
+        &result.state,
+        RequestState::Finished(RequestOutcome::Success(response)) if response.audio.is_none()
     ));
-    drop(speech);
+    assert!(speech.reply.is_closed());
 
     let shutdown = app
         .presenter()
@@ -1646,12 +1658,13 @@ async fn stalled_storage_does_not_block_completion_cancel_or_shutdown() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(shutdown.snapshot().state, RequestState::Cancelled));
-    assert_eq!(
-        shutdown.snapshot().cancel_reason,
-        Some(neuromita::request::CancelReason::Shutdown)
-    );
-    drop(speech);
+    let result = shutdown.snapshot();
+    assert_eq!(result.cancel_reason, Some(CancelReason::Shutdown));
+    assert!(matches!(
+        &result.state,
+        RequestState::Finished(RequestOutcome::Success(response)) if response.audio.is_none()
+    ));
+    assert!(speech.reply.is_closed());
     let status = collector.drain(Duration::from_secs(1), true).await;
     assert!(status.closed);
     assert_eq!(status.pending, 0);

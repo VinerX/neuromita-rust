@@ -75,7 +75,7 @@ pub struct GameCameraSettings {
         skip_serializing,
         deserialize_with = "discard_retired_capture_flag"
     )]
-    retired_continuous: (),
+    retired_continuous: RetiredCaptureFlag,
     pub on_demand: bool,
     pub interval_ms: u32,
     pub max_frames: u8,
@@ -94,7 +94,7 @@ impl Default for GameCameraSettings {
         Self {
             enabled: false,
             continuous: false,
-            retired_continuous: (),
+            retired_continuous: RetiredCaptureFlag,
             on_demand: true,
             interval_ms: 5000,
             max_frames: 8,
@@ -122,14 +122,14 @@ pub struct CaptureSettings {
         skip_serializing,
         deserialize_with = "discard_retired_capture_flag"
     )]
-    retired_enabled: (),
+    retired_enabled: RetiredCaptureFlag,
     #[serde(
         default,
         rename = "auto_attach_screen",
         skip_serializing,
         deserialize_with = "discard_retired_capture_flag"
     )]
-    retired_auto_attach: (),
+    retired_auto_attach: RetiredCaptureFlag,
     pub interval_ms: u32,
     pub jpeg_quality: u8,
     #[serde(default)]
@@ -139,10 +139,14 @@ pub struct CaptureSettings {
     #[serde(default)]
     pub game_camera: GameCameraSettings,
 }
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RetiredCaptureFlag;
+
 fn discard_retired_capture_flag<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<(), D::Error> {
-    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
+) -> Result<RetiredCaptureFlag, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| RetiredCaptureFlag)
 }
 
 impl CaptureSettings {
@@ -1223,8 +1227,8 @@ impl AppSettings {
                 webcam_allowed: true,
                 game_images_allowed: true,
                 screen_on_send: false,
-                retired_enabled: (),
-                retired_auto_attach: (),
+                retired_enabled: RetiredCaptureFlag,
+                retired_auto_attach: RetiredCaptureFlag,
                 interval_ms: 1000,
                 jpeg_quality: 80,
                 screen_size: CaptureSize::default(),
@@ -1305,7 +1309,9 @@ impl AppSettings {
 }
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        const DOMAIN: super::super::SettingsDomain;
+    }
 }
 pub trait SettingsSection: sealed::Sealed + Clone + PartialEq + Send + Sync + 'static {
     fn read(settings: &AppSettings) -> Self;
@@ -1318,7 +1324,9 @@ pub(super) struct SectionVersions(std::collections::HashMap<std::any::TypeId, u6
 macro_rules! sections {
     ($($ty:ty => $field:ident),* $(,)?) => {
         $(
-            impl sealed::Sealed for $ty {}
+            impl sealed::Sealed for $ty {
+                const DOMAIN: super::SettingsDomain = super::persistence::section_domain!($field);
+            }
             impl SettingsSection for $ty {
                 fn read(settings: &AppSettings) -> Self { settings.$field.clone() }
                 fn replace(self, settings: &mut AppSettings) { settings.$field = self; }

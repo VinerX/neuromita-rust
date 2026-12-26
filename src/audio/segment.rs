@@ -20,7 +20,7 @@ pub enum SpeechMode {
     PushToTalk,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentConfig<M = SpeechMode> {
     pub mode: M,
     pub pre_roll_frames: usize,

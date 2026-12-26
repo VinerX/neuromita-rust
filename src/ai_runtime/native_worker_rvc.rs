@@ -217,7 +217,8 @@ impl RvcSession {
                 "input",
                 &input.bytes,
             )
-            .await?;
+            .await
+            .map_err(|error| format!("RVC conversion failed: {error}"))?;
         if result["sample_rate_hz"] != 40_000
             || result["input_sample_rate_hz"] != input_rate
             || result["input_samples"].as_u64() != Some(input_samples as u64)

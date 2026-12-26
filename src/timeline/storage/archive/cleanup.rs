@@ -495,7 +495,7 @@ mod tests {
         let archive = profile.0.join("malformed.json");
         fs::write(&archive, b"not an archive").unwrap();
         let pinned = PinnedExternalArchive::for_export(&archive, b"not an archive").unwrap();
-        assert!(inspect_profile_images(&profile.0, &[pinned.clone()], &[]).is_err());
+        assert!(inspect_profile_images(&profile.0, std::slice::from_ref(&pinned), &[]).is_err());
         fs::write(&archive, b"changed archive").unwrap();
         assert!(matches!(
             inspect_profile_images(&profile.0, &[pinned], &[]),

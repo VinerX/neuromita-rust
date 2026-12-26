@@ -125,9 +125,21 @@ fn long_input_preserves_reaction_focus_and_ranked_archive_evidence() {
             messages,
             ..Default::default()
         };
-        let (query, compact) =
+        let (query, compact, budget) =
             LlmConversation::history_query(&context, &window, Some(current), Some(tail), question);
         assert!(compact.is_none());
+        assert_eq!((budget.used, budget.limit), (query.chars().count(), 2048));
+        assert_eq!(budget.reaction, "Дальше?".chars().count());
+        assert_eq!(budget.event, 0);
+        assert_eq!(budget.focus, 5);
+        assert!(budget.history > 0);
+        let excluded = budget.exclusions.unwrap();
+        assert_eq!(excluded.current, 1);
+        assert_eq!(excluded.outside_window, 3);
+        assert_eq!(
+            excluded.wrong_role + excluded.over_slots + usize::from(messages),
+            3
+        );
         assert_eq!(query.chars().count(), 2048);
         assert!(query.starts_with("длинный ввод 🧭"));
         assert_eq!(query.matches("Дальше?").count(), 1);
@@ -173,6 +185,7 @@ fn active_tail_filters_before_prioritizing_and_charging_slots() {
             }),
             question,
         )
+        .0
     };
     use HistoryQueryRole::{Assistant, Conversation, Player};
     assert_eq!(
@@ -193,8 +206,10 @@ fn without_tail_each_limit_keeps_the_cause_and_focus() {
     let (mut context, window, current, origin) = fixture();
     context.current_input = "я".repeat(3000).into();
     context.working_state.focus = "鍵".into();
-    let (full, compact) =
+    let (full, compact, budget) =
         LlmConversation::history_query(&context, &window, Some(current), None, Some(origin));
+    assert_eq!((budget.used, budget.limit), (512, 512));
+    assert!(budget.exclusions.is_none());
     for (query, limit) in [(full, 2048), (compact.unwrap(), 512)] {
         assert_eq!(query.chars().count(), limit);
         assert!(query.ends_with(" Дальше? 鍵"));
@@ -204,8 +219,10 @@ fn without_tail_each_limit_keeps_the_cause_and_focus() {
         messages: 0,
         ..Default::default()
     };
-    let (query, compact) =
+    let (query, compact, budget) =
         LlmConversation::history_query(&context, &window, Some(current), Some(off), Some(origin));
+    assert_eq!((budget.used, budget.limit), (2048, 2048));
+    assert!(budget.exclusions.is_none());
     assert!(compact.is_none());
     assert_eq!(query.chars().count(), 2048);
     assert!(query.ends_with(" Дальше? 鍵"));
@@ -224,7 +241,8 @@ fn long_sources_share_space_and_unused_capacity_returns_to_the_rest() {
         fallback: "",
     };
     let recent = ["🦊".repeat(1200), "д".repeat(1200), "ok".to_owned()];
-    let query = base.render(&recent, QUERY_LIMIT);
+    let (query, budget) = base.render(&recent, QUERY_LIMIT);
+    assert_eq!((budget.history, budget.used), (510, 2048));
     assert_eq!(query.chars().count(), 2048);
     let counts: Vec<_> = query
         .split_whitespace()
@@ -242,6 +260,8 @@ fn empty_history_uses_the_description_only_when_all_sources_are_blank() {
         event: "",
         fallback: "Лиса 🦊",
     };
-    assert_eq!(base.render(&[], QUERY_LIMIT), "Лиса 🦊");
-    assert_eq!(base.render(&["茶葉".into()], QUERY_LIMIT), "茶葉");
+    let (description, budget) = base.render(&[], QUERY_LIMIT);
+    assert_eq!(description, "Лиса 🦊");
+    assert_eq!(budget.description, 6);
+    assert_eq!(base.render(&["茶葉".into()], QUERY_LIMIT).0, "茶葉");
 }

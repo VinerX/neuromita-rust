@@ -1,5 +1,5 @@
 use super::super::super::theme::*;
-use super::{El, State, button, col, local, note, row, sk};
+use super::{El, State, button, col, i18n, row, sk};
 use crate::desktop::components::scoped_combobox;
 use crate::desktop::features::dataset::{BrowserChange, BrowserField};
 use crate::desktop_common::contracts::dataset::{PAGE_SIZE, Query};
@@ -14,7 +14,7 @@ pub(super) fn view(s: &State) -> El {
     let mut body = col().w_full().gap(10.0).child(button(
         s,
         "dataset-refresh",
-        local(s, "Обновить", "Refresh"),
+        s.t(i18n("rune.standard.beats.refresh", "Обновить")),
         ready,
         move |s| {
             if s.dataset_admits(scope) {
@@ -23,11 +23,10 @@ pub(super) fn view(s: &State) -> El {
         },
     ));
     let Some(result) = u.view() else {
-        return body.child(note(
-            s,
+        return body.child(sk::hint(s.t(i18n(
+            "rune.standard.dataset.waiting",
             "Ожидание конфигурации сборщика…",
-            "Waiting for collector configuration…",
-        ));
+        ))));
     };
     let view = match result {
         Ok(v) => v,
@@ -35,55 +34,51 @@ pub(super) fn view(s: &State) -> El {
     };
     let draft = u.draft();
     let edit = ready && !draft.conflict;
-    body=body.child(heading(local(s,"Конфигурация следующего запуска","Next-start configuration")))
-        .child(note(s,"Запросы и ответы с метаданными сохраняются локально. Полный контекст может занимать значительное место.","Requests, responses and metadata are stored locally. Full context can occupy substantial disk space."))
-        .child(note(s,"Сбор данных выключен по умолчанию. Чтобы применить изменения, перезапустите приложение.","Data collection is off by default. Restart the app to apply changes."))
-        .child(row().w_full().items_center().child(sk::ink(local(s,"Собирать запросы и ответы","Collect requests and responses")).grow(1.0).wrap()).child(sk::switch_control("dataset-enable",local(s,"Сбор данных","Collect data"),draft.enabled,edit,move|s|s.toggle_dataset_draft(scope,false))))
+    body=body.child(heading(s.t(i18n("rune.standard.dataset.next-start-configuration", "Конфигурация следующего запуска"))))
+        .child(sk::hint(s.t(i18n("rune.standard.dataset.description", "Запросы и ответы с метаданными сохраняются локально. Полный контекст может занимать значительное место."))))
+        .child(sk::hint(s.t(i18n("rune.standard.dataset.opt-in", "Сбор данных выключен по умолчанию. Чтобы применить изменения, перезапустите приложение."))))
+        .child(row().w_full().items_center().child(sk::ink(s.t(i18n("rune.standard.dataset.collect-requests-and-responses", "Собирать запросы и ответы"))).grow(1.0).wrap()).child(sk::switch_control("dataset-enable",s.t(i18n("rune.standard.dataset.collect-data", "Сбор данных")),draft.enabled,edit,move|s|s.toggle_dataset_draft(scope,false))))
         .child(row().w_full().gap(8.0).items_center().child(sk::line_edit_opt(&draft.directory,"dataset-directory","Dataset directory","".into(),edit,move|s:&mut State|s.dataset_draft_edit(scope,false)).grow(1.0).min_w(0.0))
-            .child(sk::button_enabled("dataset-folder",local(s,"Выбрать папку","Choose folder"),None,false,edit&&!u.folder_pending(), std::convert::identity).on_press(move|s:&mut State,tx: &mut rune::Tx|if s.dataset_admits(scope){s.choose_dataset_folder(tx)}else{tx.live_only()}).build()))
-        .child(row().w_full().items_center().gap(8.0).child(sk::ink(local(s,"Ограничить число записей","Limit stored records")).grow(1.0).wrap()).child(sk::switch_control("dataset-limit",local(s,"Лимит записей","Record limit"),draft.limited,edit,move|s|s.toggle_dataset_draft(scope,true))))
-        .child(sk::field_row(local(s,"Максимум записей","Maximum records"),sk::line_edit_opt(&draft.max_records,"dataset-max-records","Max records","10000".into(),edit,move|s:&mut State|s.dataset_draft_edit(scope,true))))
-        .children(draft.limited.then(||note(s,"При превышении лимита старые записи удаляются при сборе новых.","On exceeding the limit, older records are removed during collection.")))
-        .children(draft.conflict.then(||label(local(s,"Конфигурация изменена извне. Сбросьте черновик.","Configuration changed externally. Reload the draft."),12.0,400.0,DANGER).wrap()))
+            .child(sk::button_enabled("dataset-folder",s.t(i18n("rune.standard.beats.choose-folder", "Выбрать папку")),None,false,edit&&!u.folder_pending(), std::convert::identity).on_press(move|s:&mut State,tx: &mut rune::Tx|if s.dataset_admits(scope){s.choose_dataset_folder(tx)}else{tx.live_only()}).build()))
+        .child(row().w_full().items_center().gap(8.0).child(sk::ink(s.t(i18n("rune.standard.dataset.limit-stored-records", "Ограничить число записей"))).grow(1.0).wrap()).child(sk::switch_control("dataset-limit",s.t(i18n("rune.standard.dataset.record-limit", "Лимит записей")),draft.limited,edit,move|s|s.toggle_dataset_draft(scope,true))))
+        .child(sk::field_row(s.t(i18n("rune.standard.dataset.maximum-records", "Максимум записей")),sk::line_edit_opt(&draft.max_records,"dataset-max-records","Max records","10000".into(),edit,move|s:&mut State|s.dataset_draft_edit(scope,true))))
+        .children(draft.limited.then(||sk::hint(s.t(i18n("rune.standard.dataset.rotation", "При превышении лимита старые записи удаляются при сборе новых.")))))
+        .children(draft.conflict.then(||label(s.t(i18n("rune.standard.dataset.conflict", "Конфигурация изменена извне. Сбросьте черновик.")),12.0,400.0,DANGER).wrap()))
         .children(draft.value().err().map(|e|label(e,12.0,400.0,DANGER).wrap()))
-        .child(row().gap(8.0).child(button(s,"dataset-config-reset",local(s,"Сбросить","Reset"),ready&&(draft.dirty()||draft.conflict),move|s|s.reset_dataset_draft(scope))).child(sk::button_enabled("dataset-config-save",local(s,"Сохранить для перезапуска","Save for restart"),None,true,edit&&draft.dirty()&&draft.value().is_ok(), std::convert::identity).on_press(move|s:&mut State|if s.dataset_admits(scope){s.save_dataset()}).build()));
-    body = body
-        .child(divider())
-        .child(heading(local(s, "Текущий сборщик", "Active collector")));
+        .child(row().gap(8.0).child(button(s,"dataset-config-reset",s.t(i18n("rune.standard.reset", "Сбросить")),ready&&(draft.dirty()||draft.conflict),move|s|s.reset_dataset_draft(scope))).child(sk::button_enabled("dataset-config-save",s.t(i18n("rune.standard.dataset.save-for-restart", "Сохранить для перезапуска")),None,true,edit&&draft.dirty()&&draft.value().is_ok(), std::convert::identity).on_press(move|s:&mut State|if s.dataset_admits(scope){s.save_dataset()}).build()));
+    body = body.child(divider()).child(heading(s.t(i18n(
+        "rune.standard.dataset.active-collector",
+        "Текущий сборщик",
+    ))));
     let Some(v) = &view.active else {
-        return body.child(note(
-            s,
+        return body.child(sk::hint(s.t(i18n(
+            "rune.standard.dataset.inactive",
             "Сбор данных ещё не запущен. Сохраните настройки и перезапустите приложение.",
-            "Data collection has not started. Save your settings and restart the app.",
-        ));
+        ))));
     };
     body = body
         .child(sk::value_row(
-            local(s, "Сбор данных", "Collection"),
-            local(
-                s,
-                if v.enabled {
-                    "Включён"
-                } else {
-                    "Выключен"
-                },
-                if v.enabled { "Enabled" } else { "Disabled" },
-            ),
+            s.t(i18n("rune.standard.dataset.collection", "Сбор данных")),
+            if v.enabled {
+                s.t(i18n("rune.standard.dataset.enabled", "Включён"))
+            } else {
+                s.t(i18n("rune.standard.dataset.disabled", "Выключен"))
+            },
         ))
         .child(sk::value_row(
-            local(s, "Папка", "Folder"),
+            s.t(i18n("rune.standard.dataset.folder", "Папка")),
             v.directory.display().to_string(),
         ))
         .child(sk::value_row(
-            local(s, "Всего записей", "Total records"),
+            s.t(i18n("rune.standard.dataset.total-records", "Всего записей")),
             v.stats.total.to_string(),
         ))
         .child(sk::value_row(
-            local(s, "Оценено", "Rated"),
+            s.t(i18n("rune.standard.dataset.rated", "Оценено")),
             v.stats.rated.to_string(),
         ))
         .child(sk::value_row(
-            local(s, "В очереди", "Queued"),
+            s.t(i18n("rune.standard.dataset.queued", "В очереди")),
             v.delivery.pending.to_string(),
         ));
     body = body.child(sk::operation_feedback(
@@ -97,7 +92,10 @@ pub(super) fn view(s: &State) -> El {
         row().gap(8.0).child(
             sk::button_enabled(
                 "dataset-browser-open",
-                local(s, "Записи и экспорт…", "Records and export…"),
+                s.t(i18n(
+                    "rune.standard.dataset.records-and-export",
+                    "Записи и экспорт…",
+                )),
                 Some('\u{f56e}'),
                 true,
                 ready,
@@ -115,7 +113,7 @@ pub(super) fn view(s: &State) -> El {
         body = body.child(sk::hint(match r {
             Ok(r) => format!(
                 "{}: {} · {}",
-                local(s, "Экспортировано", "Exported"),
+                s.t(i18n("rune.standard.dataset.exported", "Экспортировано")),
                 r.written,
                 r.output.display()
             ),
@@ -135,11 +133,10 @@ pub(super) fn view(s: &State) -> El {
                 .child(label(
                     format!(
                         "{}: {total}",
-                        local(
-                            s,
-                            "Удалить все записи и оценки",
-                            "Delete all records and ratings"
-                        )
+                        s.t(i18n(
+                            "rune.standard.dataset.delete-all",
+                            "Удалить все записи и оценки"
+                        ))
                     ),
                     13.0,
                     650.0,
@@ -151,14 +148,14 @@ pub(super) fn view(s: &State) -> El {
                         .child(button(
                             s,
                             "dataset-clear-cancel",
-                            local(s, "Отмена", "Cancel"),
+                            s.t(i18n("rune.standard.cancel", "Отмена")),
                             ready,
                             move |s| s.cancel_dataset_clear(scope),
                         ))
                         .child(
                             sk::button_enabled(
                                 "dataset-clear-confirm",
-                                local(s, "Удалить", "Delete"),
+                                s.t(i18n("rune.standard.rag-profiles.delete", "Удалить")),
                                 None,
                                 true,
                                 clear,
@@ -177,7 +174,10 @@ pub(super) fn view(s: &State) -> El {
         body = body.child(button(
             s,
             "dataset-clear",
-            local(s, "Очистить набор данных", "Clear dataset"),
+            s.t(i18n(
+                "rune.standard.dataset.clear-dataset",
+                "Очистить набор данных",
+            )),
             clear,
             move |s| {
                 if s.dataset_admits(scope) {
@@ -187,11 +187,10 @@ pub(super) fn view(s: &State) -> El {
         ));
     }
     body.children((v.enabled || v.delivery.pending > 0).then(|| {
-        note(
-            s,
+        sk::hint(s.t(i18n(
+            "rune.standard.dataset.disable-to-clear",
             "Чтобы очистить данные, сначала выключите сбор и перезапустите приложение.",
-            "Before clearing data, turn off collection and restart the app.",
-        )
+        )))
     }))
 }
 
@@ -236,29 +235,29 @@ fn choice(
         .on_toggle(action)
         .build()
 }
-const FORMATS: [(ExportFormat, &str, &str, &str); 3] = [
-    (
-        ExportFormat::RawJsonl,
-        "raw",
-        "Сырой JSONL (метаданные)",
-        "Raw JSONL (metadata)",
-    ),
-    (
-        ExportFormat::ShareGpt,
-        "sharegpt",
-        "ShareGPT (Unsloth)",
-        "ShareGPT (Unsloth)",
-    ),
-    (ExportFormat::ChatMl, "chatml", "ChatML", "ChatML"),
+const FORMATS: [(ExportFormat, &str); 3] = [
+    (ExportFormat::RawJsonl, "raw"),
+    (ExportFormat::ShareGpt, "sharegpt"),
+    (ExportFormat::ChatMl, "chatml"),
 ];
 fn export_formats(s: &State, scope: u64, selected: ExportFormat, enabled: bool) -> El {
     use rune_kit::headless::{RadioGroup, RadioItem};
     RadioGroup::new("dataset-formats")
-        .label(local(s, "Формат экспорта", "Export format"))
+        .label(s.t(i18n(
+            "rune.standard.dataset.export-format",
+            "Формат экспорта",
+        )))
         .container(col().gap(6.0))
         .disabled(!enabled)
-        .items(FORMATS.into_iter().map(|(format, key, ru, en)| {
-            let title = local(s, ru, en);
+        .items(FORMATS.into_iter().map(|(format, key)| {
+            let title = match format {
+                ExportFormat::RawJsonl => s.t(i18n(
+                    "rune.standard.dataset.raw-jsonl-metadata",
+                    "Сырой JSONL (метаданные)",
+                )),
+                ExportFormat::ShareGpt => "ShareGPT (Unsloth)".to_owned(),
+                ExportFormat::ChatMl => "ChatML".to_owned(),
+            };
             RadioItem::new(key, title.clone())
                 .checked(selected == format)
                 .visual(choice_visual(
@@ -287,10 +286,18 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
             .view()
             .and_then(|r| r.as_ref().err())
             .cloned()
-            .unwrap_or_else(|| local(s, "Сборщик недоступен", "Collector unavailable"));
+            .unwrap_or_else(|| {
+                s.t(i18n(
+                    "rune.standard.dataset.collector-unavailable",
+                    "Сборщик недоступен",
+                ))
+            });
         Dialog::new(
             "dataset-browser",
-            local(s, "Данные дообучения", "Fine-tuning data"),
+            s.t(i18n(
+                "rune.standard.dataset.fine-tuning-data",
+                "Данные дообучения",
+            )),
         )
         .open(true)
         .fit()
@@ -304,7 +311,7 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                 .child(button(
                     s,
                     "dataset-browser-retry",
-                    local(s, "Обновить", "Refresh"),
+                    s.t(i18n("rune.standard.beats.refresh", "Обновить")),
                     ready,
                     move |s| {
                         if s.dataset_browser_admits(scope) {
@@ -324,7 +331,12 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         .w_full()
         .items_center()
         .gap(8.0)
-        .child(label(local(s, "С:", "From:"), 11.0, 500.0, MUTED))
+        .child(label(
+            s.t(i18n("rune.standard.dataset.from", "С:")),
+            11.0,
+            500.0,
+            MUTED,
+        ))
         .child(
             sk::line_edit_opt(
                 &b.start,
@@ -337,7 +349,12 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
             .grow(1.0)
             .min_w(0.0),
         )
-        .child(label(local(s, "По:", "To:"), 11.0, 500.0, MUTED))
+        .child(label(
+            s.t(i18n("rune.standard.dataset.to", "По:")),
+            11.0,
+            500.0,
+            MUTED,
+        ))
         .child(
             sk::line_edit_opt(
                 &b.end,
@@ -381,11 +398,23 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         }));
     let mut menus = Vec::new();
     let rating_options = [
-        ComboboxOption::new("all", local(s, "Все записи", "All records")),
-        ComboboxOption::new("nonnegative", local(s, "Без отрицательных", "No negatives")),
+        ComboboxOption::new(
+            "all",
+            s.t(i18n("rune.standard.dataset.all-records", "Все записи")),
+        ),
+        ComboboxOption::new(
+            "nonnegative",
+            s.t(i18n(
+                "rune.standard.dataset.no-negatives",
+                "Без отрицательных",
+            )),
+        ),
         ComboboxOption::new(
             "positive",
-            local(s, "Только положительные", "Positive only"),
+            s.t(i18n(
+                "rune.standard.dataset.positive-only",
+                "Только положительные",
+            )),
         ),
     ];
     let current = match b.rating {
@@ -401,9 +430,12 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         .clone();
     let rating = scoped_combobox::View {
         key: "dataset-rating",
-        title: local(s, "Фильтр по рейтингу", "Rating filter"),
-        search: local(s, "Поиск", "Search"),
-        empty: local(s, "Нет вариантов", "No options"),
+        title: s.t(i18n(
+            "rune.standard.dataset.rating-filter",
+            "Фильтр по рейтингу",
+        )),
+        search: s.t(i18n("rune.standard.dataset.search", "Поиск")),
+        empty: s.t(i18n("rune.standard.dataset.no-options", "Нет вариантов")),
         current: Some(current.into()),
         options: rating_options.into_iter().collect(),
         trigger: sk::field_trigger(s, "dataset-rating-value", shown, None).w_full(),
@@ -431,20 +463,27 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
     );
     let outcome = row().gap(5.0).children(
         [
-            (OutcomeFilter::All, "all", "Все", "All"),
-            (OutcomeFilter::Accepted, "accepted", "Принятые", "Accepted"),
+            (
+                OutcomeFilter::All,
+                "all",
+                s.t(i18n("rune.standard.dataset.all", "Все")),
+            ),
+            (
+                OutcomeFilter::Accepted,
+                "accepted",
+                s.t(i18n("rune.standard.dataset.accepted", "Принятые")),
+            ),
             (
                 OutcomeFilter::NotAccepted,
                 "rejected",
-                "Не принятые",
-                "Not accepted",
+                s.t(i18n("rune.standard.dataset.not-accepted", "Не принятые")),
             ),
         ]
         .into_iter()
-        .map(|(r, key, ru, en)| {
+        .map(|(r, key, title)| {
             sk::button_enabled(
                 &format!("dataset-outcome-{key}"),
-                local(s, ru, en),
+                title,
                 None,
                 b.outcome == r,
                 edit,
@@ -458,27 +497,38 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         .w_full()
         .gap(8.0)
         .child(group(
-            local(s, "Диапазон дат (UTC)", "Date range (UTC)"),
+            s.t(i18n(
+                "rune.standard.dataset.date-range-utc",
+                "Диапазон дат (UTC)",
+            )),
             dates,
         ))
         .child(group(
-            local(
-                s,
+            s.t(i18n(
+                "rune.standard.dataset.characters-none-checked-all",
                 "Персонажи (ничего не отмечено = все)",
-                "Characters (none checked = all)",
-            ),
+            )),
             char_list,
         ))
         .child(group(
-            local(s, "Фильтр по рейтингу", "Rating filter"),
+            s.t(i18n(
+                "rune.standard.dataset.rating-filter",
+                "Фильтр по рейтингу",
+            )),
             rating,
         ))
         .child(group(
-            local(s, "Результат запроса", "Request outcome"),
+            s.t(i18n(
+                "rune.standard.dataset.request-outcome",
+                "Результат запроса",
+            )),
             outcome,
         ))
         .child(sk::field_row(
-            local(s, "Модель (точное имя)", "Model (exact name)"),
+            s.t(i18n(
+                "rune.standard.dataset.model-exact-name",
+                "Модель (точное имя)",
+            )),
             sk::line_edit_opt(
                 &b.model,
                 "dataset-filter-model",
@@ -500,7 +550,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                 .child(
                     sk::button_enabled(
                         "dataset-filter-apply",
-                        local(s, "Применить фильтры", "Apply filters"),
+                        s.t(i18n(
+                            "rune.standard.dataset.apply-filters",
+                            "Применить фильтры",
+                        )),
                         None,
                         true,
                         edit && parsed.is_ok(),
@@ -516,7 +569,7 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                 .child(
                     sk::button_enabled(
                         "dataset-filter-reset",
-                        local(s, "Сбросить", "Reset"),
+                        s.t(i18n("rune.standard.reset", "Сбросить")),
                         None,
                         false,
                         edit,
@@ -538,8 +591,14 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         let id = sample.id;
         let can_delete = usable && !v.enabled && v.delivery.pending == 0;
         let model = sample.model.as_deref().unwrap_or("—");
-        let positive = local(s, "Положительная оценка", "Positive rating");
-        let negative = local(s, "Отрицательная оценка", "Negative rating");
+        let positive = s.t(i18n(
+            "rune.standard.dataset.positive-rating",
+            "Положительная оценка",
+        ));
+        let negative = s.t(i18n(
+            "rune.standard.dataset.negative-rating",
+            "Отрицательная оценка",
+        ));
         records = records.child(
             row()
                 .key(format!("dataset-record-{id}"))
@@ -569,7 +628,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                                 label(sample.timestamp.to_rfc3339(), 10.0, 400.0, MUTED).truncate(),
                             ),
                     )
-                    .label(local(s, "Посмотреть запись", "View record"))
+                    .label(s.t(i18n(
+                        "rune.standard.dataset.view-record",
+                        "Посмотреть запись",
+                    )))
                     .disabled(!usable)
                     .on_press(move |s: &mut State| {
                         if s.dataset_browser_admits(scope) {
@@ -614,9 +676,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                         false,
                         can_delete,
                         |visual| {
-                            visual
-                                .w(30.0)
-                                .label(local(s, "Удалить запись", "Delete record"))
+                            visual.w(30.0).label(s.t(i18n(
+                                "rune.standard.dataset.delete-record",
+                                "Удалить запись",
+                            )))
                         },
                     )
                     .on_press(move |s: &mut State| s.review_dataset_delete(scope, id))
@@ -631,7 +694,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
             label(
                 format!(
                     "{}: {count}",
-                    local(s, "Записей подходит", "Records matched")
+                    s.t(i18n(
+                        "rune.standard.dataset.records-matched",
+                        "Записей подходит"
+                    ))
                 ),
                 13.0,
                 650.0,
@@ -640,11 +706,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
             .key("dataset-match-count"),
         )
         .children((!applied).then(|| {
-            note(
-                s,
+            sk::hint(s.t(i18n(
+                "rune.standard.dataset.apply-the-modified-filters",
                 "Примените изменённые фильтры.",
-                "Apply the modified filters.",
-            )
+            )))
             .key("dataset-unapplied-filters")
         }))
         .child(
@@ -669,7 +734,12 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                         None,
                         false,
                         usable && offset > 0,
-                        |visual| visual.label(local(s, "Предыдущая страница", "Previous page")),
+                        |visual| {
+                            visual.label(s.t(i18n(
+                                "rune.standard.dataset.previous-page",
+                                "Предыдущая страница",
+                            )))
+                        },
                     )
                     .on_press(move |s: &mut State| {
                         s.dataset_page(
@@ -693,7 +763,12 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                         None,
                         false,
                         usable && end < count,
-                        |visual| visual.label(local(s, "Следующая страница", "Next page")),
+                        |visual| {
+                            visual.label(s.t(i18n(
+                                "rune.standard.dataset.next-page",
+                                "Следующая страница",
+                            )))
+                        },
                     )
                     .on_press(move |s: &mut State| {
                         s.dataset_page(
@@ -709,11 +784,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         );
     if v.enabled || v.delivery.pending > 0 {
         right = right.child(
-            note(
-                s,
+            sk::hint(s.t(i18n(
+                "rune.standard.dataset.disable-to-delete",
                 "Чтобы удалить данные, сначала выключите сбор и перезапустите приложение.",
-                "Before deleting data, turn off collection and restart the app.",
-            )
+            )))
             .key("dataset-delete-blocked"),
         );
     }
@@ -721,11 +795,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         right = right.child(
             sk::hint(format!(
                 "{}: {} / {}",
-                local(
-                    s,
-                    "Нечитаемые записи / результаты",
-                    "Unreadable records / outcomes"
-                ),
+                s.t(i18n(
+                    "rune.standard.dataset.unreadable-records-outcomes",
+                    "Нечитаемые записи / результаты"
+                )),
                 v.samples.unreadable_lines,
                 v.samples.unreadable_outcomes
             ))
@@ -736,7 +809,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         let mut content = col().w_full().gap(6.0).child(
             sk::button_enabled(
                 "dataset-preview-back",
-                local(s, "К списку записей", "Back to records"),
+                s.t(i18n(
+                    "rune.standard.dataset.back-to-records",
+                    "К списку записей",
+                )),
                 None,
                 false,
                 ready,
@@ -748,22 +824,23 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         if let Some(preview) = v.preview.as_ref().filter(|p| p.id == id) {
             let text = preview.text.clone();
             content = content
-                .child(note(
-                    s,
+                .child(sk::hint(s.t(i18n(
+                    "rune.standard.dataset.preview-description",
                     "Текстовый просмотр; точные метаданные и вложения доступны в JSONL.",
-                    "Text preview; exact metadata and attachments are available in JSONL.",
-                ))
+                ))))
                 .children(preview.truncated.then(|| {
-                    note(
-                        s,
+                    sk::hint(s.t(i18n(
+                        "rune.standard.dataset.truncated",
                         "Показаны первые 64 КиБ текста.",
-                        "Showing the first 64 KiB of text.",
-                    )
+                    )))
                 }))
                 .children((preview.omitted_parts > 0).then(|| {
                     sk::hint(format!(
                         "{}: {}",
-                        local(s, "Нетекстовых частей пропущено", "Non-text parts omitted"),
+                        s.t(i18n(
+                            "rune.standard.dataset.non-text-parts-omitted",
+                            "Нетекстовых частей пропущено"
+                        )),
                         preview.omitted_parts
                     ))
                 }))
@@ -785,7 +862,7 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                 .child(
                     sk::button(
                         "dataset-preview-copy",
-                        local(s, "Копировать текст", "Copy text"),
+                        s.t(i18n("rune.standard.dataset.copy-text", "Копировать текст")),
                         None,
                         false,
                         std::convert::identity,
@@ -800,15 +877,27 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                     .build(),
                 );
         } else {
-            content = content.child(note(s, "Чтение записи…", "Reading record…"));
+            content = content.child(sk::hint(s.t(i18n(
+                "rune.standard.dataset.reading-record",
+                "Чтение записи…",
+            ))));
         }
-        right = group(local(s, "Просмотр записи", "Record preview"), content);
+        right = group(
+            s.t(i18n(
+                "rune.standard.dataset.record-preview",
+                "Просмотр записи",
+            )),
+            content,
+        );
     } else if let Some(id) = b.delete {
         let selected = v.samples.rows.iter().find(|r| r.id == id);
         let confirmed = selected.is_some() && !v.enabled && v.delivery.pending == 0;
         right = right.child(
             group(
-                local(s, "Удалить выбранную запись?", "Delete selected record?"),
+                s.t(i18n(
+                    "rune.standard.dataset.delete-selected-record",
+                    "Удалить выбранную запись?",
+                )),
                 col()
                     .gap(6.0)
                     .children(selected.map(|r| {
@@ -820,18 +909,17 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                         ))
                     }))
                     .child(label(id.to_string(), 11.0, 400.0, DANGER).wrap_anywhere())
-                    .child(note(
-                        s,
+                    .child(sk::hint(s.t(i18n(
+                        "rune.standard.dataset.this-action-is-irreversible",
                         "Это действие необратимо.",
-                        "This action is irreversible.",
-                    ))
+                    ))))
                     .child(
                         row()
                             .gap(6.0)
                             .child(
                                 sk::button_enabled(
                                     "dataset-delete-cancel",
-                                    local(s, "Отмена", "Cancel"),
+                                    s.t(i18n("rune.standard.cancel", "Отмена")),
                                     None,
                                     false,
                                     ready,
@@ -845,7 +933,7 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                             .child(
                                 sk::button_enabled(
                                     "dataset-delete-confirm",
-                                    local(s, "Удалить", "Delete"),
+                                    s.t(i18n("rune.standard.rag-profiles.delete", "Удалить")),
                                     None,
                                     true,
                                     ready && confirmed,
@@ -861,28 +949,32 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
     } else {
         right = right.child(
             group(
-                local(s, "Формат экспорта", "Export format"),
+                s.t(i18n(
+                    "rune.standard.dataset.export-format",
+                    "Формат экспорта",
+                )),
                 export_formats(s, scope, b.format, edit),
             )
             .key("dataset-export-format-panel"),
         );
     }
+    let panel_padding = 12.0;
     let footer = row()
         .w_full()
+        .padding(panel_padding)
         .items_center()
         .gap(8.0)
         .child(
-            sk::hint(local(
-                s,
+            sk::hint(s.t(i18n(
+                "rune.standard.dataset.export-description",
                 "Экспорт всех совпадений, не только текущей страницы.",
-                "Exports every matching record, not just this page.",
-            ))
+            )))
             .grow(1.0),
         )
         .child(
             sk::button(
                 "dataset-browser-close",
-                local(s, "Закрыть", "Close"),
+                s.t(i18n("rune.standard.dataset.close", "Закрыть")),
                 None,
                 false,
                 std::convert::identity,
@@ -893,7 +985,7 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         .child(
             sk::button_enabled(
                 "dataset-export",
-                local(s, "Экспортировать…", "Export…"),
+                s.t(i18n("rune.standard.dataset.export", "Экспортировать…")),
                 None,
                 true,
                 usable && count > 0 && !s.dataset().export_dialog_pending(),
@@ -906,7 +998,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
                 };
                 tx.save_file(
                     FileDialogOptions {
-                        title: local(s, "Экспорт набора данных", "Export dataset"),
+                        title: s.t(i18n(
+                            "rune.standard.dataset.export-dataset",
+                            "Экспорт набора данных",
+                        )),
                         file_name: Some("finetune.jsonl".into()),
                         ..Default::default()
                     }
@@ -918,7 +1013,7 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
             })
             .build(),
         );
-    let mut body = col().w_full().gap(8.0).padding(12.0).child(
+    let mut body = col().w_full().gap(8.0).padding(panel_padding).child(
         row()
             .w_full()
             .gap(12.0)
@@ -929,10 +1024,13 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
         body = body.child(sk::hint(match r {
             Ok(r) => format!(
                 "{}: {} · {} · {}: {}",
-                local(s, "Экспортировано", "Exported"),
+                s.t(i18n("rune.standard.dataset.exported", "Экспортировано")),
                 r.written,
                 r.output.display(),
-                local(s, "Отброшено нетекстовых частей", "Dropped non-text parts"),
+                s.t(i18n(
+                    "rune.standard.dataset.dropped-non-text-parts",
+                    "Отброшено нетекстовых частей"
+                )),
                 r.dropped_non_text_parts
             ),
             Err(e) => e.clone(),
@@ -940,7 +1038,10 @@ pub(in crate::desktop) fn overlay(s: &State, layer: &mut Vec<El>) {
     }
     Dialog::new(
         "dataset-browser",
-        local(s, "Экспорт данных дообучения", "Export fine-tuning data"),
+        s.t(i18n(
+            "rune.standard.dataset.export-fine-tuning-data",
+            "Экспорт данных дообучения",
+        )),
     )
     .open(true)
     .fit()

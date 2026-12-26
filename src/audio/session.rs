@@ -31,7 +31,7 @@ use crate::{
 use super::{
     device::{AudioCapture, AudioPlayback, DeviceError},
     segment::{SegmentError, SpeechSegment, SpeechSegmenter, VoiceGate},
-    ticket::{SpeechStream, SpeechTicket},
+    ticket::{InputGuard, SpeechStream, SpeechTicket},
 };
 
 #[derive(Debug, Error)]
@@ -459,7 +459,10 @@ fn append_turn_text(prefix: &mut Transcript, next: Transcript) {
     if !prefix.text.is_empty() && prefix.text.len() < MAX_TEXT {
         prefix.text.push(' ');
     }
-    let take = suffix.floor_char_boundary((MAX_TEXT - prefix.text.len()).min(suffix.len()));
+    let mut take = MAX_TEXT.saturating_sub(prefix.text.len()).min(suffix.len());
+    while !suffix.is_char_boundary(take) {
+        take -= 1;
+    }
     prefix.text.push_str(&suffix[..take]);
 }
 
@@ -474,6 +477,7 @@ pub(crate) const STREAM_RECOVERY_ATTEMPT_LIMIT: u8 = 1;
 
 #[derive(Clone)]
 pub struct SpeechInputHandler {
+    input: Option<InputGuard>,
     transcriber: Arc<dyn SpeechTranscriber>,
     conversation: Arc<dyn SpeechConversation>,
     playback: Arc<dyn AudioPlayback>,
@@ -486,10 +490,16 @@ impl SpeechInputHandler {
         playback: Arc<dyn AudioPlayback>,
     ) -> Self {
         Self {
+            input: None,
             transcriber,
             conversation,
             playback,
         }
+    }
+
+    pub(super) fn with_input(mut self, current: InputGuard) -> Self {
+        self.input = Some(current);
+        self
     }
 
     pub async fn run<G: VoiceGate + 'static>(
@@ -524,13 +534,17 @@ impl SpeechInputHandler {
         drain_timeout: Duration,
         report_health: impl Fn(AsrCaptureHealth) + Send,
     ) -> Result<(), SpeechSessionError> {
-        let capability = self.transcriber.streaming_capability().await?;
+        let capability = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            result = self.transcriber.streaming_capability() => result?,
+        };
         let mut dispatch = CaptureDispatch::new(
             capability,
             segmenter.streaming_bounds(),
             segmenter.pre_roll_samples(),
         )?;
-        let stream = SpeechStream::new(stop.clone());
+        let stream = SpeechStream::with_input(stop.clone(), self.input);
         let (send, mut receive) = mpsc::channel::<QueuedSegment>(2);
         let worker_stop = stop.clone();
         let capture_stream = Arc::clone(&stream);
@@ -1059,6 +1073,45 @@ mod tests {
         assert_eq!(&*delivered.lock().unwrap(), &["hello from microphone"]);
     }
 
+    #[tokio::test]
+    async fn stopping_capture_interrupts_pending_capability_lookup() {
+        struct Pending(tokio::sync::Notify);
+        impl SpeechTranscriber for Pending {
+            fn transcribe<'a>(&'a self, _: &'a [u8]) -> SpeechFuture<'a, Transcript> {
+                panic!("unexpected transcription")
+            }
+            fn streaming_capability(&self) -> SpeechFuture<'_, Option<AsrStreamingCapability>> {
+                Box::pin(async {
+                    self.0.notify_one();
+                    std::future::pending().await
+                })
+            }
+        }
+        let pending = Arc::new(Pending(tokio::sync::Notify::new()));
+        let handler = SpeechInputHandler::new(
+            pending.clone(),
+            Arc::new(Chat(Arc::default())),
+            Arc::new(SilentPlayback),
+        );
+        let (_control, controls) = mpsc::channel(1);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(handler.run(
+            Capture(Vec::new()),
+            SpeechSegmenter::new(Gate, SegmentConfig::default()).unwrap(),
+            controls,
+            stop.clone(),
+        ));
+        timeout(Duration::from_secs(2), pending.0.notified())
+            .await
+            .unwrap();
+        stop.cancel();
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     struct SignalledCapture {
         frames: mpsc::Receiver<MonoPcm16Frame>,
         consumed: mpsc::UnboundedSender<()>,
@@ -1177,7 +1230,7 @@ mod tests {
         assert!(final_events.try_recv().is_err());
         let pcm = pcm.lock().unwrap();
         assert_eq!(pcm.len(), 8 * FRAME_SAMPLES);
-        for (i, chunk) in pcm.chunks_exact(FRAME_SAMPLES).enumerate() {
+        for (i, chunk) in pcm.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
             assert!(chunk.iter().all(|&v| v == i as i16 + 1));
         }
     }

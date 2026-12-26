@@ -1262,9 +1262,15 @@ impl PresenterProbe {
                     SettingsArea::HistoryGeneration => json!(v.history_generation),
                     SettingsArea::DocumentGeneration => json!(v.document_generation),
                     SettingsArea::Tts => {
+                        let catalog = self
+                            .remote_voice_admin
+                            .as_ref()
+                            .map(|admin| admin.snapshot());
+                        let active = catalog.as_ref().and_then(|c| c.active());
                         json!({"enabled":v.speech.tts.enabled,"backend":v.speech.tts.backend,
                         "local_model_id":v.speech.selected_model_id(crate::ai_runtime::AiService::Tts).unwrap_or_default(),"local_language":v.speech.tts.local_language,
-                        "local_auto_load":v.speech.tts.local_auto_load,"api_model":v.speech.tts.api_model,
+                        "local_auto_load":v.speech.tts.local_auto_load,"api_model":active.map(|p| p.model.as_str()).unwrap_or_default(),
+                        "api_profile":active.map(|p| &p.id),"api_speed_percent":active.map(|p| p.speed_percent),
                         "preferences":v.speech.tts,"voice_set":v.speech.voice_set,"rvc_model":v.speech.rvc_model,"tts_conversion":v.speech.tts_conversion,
                         "model":v.speech.model_for(crate::ai_runtime::AiService::Tts)})
                     }

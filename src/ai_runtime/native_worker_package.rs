@@ -1273,6 +1273,18 @@ pub(crate) enum WorkerProbe {
     },
 }
 
+struct InputSnapshot(PathBuf);
+
+impl Drop for InputSnapshot {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(%error, "cannot remove native worker input snapshot");
+        }
+    }
+}
+
 pub(super) struct IndexedWorkerSession {
     process: NativeModelProcess,
     directories: DownloadStage,
@@ -1336,8 +1348,8 @@ impl IndexedWorkerSession {
             .flat_map(|sample| (f32::from(*sample) / 32768.0).to_le_bytes())
             .collect::<Vec<_>>();
         let name = format!("{}.f32", uuid::Uuid::new_v4());
-        let path = self.directories.package.join(&name);
-        std::fs::write(&path, &bytes)?;
+        let snapshot = InputSnapshot(self.directories.package.join(&name));
+        std::fs::write(&snapshot.0, &bytes)?;
         let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
             .as_ref()
             .iter()
@@ -1345,9 +1357,7 @@ impl IndexedWorkerSession {
             .collect::<String>();
         payload["input"] =
             serde_json::json!({"file_name":name,"size_bytes":bytes.len(),"sha256":sha256});
-        let result = self.asr_stream_command("stream_push", payload).await;
-        let _ = std::fs::remove_file(path);
-        result
+        self.asr_stream_command("stream_push", payload).await
     }
 
     pub(super) fn snapshot(&self) -> NativeModelSnapshot {
@@ -1484,20 +1494,23 @@ impl IndexedWorkerSession {
             .map_err(|error| error.to_string())
     }
 
-    pub(super) fn write_input(&self, wav: &[u8]) -> Result<NativeFileRef, String> {
+    fn write_input(&self, wav: &[u8]) -> Result<(NativeFileRef, InputSnapshot), String> {
         let file_name = format!("{}.wav", uuid::Uuid::new_v4());
-        std::fs::write(self.directories.package.join(&file_name), wav)
-            .map_err(|error| error.to_string())?;
+        let snapshot = InputSnapshot(self.directories.package.join(&file_name));
+        std::fs::write(&snapshot.0, wav).map_err(|error| error.to_string())?;
         let sha256: String = ring::digest::digest(&ring::digest::SHA256, wav)
             .as_ref()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        Ok(NativeFileRef {
-            path: file_name,
-            size_bytes: wav.len() as u64,
-            sha256,
-        })
+        Ok((
+            NativeFileRef {
+                path: file_name,
+                size_bytes: wav.len() as u64,
+                sha256,
+            },
+            snapshot,
+        ))
     }
 
     pub(super) async fn infer_wav(
@@ -1516,21 +1529,16 @@ impl IndexedWorkerSession {
         wav: &[u8],
         precompile: bool,
     ) -> Result<serde_json::Value, String> {
-        let file = self.write_input(wav)?;
+        let (file, _snapshot) = self.write_input(wav)?;
         payload[field] = serde_json::json!({"file_name":file.path,"size_bytes":file.size_bytes,"sha256":file.sha256});
-        let result = if precompile {
+        if precompile {
             self.process
                 .precompile(payload)
                 .await
                 .map_err(|error| error.to_string())
         } else {
             self.infer(payload).await
-        };
-        let path = self.directories.package.join(file.path);
-        if let Err(error) = std::fs::remove_file(path) {
-            tracing::debug!(%error, "cannot remove native worker input snapshot");
         }
-        result
     }
 
     pub(super) fn read_output(&self, audio: &serde_json::Value) -> Result<Vec<u8>, String> {
@@ -2429,6 +2437,21 @@ pub(super) fn installed(root: &Path, package: &WorkerPackage) -> bool {
 mod tests {
     use super::*;
     use crate::ai_runtime::system_hardware::{CudaDevice, SystemAdapter};
+
+    #[test]
+    fn cancelled_worker_input_removes_only_its_snapshot() {
+        let path = std::env::temp_dir().join(format!("speech-input-{}.wav", uuid::Uuid::new_v4()));
+        let mut pending = Box::pin(async {
+            let snapshot = InputSnapshot(path.clone());
+            std::fs::write(&snapshot.0, b"fixture").unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert!(path.is_file());
+        drop(pending);
+        assert!(!path.exists());
+    }
 
     fn synthetic_plan(
         family: &str,

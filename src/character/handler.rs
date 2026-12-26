@@ -130,9 +130,8 @@ pub(crate) struct AcceptanceContext {
     pub turn: TimelineTurn,
     pub game: Option<EventId>,
     pub game_guard: Option<EventId>,
-    /// An explicitly opted-in external evidence selection must still have the
-    /// exact same authoritative Timeline head when the turn is accepted.
-    pub require_exact_timeline_prefix: bool,
+    /// Reject changes to the evidence available to this observer during generation.
+    pub require_current_history: bool,
     pub memory_capacity: Option<crate::memory::EvictionPolicy>,
 }
 
@@ -792,6 +791,15 @@ impl CharacterRegistry {
     }
 }
 
+struct InitialTurn<'scope> {
+    request: RequestId,
+    guidance: Arc<str>,
+    intent: TurnIntent,
+    at: ContextPosition,
+    admission: TimelineAdmission,
+    scope: Option<&'scope crate::identity::HardcoreTurnScope>,
+}
+
 struct CharacterHandler {
     owner: CharacterOwner,
     character: Character,
@@ -1042,13 +1050,15 @@ impl CharacterHandler {
                     reply,
                 } => {
                     let result = self.initialize_and_prepare(
-                        request,
-                        guidance,
-                        intent,
-                        at,
-                        admission,
+                        InitialTurn {
+                            request,
+                            guidance,
+                            intent,
+                            at,
+                            admission,
+                            scope: scope.as_ref(),
+                        },
                         &commands,
-                        scope.as_ref(),
                     );
                     let _ = reply.send(result);
                 }
@@ -1184,14 +1194,17 @@ impl CharacterHandler {
 
     fn initialize_and_prepare(
         &mut self,
-        request: RequestId,
-        guidance: Arc<str>,
-        intent: TurnIntent,
-        at: ContextPosition,
-        admission: TimelineAdmission,
+        initial: InitialTurn<'_>,
         commands: &[MemoryCommand],
-        scope: Option<&crate::identity::HardcoreTurnScope>,
     ) -> Result<(CharacterContext, bool), CharacterError> {
+        let InitialTurn {
+            request,
+            guidance,
+            intent,
+            at,
+            admission,
+            scope,
+        } = initial;
         let (updated_admission, applied) = {
             let mut timeline = self
                 .timeline
@@ -1403,8 +1416,14 @@ impl CharacterHandler {
             .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
         self.assert_owner_turn(&timeline, context.turn)?;
         let current_at = timeline.anchor();
-        if context.require_exact_timeline_prefix && current_at != context.anchor {
-            return Err(stale("exact_prefix"));
+        if context.require_current_history
+            && (context.anchor.through != context.turn.context_head
+                || context.anchor.branch_id != context.turn.selection.branch_id.0
+                || !timeline
+                    .history_unchanged_for(context.turn, current_at)
+                    .map_err(|error| CharacterError::Internal(error.to_string()))?)
+        {
+            return Err(stale("observed_history"));
         }
         let current = timeline
             .inspect_context_at(self.character.id, current_at)
@@ -1596,10 +1615,10 @@ impl CharacterHandler {
                     audience,
                     effects: effects.clone(),
                 },
-                has_game_effects.then(|| crate::timeline::GameCommit {
-                    state: next_game.clone(),
+                crate::timeline::ReplyCommit {
+                    game: has_game_effects.then(|| next_game.clone()),
                     expected_head: current_at.through,
-                }),
+                },
                 &first_hits,
             )
             .map_err(|error| match error {
@@ -1988,7 +2007,7 @@ mod turn_tests {
             turn: context.turn,
             game: context.game_key,
             game_guard: context.game_guard,
-            require_exact_timeline_prefix: false,
+            require_current_history: false,
             memory_capacity: None,
             retrieved_facts: Vec::new(),
         }

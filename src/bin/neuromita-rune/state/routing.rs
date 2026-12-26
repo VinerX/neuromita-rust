@@ -96,7 +96,6 @@ impl Update {
                 guide: true,
                 follow: Follow::LIFECYCLE,
                 thumbnails: true,
-                ..Route::MAIN
             },
             Self::InterfaceLanguage(_) => Route {
                 games: GameRefresh::All,
@@ -159,6 +158,7 @@ impl Update {
             | Self::RosterReceipt(..)
             | Self::ChangePreviewReceipt(..)
             | Self::ChangeDecisionReceipt(..) => Route::follow(Follow::CAMERA),
+            Self::VoiceReplayFinished(..) => Route::MAIN,
             Self::MessageImage(..) | Self::ChatError(..) => Route {
                 thumbnails: true,
                 ..Route::MAIN
@@ -205,27 +205,8 @@ impl Update {
             | Self::DiagnosticView(..)
             | Self::ArchiveCopyRemoved(..)
             | Self::GroupActionError(..) => Route::MAIN,
-            // Legacy-only observations never wake Rune.
-            Self::McpConfiguration(..)
-            | Self::CharacterCatalog(..)
-            | Self::NativeModels(..)
-            | Self::NativeReleaseCatalog(..)
-            | Self::NativeInstallPlan(..)
-            | Self::Memory(..)
-            | Self::MemoryError(..)
-            | Self::MemorySaved(..)
-            | Self::MemoryEditError(..)
-            | Self::GraphPreviewResult(..)
-            | Self::GraphApplyResult(..)
-            | Self::Confirmation(..)
-            | Self::Diagnostics(..)
-            | Self::ConversationError(..)
-            | Self::PresetCreated(..)
-            | Self::PresetSaved(..)
-            | Self::CharacterProfileError(..)
-            | Self::OlderPage(..)
-            | Self::Sent(..)
-            | Self::FileAttached(..) => return None,
+            #[cfg(test)]
+            Self::MemorySaved(..) | Self::MemoryEditError(..) => return None,
         };
         Some(route)
     }

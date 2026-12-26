@@ -1,5 +1,5 @@
 //! Shared settings controls; consistent geometry and semantic colors.
-use super::{settings_state::Edit, state::State, theme::*};
+use super::{state::State, theme::*};
 use rune::{El, TextStyle, col, el, row, text};
 
 pub use super::components::control_visuals::{glyph, static_glyph};
@@ -158,15 +158,6 @@ pub fn button_visual(
         b.child(label(title, 12.0, 650.0, ink).truncate())
     }
 }
-pub fn switch(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled: bool) -> El {
-    switch_control(
-        key,
-        title,
-        on,
-        enabled && !s.settings_locked(),
-        move |s: &mut State| s.edit_settings(edit.clone()),
-    )
-}
 pub fn switch_control(
     key: &str,
     title: String,
@@ -219,31 +210,6 @@ pub fn switch_for<S: 'static>(
         .disabled(!enabled)
         .on_toggle(action)
         .build()
-}
-pub fn toggle_row(
-    s: &State,
-    key: &str,
-    title: String,
-    description: Option<String>,
-    on: bool,
-    edit: Edit,
-    enabled: bool,
-) -> El {
-    let mut copy = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(ink(title.clone()).wrap());
-    if let Some(description) = description {
-        copy = copy.child(hint(description));
-    }
-    row()
-        .w_full()
-        .min_h(26.0)
-        .items_center()
-        .gap(10.0)
-        .child(copy)
-        .child(switch(s, key, title, on, edit, enabled))
 }
 pub fn status_pill(key: &str, message: String, color: &str) -> El {
     row()
@@ -347,6 +313,13 @@ fn field_trigger_with(
     }
     r.child(spacer()).child(end)
 }
+pub struct CollapsibleHeader {
+    pub key: &'static str,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub icon: char,
+    pub default_open: bool,
+}
 pub fn collapsible(
     s: &State,
     key: &'static str,
@@ -356,18 +329,32 @@ pub fn collapsible(
     default_open: bool,
     content: El,
 ) -> El {
-    collapsible_trailing(s, key, title, subtitle, icon, default_open, None, content)
+    collapsible_trailing(
+        s,
+        CollapsibleHeader {
+            key,
+            title,
+            subtitle,
+            icon,
+            default_open,
+        },
+        None,
+        content,
+    )
 }
 pub fn collapsible_trailing(
     s: &State,
-    key: &'static str,
-    title: String,
-    subtitle: Option<String>,
-    icon: char,
-    default_open: bool,
+    header: CollapsibleHeader,
     trailing: Option<El>,
     content: El,
 ) -> El {
+    let CollapsibleHeader {
+        key,
+        title,
+        subtitle,
+        icon,
+        default_open,
+    } = header;
     let read = s.settings_section_read(key, default_open);
     let open = read.open;
     let binding = read.binding;
@@ -546,17 +533,6 @@ pub fn form_select(
         })
 }
 
-/// QLineEdit geometry used in editor forms. Keep the actual input on the centered text line.
-pub fn line_edit<S: 'static>(
-    edit: &rune::TextEdit,
-    key: &str,
-    title: &str,
-    placeholder: String,
-    enabled: bool,
-    access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static,
-) -> El {
-    line_edit_changed(edit, key, title, placeholder, enabled, access, None)
-}
 fn line_edit_control(
     edit: &rune::TextEdit,
     title: &str,
@@ -577,22 +553,6 @@ fn line_edit_control(
         .text_style(TextStyle::new(12.0, 400.0).lh(18.0))
         .disabled(!enabled);
     (kit, field)
-}
-pub fn line_edit_changed<S: 'static>(
-    edit: &rune::TextEdit,
-    key: &str,
-    title: &str,
-    placeholder: String,
-    enabled: bool,
-    access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static,
-    change: Option<fn(&mut S, &mut rune::Tx)>,
-) -> El {
-    let (kit, field) = line_edit_control(edit, title, placeholder, enabled);
-    let mut field = field.on_edit(access);
-    if let Some(change) = change {
-        field = field.on_change(change);
-    }
-    field.build(&kit).key(key)
 }
 pub fn line_edit_opt<S: 'static>(
     edit: &rune::TextEdit,
@@ -730,6 +690,7 @@ pub fn read_only_field(key: &str, title: &str, value: String, arrow: bool) -> El
 }
 
 /// QSpinBox-style shared control. The caller owns validation, stepping and durable writes.
+#[cfg(test)]
 pub fn spinbox<S: 'static>(
     edit: &rune::TextEdit,
     key: &str,
@@ -866,23 +827,6 @@ pub fn icon_setting_row(
         )
         .child(control)
 }
-pub fn checkbox(
-    s: &State,
-    key: &str,
-    title: String,
-    checked: bool,
-    edit: Edit,
-    enabled: bool,
-) -> El {
-    checkbox_for(
-        key,
-        title,
-        checked,
-        enabled && !s.settings_locked(),
-        move |s: &mut State| s.edit_settings(edit.clone()),
-    )
-}
-
 pub fn checkbox_for<S: 'static>(
     key: &str,
     title: String,

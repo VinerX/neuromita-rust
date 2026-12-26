@@ -215,10 +215,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             readiness_attempted |= acknowledge;
             ready.update(move |state, _| {
                 state.start_launcher();
-                if acknowledge && !state.preview {
-                    if let Err(error) = neuromita::updater::handoff::acknowledge_gui_ready() {
-                        state.error = Some(format!("Update startup confirmation failed: {error}"));
-                    }
+                if acknowledge
+                    && !state.preview
+                    && let Err(error) = neuromita::updater::handoff::acknowledge_gui_ready()
+                {
+                    state.error = Some(format!("Update startup confirmation failed: {error}"));
                 }
             });
         })

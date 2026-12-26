@@ -14,6 +14,43 @@ struct PrivateRepository {
 type ScopedStore = (CharacterOwner, Box<dyn TimelineRepository + Send>);
 
 impl SqliteTimelineRepository {
+    fn game_binding(
+        &self,
+        db: &Connection,
+        character: CharacterId,
+        scope: Option<&HardcoreTurnScope>,
+        selection: TimelineSelection,
+    ) -> Result<Option<Binding>, TimelineError> {
+        if let Some(scope) = scope {
+            self.require_main()?;
+            if current_selection(db)? != selection {
+                return Err(TimelineError::ConcurrentWrite);
+            }
+            return resolve(db, character, scope).map(Some);
+        }
+        if self.write_selection(db, super::super::super::WriteScope::Gameplay)? != Some(selection) {
+            return Err(TimelineError::ConcurrentWrite);
+        }
+        let session = super::super::branch_info(db, selection.branch_id)?.session_id;
+        if super::super::hardcore_run(db, session)?.is_some() {
+            return Err(invalid("Hardcore permits only exact in-game dialogue"));
+        }
+        Ok(None)
+    }
+
+    pub(in crate::timeline) fn unity_admit_game_scope(
+        &self,
+        character: CharacterId,
+        scope: Option<&HardcoreTurnScope>,
+        selection: TimelineSelection,
+    ) -> Result<Option<CharacterOwner>, TimelineError> {
+        self.read_snapshot(|db| {
+            Ok(self
+                .game_binding(db, character, scope, selection)?
+                .map(|b| b.owner))
+        })
+    }
+
     pub(in crate::timeline) fn private_actor_repository(
         &self,
         character: CharacterId,
@@ -21,23 +58,14 @@ impl SqliteTimelineRepository {
         session: SessionId,
         selection: TimelineSelection,
     ) -> Result<Option<ScopedStore>, TimelineError> {
-        if scope.is_some() {
-            self.require_main()?;
-        }
         self.read_snapshot(|db| {
-            if self.write_selection(db, super::super::super::WriteScope::Gameplay)?
-                != Some(selection)
-                || super::super::branch_info(db, selection.branch_id)?.session_id != session
-            {
+            let binding = self.game_binding(db, character, scope, selection)?;
+            if super::super::branch_info(db, selection.branch_id)?.session_id != session {
                 return Err(TimelineError::ConcurrentWrite);
             }
-            let Some(scope) = scope else {
-                if super::super::hardcore_run(db, session)?.is_some() {
-                    return Err(invalid("Hardcore permits only exact in-game dialogue"));
-                }
+            let (Some(scope), Some(b)) = (scope, binding) else {
                 return Ok(None);
             };
-            let b = resolve(db, character, scope)?;
             if b.owner.is_primary() {
                 return Ok(None);
             }
@@ -90,6 +118,7 @@ impl TimelineRepository for PrivateRepository {
         self.snapshot.branch(id)
     }
     fn world(&self, branch: BranchId) -> Result<Vec<TimelineFact>, TimelineError> {
+        self.validate(self.owner.template())?;
         self.snapshot.world(branch)
     }
     fn event(&self, branch: BranchId, id: EventId) -> Result<TimelineFact, TimelineError> {

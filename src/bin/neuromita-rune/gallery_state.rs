@@ -167,15 +167,15 @@ impl GalleryUi {
     pub fn set_folder_error(&mut self, error: Option<String>) -> bool {
         self.model.set_folder_error(error)
     }
+    #[cfg(test)]
     pub fn loading(&self) -> bool {
         self.model.loading()
     }
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.model.count()
     }
-    pub fn pages(&self) -> usize {
-        self.model.pages()
-    }
+    #[cfg(test)]
     pub fn photo(&self, index: usize) -> Option<&Photo> {
         self.model.photo(index)
     }
@@ -686,7 +686,7 @@ mod tests {
         rt.frame(0.016);
         rt.settle_all();
         rt.frame(0.016);
-        rt.update(|_, tx| tx.focus(&other.key(), true));
+        rt.update(|_, tx| tx.focus(other.key(), true));
         rt.frame(0.016);
         rt.settle_all();
         rt.frame(0.016);

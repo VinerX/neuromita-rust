@@ -5,9 +5,8 @@ use super::contracts::{
 use super::receipt_task::{ReceiptTask, VoiceSetOperation, WorkerOperation};
 use neuromita::{
     ai_runtime::{
-        native_model::NativeBackend, native_service::NativeDownloadStatus,
-        native_worker_package::IndexedCatalog, native_worker_weights::WorkerModelRequest,
-        native_workflow::NativeWorkflowSnapshot,
+        native_service::NativeDownloadStatus, native_worker_package::IndexedCatalog,
+        native_worker_weights::WorkerModelRequest,
     },
     presentation::{NativeHubApi, SettingsPresenter, native_download::NativeDownloadPresenter},
 };
@@ -85,21 +84,6 @@ impl WorkerBrowserSelection {
         cancel: CancellationToken,
     ) -> Result<WorkerBrowserUpdate, String> {
         match action {
-            WorkerBrowserCommand::Plan { id, digest } => owner
-                .worker_package_plan(&id, &digest)
-                .await
-                .map(|plan| WorkerBrowserUpdate::Plan(Box::new(plan))),
-            WorkerBrowserCommand::Install {
-                id,
-                digest,
-                backend,
-            } => owner
-                .install_worker_package(&id, &digest, backend)
-                .await
-                .map(|reused| WorkerBrowserUpdate::Installed {
-                    reused,
-                    warning: None,
-                }),
             WorkerBrowserCommand::PrepareRecipe {
                 id,
                 digest,
@@ -182,13 +166,6 @@ impl WorkerBrowserSelection {
                     reused: outcome.reused,
                     warning: outcome.warning,
                 }),
-            WorkerBrowserCommand::InstallRecipe { id, digest } => owner
-                .install_worker_recipe(&id, &digest)
-                .await
-                .map(|reused| WorkerBrowserUpdate::Installed {
-                    reused,
-                    warning: None,
-                }),
             WorkerBrowserCommand::SaveConfiguration {
                 request,
                 execution,
@@ -197,11 +174,9 @@ impl WorkerBrowserSelection {
             } => owner
                 .save_worker_configuration(&request, execution, edits, conversions)
                 .await
-                .map(|plan| WorkerBrowserUpdate::Plan(Box::new(plan))),
-            WorkerBrowserCommand::SaveInference { request, edit } => owner
-                .save_worker_inference(&request, edit)
-                .await
-                .map(|plan| WorkerBrowserUpdate::Plan(Box::new(plan))),
+                .map(|plan| {
+                    WorkerBrowserUpdate::ConfigurationSaved(request.model_id, Box::new(plan))
+                }),
             WorkerBrowserCommand::InstallRuntime(dependency) => {
                 use neuromita::ai_runtime::native_worker_package::WorkerBackendDependency;
                 let mut updates = owner.observe_download();
@@ -269,49 +244,6 @@ impl WorkerBrowserSelection {
                     updates.changed().await.map_err(|error| error.to_string())?;
                 }
             }
-            WorkerBrowserCommand::SaveExecution {
-                request,
-                backend,
-                gpu_luid,
-            } => {
-                let choice = owner
-                    .save_worker_execution(
-                        &request.package_id,
-                        &request.archive_sha256,
-                        &request.model_id,
-                        backend,
-                        gpu_luid.as_deref(),
-                    )
-                    .await?;
-                Ok(WorkerBrowserUpdate::ExecutionSaved(
-                    request.model_id,
-                    choice,
-                ))
-            }
-            WorkerBrowserCommand::Start {
-                request,
-                backend,
-                gpu_luid,
-            } => {
-                let mut request = self.reviewed(&request)?.clone();
-                if backend == NativeBackend::Trt {
-                    request.tensorrt = Some(
-                        owner
-                            .worker_package_plan(&request.package_id, &request.archive_sha256)
-                            .await?
-                            .tensorrt
-                            .ok_or("Сначала установите DLL TensorRT-RTX")?,
-                    );
-                }
-                owner
-                    .start_indexed_worker(&request, backend, gpu_luid.as_deref())
-                    .await
-                    .map(WorkerBrowserUpdate::Started)
-            }
-            WorkerBrowserCommand::Stop(session) => owner
-                .stop_indexed_worker(session)
-                .await
-                .map(|()| WorkerBrowserUpdate::Stopped),
             WorkerBrowserCommand::StopService(service, model, generation) => owner
                 .stop_service_worker(service, &model, generation)
                 .await
@@ -412,15 +344,6 @@ fn publish_indexed_catalog(
     }
 }
 
-pub(super) async fn publish_native(native: &NativeHubApi, publish: &impl Fn(Update)) {
-    match native.snapshot().await {
-        Ok(snapshot) => publish(Update::NativeModels(Box::new(snapshot))),
-        Err(error) => publish(Update::NativeError(format!(
-            "Не удалось прочитать каталог нативных ревизий: {error}"
-        ))),
-    }
-}
-
 pub(super) fn publish_native_download(
     state: &neuromita::ai_runtime::native_service::NativeDownloadStatus,
     publish: &impl Fn(Update),
@@ -509,7 +432,7 @@ pub(super) enum NativeEvent {
     VoiceInventory(Result<neuromita::ai_runtime::voice_set::VoiceSetInventory, String>),
     Index(Result<(), String>),
     Catalog(Result<IndexedCatalog, String>),
-    Discovery(Result<NativeWorkflowSnapshot, String>),
+    Discovery(Result<(), String>),
     Worker(Update),
     Download(Result<(), watch::error::RecvError>),
     Inventory(Result<(), watch::error::RecvError>),
@@ -536,23 +459,11 @@ pub(super) struct NativeJobs {
     voice_inventory: JoinSet<Result<neuromita::ai_runtime::voice_set::VoiceSetInventory, String>>,
     #[cfg(feature = "rune-ui")]
     voice_inventory_dirty: bool,
-    discovery: JoinSet<Result<NativeWorkflowSnapshot, String>>,
+    discovery: JoinSet<Result<(), String>>,
     worker: ReceiptTask<WorkerOperation>,
     recipe_cancel: Option<CancellationToken>,
     voice: ReceiptTask<VoiceSetOperation>,
     selection: WorkerBrowserSelection,
-}
-
-pub(crate) fn native_backend(value: &str) -> Option<NativeBackend> {
-    match value {
-        "cpu" => Some(NativeBackend::Cpu),
-        "cuda" => Some(NativeBackend::Cuda),
-        "wgpu" => Some(NativeBackend::Wgpu),
-        "onnx" => Some(NativeBackend::Onnx),
-        "flex" => Some(NativeBackend::Flex),
-        "trt" => Some(NativeBackend::Trt),
-        _ => None,
-    }
 }
 
 impl NativeJobs {
@@ -595,13 +506,9 @@ impl NativeJobs {
     fn start_discovery(&mut self) {
         if self.discovery.is_empty() {
             let owner = self.owner.clone();
-            self.discovery.spawn(async move { owner.refresh().await });
+            self.discovery
+                .spawn(async move { owner.refresh().await.map(drop) });
         }
-    }
-    pub(super) fn refresh(&mut self) {
-        self.start_index();
-        self.start_discovery();
-        self.invalidate_catalog();
     }
     pub(super) fn check_updates(&mut self, explicit: Option<Uuid>, publish: &impl Fn(Update)) {
         if let Some(ticket) = explicit
@@ -660,6 +567,20 @@ impl NativeJobs {
             cancel.cancel();
         }
     }
+    pub(super) async fn shutdown(&mut self, grace: Duration, publish: &impl Fn(Update)) {
+        if let Some(cancel) = self.recipe_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(IndexReceipt::Checking(id) | IndexReceipt::Publishing(id)) =
+            self.index.receipt.take()
+        {
+            publish(WorkerOperation(id).finish(Err("Desktop stopped".into())));
+        }
+        tokio::join!(
+            self.voice.shutdown(grace, publish),
+            self.worker.shutdown(grace, publish),
+        );
+    }
     pub(super) async fn next(&mut self) -> NativeEvent {
         tokio::select! {
             biased;
@@ -683,7 +604,7 @@ impl NativeJobs {
             changed = self.installed.changed() => NativeEvent::Inventory(changed),
         }
     }
-    pub(super) async fn apply(
+    pub(super) fn apply(
         &mut self,
         event: NativeEvent,
         publish: &impl Fn(Update),
@@ -733,12 +654,10 @@ impl NativeJobs {
                     }
                 }
             }
-            NativeEvent::Discovery(result) => match result {
-                Ok(snapshot) => publish(Update::NativeModels(Box::new(snapshot))),
-                Err(error) => publish(Update::NativeError(format!(
-                    "Ошибка при обнаружении нативных моделей: {error}"
-                ))),
-            },
+            NativeEvent::Discovery(Ok(())) => {}
+            NativeEvent::Discovery(Err(error)) => publish(Update::NativeError(format!(
+                "Ошибка при обнаружении нативных моделей: {error}"
+            ))),
             NativeEvent::Worker(update) => {
                 self.recipe_cancel = None;
                 let result = match &update {
@@ -751,7 +670,7 @@ impl NativeJobs {
                 if let Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) = result {
                     self.selection.reviewed = Some(request.clone());
                 }
-                self.catalog_dirty |= matches!(result, Ok(update) if !matches!(update, WorkerBrowserUpdate::Plan(_) | WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::WeightsPlan(..)));
+                self.catalog_dirty |= matches!(result, Ok(update) if !matches!(update, WorkerBrowserUpdate::ConfigurationSaved(..) | WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::WeightsPlan(..)));
                 publish(update);
             }
             NativeEvent::Download(changed) => {
@@ -762,7 +681,6 @@ impl NativeJobs {
                 changed.map_err(|_| "Installation inventory observation closed")?;
                 let revision = *self.installed.borrow_and_update();
                 tracing::debug!(revision, "refreshing catalog after verified installation");
-                publish_native(&self.owner, publish).await;
                 self.catalog_dirty = true;
                 #[cfg(feature = "rune-ui")]
                 {

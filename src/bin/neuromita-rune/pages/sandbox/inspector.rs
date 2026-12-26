@@ -1,4 +1,4 @@
-use super::{character_avatar, icon_button, local};
+use super::{character_avatar, icon_button};
 use crate::desktop::{
     features::{chat::ChangeKind, standard_controls::ControlEdit},
     sandbox_state::{InspectorIntent, InspectorTab, RosterIntent},
@@ -12,27 +12,16 @@ use neuromita::{
     ai_runtime::runtime_status::RuntimePhase,
     audio::controller::SpeechSessionPhase,
     character::{CharacterId, character_definition},
+    remote_voice::RemoteVoiceReadiness,
     settings::{HistoryGenerationMode, TtsBackend},
 };
 use rune::{Align, El, ScrollSpec, Side, col, el, row};
 
-const TABS: [(InspectorTab, &str, char, &str, &str); 4] = [
-    (
-        InspectorTab::Session,
-        "session",
-        '\u{f2c2}',
-        "Сессия",
-        "Session",
-    ),
-    (
-        InspectorTab::State,
-        "state",
-        '\u{f21e}',
-        "Состояние",
-        "State",
-    ),
-    (InspectorTab::Debug, "debug", '\u{f188}', "Отладка", "Debug"),
-    (InspectorTab::Actions, "actions", '\u{f141}', "Ещё", "More"),
+const TABS: [(InspectorTab, &str, char); 4] = [
+    (InspectorTab::Session, "session", '\u{f2c2}'),
+    (InspectorTab::State, "state", '\u{f21e}'),
+    (InspectorTab::Debug, "debug", '\u{f188}'),
+    (InspectorTab::Actions, "actions", '\u{f141}'),
 ];
 
 pub(super) fn trigger(s: &State) -> El {
@@ -40,7 +29,10 @@ pub(super) fn trigger(s: &State) -> El {
     let open = s.inspector_read().open;
     icon_button(
         "sandbox-inspector-toggle",
-        local(s, "Контекст и действия", "Context and actions"),
+        s.t(i18n(
+            "rune.session-panel.context-and-actions",
+            "Контекст и действия",
+        )),
         '\u{f013}',
         36.0,
         true,
@@ -60,7 +52,10 @@ pub(super) fn overlay(s: &State, layer: &mut Vec<El>) {
     let close = move |s: &mut State| s.inspector_intent(binding, InspectorIntent::Close);
     use rune_kit::headless::{TabActivation, TabItem, Tabs};
     let tabs = Tabs::new("sandbox-inspector-navigation")
-        .label(local(s, "Контекст сессии", "Session context"))
+        .label(s.t(i18n(
+            "rune.session-panel.session-context",
+            "Контекст сессии",
+        )))
         .activation(TabActivation::Manual)
         .selected_opt(TABS.iter().position(|(tab, ..)| *tab == view.tab))
         .tablist(
@@ -71,9 +66,14 @@ pub(super) fn overlay(s: &State, layer: &mut Vec<El>) {
                 .gap(3.0)
                 .items_center(),
         )
-        .tabs(TABS.into_iter().map(|(tab, key, _, ru, en)| {
+        .tabs(TABS.into_iter().map(|(tab, key, _)| {
             let active = view.tab == tab;
-            let title = local(s, ru, en);
+            let title = match tab {
+                InspectorTab::Session => s.t(i18n("rune.session-panel.session", "Сессия")),
+                InspectorTab::State => s.t(i18n("rune.session-panel.state", "Состояние")),
+                InspectorTab::Debug => s.t(i18n("rune.session-panel.debug", "Отладка")),
+                InspectorTab::Actions => s.t(i18n("rune.session-panel.more", "Ещё")),
+            };
             let trigger = row()
                 .key(format!("sandbox-inspector-{key}"))
                 .grow(1.0)
@@ -116,7 +116,10 @@ pub(super) fn overlay(s: &State, layer: &mut Vec<El>) {
         col()
             .key("sandbox-inspector")
             .role("dialog")
-            .label(local(s, "Контекст сессии", "Session context"))
+            .label(s.t(i18n(
+                "rune.session-panel.session-context",
+                "Контекст сессии",
+            )))
             .w(320.0)
             .max_h(530.0)
             .min_h(0.0)
@@ -132,7 +135,10 @@ pub(super) fn overlay(s: &State, layer: &mut Vec<El>) {
                     .items_center()
                     .gap(6.0)
                     .child(label(
-                        local(s, "Контекст сессии", "Session context"),
+                        s.t(i18n(
+                            "rune.session-panel.session-context",
+                            "Контекст сессии",
+                        )),
                         14.0,
                         700.0,
                         TEXT,
@@ -141,7 +147,7 @@ pub(super) fn overlay(s: &State, layer: &mut Vec<El>) {
                     .child(
                         icon_button(
                             "sandbox-inspector-close",
-                            local(s, "Закрыть", "Close"),
+                            s.t(i18n("rune.session-panel.close", "Закрыть")),
                             '\u{f00d}',
                             28.0,
                             true,
@@ -190,13 +196,13 @@ fn strip(title: String, icon: char, key: &str, content: El) -> El {
         .child(content)
 }
 
-fn field(s: &State, ru: &str, en: &str, value: String) -> El {
+fn field(title: String, value: String) -> El {
     row()
         .w_full()
         .min_h(25.0)
         .gap(8.0)
         .items_center()
-        .child(label(local(s, ru, en), 12.0, 500.0, MUTED).w(98.0).wrap())
+        .child(label(title, 12.0, 500.0, MUTED).w(98.0).wrap())
         .child(label(value, 12.0, 550.0, TEXT).grow(1.0).min_w(0.0).wrap())
 }
 
@@ -239,11 +245,12 @@ pub(super) fn roster_name(s: &State) -> String {
 fn roster_caption(s: &State, roster: Option<ChatRoster>) -> String {
     if let Some(roster) = roster.filter(|r| r.is_group()) {
         let count = roster.len();
-        if s.locale.as_str() == "ru" {
-            format!("{count} {}", if count <= 4 { "Миты" } else { "Мит" })
+        let caption = if count <= 4 {
+            i18n("rune.session-panel.group-few", "{count} Миты")
         } else {
-            format!("{count} Mitas")
-        }
+            i18n("rune.session-panel.group-many", "{count} Мит")
+        };
+        s.t(caption.arg("count", count.to_string()))
     } else {
         roster
             .and_then(|r| r.members().next())
@@ -433,7 +440,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
     } else {
         use rune_kit::headless::{Listbox, ListboxItem};
         Listbox::new(format!("{prefix}-character-choice"))
-            .label(local(s, "Персонаж", "Character"))
+            .label(s.t(i18n("rune.session-panel.character", "Персонаж")))
             .container(col().w_full().gap(2.0))
             .items(CharacterId::ALL.into_iter().map(|id| {
                 let checked = !all_history && selected == Some(id);
@@ -450,7 +457,10 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
             })
             .build()
     };
-    let group_title = local(s, "Групповой диалог", "Group dialogue");
+    let group_title = s.t(i18n(
+        "rune.session-panel.group-dialogue",
+        "Групповой диалог",
+    ));
     let toggle = rune_kit::headless::Checkbox::new(
         group,
         row()
@@ -477,7 +487,10 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
         col()
             .key(format!("{prefix}-character-menu"))
             .role("dialog")
-            .label(local(s, "Участники диалога", "Dialogue participants"))
+            .label(s.t(i18n(
+                "rune.session-panel.dialogue-participants",
+                "Участники диалога",
+            )))
             .w(240.0)
             .max_h(400.0)
             .padding(5.0)
@@ -524,7 +537,7 @@ fn prompt_name(s: &State) -> String {
         })
         .unwrap_or_else(|| {
             if s.inspector_character().is_some() && s.settings.is_some() {
-                local(s, "По умолчанию", "Default selection")
+                s.t(i18n("rune.session-panel.default-selection", "По умолчанию"))
             } else {
                 "—".into()
             }
@@ -540,7 +553,10 @@ pub(super) fn snapshot_model_name(
     snapshot: Option<&neuromita::presentation::ConversationSnapshot>,
 ) -> String {
     if snapshot.is_some_and(|snapshot| snapshot.group.is_some() && !snapshot.read_only) {
-        return local(s, "По настройкам персонажей", "Per-character settings");
+        return s.t(i18n(
+            "rune.session-panel.per-character-settings",
+            "По настройкам персонажей",
+        ));
     }
     snapshot
         .map(|snapshot| match &snapshot.model {
@@ -548,7 +564,7 @@ pub(super) fn snapshot_model_name(
                 Some(name) => format!("{name} · {model}"),
                 None => model.clone(),
             },
-            Err(_) => local(s, "Не настроена", "Not configured"),
+            Err(_) => s.t(i18n("rune.session-panel.not-configured", "Не настроена")),
         })
         .unwrap_or_else(|| "—".into())
 }
@@ -675,8 +691,13 @@ fn status(s: &State) -> El {
     let values = read.values;
     let controls = read.controls;
     let standard = read.standard;
-    let off = || (local(s, "Выключено", "Off"), Off);
-    let unknown = || (local(s, "Нет данных", "No status"), Unknown);
+    let off = || (s.t(i18n("rune.session-panel.off", "Выключено")), Off);
+    let unknown = || {
+        (
+            s.t(i18n("rune.session-panel.no-status", "Нет данных")),
+            Unknown,
+        )
+    };
     let voice_on = values.is_some_and(|v| v.voice.in_launcher);
     let mic_on = values.is_some_and(|v| v.speech.asr.enabled);
     let game_on = values.is_some_and(|v| v.game_link.enabled);
@@ -689,10 +710,22 @@ fn status(s: &State) -> El {
         off()
     } else {
         match read.game_links {
-            Some(0) => (local(s, "Подключите игру", "Connect the game"), Action),
-            Some(_) => (local(s, "Подключено", "Connected"), Ready),
+            Some(0) => (
+                s.t(i18n(
+                    "rune.session-panel.connect-the-game",
+                    "Подключите игру",
+                )),
+                Action,
+            ),
+            Some(_) => (
+                s.t(i18n("rune.session-panel.connected", "Подключено")),
+                Ready,
+            ),
             None => (
-                local(s, "Связь недоступна", "Connection unavailable"),
+                s.t(i18n(
+                    "rune.session-panel.connection-unavailable",
+                    "Связь недоступна",
+                )),
                 Error,
             ),
         }
@@ -701,32 +734,76 @@ fn status(s: &State) -> El {
         None => unknown(),
         Some(_) if !voice_on => off(),
         Some(p) if !p.enabled => (
-            local(s, "Включите озвучку в настройках", "Enable TTS in settings"),
+            s.t(i18n(
+                "rune.session-panel.enable-tts-in-settings",
+                "Включите озвучку в настройках",
+            )),
             Action,
         ),
         Some(p) => match p.backend {
-            TtsBackend::Local if values.is_none_or(|v| v.speech.tts_model.is_none()) => {
-                (local(s, "Выберите модель", "Choose a model"), Action)
-            }
+            TtsBackend::Local if values.is_none_or(|v| v.speech.tts_model.is_none()) => (
+                s.t(i18n("rune.session-panel.choose-a-model", "Выберите модель")),
+                Action,
+            ),
             TtsBackend::Local => match read.voice_phase {
-                RuntimePhase::ModelReady => (local(s, "Готово", "Ready"), Ready),
-                RuntimePhase::Failed => (local(s, "Ошибка озвучки", "Voice error"), Error),
-                RuntimePhase::Starting | RuntimePhase::WorkerRunning => {
-                    (local(s, "Модель загружается…", "Loading model…"), Action)
+                RuntimePhase::ModelReady => {
+                    (s.t(i18n("rune.session-panel.ready", "Готово")), Ready)
                 }
+                RuntimePhase::Failed => (
+                    s.t(i18n("rune.session-panel.voice-error", "Ошибка озвучки")),
+                    Error,
+                ),
+                RuntimePhase::Starting | RuntimePhase::WorkerRunning => (
+                    s.t(i18n(
+                        "rune.session-panel.loading-model",
+                        "Модель загружается…",
+                    )),
+                    Action,
+                ),
                 RuntimePhase::Stopped => (
-                    local(s, "Модель не запущена", "Model is not running"),
+                    s.t(i18n(
+                        "rune.session-panel.model-is-not-running",
+                        "Модель не запущена",
+                    )),
                     Action,
                 ),
             },
-            TtsBackend::Telegram if !read.telegram_ready => {
-                (local(s, "Подключите Telegram", "Connect Telegram"), Action)
-            }
-            TtsBackend::Api if p.api_model.is_empty() => (
-                local(s, "Выберите модель API", "Choose an API model"),
+            TtsBackend::Telegram if !read.telegram_ready => (
+                s.t(i18n(
+                    "rune.session-panel.connect-telegram",
+                    "Подключите Telegram",
+                )),
                 Action,
             ),
-            _ => (local(s, "Настроено", "Configured"), Ready),
+            TtsBackend::Api => match read.api_voice {
+                None => unknown(),
+                Some(RemoteVoiceReadiness::MissingPreset) => (
+                    s.t(i18n(
+                        "rune.session-panel.choose-a-preset",
+                        "Выберите пресет",
+                    )),
+                    Action,
+                ),
+                Some(RemoteVoiceReadiness::MissingKey) => (
+                    s.t(i18n(
+                        "rune.session-panel.enter-an-api-key",
+                        "Укажите ключ API",
+                    )),
+                    Action,
+                ),
+                Some(RemoteVoiceReadiness::MissingVoice) => (
+                    s.t(i18n("rune.session-panel.choose-a-voice", "Выберите голос")),
+                    Action,
+                ),
+                Some(RemoteVoiceReadiness::Configured) => (
+                    s.t(i18n("rune.session-panel.configured", "Настроено")),
+                    Ready,
+                ),
+            },
+            TtsBackend::Telegram => (
+                s.t(i18n("rune.session-panel.configured", "Настроено")),
+                Ready,
+            ),
         },
     };
     let mic = if values.is_none() {
@@ -735,14 +812,27 @@ fn status(s: &State) -> El {
         off()
     } else {
         match read.speech_phase {
-            SpeechSessionPhase::Listening => (local(s, "Слушает", "Listening"), Ready),
-            SpeechSessionPhase::Starting | SpeechSessionPhase::Stopping => {
-                (local(s, "Подождите…", "Please wait…"), Action)
+            SpeechSessionPhase::Listening => {
+                (s.t(i18n("rune.session-panel.listening", "Слушает")), Ready)
             }
-            SpeechSessionPhase::Failed => (local(s, "Ошибка микрофона", "Microphone error"), Error),
-            SpeechSessionPhase::Stopped => {
-                (local(s, "Начните запись", "Start voice input"), Action)
-            }
+            SpeechSessionPhase::Starting | SpeechSessionPhase::Stopping => (
+                s.t(i18n("rune.session-panel.please-wait", "Подождите…")),
+                Action,
+            ),
+            SpeechSessionPhase::Failed => (
+                s.t(i18n(
+                    "rune.session-panel.microphone-error",
+                    "Ошибка микрофона",
+                )),
+                Error,
+            ),
+            SpeechSessionPhase::Stopped => (
+                s.t(i18n(
+                    "rune.session-panel.start-voice-input",
+                    "Начните запись",
+                )),
+                Action,
+            ),
         }
     };
     let restore = read.rag_restore;
@@ -759,11 +849,14 @@ fn status(s: &State) -> El {
             ) && v.native_knowledge.0.is_none() =>
         {
             (
-                local(s, "Настройте модели поиска", "Set up retrieval models"),
+                s.t(i18n(
+                    "rune.session-panel.set-up-retrieval-models",
+                    "Настройте модели поиска",
+                )),
                 Action,
             )
         }
-        Some(_) => (local(s, "Готово", "Ready"), Ready),
+        Some(_) => (s.t(i18n("rune.session-panel.ready", "Готово")), Ready),
     };
     let capture_available = read.capture_available;
     let screen = if values.is_none() {
@@ -771,10 +864,19 @@ fn status(s: &State) -> El {
     } else if !screen_on {
         off()
     } else if !capture_available {
-        (local(s, "Захват недоступен", "Capture unavailable"), Error)
+        (
+            s.t(i18n(
+                "rune.session-panel.capture-unavailable",
+                "Захват недоступен",
+            )),
+            Error,
+        )
     } else {
         (
-            local(s, "Готово вручную", "Ready for manual capture"),
+            s.t(i18n(
+                "rune.session-panel.ready-for-manual-capture",
+                "Готово вручную",
+            )),
             Ready,
         )
     };
@@ -783,18 +885,36 @@ fn status(s: &State) -> El {
     } else if !webcam_on {
         off()
     } else if !capture_available {
-        (local(s, "Захват недоступен", "Capture unavailable"), Error)
+        (
+            s.t(i18n(
+                "rune.session-panel.capture-unavailable",
+                "Захват недоступен",
+            )),
+            Error,
+        )
     } else if values.is_some_and(|v| v.capture.camera.device_id.is_some()) {
         if read.selected_camera_missing {
             (
-                local(s, "Выберите доступную камеру", "Choose an available webcam"),
+                s.t(i18n(
+                    "rune.session-panel.choose-an-available-webcam",
+                    "Выберите доступную камеру",
+                )),
                 Action,
             )
         } else {
-            (local(s, "Камера выбрана", "Webcam selected"), Ready)
+            (
+                s.t(i18n("rune.session-panel.webcam-selected", "Камера выбрана")),
+                Ready,
+            )
         }
     } else {
-        (local(s, "Выберите камеру", "Choose a webcam"), Action)
+        (
+            s.t(i18n(
+                "rune.session-panel.choose-a-webcam",
+                "Выберите камеру",
+            )),
+            Action,
+        )
     };
     let binding = s.inspector_binding();
     let control = |key: &str, title: String, checked: bool, enabled: bool, edit: ControlEdit| {
@@ -807,7 +927,10 @@ fn status(s: &State) -> El {
     };
     let game_switch = control(
         "sandbox-game-toggle",
-        local(s, "Разрешить связь с игрой", "Allow game connection"),
+        s.t(i18n(
+            "rune.session-panel.allow-game-connection",
+            "Разрешить связь с игрой",
+        )),
         game_on,
         standard,
         ControlEdit::GameLink { observed: game_on },
@@ -828,7 +951,7 @@ fn status(s: &State) -> El {
                 );
             sk::switch_control(
                 "sandbox-rag-toggle",
-                local(s, "RAG", "RAG"),
+                s.t(i18n("rune.session-panel.rag", "RAG")),
                 rag_on,
                 available,
                 move |s| s.sandbox_knowledge_mode_at(binding, expected.mode, mode),
@@ -856,18 +979,24 @@ fn status(s: &State) -> El {
         .child(capability_row(
             "sandbox-status-game",
             '\u{f11b}',
-            local(s, "Подключение к игре", "Game connection"),
+            s.t(i18n(
+                "rune.session-panel.game-connection",
+                "Подключение к игре",
+            )),
             game,
             game_switch,
         ))
         .child(capability_row(
             "sandbox-status-voice",
             '\u{f028}',
-            local(s, "Озвучка", "Voice"),
+            s.t(i18n("rune.session-panel.voice", "Озвучка")),
             voice,
             control(
                 "sandbox-voice-toggle",
-                local(s, "Озвучка в лаунчере", "Voice in launcher"),
+                s.t(i18n(
+                    "rune.session-panel.voice-in-launcher",
+                    "Озвучка в лаунчере",
+                )),
                 voice_on,
                 controls,
                 ControlEdit::ChatVoice { observed: voice_on },
@@ -876,11 +1005,14 @@ fn status(s: &State) -> El {
         .child(capability_row(
             "sandbox-status-mic",
             '\u{f130}',
-            local(s, "Микрофон", "Microphone"),
+            s.t(i18n("rune.session-panel.microphone", "Микрофон")),
             mic,
             control(
                 "sandbox-mic-toggle",
-                local(s, "Распознавание речи", "Speech recognition"),
+                s.t(i18n(
+                    "rune.session-panel.speech-recognition",
+                    "Распознавание речи",
+                )),
                 mic_on,
                 controls,
                 ControlEdit::Asr { observed: mic_on },
@@ -896,11 +1028,14 @@ fn status(s: &State) -> El {
         .child(capability_row(
             "sandbox-status-screen",
             '\u{f390}',
-            local(s, "Экран", "Screen"),
+            s.t(i18n("rune.session-panel.screen", "Экран")),
             screen,
             capture_switch(
                 "sandbox-screen-toggle",
-                local(s, "Разрешить захват экрана", "Allow screen capture"),
+                s.t(i18n(
+                    "rune.session-panel.allow-screen-capture",
+                    "Разрешить захват экрана",
+                )),
                 screen_on,
                 false,
             ),
@@ -908,11 +1043,14 @@ fn status(s: &State) -> El {
         .child(capability_row(
             "sandbox-status-webcam",
             '\u{f03d}',
-            local(s, "Веб-камера", "Webcam"),
+            s.t(i18n("rune.session-panel.webcam", "Веб-камера")),
             webcam,
             capture_switch(
                 "sandbox-webcam-toggle",
-                local(s, "Разрешить веб-камеру", "Allow webcam capture"),
+                s.t(i18n(
+                    "rune.session-panel.allow-webcam-capture",
+                    "Разрешить веб-камеру",
+                )),
                 webcam_on,
                 true,
             ),
@@ -923,7 +1061,10 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
     let has_selection = s.inspector_character().is_some();
     let gear = icon_button(
         "sandbox-open-character-settings",
-        local(s, "Настройки персонажа", "Character settings"),
+        s.t(i18n(
+            "rune.session-panel.character-settings",
+            "Настройки персонажа",
+        )),
         '',
         28.0,
         has_selection,
@@ -948,7 +1089,7 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
         .gap(9.0)
         .child(super::personal::switcher(s))
         .child(strip(
-            local(s, "Сессия", "Session"),
+            s.t(i18n("rune.session-panel.session", "Сессия")),
             '',
             "sandbox-session-active",
             col()
@@ -956,7 +1097,7 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
                 .gap(4.0)
                 .child(status_row(
                     "sandbox-session-model",
-                    local(s, "Модель", "Model"),
+                    s.t(i18n("rune.session-panel.model", "Модель")),
                     model_name(s),
                     model_tone,
                     None,
@@ -964,7 +1105,7 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
                 ))
                 .child(status_row(
                     "sandbox-session-prompt",
-                    local(s, "Промпт", "Prompt"),
+                    s.t(i18n("rune.session-panel.prompt", "Промпт")),
                     prompt_name(s),
                     if has_selection && s.settings.is_some() {
                         Tone::Ready
@@ -977,7 +1118,7 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
         ))
         .child(divider())
         .child(strip(
-            local(s, "Возможности", "Capabilities"),
+            s.t(i18n("rune.session-panel.capabilities", "Возможности")),
             '',
             "sandbox-session-status",
             status(s),
@@ -1075,7 +1216,10 @@ fn actions(s: &State) -> El {
         .child(action(
             s,
             "sandbox-reset-character",
-            local(s, "Сбросить контекст", "Reset context"),
+            s.t(i18n(
+                "rune.session-panel.reset-context",
+                "Сбросить контекст",
+            )),
             Some('\u{f0e2}'),
             can_change && !s.group_mode(),
             InspectorIntent::Change(ChangeKind::Reset),
@@ -1085,17 +1229,26 @@ fn actions(s: &State) -> El {
 fn character_state(s: &State) -> El {
     let mut state = col().w_full().gap(9.0);
     if let Some(snapshot) = s.inspector_snapshot() {
-        for (ru, en, value) in [
-            ("Отношение", "Attitude", snapshot.state.attitude),
-            ("Скука", "Boredom", snapshot.state.boredom),
-            ("Стресс", "Stress", snapshot.state.stress),
+        for (title, value) in [
+            (
+                s.t(i18n("rune.session-panel.attitude", "Отношение")),
+                snapshot.state.attitude,
+            ),
+            (
+                s.t(i18n("rune.session-panel.boredom", "Скука")),
+                snapshot.state.boredom,
+            ),
+            (
+                s.t(i18n("rune.session-panel.stress", "Стресс")),
+                snapshot.state.stress,
+            ),
         ] {
             state = state
                 .child(
                     row()
                         .w_full()
                         .items_center()
-                        .child(label(local(s, ru, en), 12.0, 600.0, TEXT))
+                        .child(label(title, 12.0, 600.0, TEXT))
                         .child(spacer())
                         .child(label(format!("{value:.1}"), 12.0, 600.0, MUTED)),
                 )
@@ -1109,9 +1262,10 @@ fn character_state(s: &State) -> El {
                 );
         }
         state = state.child(field(
-            s,
-            "Ответов принято",
-            "Accepted replies",
+            s.t(i18n(
+                "rune.session-panel.accepted-replies",
+                "Ответов принято",
+            )),
             snapshot.state.accepted_replies.to_string(),
         ));
     } else {
@@ -1130,27 +1284,48 @@ fn character_state(s: &State) -> El {
         .w_full()
         .gap(16.0)
         .child(strip(
-            local(s, "Состояние персонажа", "Character state"),
+            s.t(i18n(
+                "rune.session-panel.character-state",
+                "Состояние персонажа",
+            )),
             '\u{f21e}',
             "sandbox-character-state",
             state,
         ))
         .child(strip(
-            local(s, "Контекст и память", "Context & memory"),
+            s.t(i18n(
+                "rune.session-panel.context-memory",
+                "Контекст и память",
+            )),
             '\u{f5dc}',
             "sandbox-context-memory",
             col()
                 .w_full()
                 .gap(6.0)
-                .child(field(s, "Сообщений в окне", "Messages in window", messages))
-                .child(field(s, "Последнее событие", "Last event sequence", last)),
+                .child(field(
+                    s.t(i18n(
+                        "rune.session-panel.messages-in-window",
+                        "Сообщений в окне",
+                    )),
+                    messages,
+                ))
+                .child(field(
+                    s.t(i18n(
+                        "rune.session-panel.last-event-sequence",
+                        "Последнее событие",
+                    )),
+                    last,
+                )),
         ))
         .children(action_group(
             "sandbox-state-actions",
             vec![action(
                 s,
                 "sandbox-open-memory",
-                local(s, "Открыть RAG / память", "Open RAG / memory"),
+                s.t(i18n(
+                    "rune.session-panel.open-rag-memory",
+                    "Открыть RAG / память",
+                )),
                 Some(''),
                 true,
                 InspectorIntent::OpenMemory,
@@ -1194,7 +1369,10 @@ fn debug(s: &State) -> El {
         action(
             s,
             "sandbox-debug-request",
-            local(s, "Посмотреть последний запрос", "View last request"),
+            s.t(i18n(
+                "rune.session-panel.view-last-request",
+                "Посмотреть последний запрос",
+            )),
             Some(''),
             diagnostics_available(s),
             InspectorIntent::Diagnostics,
@@ -1202,7 +1380,10 @@ fn debug(s: &State) -> El {
         action(
             s,
             "sandbox-debug-api",
-            local(s, "Открыть API-настройки", "Open API settings"),
+            s.t(i18n(
+                "rune.session-panel.open-api-settings",
+                "Открыть API-настройки",
+            )),
             Some(''),
             true,
             InspectorIntent::OpenApi,
@@ -1231,26 +1412,64 @@ fn debug(s: &State) -> El {
         .w_full()
         .gap(16.0)
         .child(strip(
-            local(s, "Контекст сессии", "Session context"),
+            s.t(i18n(
+                "rune.session-panel.session-context",
+                "Контекст сессии",
+            )),
             '\u{f0ae}',
             "sandbox-debug-session",
             col()
                 .w_full()
                 .gap(6.0)
-                .child(field(s, "Персонаж", "Character", character))
-                .child(field(s, "Промпты", "Prompts", prompt_name(s)))
-                .child(field(s, "Модель", "Model", model_name(s)))
-                .child(field(s, "История", "History", access))
-                .children(snapshot.map(|v| field(s, "Ветка", "Branch", v.at.branch_id.to_string())))
-                .child(field(s, "Ревизия выбора", "Selection revision", selection))
-                .child(field(s, "Позиция Timeline", "Timeline position", anchor))
-                .child(field(s, "Ревизия настроек", "Settings revision", revision)),
+                .child(field(
+                    s.t(i18n("rune.session-panel.character", "Персонаж")),
+                    character,
+                ))
+                .child(field(
+                    s.t(i18n("rune.session-panel.prompts", "Промпты")),
+                    prompt_name(s),
+                ))
+                .child(field(
+                    s.t(i18n("rune.session-panel.model", "Модель")),
+                    model_name(s),
+                ))
+                .child(field(
+                    s.t(i18n("rune.session-panel.history", "История")),
+                    access,
+                ))
+                .children(snapshot.map(|v| {
+                    field(
+                        s.t(i18n("rune.session-panel.branch", "Ветка")),
+                        v.at.branch_id.to_string(),
+                    )
+                }))
+                .child(field(
+                    s.t(i18n(
+                        "rune.session-panel.selection-revision",
+                        "Ревизия выбора",
+                    )),
+                    selection,
+                ))
+                .child(field(
+                    s.t(i18n(
+                        "rune.session-panel.timeline-position",
+                        "Позиция Timeline",
+                    )),
+                    anchor,
+                ))
+                .child(field(
+                    s.t(i18n(
+                        "rune.session-panel.settings-revision",
+                        "Ревизия настроек",
+                    )),
+                    revision,
+                )),
         ))
         .children(display)
         .children(action_group(
             "sandbox-debug-actions",
             vec![strip(
-                local(s, "Диагностика", "Diagnostics"),
+                s.t(i18n("rune.session-panel.diagnostics", "Диагностика")),
                 '',
                 "sandbox-debug-diagnostics",
                 col().w_full().gap(6.0).children(diagnostics),

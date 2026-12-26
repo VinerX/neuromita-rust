@@ -17,8 +17,21 @@ use crate::{
     },
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramRuntime {
+    #[default]
+    Unchecked,
+    SidecarMissing,
+    PythonUnavailable,
+    PythonStarted,
+    TelethonUnavailable,
+    Ready,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TelegramAdminSnapshot {
+    pub runtime: TelegramRuntime,
     pub revision: u64,
     pub phase: u8,
     pub status: &'static str,
@@ -40,6 +53,7 @@ pub struct TelegramAdmin {
 impl TelegramAdmin {
     pub fn new(directory: PathBuf, router: Arc<DynamicTelegramVoice>) -> Self {
         let (status, _) = watch::channel(TelegramAdminSnapshot {
+            runtime: TelegramRuntime::Unchecked,
             revision: 0,
             phase: 0,
             status: "disconnected",
@@ -69,7 +83,24 @@ impl TelegramAdmin {
         authorized: bool,
         voice_active: bool,
     ) -> TelegramAdminSnapshot {
+        let runtime = if phase == 0 {
+            TelegramRuntime::Unchecked
+        } else {
+            TelegramRuntime::Ready
+        };
+        self.publish(phase, status, authorized, voice_active, runtime)
+    }
+
+    fn publish(
+        &self,
+        phase: u8,
+        status: &'static str,
+        authorized: bool,
+        voice_active: bool,
+        runtime: TelegramRuntime,
+    ) -> TelegramAdminSnapshot {
         self.status.send_modify(|snapshot| {
+            snapshot.runtime = runtime;
             snapshot.revision = snapshot.revision.saturating_add(1);
             snapshot.phase = phase;
             snapshot.status = status;
@@ -84,12 +115,15 @@ impl TelegramAdmin {
         api_id: &str,
         api_hash: &str,
         phone: &str,
-    ) -> Result<(Arc<TelethonSession>, bool), String> {
+    ) -> Result<(Arc<TelethonSession>, bool), (TelegramRuntime, String)> {
+        use TelegramRuntime as Runtime;
         let id = api_id
             .parse::<u32>()
-            .map_err(|_| "invalid_api_id".to_owned())?;
+            .ok()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| (Runtime::Unchecked, "invalid_api_id".to_owned()))?;
         if api_hash.is_empty() || api_hash.len() > 128 || phone.is_empty() || phone.len() > 64 {
-            return Err("invalid_credentials".into());
+            return Err((Runtime::Unchecked, "invalid_credentials".into()));
         }
         let python = std::env::var("NEUROMITA_PYTHON").unwrap_or_else(|_| {
             if cfg!(windows) {
@@ -113,19 +147,31 @@ impl TelegramAdmin {
                     })
             });
         if !sidecar.is_file() {
-            return Err("sidecar_missing".into());
+            return Err((Runtime::SidecarMissing, "sidecar_missing".into()));
         }
-        let session = TelethonSession::spawn(Path::new(&python), &sidecar)
-            .map_err(|_| "sidecar_unavailable".to_owned())?;
+        let session =
+            TelethonSession::spawn(Path::new(&python), &sidecar).map_err(|error| match error {
+                TelegramError::PythonUnavailable => {
+                    (Runtime::PythonUnavailable, "python_unavailable".to_owned())
+                }
+                _ => (Runtime::Unchecked, "sidecar_unavailable".to_owned()),
+            })?;
+        self.publish(0, "connecting", false, false, Runtime::PythonStarted);
         let authorized = session
             .connect(id, api_hash, phone, &self.directory.join("telegram-user"))
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                TelegramError::TelethonUnavailable => (
+                    Runtime::TelethonUnavailable,
+                    "telethon_not_installed".to_owned(),
+                ),
+                _ => (Runtime::PythonStarted, error.to_string()),
+            })?;
         if !authorized {
             session
                 .request_code()
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| (Runtime::Ready, error.to_string()))?;
         }
         Ok((session, authorized))
     }
@@ -205,8 +251,8 @@ impl TelegramAdmin {
                     active,
                 ))
             }
-            Err(error) => {
-                self.update(0, "connect_failed", false, false);
+            Err((runtime, error)) => {
+                self.publish(0, "connect_failed", false, false, runtime);
                 Err(error)
             }
         }
@@ -272,7 +318,7 @@ impl TelegramAdmin {
         let previous = self.snapshot();
         let Some(session) = guard.session.as_ref() else {
             self.router.clear().await;
-            return Ok(self.update(0, "disconnected", false, false));
+            return Ok(previous);
         };
         if !previous.authorized {
             self.router.clear().await;
@@ -308,6 +354,31 @@ impl TelegramAdmin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn dependency_status_survives_refresh_and_resets_on_disconnect() {
+        let admin = TelegramAdmin::new(
+            PathBuf::from("/tmp/neuromita-test"),
+            Arc::new(DynamicTelegramVoice::default()),
+        );
+        for runtime in [
+            TelegramRuntime::PythonUnavailable,
+            TelegramRuntime::TelethonUnavailable,
+        ] {
+            admin.publish(0, "connect_failed", false, false, runtime);
+            let status = admin
+                .refresh_voice(&TtsPreferences::default())
+                .await
+                .unwrap();
+            assert_eq!(status.runtime, runtime);
+            assert!(!status.authorized);
+        }
+        assert_eq!(
+            admin.update(1, "code_required", false, false).runtime,
+            TelegramRuntime::Ready
+        );
+        assert_eq!(admin.disconnect().await.runtime, TelegramRuntime::Unchecked);
+    }
+
     #[tokio::test]
     async fn status_is_sanitized_and_revisioned_without_an_authenticated_session() {
         let admin = TelegramAdmin::new(

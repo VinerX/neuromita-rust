@@ -8,9 +8,9 @@ use crate::{
     settings::{
         AppSettings, AsrPreferences, CharacterSettings, GuideLevel, InterfaceSettings, Language,
         MemorySettings, OnboardingSettings, OperationPresets, PresetId, PresetSelection,
-        SettingsArea, SettingsError, SettingsOwner, SettingsSnapshot, SettingsTransfer,
-        SpeechModelReference, SpeechSettings, StructuredDisplayMode, TtsPreferences, VoiceSettings,
-        Volume,
+        SettingsArea, SettingsDomain, SettingsError, SettingsOwner, SettingsSnapshot,
+        SettingsTransfer, SpeechModelReference, SpeechSettings, StructuredDisplayMode,
+        TtsPreferences, VoiceSettings, Volume,
     },
 };
 
@@ -140,6 +140,10 @@ pub struct AsrSettingsPresenter {
 }
 
 impl AsrSettingsPresenter {
+    pub fn observe_device(&self) -> watch::Receiver<crate::settings::AsrDeviceSnapshot> {
+        self.preferences.owner.observe_asr_device()
+    }
+
     pub(crate) fn policy_stamp(&self) -> (AsrPreferences, u64) {
         self.preferences.owner.asr_policy()
     }
@@ -424,7 +428,7 @@ pub struct InterfaceSettingsPresenter {
 impl InterfaceSettingsPresenter {
     pub async fn save_language(&self, language: Language) -> Result<(), SettingsError> {
         self.language.set(language)?;
-        self.owner.flush().await
+        self.owner.flush_domain(SettingsDomain::Preferences).await
     }
 
     pub fn set_font_size(&self, size: u16) -> Result<(), SettingsError> {
@@ -591,18 +595,7 @@ impl SettingsPresenter {
             native.validate_voice_set(selection).await?;
         }
         self.owner
-            .edit_checked::<SpeechSettings>(|speech| {
-                if speech.tts_model != before.values.speech.tts_model
-                    || speech.voice_set != before.values.speech.voice_set
-                {
-                    return Err(SettingsError::Validation(
-                        "Voice selection changed; retry".into(),
-                    ));
-                }
-                speech.voice_set = selection;
-                Ok(())
-            })
-            .map(|_| ())
+            .commit_voice_set(before.revision, selection)
             .map_err(|e| e.to_string())
     }
     pub async fn select_rvc_model(
@@ -627,11 +620,15 @@ impl SettingsPresenter {
         model: &SpeechModelReference,
         enabled: bool,
     ) -> Result<(), String> {
+        let revision = self.snapshot().map_err(|e| e.to_string())?.revision;
         native.validate_tts_conversion(model, enabled).await?;
         self.owner
-            .edit_checked::<SpeechSettings>(|speech| speech.set_rvc_enabled(model, enabled))
+            .commit_tts_conversion(revision, model, enabled)
             .map_err(|e| e.to_string())?;
-        self.owner.flush().await.map_err(|e| e.to_string())
+        self.owner
+            .flush_domain(SettingsDomain::Machine)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn select_speech_model(
@@ -640,12 +637,7 @@ impl SettingsPresenter {
         service: crate::ai_runtime::AiService,
         model: Option<SpeechModelReference>,
     ) -> Result<(), String> {
-        let previous = self
-            .snapshot()
-            .map_err(|error| error.to_string())?
-            .values
-            .speech
-            .model_for(service);
+        let revision = self.snapshot().map_err(|error| error.to_string())?.revision;
         let suggestion = if let Some(model) = &model {
             if model.implementation != crate::settings::WorkerImplementation::Rust {
                 return Err("Local speech selection requires an official native model".into());
@@ -660,9 +652,12 @@ impl SettingsPresenter {
             None
         };
         self.owner
-            .commit_speech_selection(service, previous, model, suggestion)
+            .commit_speech_selection_since(revision, service, model, suggestion)
             .map_err(|error| error.to_string())?;
-        self.owner.flush().await.map_err(|error| error.to_string())
+        self.owner
+            .flush_domain(SettingsDomain::Machine)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub async fn select_indexed_knowledge_model(
@@ -770,63 +765,58 @@ impl SettingsPresenter {
     ) -> Result<(), SettingsError> {
         match edit {
             StandardSettingsEdit::InterfaceFontSize(v) => {
-                let mut interface = self.snapshot()?.values.interface.clone();
-                interface.font_size = v;
-                self.owner.replace(revision, interface)?;
+                self.owner.apply_font_size(revision, v)?;
             }
             StandardSettingsEdit::ChatPresentation(v) => {
-                v.validate()?;
-                let mut interface = self.snapshot()?.values.interface.clone();
-                interface.chat_presentation = v;
-                self.owner.replace(revision, interface)?;
+                self.owner.apply_chat_presentation(revision, v)?;
             }
             StandardSettingsEdit::RequestArchive(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::Capture(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::RetrievalProfiles(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::History(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::Tools(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::Memory(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::MemoryProfile(profile) => {
                 self.owner.apply_memory_profile(revision, profile)?
             }
             StandardSettingsEdit::Mcp(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::GameLink(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::Minigames(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::Dialogue(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::Beats(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
             StandardSettingsEdit::Reminders(v) => {
-                self.owner.replace(revision, v)?;
+                return self.owner.replace_and_flush(revision, v).await;
             }
         }
-        self.owner.flush().await
+        self.owner.flush_domain(SettingsDomain::Preferences).await
     }
 
     pub async fn set_local_control_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
         self.owner
             .edit::<crate::settings::LocalControlSettings>(|settings| settings.enabled = enabled)?;
-        self.owner.flush().await
+        self.owner.flush_domain(SettingsDomain::Access).await
     }
 
     pub fn set_mcp(&self, value: crate::settings::McpSettings) -> Result<(), SettingsError> {
@@ -1540,6 +1530,75 @@ mod tests {
 
         assert!(presenter.set_memory_dedup_threshold(1001).is_err());
         assert_eq!(owner.snapshot_all().unwrap().values.memory, enabled);
+    }
+
+    #[tokio::test]
+    async fn standard_interface_drafts_merge_with_language_but_fence_same_field_aba() {
+        use crate::lifecycle::Lifecycle;
+        use tokio_util::sync::CancellationToken;
+        let repository = Arc::new(MemorySettingsRepository::new());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        let presenter = SettingsPresenter::for_test(lifecycle.owner());
+        let stop = CancellationToken::new();
+        let cancelled = stop.clone();
+        let task = tokio::spawn(async move { lifecycle.run(cancelled).await });
+        let base = presenter.snapshot().unwrap();
+        let font = base.values.interface.font_size;
+        let mut chat = base.values.interface.chat_presentation;
+        chat.show_timestamps = !chat.show_timestamps;
+        presenter
+            .interface
+            .save_language(Language::English)
+            .await
+            .unwrap();
+        presenter
+            .save_standard(
+                base.revision,
+                StandardSettingsEdit::InterfaceFontSize(font + 1),
+            )
+            .await
+            .unwrap();
+        presenter
+            .save_standard(base.revision, StandardSettingsEdit::ChatPresentation(chat))
+            .await
+            .unwrap();
+        let current = presenter.snapshot().unwrap();
+        assert_eq!(current.values.interface.language, Language::English);
+        assert_eq!(current.values.interface.font_size, font + 1);
+        assert_eq!(current.values.interface.chat_presentation, chat);
+        assert_eq!(current.revision, base.revision + 3);
+        presenter.interface.set_font_size(font).unwrap();
+        presenter
+            .save_standard(
+                current.revision,
+                StandardSettingsEdit::ChatPresentation(base.values.interface.chat_presentation),
+            )
+            .await
+            .unwrap();
+        for edit in [
+            StandardSettingsEdit::InterfaceFontSize(font + 2),
+            StandardSettingsEdit::ChatPresentation(chat),
+        ] {
+            assert!(matches!(
+                presenter.save_standard(base.revision, edit).await,
+                Err(SettingsError::Conflict { .. })
+            ));
+        }
+        let final_state = presenter.snapshot().unwrap();
+        assert_eq!(final_state.revision, current.revision + 2);
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            crate::settings::SettingsRepository::load(&*repository)
+                .unwrap()
+                .settings,
+            final_state.values
+        );
     }
 
     #[tokio::test]

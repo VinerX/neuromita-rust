@@ -970,11 +970,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
         content = content.child(
             sk::button_enabled(
                 "memory-graph-open",
-                if s.locale.as_str() == "ru" {
-                    "Граф связей".into()
-                } else {
-                    "Relation graph".into()
-                },
+                s.t(i18n("rune.memory-graph.relation-graph", "Граф связей")),
                 None,
                 false,
                 browse,

@@ -1,5 +1,4 @@
 use std::{
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -9,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::portable::{
     PublicationDurability,
     file_publication::{atomic_replace, atomic_replace_report, writer_lock},
+    space,
 };
 
 fn storage_error(error: std::io::Error) -> SettingsError {
@@ -113,6 +113,12 @@ pub struct PythonSettingsFileReview {
     pub target_settings_sha256: Option<String>,
     pub imported_keys: Vec<String>,
     pub skipped_keys: Vec<String>,
+}
+
+struct PythonImportSnapshot {
+    preview: PythonSettingsPreview,
+    review: PythonSettingsFileReview,
+    original: Option<Vec<u8>>,
 }
 
 pub struct JsonSettingsRepository {
@@ -250,17 +256,15 @@ impl JsonSettingsRepository {
         bytes: &[u8],
     ) -> Result<(PythonSettingsPreview, PythonSettingsFileReview), SettingsError> {
         let _lock = writer_lock(&self.path).map_err(storage_error)?;
-        self.python_review_snapshot(bytes)
+        let snapshot = self.python_review_snapshot(bytes)?;
+        Ok((snapshot.preview, snapshot.review))
     }
 
-    fn python_review_snapshot(
-        &self,
-        bytes: &[u8],
-    ) -> Result<(PythonSettingsPreview, PythonSettingsFileReview), SettingsError> {
-        let original = if self.path.exists() {
-            Some(std::fs::read(&self.path).map_err(|e| SettingsError::Storage(e.to_string()))?)
-        } else {
-            None
+    fn python_review_snapshot(&self, bytes: &[u8]) -> Result<PythonImportSnapshot, SettingsError> {
+        let original = match std::fs::read(&self.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(storage_error(error)),
         };
         let baseline = match &original {
             Some(raw) => SettingsTransfer::decode_store(raw)?.into_stored(),
@@ -283,7 +287,11 @@ impl JsonSettingsRepository {
             imported_keys: preview.imported_keys.clone(),
             skipped_keys: preview.skipped_keys.clone(),
         };
-        Ok((preview, review))
+        Ok(PythonImportSnapshot {
+            preview,
+            review,
+            original,
+        })
     }
 
     /// Intended only for a stopped application. Uses the settings writer lock
@@ -302,7 +310,7 @@ impl JsonSettingsRepository {
                 "Python skipped-key approval requires an exact review receipt".into(),
             ));
         }
-        self.import_python_internal(bytes, None)
+        self.import_python_internal(bytes, None, space::require_for_file)
     }
 
     /// Atomically revalidates the exact preview receipt before preparing a backup
@@ -312,17 +320,22 @@ impl JsonSettingsRepository {
         bytes: &[u8],
         approved: &PythonSettingsFileReview,
     ) -> Result<PythonImportOutcome, SettingsError> {
-        self.import_python_internal(bytes, Some(approved))
+        self.import_python_internal(bytes, Some(approved), space::require_for_file)
     }
 
     fn import_python_internal(
         &self,
         bytes: &[u8],
         approved: Option<&PythonSettingsFileReview>,
+        preflight: impl FnOnce(&Path, [u64; 2]) -> std::io::Result<()>,
     ) -> Result<PythonImportOutcome, SettingsError> {
         let _instance = self.maintenance_lock()?;
         let _lock = writer_lock(&self.path).map_err(storage_error)?;
-        let (mut preview, actual) = self.python_review_snapshot(bytes)?;
+        let PythonImportSnapshot {
+            mut preview,
+            review: actual,
+            original,
+        } = self.python_review_snapshot(bytes)?;
         if let Some(approved) = approved {
             if actual != *approved {
                 return Err(SettingsError::Validation(
@@ -349,11 +362,12 @@ impl JsonSettingsRepository {
         updated.revision = next_revision;
         let transfer = SettingsTransfer::new(updated)?;
         let encoded = transfer.encode_store()?;
-        let backup_path = if self.path.exists() {
-            Some(self.backup_for_python_import()?)
-        } else {
-            None
-        };
+        let backup_size = original.as_ref().map_or(0, |bytes| bytes.len() as u64);
+        preflight(&self.path, [encoded.len() as u64, backup_size]).map_err(storage_error)?;
+        let backup_path = original
+            .as_deref()
+            .map(|bytes| self.backup_for_python_import(bytes))
+            .transpose()?;
         atomic_replace(&self.path, &encoded).map_err(storage_error)?;
         preview.transfer = transfer;
         Ok(PythonImportOutcome {
@@ -373,9 +387,7 @@ impl JsonSettingsRepository {
         }
     }
 
-    fn backup_for_python_import(&self) -> Result<PathBuf, SettingsError> {
-        let original =
-            std::fs::read(&self.path).map_err(|error| SettingsError::Storage(error.to_string()))?;
+    fn backup_for_python_import(&self, original: &[u8]) -> Result<PathBuf, SettingsError> {
         let name = self
             .path
             .file_name()
@@ -383,22 +395,8 @@ impl JsonSettingsRepository {
         let mut name = name.to_os_string();
         name.push(format!(".pre-python-import-{}.bak", uuid::Uuid::new_v4()));
         let backup_path = self.path.with_file_name(name);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut backup = options
-            .open(&backup_path)
-            .map_err(|error| SettingsError::Storage(error.to_string()))?;
-        let result = backup.write_all(&original).and_then(|_| backup.sync_all());
-        if let Err(error) = result {
-            drop(backup);
-            let _ = std::fs::remove_file(&backup_path);
-            return Err(SettingsError::Storage(error.to_string()));
-        }
+        crate::portable::file_publication::write_new_private(&backup_path, original)
+            .map_err(storage_error)?;
         Ok(backup_path)
     }
 }
@@ -489,6 +487,7 @@ impl SettingsRepository for LeasedJsonSettingsRepository {
 /// writer attempts directory durability and logs an unconfirmed outcome.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
     let _lock = writer_lock(path).map_err(storage_error)?;
+    space::require_for_file(path, [bytes.len() as u64]).map_err(storage_error)?;
     atomic_replace(path, bytes).map_err(storage_error)
 }
 
@@ -506,6 +505,81 @@ fn log_publication(report: PublicationDurability) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_import_preflights_exact_backup_and_next_revision_before_writing() {
+        let root = std::env::temp_dir().join(format!("nm-python-space-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let repo = JsonSettingsRepository::new(path.clone());
+        let mut initial = StoredSettings {
+            revision: 9,
+            settings: AppSettings::initial_profile(),
+        };
+        initial.settings.interface.hide_private = true;
+        let original = serde_json::to_vec(&initial).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let input = br#"{"HIDE_PRIVATE":false}"#;
+        let (preview, review) = repo.review_python(input).unwrap();
+        let mut next = preview.transfer.into_stored();
+        next.revision = 10;
+        let encoded = SettingsTransfer::new(next).unwrap().encode_store().unwrap();
+        let result = repo.import_python_internal(input, Some(&review), |target, sizes| {
+            assert_eq!(target, path);
+            assert_eq!(sizes, [encoded.len() as u64, original.len() as u64]);
+            let required = space::total(sizes)?;
+            space::check(required, required - 1)
+        });
+        assert!(
+            matches!(result, Err(SettingsError::Storage(message)) if message.contains("insufficient disk space"))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!std::fs::read_dir(&root).unwrap().any(|entry| {
+            let path = entry.unwrap().path();
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("bak" | "tmp")
+            )
+        }));
+
+        let imported = repo.import_python_reviewed(input, &review).unwrap();
+        assert_eq!(
+            std::fs::read(imported.backup_path.unwrap()).unwrap(),
+            original
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), encoded);
+        let repeated = repo
+            .import_python_internal(input, None, |_, _| {
+                panic!("unchanged import must not require free space")
+            })
+            .unwrap();
+        assert!(!repeated.preview.changed);
+        assert!(repeated.backup_path.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_python_import_checks_only_new_document_and_leaves_no_partial_target() {
+        let root = std::env::temp_dir().join(format!("nm-python-first-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let repo = JsonSettingsRepository::new(path.clone());
+        let input = br#"{"HIDE_PRIVATE":false}"#;
+        let result = repo.import_python_internal(input, None, |target, [document, backup]| {
+            assert_eq!(target, path);
+            assert!(document > 0);
+            assert_eq!(backup, 0);
+            space::check(document, 0)
+        });
+        assert!(
+            matches!(result, Err(SettingsError::Storage(message)) if message.contains("insufficient disk space"))
+        );
+        assert!(!path.exists());
+        assert!(repo.import_python(input).unwrap().backup_path.is_none());
+        assert_eq!(repo.load().unwrap().revision, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn rejects_previous_dev_document_without_rewriting() {
         let path =

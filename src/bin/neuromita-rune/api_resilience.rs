@@ -169,11 +169,13 @@ pub(super) fn reserve_section(s: &State, enabled: bool) -> El {
     );
     sk::collapsible_trailing(
         s,
-        "api-reserve-keys",
-        title,
-        Some(s.t(tr::api_reserve_note())),
-        '\u{f084}',
-        false,
+        sk::CollapsibleHeader {
+            key: "api-reserve-keys",
+            title,
+            subtitle: Some(s.t(tr::api_reserve_note())),
+            icon: '\u{f084}',
+            default_open: false,
+        },
         Some(label(
             format!("{} {}", count, s.t(tr::api_reserve_count())),
             11.0,

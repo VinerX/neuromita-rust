@@ -4,7 +4,7 @@ use crate::desktop::{
     features::telegram::{AuthIntent, Field, SettingsIntent, TelegramEpoch, TelegramFeature},
     settings_state::Edit,
 };
-use crate::desktop_common::contracts::Command;
+use crate::desktop_common::contracts::{Command, TelegramCommand};
 use neuromita::settings::{SettingsArea, TtsBackend, TtsPreferences};
 
 impl State {
@@ -96,11 +96,11 @@ impl State {
         let Some(intent) = self.telegram_ui.connect_intent(epoch) else {
             return;
         };
-        if self.dispatch(Command::TelegramConnect {
+        if self.dispatch(Command::Telegram(TelegramCommand::Connect {
             api_id: intent.api_id,
             api_hash: intent.api_hash,
             phone: intent.phone,
-        }) {
+        })) {
             self.telegram_ui.connection_admitted(epoch);
         }
     }
@@ -112,7 +112,7 @@ impl State {
         let Some(epoch) = scope.filter(|_| self.telegram_scope() == scope) else {
             return;
         };
-        if self.dispatch(Command::TelegramDisconnect) {
+        if self.dispatch(Command::Telegram(TelegramCommand::Disconnect)) {
             self.telegram_ui.connection_admitted(epoch);
         }
     }
@@ -128,10 +128,10 @@ impl State {
             return;
         };
         let command = match intent {
-            AuthIntent::Code(value) => Command::TelegramCode(value),
-            AuthIntent::Password(value) => Command::TelegramPassword(value),
+            AuthIntent::Code(value) => TelegramCommand::Code(value),
+            AuthIntent::Password(value) => TelegramCommand::Password(value),
         };
-        if self.dispatch(command) {
+        if self.dispatch(Command::Telegram(command)) {
             self.telegram_ui.auth_admitted(epoch, field);
         }
     }

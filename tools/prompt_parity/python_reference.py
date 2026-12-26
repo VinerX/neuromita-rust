@@ -24,6 +24,7 @@ def main():
                      help="Only generate the template reference, without running PostDSL.")
     args = cli.parse_args()
     root = args.prompts.resolve()
+    args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(args.python_src.resolve()))
     fake = types.ModuleType("main_logger")

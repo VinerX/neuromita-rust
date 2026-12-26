@@ -91,12 +91,11 @@ fn activates_three_documents_and_only_changes_selected_preset_and_revision() {
     let mut reviewed = catalog(&review);
     reviewed["assignments"]["active"] = serde_json::json!(18);
     assert_eq!(catalog(&active), reviewed);
-    for name in ["preset-credentials.json"] {
-        assert_eq!(
-            fs::read(active.join(name)).unwrap(),
-            fs::read(review.join(name)).unwrap()
-        );
-    }
+    let credentials = "preset-credentials.json";
+    assert_eq!(
+        fs::read(active.join(credentials)).unwrap(),
+        fs::read(review.join(credentials)).unwrap()
+    );
     assert_eq!(
         fs::read(review.join("python-source-settings.json")).unwrap(),
         python_source

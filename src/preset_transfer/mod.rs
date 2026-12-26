@@ -1,5 +1,8 @@
 //! Offline preset/settings transfer and recoverable publication.
 mod compatible;
+mod directory;
+#[cfg(test)]
+mod fixtures;
 pub use compatible::stage_compatible_profile;
 mod preset_activation;
 mod python_presets;

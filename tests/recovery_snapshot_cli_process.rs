@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -97,6 +97,71 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.parent);
     }
+}
+
+#[test]
+fn preview_checks_source_and_destination_without_exposing_or_publishing_data() {
+    let f = Fixture::new();
+    let preview = |verb: &str, option: &str, source: &Path, destination: &Path| {
+        f.run(&[
+            verb,
+            "--preview",
+            option,
+            source.to_str().unwrap(),
+            "--output",
+            destination.to_str().unwrap(),
+        ])
+    };
+    let read = |result: Output| {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("not-for-stdout"));
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["complete_dataset_recovery"], false);
+        assert_eq!(report["may_contain_credentials"], true);
+        assert!(!report["unverified_owners"].as_array().unwrap().is_empty());
+        assert_eq!(report["included_bytes"]["presets.json"], 2);
+        let sum: u64 = report["included_bytes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| n.as_u64().unwrap())
+            .sum();
+        assert_eq!(report["estimated_bytes"], sum);
+        assert_eq!(
+            report["shortfall_bytes"],
+            sum.saturating_sub(report["available_bytes"].as_u64().unwrap())
+        );
+        report
+    };
+    let create = read(preview("create", "--root", &f.source, &f.snapshot));
+    assert!(create["included_bytes"]["recovery-manifest.json"].is_number());
+    assert!(!f.snapshot.exists());
+    f.assert_no_staging();
+    assert!(f.create().status.success());
+    assert!(
+        !preview("create", "--root", &f.source, &f.snapshot)
+            .status
+            .success()
+    );
+    let out = f.parent.join("restored");
+    let restore = read(preview("restore", "--snapshot", &f.snapshot, &out));
+    assert!(
+        restore["included_bytes"]
+            .get("recovery-manifest.json")
+            .is_none()
+    );
+    fs::write(f.snapshot.join("settings.json"), "{}").unwrap();
+    assert!(
+        !preview("restore", "--snapshot", &f.snapshot, &out)
+            .status
+            .success()
+    );
+    assert!(!out.exists());
+    f.assert_no_staging();
 }
 
 #[test]

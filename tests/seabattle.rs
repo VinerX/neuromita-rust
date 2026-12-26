@@ -263,11 +263,31 @@ async fn model_commands_commit_privately_and_follow_the_real_turn() {
     let events = place_player_fleet(CharacterId::Crazy).await;
     let placement_handle = follow_up(&mut discovery, &mut seen).await;
     let placement = server.next().await;
-    assert_eq!(
-        placement.body["generationConfig"]["responseSchema"]["properties"]["segments"]["items"]["properties"]
-            ["commands"]["type"],
-        "array"
+    assert!(
+        placement.body["tools"][0]["functionDeclarations"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
     );
+    assert!(
+        placement.body["generationConfig"]
+            .get("responseSchema")
+            .is_none()
+    );
+    let schemas: Vec<Value> = placement.body["systemInstruction"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| {
+            part["text"]
+                .as_str()?
+                .strip_prefix("Return only JSON conforming to this response schema:\n")
+        })
+        .map(|schema| serde_json::from_str(schema).unwrap())
+        .collect();
+    assert_eq!(schemas.len(), 1);
+    let commands = &schemas[0]["properties"]["segments"]["items"]["properties"]["commands"];
+    assert_eq!(commands["type"], "array");
+    assert_eq!(commands["items"]["type"], "string");
     let prompt = placement.body["contents"]
         .as_array()
         .unwrap()

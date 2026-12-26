@@ -285,10 +285,10 @@ impl State {
         }
         if self.mount().settings().is_some() {
             for service in [AiService::Asr, AiService::Tts] {
-                if !self.speech_model_picker_enabled(epoch, service) {
-                    if let Some(binding) = self.speech.model_picker_mut(service) {
-                        binding.retire();
-                    }
+                if !self.speech_model_picker_enabled(epoch, service)
+                    && let Some(binding) = self.speech.model_picker_mut(service)
+                {
+                    binding.retire();
                 }
             }
         }
@@ -344,6 +344,7 @@ impl State {
         &mut self,
         epoch: u64,
         picker: InputPicker,
+        model: Option<&neuromita::settings::SpeechModelReference>,
         id: &str,
     ) {
         if !self.speech_input_picker_enabled(epoch, picker) {
@@ -352,6 +353,9 @@ impl State {
         let Some(settings) = self.settings.as_ref() else {
             return;
         };
+        if !picker.admits_model(model, settings.values.speech.asr_model.as_ref()) {
+            return;
+        }
         let Some(choice) = self.speech.plan_input_choice(
             picker,
             id,
@@ -459,7 +463,11 @@ impl State {
             return;
         };
         let preferences = &settings.values.speech.asr;
-        if preferences.audio_backend != backend || preferences.device_id != device {
+        let status = &self.speech.monitor().status;
+        if preferences.audio_backend != backend
+            || preferences.device_id != device
+            || (expected_running && !status.device.is_empty() && status.device != device)
+        {
             return;
         }
         if !expected_running

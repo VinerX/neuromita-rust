@@ -99,7 +99,9 @@ impl SettingsTransfer {
     }
 
     pub fn save_profile_copy(&self, path: &std::path::Path) -> Result<(), SettingsError> {
-        crate::portable::file_publication::atomic_create(path, &self.encode()?)
+        let bytes = self.encode()?;
+        crate::portable::space::require_for_file(path, [bytes.len() as u64])
+            .and_then(|()| crate::portable::file_publication::atomic_create(path, &bytes))
             .map_err(|error| SettingsError::Storage(error.to_string()))
     }
 

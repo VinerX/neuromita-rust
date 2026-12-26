@@ -32,7 +32,7 @@ fn error_code(text: &str) -> TelegramError {
         "not_connected" => TelegramError::Disconnected,
         "media_too_large" => TelegramError::MediaTooLarge,
         "missing_media" => TelegramError::InvalidMedia,
-        "telethon_not_installed" => TelegramError::Unavailable,
+        "telethon_not_installed" => TelegramError::TelethonUnavailable,
         _ => TelegramError::Network,
     }
 }
@@ -108,7 +108,7 @@ impl TelethonSession {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| TelegramError::Unavailable)?;
+            .map_err(|_| TelegramError::PythonUnavailable)?;
         let stdin = child.stdin.take().ok_or(TelegramError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(TelegramError::Unavailable)?;
         Ok(Arc::new(Self {
@@ -183,7 +183,7 @@ impl TelethonSession {
                 if response["request_id"].as_u64().is_none()
                     && response["error"] == "telethon_not_installed"
                 {
-                    return Err(TelegramError::Unavailable);
+                    return Err(TelegramError::TelethonUnavailable);
                 }
                 match check_response_id(&response, request_id)? {
                     ResponseId::Stale => continue,
@@ -365,6 +365,15 @@ mod tests {
             code_sign_in_result(&json!({})),
             Err(TelegramError::Unauthorized)
         );
+    }
+
+    #[test]
+    fn missing_telethon_is_distinct_from_failed_interpreter_start() {
+        assert_eq!(
+            error_code("telethon_not_installed"),
+            TelegramError::TelethonUnavailable
+        );
+        assert_eq!(error_code("unauthorized"), TelegramError::Unauthorized);
     }
 
     #[test]

@@ -4,7 +4,8 @@ use neuromita::{
     character::CharacterId,
     presentation::{ConversationSnapshot, GroupPhase, RequestView},
     request::{
-        ProcessingStage, RequestId, RequestOutcome, RequestSource, RequestState, TurnIntent,
+        CancelReason, ProcessingStage, RequestId, RequestOutcome, RequestSource, RequestState,
+        TurnIntent,
     },
 };
 use std::sync::Arc;
@@ -52,7 +53,7 @@ impl RequestProjection {
         let view = latest.map(|i| &snapshot.requests.requests[i]);
         let visual = view
             .filter(|r| request_visible(snapshot, r))
-            .map(|r| RequestVisual::new(snapshot, history, r));
+            .map(|r| RequestVisual::new(snapshot, r, reply_in_history(history, r)));
         let active = view
             .filter(|r| !r.snapshot.is_resolved())
             .map(|r| (r.metadata.id, r.snapshot.can_cancel()));
@@ -61,15 +62,8 @@ impl RequestProjection {
             .requests
             .requests
             .iter()
-            .filter(|r| {
-                matches!(
-                    r.metadata.source,
-                    RequestSource::Game(_) | RequestSource::GameFollowUp
-                ) && !r.snapshot.is_resolved()
-                    && r.snapshot.cancel_reason.is_none()
-                    && !history.accepted(r.metadata.id)
-            })
-            .map(|r| RequestVisual::new(snapshot, history, r))
+            .filter(|r| game_request_visible(history, r))
+            .map(|r| RequestVisual::new(snapshot, r, false))
             .collect();
         Self {
             latest,
@@ -143,6 +137,36 @@ fn latest_index(snapshot: &ConversationSnapshot, history: &HistoryRows) -> Optio
             .is_some_and(|m| m.fields.get("participants").and_then(serde_json::Value::as_array).is_some_and(|p| p.len() > 2))))
 }
 
+fn reply_in_history(history: &HistoryRows, request: &RequestView) -> bool {
+    history.accepted(request.metadata.id)
+        || matches!(
+            request.snapshot.state,
+            RequestState::Processing(ProcessingStage::GeneratingVoice { event_id, .. })
+                if history.message_index(event_id).is_some()
+        )
+}
+
+fn game_request_visible(history: &HistoryRows, request: &RequestView) -> bool {
+    let r = &request.snapshot;
+    if !matches!(
+        request.metadata.source,
+        RequestSource::Game(_) | RequestSource::GameFollowUp
+    ) || r.is_resolved()
+        || reply_in_history(history, request)
+    {
+        return false;
+    }
+    // A user stop during synthesis only cancels audio. Keep the text until history arrives.
+    match r.cancel_reason {
+        None => true,
+        Some(CancelReason::User) => matches!(
+            r.state,
+            RequestState::Processing(ProcessingStage::GeneratingVoice { .. })
+        ),
+        Some(_) => false,
+    }
+}
+
 fn request_visible(snapshot: &ConversationSnapshot, r: &RequestView) -> bool {
     if r.snapshot.durable_resolution.is_some() {
         return false;
@@ -185,10 +209,9 @@ impl RequestVisual {
             .filter(|s| !s.is_empty())
     }
 
-    fn new(snapshot: &ConversationSnapshot, history: &HistoryRows, request: &RequestView) -> Self {
+    fn new(snapshot: &ConversationSnapshot, request: &RequestView, accepted: bool) -> Self {
         let r = &request.snapshot;
         let id = request.metadata.id;
-        let accepted = history.accepted(id);
         let busy = !r.is_resolved();
         let partial = if accepted {
             None
@@ -197,7 +220,7 @@ impl RequestVisual {
                 RequestState::Processing(stage) => match stage {
                     ProcessingStage::GeneratingText => r.streamed_text.as_ref(),
                     ProcessingStage::TextReady { text }
-                    | ProcessingStage::GeneratingVoice { text }
+                    | ProcessingStage::GeneratingVoice { text, .. }
                     | ProcessingStage::Accepting { text } => Some(text),
                 }
                 .filter(|text| !text.is_empty())

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     fmt,
     sync::{Arc, Weak},
@@ -66,7 +67,7 @@ pub struct BoundedText {
 
 impl BoundedText {
     fn capture(redactor: &mut DiagnosticRedactor, value: &str, limit: usize) -> Self {
-        let value = redactor.redact(value);
+        let value = redactor.redacted(value);
         let bytes = value.len();
         let text = truncate_utf8(&value, limit).to_owned();
         Self {
@@ -147,16 +148,20 @@ impl DiagnosticRedactor {
     }
 
     fn redact(&mut self, value: &str) -> String {
-        let mut text = value.to_owned();
+        self.redacted(value).into_owned()
+    }
+
+    fn redacted<'a>(&mut self, value: &'a str) -> Cow<'a, str> {
+        let mut text = Cow::Borrowed(value);
         for secret in &self.secrets {
             let count = text.matches(secret.as_str()).count();
             if count > 0 {
                 self.redactions.credential_occurrences += count;
-                text = text.replace(secret.as_str(), "[REDACTED]");
+                text = Cow::Owned(text.replace(secret.as_str(), "[REDACTED]"));
             }
         }
-        let text = redact_parameters(&mut self.redactions, &text);
-        redact_urls(&mut self.redactions, &text)
+        let text = redact_parameters(&mut self.redactions, text);
+        redact_urls(&mut self.redactions, text)
     }
 }
 
@@ -183,7 +188,7 @@ fn escaped_json_variant(value: &str) -> String {
         .to_owned()
 }
 
-fn redact_parameters(summary: &mut RedactionSummary, value: &str) -> String {
+fn redact_parameters<'a>(summary: &mut RedactionSummary, value: Cow<'a, str>) -> Cow<'a, str> {
     const NAMES: [&str; 9] = [
         "authorization",
         "access_token",
@@ -195,54 +200,52 @@ fn redact_parameters(summary: &mut RedactionSummary, value: &str) -> String {
         "token",
         "key",
     ];
-    let lower = value.to_ascii_lowercase();
     let bytes = value.as_bytes();
-    let lower_bytes = lower.as_bytes();
-    let mut output = String::with_capacity(value.len());
+    let mut output = String::new();
     let mut last = 0;
     let mut cursor = 0;
     while cursor < bytes.len() {
-        if let Some((name_end, value_start, value_end)) =
-            parameter_at(&lower, lower_bytes, bytes, cursor, &NAMES)
-        {
+        if let Some((value_start, value_end)) = parameter_at(bytes, cursor, &NAMES) {
             output.push_str(&value[last..value_start]);
             output.push_str("[REDACTED]");
             summary.credential_occurrences += 1;
             last = value_end;
-            cursor = value_end.max(name_end);
+            cursor = value_end;
             continue;
         }
-        cursor += next_char_len(value, cursor);
+        cursor += 1;
+    }
+    if last == 0 {
+        return value;
     }
     output.push_str(&value[last..]);
-    output
+    Cow::Owned(output)
 }
 
-fn parameter_at(
-    lower: &str,
-    lower_bytes: &[u8],
-    bytes: &[u8],
-    cursor: usize,
-    names: &[&str],
-) -> Option<(usize, usize, usize)> {
+fn parameter_at(bytes: &[u8], cursor: usize, names: &[&str]) -> Option<(usize, usize)> {
     let before_ok = cursor == 0
-        || lower_bytes[cursor - 1].is_ascii_whitespace()
+        || bytes[cursor - 1].is_ascii_whitespace()
         || matches!(
-            lower_bytes[cursor - 1],
+            bytes[cursor - 1],
             b'"' | b'\'' | b'{' | b'(' | b'[' | b'&' | b'?' | b',' | b';'
         );
     if !before_ok {
         return None;
     }
-    let name = names
-        .iter()
-        .find(|name| lower[cursor..].starts_with(**name))?;
+    let name = names.iter().find(|name| {
+        bytes[cursor..]
+            .get(..name.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(name.as_bytes()))
+    })?;
     let mut separator = cursor + name.len();
     while separator < bytes.len() && bytes[separator].is_ascii_whitespace() {
         separator += 1;
     }
     if separator < bytes.len() && matches!(bytes[separator], b'"' | b'\'') {
         separator += 1;
+        while separator < bytes.len() && bytes[separator].is_ascii_whitespace() {
+            separator += 1;
+        }
     }
     if separator >= bytes.len() || !matches!(bytes[separator], b'=' | b':') {
         return None;
@@ -285,16 +288,12 @@ fn parameter_at(
             }
         }
     }
-    (value_end > value_start).then_some((cursor + name.len(), value_start, value_end))
+    (value_end > value_start).then_some((value_start, value_end))
 }
 
-fn next_char_len(value: &str, cursor: usize) -> usize {
-    value[cursor..].chars().next().map_or(1, char::len_utf8)
-}
-
-fn redact_urls(summary: &mut RedactionSummary, value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    let mut rest = value;
+fn redact_urls<'a>(summary: &mut RedactionSummary, value: Cow<'a, str>) -> Cow<'a, str> {
+    let mut output = String::new();
+    let mut rest = value.as_ref();
     while let Some(position) = find_scheme(rest) {
         output.push_str(&rest[..position]);
         let token_source = &rest[position..];
@@ -310,16 +309,25 @@ fn redact_urls(summary: &mut RedactionSummary, value: &str) -> String {
         output.push_str(&token);
         rest = &token_source[end..];
     }
+    if output.is_empty() {
+        return value;
+    }
     output.push_str(rest);
-    output
+    Cow::Owned(output)
 }
 
 fn find_scheme(value: &str) -> Option<usize> {
-    let lower = value.to_ascii_lowercase();
-    ["https://", "http://"]
-        .into_iter()
-        .filter_map(|scheme| lower.find(scheme))
-        .min()
+    let bytes = value.as_bytes();
+    value.match_indices(['h', 'H']).find_map(|(index, _)| {
+        let rest = &bytes[index..];
+        ["http://", "https://"]
+            .iter()
+            .any(|scheme| {
+                rest.get(..scheme.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(scheme.as_bytes()))
+            })
+            .then_some(index)
+    })
 }
 
 fn sanitize_url(token: &str) -> (String, bool) {
@@ -336,12 +344,9 @@ fn sanitize_url(token: &str) -> (String, bool) {
     } else {
         authority.to_owned()
     };
-    let tail = if let Some((path, _)) = tail.split_once('?') {
+    let tail = if let Some(index) = tail.find(['?', '#']) {
         redacted = true;
-        format!("{path}?[REDACTED]")
-    } else if let Some((path, _)) = tail.split_once('#') {
-        redacted = true;
-        format!("{path}#[REDACTED]")
+        format!("{}[REDACTED]", &tail[..=index])
     } else {
         tail.to_owned()
     };
@@ -636,12 +641,20 @@ impl DiagnosticOutcome {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct ArchiveArtifacts {
     prompt: Option<Arc<PromptTrace>>,
     provider_request: Option<Arc<ProviderRequestTrace>>,
     provider_response: Option<Arc<ProviderResponseTrace>>,
     estimates: Option<Arc<Vec<TokenEstimatePart>>>,
+}
+
+impl fmt::Debug for ArchiveArtifacts {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchiveArtifacts")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -752,13 +765,21 @@ impl RequestTrace {
     pub(crate) fn configure_redaction(&mut self, secrets: impl IntoIterator<Item = String>) {
         self.redactor.configure(secrets);
         let guidance = self.redactor.redact(&self.guidance);
-        self.guidance = Arc::from(guidance);
-        self.preset_description = self.redactor.redact(&self.preset_description);
-        self.input = BoundedText::capture(
+        self.guidance = Arc::from(truncate_utf8(&guidance, self.limits.max_text_bytes));
+        let preset = std::mem::take(&mut self.preset_description);
+        self.set_preset_description(preset);
+        let mut input = BoundedText::capture(
             &mut self.redactor,
             &self.input.text,
             self.limits.max_text_bytes,
         );
+        if self.input.truncated {
+            input.truncated = true;
+            input.bytes = input
+                .bytes
+                .saturating_add(self.input.bytes.saturating_sub(self.input.text.len()));
+        }
+        self.input = input;
         self.redaction = self.redactor.redactions.clone();
     }
 
@@ -892,8 +913,18 @@ impl RequestTrace {
         );
         let provider_request = ProviderRequestTrace {
             provider: provider_name(request.provider),
-            protocol: request.protocol.to_string(),
-            dialect: request.dialect.to_string(),
+            protocol: BoundedText::capture(
+                &mut self.redactor,
+                &request.protocol,
+                self.limits.max_text_bytes,
+            )
+            .text,
+            dialect: BoundedText::capture(
+                &mut self.redactor,
+                &request.dialect,
+                self.limits.max_text_bytes,
+            )
+            .text,
             model: BoundedText::capture(
                 &mut self.redactor,
                 &request.model,
@@ -928,8 +959,14 @@ impl RequestTrace {
                     || prompt.messages.len() > self.limits.max_messages,
             });
             self.provider_request = Some(ProviderRequestTrace {
+                provider: provider_request.provider.clone(),
+                protocol: provider_request.protocol.clone(),
+                dialect: provider_request.dialect.clone(),
+                model: provider_request.model.clone(),
+                endpoint: provider_request.endpoint.clone(),
+                temperature: provider_request.temperature,
+                max_output_tokens: provider_request.max_output_tokens,
                 body: provider_request.body.bounded(self.limits.max_body_bytes),
-                ..provider_request.clone()
             });
             archive.prompt = Some(Arc::new(prompt));
             archive.provider_request = Some(Arc::new(provider_request));
@@ -980,12 +1017,15 @@ impl RequestTrace {
         };
         self.provider_response = Some(if let Some(archive) = &mut self.archive {
             let bounded = ProviderResponseTrace {
+                status: response.status,
                 raw_body: response.raw_body.bounded(self.limits.max_body_bytes),
                 answer_text: response
                     .answer_text
                     .as_ref()
                     .map(|answer| answer.bounded(limit)),
-                ..response.clone()
+                complete: response.complete,
+                finish_reason: response.finish_reason.clone(),
+                elapsed_ms: response.elapsed_ms,
             };
             archive.provider_response = Some(Arc::new(response));
             bounded
@@ -1140,6 +1180,7 @@ impl RequestTrace {
     }
 
     pub(crate) fn finished(&mut self) {
+        self.redactor.secrets.clear();
         self.mark("finished");
         self.timing.elapsed_ms = self.started.elapsed().as_millis() as u64;
         self.complete = true;
@@ -1758,6 +1799,71 @@ mod tests {
         assert!(!redacted.contains("first"));
         assert!(!redacted.contains("last"));
         assert_eq!(redactor.redactions.credential_occurrences, 2);
+    }
+
+    #[test]
+    fn spaced_json_keys_and_url_fragments_with_queries_are_redacted() {
+        let mut redactor = DiagnosticRedactor::default();
+        let text = concat!(
+            "{\"PassWord\" \t: \"скрыто\", \"ACCESS_TOKEN\"\n: \"opaque\"} ",
+            "HtTpS://name:pass@example.test/page#private?query=hidden"
+        );
+        let result = redactor.redact(text);
+        for secret in ["скрыто", "opaque", "name:pass", "private", "hidden"] {
+            assert!(!result.contains(secret));
+        }
+        assert_eq!(redactor.redactions.credential_occurrences, 2);
+        assert_eq!(redactor.redactions.auth_url_occurrences, 1);
+        assert!(result.ends_with("example.test/page#[REDACTED]"));
+    }
+
+    #[test]
+    fn large_inline_attachment_is_borrowed_until_bounded_capture() {
+        let mut redactor = DiagnosticRedactor::default();
+        redactor.configure(["fixture-credential".to_owned()]);
+        let body = format!(
+            r#"{{"image_url":"data:image/png;base64,{}"}}"#,
+            "AQID".repeat(600_000)
+        );
+        assert!(matches!(redactor.redacted(&body), Cow::Borrowed(_)));
+        let captured =
+            BoundedText::capture(&mut redactor, &body, super::super::archive::BODY_BYTES);
+        assert!(captured.truncated);
+        assert_eq!(captured.bytes, body.len());
+        assert_eq!(captured.text.len(), super::super::archive::BODY_BYTES);
+    }
+
+    #[test]
+    fn late_redaction_preserves_ingress_limits_and_drops_secrets_at_finish() {
+        let mut trace = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "abc abc abc abc",
+            DiagnosticsLimits {
+                max_text_bytes: 8,
+                ..Default::default()
+            },
+        );
+        trace.set_preset_description("abc abc abc".into());
+        trace.configure_redaction(["abc".to_owned()]);
+        assert!(trace.input.truncated);
+        assert!(trace.input.bytes > trace.input.text.len());
+        assert!(trace.guidance.len() <= 8 && trace.preset_description.len() <= 8);
+        assert!(!trace.redactor.secrets.is_empty());
+        trace.finished();
+        assert!(trace.redactor.secrets.is_empty());
+        assert!(trace.redaction.credential_occurrences > 0);
+
+        let mut truncated = RequestTrace::new(
+            metadata(CharacterId::Crazy),
+            "longer than eight",
+            DiagnosticsLimits {
+                max_text_bytes: 8,
+                ..Default::default()
+            },
+        );
+        truncated.configure_redaction(["unrelated".to_owned()]);
+        assert!(truncated.input.truncated);
+        assert_eq!(truncated.input.bytes, "longer than eight".len());
     }
 
     #[test]

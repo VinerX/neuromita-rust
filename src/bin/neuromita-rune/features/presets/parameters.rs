@@ -310,10 +310,10 @@ impl ParametersDraft {
         };
         match dialog.definition() {
             Ok(schema) => {
-                if let Err(e) = self.replace(schema) {
-                    if let Some(d) = &mut self.dialog {
-                        d.error = Some(e);
-                    }
+                if let Err(e) = self.replace(schema)
+                    && let Some(d) = &mut self.dialog
+                {
+                    d.error = Some(e);
                 }
             }
             Err(e) => dialog.error = Some(e),

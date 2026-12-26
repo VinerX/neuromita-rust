@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use tokio::sync::{Mutex, watch};
 
-use super::speech_capture::SharedSpeechCapture;
+use super::speech_capture::{CaptureTools, SharedSpeechCapture};
 use crate::{
     audio::controller::{SpeechSessionPhase, SpeechSessionStamp},
     identity::CharacterId,
@@ -28,16 +28,20 @@ impl ChatRoster {
         let bits = characters
             .into_iter()
             .fold(0u16, |bits, id| bits | (1 << id.index()));
-        if bits == 0 {
+        let roster = Self(bits);
+        if roster.is_empty() {
             return Err("Select at least one character".into());
         }
-        Ok(Self(bits))
+        Ok(roster)
     }
     pub fn contains(self, character: CharacterId) -> bool {
         self.0 & (1 << character.index()) != 0
     }
     pub fn len(self) -> usize {
         self.0.count_ones() as usize
+    }
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
     }
     pub fn is_group(self) -> bool {
         self.len() > 1
@@ -201,8 +205,7 @@ impl ChatSelectionPresenter {
                 .start(
                     expected.character,
                     expected.revision,
-                    PathBuf::new(),
-                    PathBuf::new(),
+                    CaptureTools::default(),
                     true,
                     Some(session),
                     None,
@@ -241,8 +244,7 @@ impl ChatSelectionPresenter {
                     .start(
                         expected.character,
                         expected.revision,
-                        PathBuf::new(),
-                        PathBuf::new(),
+                        CaptureTools::default(),
                         false,
                         Some(session),
                         Some(hold),
@@ -300,8 +302,7 @@ impl ChatSelectionPresenter {
             .start(
                 expected.character,
                 expected.revision,
-                ffmpeg,
-                ffplay,
+                CaptureTools { ffmpeg, ffplay },
                 matches!(trigger, CaptureTrigger::VoiceActivity),
                 None,
                 None,

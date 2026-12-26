@@ -2,6 +2,8 @@
 mod build_check;
 #[path = "localization/extract.rs"]
 mod extract;
+#[path = "localization/id.rs"]
+mod id;
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")

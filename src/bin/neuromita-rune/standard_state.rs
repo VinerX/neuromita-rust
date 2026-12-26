@@ -711,10 +711,10 @@ impl NumberDrafts {
         }
     }
     pub(super) fn reject(&mut self) {
-        if let Some(field) = self.pending.take() {
-            if let Some(draft) = self.fields.get_mut(&field) {
-                draft.editor.replace_text(field.display(draft.observed));
-            }
+        if let Some(field) = self.pending.take()
+            && let Some(draft) = self.fields.get_mut(&field)
+        {
+            draft.editor.replace_text(field.display(draft.observed));
         }
     }
 }
@@ -1285,10 +1285,10 @@ impl State {
         }
     }
     fn reset_mcp_at(&mut self, nav: u64, epoch: u64) {
-        if self.mcp_surface(nav, epoch) {
-            if let Some(v) = &self.settings {
-                self.mcp_ui.load(&v.values.mcp);
-            }
+        if self.mcp_surface(nav, epoch)
+            && let Some(v) = &self.settings
+        {
+            self.mcp_ui.load(&v.values.mcp);
         }
     }
     fn save_mcp_at(&mut self, nav: u64, epoch: u64) {
@@ -1310,10 +1310,10 @@ impl State {
         self.standard_surface(stamp, StandardSurface::Web) && self.web_ui.model.epoch() == epoch
     }
     fn reset_web_at(&mut self, stamp: StandardStamp, epoch: u64) {
-        if self.web_surface(stamp, epoch) {
-            if let Some(v) = &self.settings {
-                self.web_ui.load(&v.values.tools.web);
-            }
+        if self.web_surface(stamp, epoch)
+            && let Some(v) = &self.settings
+        {
+            self.web_ui.load(&v.values.tools.web);
         }
     }
     fn save_web_at(&mut self, stamp: StandardStamp, epoch: u64) {
@@ -1340,10 +1340,10 @@ impl State {
             && self.reminders_ui.model.epoch() == epoch
     }
     fn reset_reminder_at(&mut self, stamp: StandardStamp, epoch: u64) {
-        if self.reminder_surface(stamp, epoch) {
-            if let Some(v) = &self.settings {
-                self.reminders_ui.load(&v.values.reminders.timezone);
-            }
+        if self.reminder_surface(stamp, epoch)
+            && let Some(v) = &self.settings
+        {
+            self.reminders_ui.load(&v.values.reminders.timezone);
         }
     }
     fn system_zone_at(&mut self, stamp: StandardStamp, epoch: u64) {

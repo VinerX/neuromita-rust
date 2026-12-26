@@ -24,9 +24,7 @@ impl<T> SessionSlot<T> {
         Some(ticket)
     }
     pub fn take(&mut self, ticket: Uuid) -> Option<T> {
-        if self.at(ticket).is_none() {
-            return None;
-        }
+        self.at(ticket)?;
         self.current.take().map(|(_, value)| value)
     }
     pub fn read(&self) -> Option<(Uuid, &T)> {

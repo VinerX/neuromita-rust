@@ -306,6 +306,12 @@ impl ChatApiState {
         )
     }
 
+    pub(super) fn observe_delivery_settings(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Arc<crate::settings::SettingsSnapshot>>> {
+        self.settings.observe().ok()
+    }
+
     pub(super) fn current_capture(&self) -> Option<crate::settings::CaptureSettings> {
         self.settings
             .snapshot::<crate::settings::CaptureSettings>()

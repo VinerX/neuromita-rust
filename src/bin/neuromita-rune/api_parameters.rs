@@ -11,16 +11,10 @@ use super::{
     theme::*,
 };
 use neuromita::generation::parameter_schema::{Kind, Localized};
+use neuromita::localization::i18n;
 use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, TextStyle, col, el, row, text_input};
 use rune_kit::headless::SelectOption;
 
-fn text(s: &State, ru: &str, en: &str) -> String {
-    if s.locale.as_str() == "ru" {
-        ru.into()
-    } else {
-        en.into()
-    }
-}
 fn localized(s: &State, l: &Localized, fallback: &str) -> String {
     let v = l.text(s.locale.as_str());
     if v.is_empty() {
@@ -297,17 +291,26 @@ pub(super) fn form(s: &State, enabled: bool, layer: &mut Vec<El>) -> El {
     }
     for (title, key, flag) in [
         (
-            text(s, "Нативная JSON-схема", "Native JSON schema"),
+            s.t(i18n(
+                "rune.library.api-parameters.native-json-schema",
+                "Нативная JSON-схема",
+            )),
             "structured_output",
             SupportFlag::Structured,
         ),
         (
-            text(s, "Нативные инструменты", "Native tools"),
+            s.t(i18n(
+                "rune.library.api-parameters.native-tools",
+                "Нативные инструменты",
+            )),
             "tools_native",
             SupportFlag::Tools,
         ),
         (
-            text(s, "Поддержка стриминга", "Streaming support"),
+            s.t(i18n(
+                "rune.library.api-parameters.streaming-support",
+                "Поддержка стриминга",
+            )),
             "streaming",
             SupportFlag::Streaming,
         ),
@@ -344,7 +347,10 @@ pub(super) fn form(s: &State, enabled: bool, layer: &mut Vec<El>) -> El {
                                     );
                                 },
                             ))
-                            .child(sk::hint(text(s, "Поддерживается", "Supported"))),
+                            .child(sk::hint(s.t(i18n(
+                                "rune.library.api-parameters.supported",
+                                "Поддерживается",
+                            )))),
                     ),
                 ),
         );
@@ -390,13 +396,16 @@ pub(super) fn dialog(s: &State, layer: &mut Vec<El>) {
     let row_epoch = d.row_epoch;
     use rune_kit::headless::{TabActivation, TabItem, Tabs};
     let tabs = Tabs::new("api-schema-navigation")
-        .label(text(s, "Редактор схемы", "Schema editor"))
+        .label(s.t(i18n(
+            "rune.library.api-parameters.schema-editor",
+            "Редактор схемы",
+        )))
         .activation(TabActivation::Manual)
         .selected(usize::from(d.json_tab))
         .tablist(row().w_full().gap(4.0))
         .tabs(
             [
-                (false, text(s, "Параметры", "Parameters")),
+                (false, s.t(i18n("rune.diagnostics.parameters", "Параметры"))),
                 (true, "JSON".into()),
             ]
             .into_iter()
@@ -496,7 +505,7 @@ pub(super) fn dialog(s: &State, layer: &mut Vec<El>) {
                     .child(
                         sk::button(
                             "api-schema-add",
-                            text(s, "Добавить параметр", "Add parameter"),
+                            s.t(i18n("rune.library.api-parameters.add", "Добавить параметр")),
                             Some('\u{f067}'),
                             false,
                             std::convert::identity,
@@ -514,7 +523,7 @@ pub(super) fn dialog(s: &State, layer: &mut Vec<El>) {
                     .child(
                         sk::button_enabled(
                             "api-schema-remove",
-                            text(s, "Удалить", "Remove"),
+                            s.t(i18n("rune.library.api-parameters.remove", "Удалить")),
                             None,
                             false,
                             d.selected.is_some(),
@@ -534,32 +543,53 @@ pub(super) fn dialog(s: &State, layer: &mut Vec<El>) {
         let mut editor = col().grow(1.0).min_w(0.0).gap(12.0);
         if d.selected.is_some() {
             for (field, title, key) in [
-                (Editor::Title, text(s, "Название", "Name"), "title"),
+                (
+                    Editor::Title,
+                    s.t(i18n("rune.library.api-parameters.name", "Название")),
+                    "title",
+                ),
                 (
                     Editor::Path,
-                    text(s, "Ключ параметра", "Parameter key"),
+                    s.t(i18n("rune.library.api-parameters.key", "Ключ параметра")),
                     "path",
                 ),
                 (
                     Editor::Default,
-                    text(s, "Значение по умолчанию", "Default value"),
+                    s.t(i18n(
+                        "rune.library.api-parameters.default-value",
+                        "Значение по умолчанию",
+                    )),
                     "default",
                 ),
-                (Editor::Minimum, text(s, "Минимум", "Minimum"), "minimum"),
-                (Editor::Maximum, text(s, "Максимум", "Maximum"), "maximum"),
+                (
+                    Editor::Minimum,
+                    s.t(i18n("rune.library.api-parameters.minimum", "Минимум")),
+                    "minimum",
+                ),
+                (
+                    Editor::Maximum,
+                    s.t(i18n("rune.library.api-parameters.maximum", "Максимум")),
+                    "maximum",
+                ),
                 (
                     Editor::Choices,
-                    text(s, "Допустимые значения (JSON)", "Allowed values (JSON)"),
+                    s.t(i18n(
+                        "rune.library.api-parameters.choices",
+                        "Допустимые значения (JSON)",
+                    )),
                     "choices",
                 ),
                 (
                     Editor::Description,
-                    text(s, "Описание", "Description"),
+                    s.t(i18n("rune.retrieval.query-description", "Описание")),
                     "description",
                 ),
             ] {
                 if field == Editor::Default {
-                    let title = text(s, "Тип значения", "Value type");
+                    let title = s.t(i18n(
+                        "rune.library.api-parameters.value-type",
+                        "Тип значения",
+                    ));
                     let current = kind_name(d.kind);
                     let options = KINDS.into_iter().map(|kind| {
                         let name = kind_name(kind);
@@ -650,7 +680,7 @@ pub(super) fn dialog(s: &State, layer: &mut Vec<El>) {
     };
     let title = s.t(tr::api_customize());
     let panel=col().key("api-schema-dialog").role("dialog").label(&title).w_full().max_w(820.0).min_h(0.0).shrink().radius(12.0).fill(c(BACKGROUND)).border(1.0,c(SETTINGS_BORDER)).padding(18.0).gap(12.0)
-        .child(label(title,18.0,600.0,TEXT)).child(sk::hint(text(s,"Формат параметров определяется подключением. Здесь можно добавлять и изменять поля только этого пресета.","The connection determines the parameter format. Add and edit fields for this preset here.")))
+        .child(label(title,18.0,600.0,TEXT)).child(sk::hint(s.t(i18n("rune.library.api-parameters.format-note","Формат параметров определяется подключением. Здесь можно добавлять и изменять поля только этого пресета."))))
         .child(tabs).child(col().key("api-schema-tab-panel").role("tabpanel").labelled_by(if d.json_tab { "api-schema-tab-json" } else { "api-schema-tab-fields" }).w_full().min_h(0.0).shrink().scroll(ScrollSpec::default()).child(content)).children(d.error.as_ref().map(|e|label(e.clone(),12.0,400.0,DANGER).wrap()))
         .child(row().gap(10.0).child(spacer()).child(sk::button("api-schema-cancel",s.t(tr::api_cancel()),None,false, std::convert::identity).on_press(move |s:&mut State| { s.api_schema_editor_intent(nav,epoch,row_epoch,SchemaEditorIntent::Cancel); }).build()).child(sk::button("api-schema-save",s.t(tr::api_save()),None,true, std::convert::identity).on_press(move |s:&mut State| { s.api_schema_editor_intent(nav,epoch,row_epoch,SchemaEditorIntent::Apply); }).build()))
         .modal(false,move |s:&mut State| { s.api_schema_editor_intent(nav,epoch,row_epoch,SchemaEditorIntent::Cancel); });

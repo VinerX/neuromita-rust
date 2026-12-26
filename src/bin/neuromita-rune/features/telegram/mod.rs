@@ -1,5 +1,6 @@
 //! Presentation-only Telegram settings and authentication drafts.
 use neuromita::settings::{TtsBackend, TtsPreferences};
+use neuromita::telegram_admin::TelegramRuntime;
 use rune::{SecretInput, TextEdit};
 use std::collections::BTreeMap;
 
@@ -28,6 +29,7 @@ pub struct TelegramFeature {
     edits: BTreeMap<Field, TextEdit>,
     secrets: BTreeMap<Field, SecretInput>,
     phase: i32,
+    runtime: TelegramRuntime,
     epoch: u64,
     status: String,
     observed: Option<(String, u16, u16, TtsBackend, bool)>,
@@ -61,6 +63,7 @@ impl Default for TelegramFeature {
                 .collect(),
             hide_private: true,
             phase: 0,
+            runtime: TelegramRuntime::Unchecked,
             epoch: 0,
             status: String::new(),
             observed: None,
@@ -263,8 +266,17 @@ impl TelegramFeature {
             secret.set_revealed(visible);
         }
     }
-    pub fn observe_telegram_auth(&mut self, phase: i32, status: String) -> bool {
-        if self.phase == phase && self.status == status {
+    pub fn runtime(&self) -> TelegramRuntime {
+        self.runtime
+    }
+
+    pub fn observe_telegram_auth(
+        &mut self,
+        phase: i32,
+        status: String,
+        runtime: TelegramRuntime,
+    ) -> bool {
+        if self.phase == phase && self.status == status && self.runtime == runtime {
             return false;
         }
         if self.phase != phase {
@@ -274,11 +286,12 @@ impl TelegramFeature {
         }
         self.advance();
         self.phase = phase;
+        self.runtime = runtime;
         self.status = status;
         true
     }
     pub fn interrupted(&mut self, error: &str) {
-        self.observe_telegram_auth(0, error.to_owned());
+        self.observe_telegram_auth(0, error.to_owned(), TelegramRuntime::Unchecked);
         self.secret_mut(Field::Code).clear_and_hide();
         self.secret_mut(Field::Code).set_revealed(true);
         self.secret_mut(Field::Password).clear_and_hide();
@@ -348,14 +361,14 @@ mod tests {
         let mut ui = TelegramFeature::default();
         assert!(ui.secret(Field::Code).is_revealed());
         assert!(!ui.secret(Field::Password).is_revealed());
-        ui.observe_telegram_auth(1, "code required".into());
+        ui.observe_telegram_auth(1, "code required".into(), TelegramRuntime::Ready);
         ui.secret_mut(Field::Code).replace_str("123456");
-        ui.observe_telegram_auth(1, "retry".into());
+        ui.observe_telegram_auth(1, "retry".into(), TelegramRuntime::Ready);
         assert!(
             ui.secret(Field::Code)
                 .expose_secret(|value| value == "123456")
         );
-        ui.observe_telegram_auth(2, "password required".into());
+        ui.observe_telegram_auth(2, "password required".into(), TelegramRuntime::Ready);
         assert!(ui.secret(Field::Code).is_empty());
         ui.secret_mut(Field::Password)
             .replace_str("fixture-password");
@@ -363,20 +376,20 @@ mod tests {
         ui.close_secret_fields();
         assert!(!ui.secret(Field::Password).is_revealed());
         assert!(!ui.secret(Field::Password).is_empty());
-        ui.observe_telegram_auth(3, "connected".into());
+        ui.observe_telegram_auth(3, "connected".into(), TelegramRuntime::Ready);
         assert!(ui.secret(Field::Password).is_empty());
     }
 
     #[test]
     fn authorization_callbacks_cannot_cross_phase_aba_or_reuse_admitted_input() {
         let mut ui = TelegramFeature::default();
-        ui.observe_telegram_auth(1, "code".into());
+        ui.observe_telegram_auth(1, "code".into(), TelegramRuntime::Ready);
         let first = ui.epoch();
         ui.edit_secret(first, Field::Code)
             .unwrap()
             .replace_str("123456");
-        ui.observe_telegram_auth(2, "password".into());
-        ui.observe_telegram_auth(1, "code".into());
+        ui.observe_telegram_auth(2, "password".into(), TelegramRuntime::Ready);
+        ui.observe_telegram_auth(1, "code".into(), TelegramRuntime::Ready);
         assert!(ui.edit_secret(first, Field::Code).is_none());
         assert!(ui.auth_intent(first, Field::Code).is_none());
         let second = ui.epoch();

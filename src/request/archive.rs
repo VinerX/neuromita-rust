@@ -143,6 +143,9 @@ impl RequestArchive {
     }
 
     pub(super) fn pending(&self, id: RequestId) -> Option<Arc<DiagnosticView>> {
+        if !self.enabled() {
+            return None;
+        }
         self.pending
             .lock()
             .expect("pending archive")
@@ -185,7 +188,11 @@ impl RequestArchive {
                 Ok(bytes)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                read_entry(&self.root.join(format!("{id}.json")))
+                let bytes = read_entry(&self.root.join(format!("{id}.json")))?;
+                if expiry_header(&bytes).is_some() {
+                    return Err(io::Error::other("timed entry has an invalid filename"));
+                }
+                Ok(bytes)
             }
             Err(error) => Err(error),
         }
@@ -462,6 +469,52 @@ mod tests {
     }
 
     #[test]
+    fn long_dialogue_bounds_both_views_without_losing_total_usage() {
+        use crate::generation::{PreparedRequest, PromptMessage, PromptRole, ProviderKind};
+        let mut trace = trace(RequestId::new());
+        trace.enable_archive_capture();
+        let limits = crate::request::DiagnosticsLimits::default();
+        let count = MESSAGE_COUNT + 30;
+        let messages: Vec<_> = (0..count)
+            .map(|_| PromptMessage {
+                role: PromptRole::User,
+                text: "да".into(),
+            })
+            .collect();
+        trace.provider_requested(PreparedRequest {
+            protocol: "google".into(),
+            dialect: "gemini".into(),
+            provider: ProviderKind::Gemini,
+            model: "fixture".into(),
+            endpoint: "https://example.test".into(),
+            temperature: None,
+            max_output_tokens: None,
+            prompt: messages.into(),
+            payload_json: format!("{}ARCHIVE_ONLY", "x".repeat(limits.max_body_bytes)).into(),
+            captured_at: SystemTime::now(),
+        });
+        assert!(!format!("{trace:?}").contains("ARCHIVE_ONLY"));
+        let detailed = trace.take_archive_view(true).unwrap();
+        assert!(
+            detailed
+                .provider_request
+                .as_ref()
+                .unwrap()
+                .body
+                .text
+                .ends_with("ARCHIVE_ONLY")
+        );
+        let compact = trace.view();
+        for (view, limit) in [(&detailed, MESSAGE_COUNT), (&compact, limits.max_messages)] {
+            let prompt = view.prompt.as_ref().unwrap();
+            assert!(prompt.messages_truncated);
+            assert_eq!(prompt.messages.len(), limit);
+            assert_eq!(view.usage.estimated.per_message.len(), limit);
+            assert_eq!(view.usage.estimated.input_chars, count * 2);
+        }
+    }
+
+    #[test]
     fn disabled_archive_skips_new_copies_and_rechecks_queued_work() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let allowed = Arc::new(AtomicBool::new(false));
@@ -491,6 +544,7 @@ mod tests {
         archive.enqueue(view(queued));
         assert!(archive.pending(queued).is_some());
         allowed.store(false, Ordering::Release);
+        assert!(archive.pending(queued).is_none());
         resume.send(()).unwrap();
         drop(archive);
         assert!(matches!(
@@ -614,6 +668,28 @@ mod tests {
         assert!(archive.read(other).is_err());
         drop(archive);
         assert!(mismatched.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn renamed_timed_entry_cannot_bypass_expiry_or_select_another_copy() {
+        let root = std::env::temp_dir().join(format!("nm-expiry-{}", RequestId::new()));
+        let id = RequestId::new();
+        let mut storage = Storage::default();
+        storage.persist(&root, &view(id), Some(u64::MAX)).unwrap();
+        let plain = root.join(format!("{id}.json"));
+        fs::rename(root.join(format!("{id}.timed.json")), &plain).unwrap();
+        let archive = RequestArchive::open(root.clone(), || false, || None).unwrap();
+        assert!(archive.read(id).is_err());
+        let expired = serde_json::to_vec(&TimedEntry {
+            neuromita_expires_unix_s: 1,
+            view: &view(id),
+        })
+        .unwrap();
+        fs::write(&plain, &expired).unwrap();
+        assert!(archive.read(id).is_err());
+        drop(archive);
+        assert_eq!(fs::read(plain).unwrap(), expired);
         fs::remove_dir_all(root).unwrap();
     }
 

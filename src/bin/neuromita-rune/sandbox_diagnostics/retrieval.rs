@@ -162,6 +162,98 @@ fn selection_text(
             first = false;
         }
     }
+    if let Some(budget) = &trace.query_budget {
+        let _ = write!(
+            text,
+            "\n{} {}/{}",
+            s.t(i18n("rune.retrieval.query-budget", "Символы запроса")),
+            budget.used,
+            budget.limit
+        );
+        for (label, chars) in [
+            (
+                s.t(i18n("rune.retrieval.query-input", "Ввод")),
+                budget.input,
+            ),
+            (
+                s.t(i18n("rune.retrieval.query-reaction", "Причина реакции")),
+                budget.reaction,
+            ),
+            (
+                s.t(i18n("rune.retrieval.query-focus", "Фокус")),
+                budget.focus,
+            ),
+            (
+                s.t(i18n("rune.retrieval.query-event", "Событие")),
+                budget.event,
+            ),
+            (
+                s.t(i18n("rune.retrieval.history", "История")),
+                budget.history,
+            ),
+            (
+                s.t(i18n("rune.retrieval.query-description", "Описание")),
+                budget.description,
+            ),
+        ] {
+            if chars > 0 {
+                let _ = write!(text, "  ·  {label} {chars}");
+            }
+        }
+        if let Some(excluded) = &budget.exclusions {
+            let mut first = true;
+            for (label, count) in [
+                (
+                    s.t(i18n("rune.retrieval.query-outside", "Вне окна")),
+                    excluded.outside_window,
+                ),
+                (
+                    s.t(i18n("rune.retrieval.query-current", "Текущее событие")),
+                    excluded.current,
+                ),
+                (
+                    s.t(i18n("rune.retrieval.query-other", "Вне диалога")),
+                    excluded.non_dialogue,
+                ),
+                (
+                    s.t(i18n("rune.retrieval.query-role", "Фильтр ролей")),
+                    excluded.wrong_role,
+                ),
+                (
+                    s.t(i18n("rune.retrieval.query-blank", "Пустые сообщения")),
+                    excluded.empty,
+                ),
+                (
+                    s.t(i18n("rune.retrieval.query-slots", "Сверх лимита")),
+                    excluded.over_slots,
+                ),
+            ] {
+                if count > 0 {
+                    if first {
+                        let _ = write!(
+                            text,
+                            "\n{}",
+                            s.t(i18n(
+                                "rune.retrieval.query-excluded",
+                                "Исключено из запроса"
+                            ))
+                        );
+                        first = false;
+                    }
+                    let _ = write!(text, "  ·  {label} {count}");
+                }
+            }
+        } else {
+            let _ = write!(
+                text,
+                "\n{}",
+                s.t(i18n(
+                    "rune.retrieval.query-tail-off",
+                    "Недавние реплики не добавляются."
+                ))
+            );
+        }
+    }
     let mut rows = Vec::new();
     for (index, row) in trace.candidates.iter().enumerate() {
         let source = if row.history {
@@ -309,6 +401,10 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
         .as_ref()
         .and_then(|ctx| ctx.history_selection.as_ref())
     {
+        let route = v.context.as_ref().and_then(|ctx| ctx.history_route);
+        if route == Some(neuromita::knowledge::history_selection::HistoryRoute::Separate) {
+            body = body.child(sk::hint(selection_notice(s, route)).wrap());
+        }
         let (summary, rows) = selection_text(s, selection);
         body = body.child(label(summary, 13.0, 600.0, PURPLE).wrap());
         for ((title, ranks), candidate) in rows.into_iter().zip(&selection.candidates) {
@@ -464,6 +560,17 @@ mod tests {
             reranked: 2,
             native_vectors: true,
             outcome: Selection::Selected,
+            query_budget: Some(Box::new(HistoryQueryBudget {
+                used: 237,
+                limit: 2048,
+                input: 115,
+                history: 121,
+                exclusions: Some(QueryExclusions {
+                    wrong_role: 13,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
             timing: RetrievalTiming {
                 total_us: Some(12340),
                 rerank_us: Some(1020),
@@ -483,9 +590,18 @@ mod tests {
         };
         let (summary, rows) = selection_text(&State::fixture(), &trace);
         assert!(summary.contains("12.34") && summary.contains("1.02"));
+        assert!(
+            summary.contains("237/2048") && summary.contains(" 121") && summary.contains(" 13")
+        );
         let mut old = serde_json::to_value(&trace).unwrap();
+        old.as_object_mut().unwrap().remove("query_budget");
         old.as_object_mut().unwrap().remove("timing");
         let old: HistorySelection = serde_json::from_value(old).unwrap();
+        assert!(
+            !selection_text(&State::fixture(), &old)
+                .0
+                .contains("237/2048")
+        );
         assert!(old.timing.total_us.is_none());
         let (title, text) = &rows[0];
         assert!(title.contains(&id.to_string()));

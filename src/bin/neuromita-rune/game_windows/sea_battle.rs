@@ -1,10 +1,11 @@
 use super::super::theme::*;
-use super::{GameWindow, Intent, button, local, note, sk};
+use super::{GameWindow, Intent, button, sk};
 use neuromita::character::character_definition;
 use neuromita::games::{
     GameProjection, UserGameCommand,
     seabattle::{Coordinate, Orientation, Phase, Side},
 };
+use neuromita::localization::i18n;
 use rune::{El, col, el, row};
 
 fn board(s: &GameWindow, game: &GameProjection, own: bool, ready: bool) -> El {
@@ -15,9 +16,9 @@ fn board(s: &GameWindow, game: &GameProjection, own: bool, ready: bool) -> El {
         &game.opponent_board
     };
     let title = if own {
-        local(s, "Ваше поле", "Your board")
+        s.t(i18n("rune.sea-battle.your-board", "Ваше поле"))
     } else {
-        local(s, "Поле Миты", "Mita's board")
+        s.t(i18n("rune.sea-battle.mita-s-board", "Поле Миты"))
     };
     let key = if own { "own" } else { "opponent" };
     let mut grid = col()
@@ -114,7 +115,7 @@ pub(super) fn view(s: &GameWindow) -> El {
     if let Some(id) = ui.window().character() {
         body = body.child(
             sk::value_row(
-                local(s, "Персонаж", "Character"),
+                s.t(i18n("rune.sea-battle.character", "Персонаж")),
                 s.t(character_definition(id).name),
             )
             .key("sea-character"),
@@ -122,17 +123,20 @@ pub(super) fn view(s: &GameWindow) -> El {
     }
     if !s.policy().start && s.policy().ready {
         body = body.child(
-            note(
-                s,
+            sk::hint(s.t(i18n(
+                "rune.sea-battle.new-matches-are-blocked-by",
                 "Новые партии запрещены настройками игр.",
-                "New matches are blocked by game settings.",
-            )
+            )))
             .key("sea-policy"),
         );
     }
     if ui.window().busy() {
         body = body.child(
-            note(s, "Ожидание владельца игры…", "Waiting for game owner…").key("sea-pending"),
+            sk::hint(s.t(i18n(
+                "rune.sea-battle.waiting-for-game-owner",
+                "Ожидание владельца игры…",
+            )))
+            .key("sea-pending"),
         );
     }
     if let Some(error) = ui.window().error() {
@@ -144,11 +148,10 @@ pub(super) fn view(s: &GameWindow) -> El {
     let Some(game) = &view.sea_battle else {
         if view.position.key.is_some() {
             return body.child(
-                note(
-                    s,
+                sk::hint(s.t(i18n(
+                    "rune.sea-battle.close-this-character-s-chess",
                     "Сначала завершите шахматную партию этого персонажа.",
-                    "Close this character's chess match first.",
-                )
+                )))
                 .key("sea-blocked-by-chess"),
             );
         }
@@ -160,21 +163,19 @@ pub(super) fn view(s: &GameWindow) -> El {
                     .items_center()
                     .gap(8.0)
                     .child(
-                        sk::ink(local(
-                            s,
+                        sk::ink(s.t(i18n(
+                            "rune.sea-battle.automatically-request-mita-s-turn",
                             "Автоматический ход Миты",
-                            "Automatically request Mita's turn",
-                        ))
+                        )))
                         .grow(1.0)
                         .wrap(),
                     )
                     .child(sk::switch_for(
                         "sea-auto",
-                        local(
-                            s,
+                        s.t(i18n(
+                            "rune.sea-battle.automatically-request-mita-s-turn",
                             "Автоматический ход Миты",
-                            "Automatically request Mita's turn",
-                        ),
+                        )),
                         ui.auto_reactions,
                         ready,
                         move |s: &mut GameWindow| s.send_at(revision, Intent::Auto),
@@ -183,7 +184,7 @@ pub(super) fn view(s: &GameWindow) -> El {
             .child(button(
                 s,
                 "sea-start",
-                local(s, "Новая партия", "New match"),
+                s.t(i18n("rune.sea-battle.new-match", "Новая партия")),
                 ready && s.policy().start,
                 |s| {
                     Intent::Sea(UserGameCommand::Start {
@@ -193,11 +194,16 @@ pub(super) fn view(s: &GameWindow) -> El {
             ));
     };
     let status = match game.phase {
-        Phase::Placement => local(s, "Расстановка кораблей", "Ship placement"),
-        Phase::Battle if game.your_turn => local(s, "Ваш ход", "Your turn"),
-        Phase::Battle => local(s, "Ход Миты", "Mita's turn"),
-        Phase::GameOver if game.winner == Some(Side::Player) => local(s, "Вы выиграли", "You won"),
-        Phase::GameOver => local(s, "Мита выиграла", "Mita won"),
+        Phase::Placement => s.t(i18n(
+            "rune.sea-battle.ship-placement",
+            "Расстановка кораблей",
+        )),
+        Phase::Battle if game.your_turn => s.t(i18n("rune.sea-battle.your-turn", "Ваш ход")),
+        Phase::Battle => s.t(i18n("rune.sea-battle.mita-s-turn", "Ход Миты")),
+        Phase::GameOver if game.winner == Some(Side::Player) => {
+            s.t(i18n("rune.sea-battle.you-won", "Вы выиграли"))
+        }
+        Phase::GameOver => s.t(i18n("rune.sea-battle.mita-won", "Мита выиграла")),
     };
     body = body.child(sk::status_pill(
         "sea-phase",
@@ -219,7 +225,10 @@ pub(super) fn view(s: &GameWindow) -> El {
     );
     if game.phase == Phase::Placement && !game.remaining.is_empty() {
         body = body
-            .child(sk::ink(local(s, "Ваши корабли", "Your ships")).key("sea-ships-heading"))
+            .child(
+                sk::ink(s.t(i18n("rune.sea-battle.your-ships", "Ваши корабли")))
+                    .key("sea-ships-heading"),
+            )
             .child(
                 row()
                     .key("sea-lengths")
@@ -243,14 +252,22 @@ pub(super) fn view(s: &GameWindow) -> El {
             .child(
                 row().key("sea-orientations").gap(6.0).children(
                     [
-                        (Orientation::Horizontal, "H", "Горизонтально", "Horizontal"),
-                        (Orientation::Vertical, "V", "Вертикально", "Vertical"),
+                        (
+                            Orientation::Horizontal,
+                            "H",
+                            s.t(i18n("rune.sea-battle.horizontal", "Горизонтально")),
+                        ),
+                        (
+                            Orientation::Vertical,
+                            "V",
+                            s.t(i18n("rune.sea-battle.vertical", "Вертикально")),
+                        ),
                     ]
                     .into_iter()
-                    .map(|(orientation, key, ru, en)| {
+                    .map(|(orientation, key, title)| {
                         sk::button_enabled(
                             &format!("sea-orientation-{key}"),
-                            local(s, ru, en),
+                            title,
                             None,
                             ui.orientation == orientation,
                             ready,
@@ -266,7 +283,10 @@ pub(super) fn view(s: &GameWindow) -> El {
             .child(button(
                 s,
                 "sea-random",
-                local(s, "Случайная расстановка", "Random placement"),
+                s.t(i18n(
+                    "rune.sea-battle.random-placement",
+                    "Случайная расстановка",
+                )),
                 ready,
                 |_| {
                     Intent::Sea(UserGameCommand::PlaceFleetRandomly {
@@ -285,21 +305,19 @@ pub(super) fn view(s: &GameWindow) -> El {
             .gap(8.0)
             .items_center()
             .child(
-                sk::ink(local(
-                    s,
+                sk::ink(s.t(i18n(
+                    "rune.sea-battle.automatically-request-mita-s-turn",
                     "Автоматический ход Миты",
-                    "Automatically request Mita's turn",
-                ))
+                )))
                 .grow(1.0)
                 .wrap(),
             )
             .child(sk::switch_for(
                 "sea-auto",
-                local(
-                    s,
+                s.t(i18n(
+                    "rune.sea-battle.automatically-request-mita-s-turn",
                     "Автоматический ход Миты",
-                    "Automatically request Mita's turn",
-                ),
+                )),
                 game.auto_reactions,
                 ready && game.phase != Phase::GameOver,
                 move |s: &mut GameWindow| {
@@ -318,7 +336,7 @@ pub(super) fn view(s: &GameWindow) -> El {
                 button(
                     s,
                     "sea-request-mita",
-                    local(s, "Ходи, Мита", "Mita, your move"),
+                    s.t(i18n("rune.sea-battle.mita-your-move", "Ходи, Мита")),
                     ready,
                     |_| Intent::Sea(UserGameCommand::RequestMitaTurn),
                 )
@@ -326,7 +344,7 @@ pub(super) fn view(s: &GameWindow) -> El {
             .child(button(
                 s,
                 "sea-close",
-                local(s, "Завершить партию", "Close match"),
+                s.t(i18n("rune.sea-battle.close-match", "Завершить партию")),
                 ready,
                 |_| Intent::Sea(UserGameCommand::Close),
             )),

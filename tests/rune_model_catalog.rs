@@ -77,6 +77,23 @@ fn package(id: &str, model: &str, service: AiService) -> Package {
     }
 }
 
+fn card(key: &Key) -> model_catalog::Card {
+    model_catalog::Card {
+        key: Some(key.clone()),
+        id: "shared-model".into(),
+        category: "asr".into(),
+        title: key.package_id.clone(),
+        status: neuromita::presentation::ai_hub_catalog::SpeechHubResourceState::Discovered,
+        ready: true,
+        selected: false,
+        dependency: None,
+        issue: None,
+        version: None,
+        bytes: None,
+        update_available: false,
+    }
+}
+
 fn published_workers() -> Vec<WorkerPackage> {
     #[derive(serde::Deserialize)]
     struct Index {
@@ -198,7 +215,9 @@ fn one_catalog_drives_readiness_choices_and_execution_badges() {
     let knowledge = package("semantic", "embedding", AiService::Embedding);
     let key = asr.key.clone();
     let selected = SpeechModelReference::rust("shared-model", "gigaam-v3");
-    let mut catalog = ModelCatalog::fixture(vec![], vec![asr, tts, knowledge]);
+    let mut saved = asr.clone();
+    saved.models[0].execution = Some((NativeBackend::Cuda, None, true));
+    let mut catalog = ModelCatalog::fixture(vec![card(&key)], vec![asr, tts, knowledge]);
     assert!(catalog.speech_available(AiService::Asr, &selected));
     assert!(!catalog.speech_available(AiService::Tts, &selected));
     assert_eq!(catalog.speech_choices(AiService::Asr).len(), 1);
@@ -215,12 +234,14 @@ fn one_catalog_drives_readiness_choices_and_execution_badges() {
         archive_sha256: "b".repeat(64),
         ..key.clone()
     };
-    catalog.save_execution(&stale, "shared-model", (NativeBackend::Cuda, None, true));
+    let mut wrong_archive = saved.clone();
+    wrong_archive.key = stale;
+    assert!(catalog.replace_package(wrong_archive).is_none());
     assert_eq!(
         catalog.speech_choices(AiService::Asr)[0].badge.as_deref(),
         Some("CPU")
     );
-    catalog.save_execution(&key, "shared-model", (NativeBackend::Cuda, None, true));
+    assert_eq!(catalog.replace_package(saved), Some(key));
     assert_eq!(
         catalog.speech_choices(AiService::Asr)[0].badge.as_deref(),
         Some("CUDA")
@@ -346,7 +367,7 @@ fn admitted_execution_origin_updates_only_the_exact_package_projection() {
     assert!(
         operations.begin(
             PendingOperation::new(
-                Pending::Execution,
+                Pending::Inference,
                 ticket,
                 Some(ModelOrigin::from_request(&request))
             )
@@ -354,17 +375,20 @@ fn admitted_execution_origin_updates_only_the_exact_package_projection() {
         )
     );
     let current = second.key.clone();
-    let mut catalog = ModelCatalog::fixture(vec![], vec![first, second]);
+    let mut saved = first.clone();
+    let key = saved.key.clone();
+    saved.models[0].execution = Some((NativeBackend::Cuda, None, true));
+    let mut catalog = ModelCatalog::fixture(vec![card(&key), card(&current)], vec![first, second]);
     let receipt = operations
-        .take_worker(ticket, WorkerCompletion::Execution("shared-model"))
+        .take_worker(
+            ticket,
+            WorkerCompletion::Configuration(&key, "shared-model"),
+        )
         .unwrap();
     let origin = receipt.origin().unwrap();
     assert!(!origin.matches_selection(Some(&current), Some("shared-model")));
-    catalog.save_execution(
-        origin.key(),
-        origin.model_id(),
-        (NativeBackend::Cuda, None, true),
-    );
+    assert_eq!(origin.key(), &saved.key);
+    assert_eq!(catalog.replace_package(saved), Some(key.clone()));
     assert_eq!(
         catalog.speech_choices(AiService::Asr)[0].badge.as_deref(),
         Some("CUDA")
@@ -375,7 +399,10 @@ fn admitted_execution_origin_updates_only_the_exact_package_projection() {
     );
     assert!(
         operations
-            .take_worker(ticket, WorkerCompletion::Execution("shared-model"))
+            .take_worker(
+                ticket,
+                WorkerCompletion::Configuration(&key, "shared-model")
+            )
             .is_none()
     );
 }

@@ -323,6 +323,7 @@ async fn sandbox_retry_voice_and_gift_receipt_follow_the_attempt_after_reconnect
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
     let mut game = db.start_with_catalog(true).await;
+    crate::enable_fixture_tts();
     neuromita::settings::SettingsApi::edit::<neuromita::settings::VoiceSettings>(|s| {
         s.in_game = true;
         s.in_launcher = false;
@@ -1704,6 +1705,7 @@ async fn bundled_hardcore_dialogue_for_crazy() {
     owner["template_id"] = json!("Crazy");
     game.ok("hardcore_actor_bind", owner.clone()).await;
     use neuromita::settings::{SettingsApi, VoiceSettings};
+    crate::enable_fixture_tts();
     SettingsApi::edit::<VoiceSettings>(|s| {
         s.in_launcher = true;
         s.in_game = false;

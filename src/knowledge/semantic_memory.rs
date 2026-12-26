@@ -480,6 +480,15 @@ impl SemanticMemoryRetriever {
         Ok(Self::clear_locked_cache(&mut cache))
     }
 
+    pub(crate) fn tracks_character(&self, character: CharacterId) -> bool {
+        let cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache.snapshots.contains_key(&character)
+            || cache.entries.keys().any(|key| key.character == character)
+    }
+
     pub(crate) fn needs_authoritative_refresh(
         &self,
         character: CharacterId,

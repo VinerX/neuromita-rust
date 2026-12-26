@@ -298,7 +298,7 @@ pub fn language_options(s: &State) -> El {
     )
 }
 pub fn error_message(s: &State) -> Option<&str> {
-    s.error.as_deref().or_else(|| match &s.connection {
+    s.error.as_deref().or(match &s.connection {
         Connection::Failed(error) => Some(error.as_str()),
         _ => None,
     })

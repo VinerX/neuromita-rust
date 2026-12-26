@@ -31,7 +31,8 @@ pub(super) fn prepare(
     } else {
         ServiceInput::Flush {
             message: task.text(&["message"]),
-            has_events: has_runtime_events(task.context.get("runtime_events"), character),
+            has_events: !task.directives.is_empty()
+                || has_runtime_events(task.context.get("runtime_events"), character),
         }
     };
     let ServiceContext {

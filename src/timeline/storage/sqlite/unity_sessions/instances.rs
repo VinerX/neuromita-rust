@@ -182,6 +182,28 @@ pub(super) fn resolve(
         .ok_or(TimelineError::Conflict)
 }
 
+pub(super) fn primary_event(draft: &EventDraft, template: CharacterId) -> bool {
+    match draft.kind {
+        EventKind::GameStarted
+        | EventKind::GameAction
+        | EventKind::GameEnded
+        | EventKind::GameStateCaptured
+        | EventKind::ReminderScheduled
+        | EventKind::ReminderUpdated
+        | EventKind::ReminderDeleted
+        | EventKind::ReminderFired
+        | EventKind::ReminderDeliveryFailed
+        | EventKind::ReminderDeliverySettled
+        | EventKind::ReminderDeliveryRetried
+        | EventKind::ReminderToolResult => {
+            draft.actor.as_deref() == Some(template.as_str())
+                && draft.observers.len() == 1
+                && draft.observers.contains(&template)
+        }
+        _ => allowed(draft, template, false),
+    }
+}
+
 fn allowed(draft: &EventDraft, template: CharacterId, reset: bool) -> bool {
     if draft.observers.len() != 1 || !draft.observers.contains(&template) {
         return false;
@@ -244,18 +266,16 @@ fn validate_private_memory(
     Ok(())
 }
 
-fn check_links(
-    store: &TimelineStore,
-    branch: BranchId,
-    template: CharacterId,
+pub(super) fn check_links(
     drafts: &[EventDraft],
+    mut knows: impl FnMut(crate::identity::EventId) -> Result<bool, TimelineError>,
 ) -> Result<(), TimelineError> {
     for (index, draft) in drafts.iter().enumerate() {
         for link in &draft.links {
             if !drafts[..index]
                 .iter()
                 .any(|prior| prior.id == link.event_id)
-                && !store.knows(branch, template, link.event_id, None)?
+                && !knows(link.event_id)?
             {
                 return Err(TimelineError::Conflict);
             }
@@ -328,7 +348,9 @@ fn load_for_append(
             }
             epoch += 1;
         }
-        check_links(&store, branch, b.owner.template(), &r.drafts)?;
+        check_links(&r.drafts, |event| {
+            store.knows(branch, b.owner.template(), event, None)
+        })?;
         validate_private_memory(&mut memories, &r.drafts)?;
         let facts = store.append(branch, head, &row[1], r.command, r.drafts)?;
         if facts != r.result {
@@ -339,7 +361,9 @@ fn load_for_append(
     if head != b.head || epoch != b.epoch {
         return Err(bad());
     }
-    check_links(&store, branch, b.owner.template(), pending)?;
+    check_links(pending, |event| {
+        store.knows(branch, b.owner.template(), event, None)
+    })?;
     validate_private_memory(&mut memories, pending)?;
     Ok(store)
 }
@@ -453,6 +477,7 @@ impl SqliteTimelineRepository {
         &self,
         scope: &HardcoreTurnScope,
     ) -> Result<HardcoreActorSnapshot, TimelineError> {
+        self.require_main()?;
         self.read_snapshot(|db| {
             let b = resolve(db, scope.character_id, scope)?;
             let branch = scope.branch_id;

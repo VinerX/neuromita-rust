@@ -11,7 +11,7 @@ use super::{
 use crate::desktop_common::contracts::{Command, RemoteVoiceAction};
 use neuromita::{
     character::CharacterId,
-    remote_voice::{RemoteVoiceConfig, RemoteVoiceConfiguration},
+    remote_voice::{RemoteVoiceConfig, RemoteVoiceConfiguration, RemoteVoiceReadiness},
     settings::{SettingsArea, TtsBackend},
 };
 use rune::{SecretInput, TextEdit};
@@ -76,6 +76,10 @@ impl CloudVoiceUi {
     pub fn editor(&self) -> &CloudVoiceEditor {
         &self.editor
     }
+    pub fn readiness(&self, character: Option<CharacterId>) -> Option<RemoteVoiceReadiness> {
+        self.editor.readiness(character)
+    }
+    #[cfg(test)]
     pub fn revision(&self) -> Option<u64> {
         self.editor.revision()
     }
@@ -310,10 +314,10 @@ impl State {
         scope: Option<CloudScope>,
         character: Option<CharacterId>,
     ) {
-        if let Some(scope) = scope.filter(|scope| self.cloud_scope() == Some(*scope)) {
-            if self.cloud_voice_ui.editor.select_at(scope, character) {
-                self.cloud_voice_ui.retire_pickers();
-            }
+        if let Some(scope) = scope.filter(|scope| self.cloud_scope() == Some(*scope))
+            && self.cloud_voice_ui.editor.select_at(scope, character)
+        {
+            self.cloud_voice_ui.retire_pickers();
         }
     }
     pub(super) fn choose_cloud_model(&mut self, scope: Option<CloudScope>, id: &str) {

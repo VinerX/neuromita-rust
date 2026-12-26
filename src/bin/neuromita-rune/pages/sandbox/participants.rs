@@ -1,6 +1,6 @@
 //! Chronological conversation boundaries, independent of the selected model context.
-use super::local;
 use crate::desktop::{settings_kit as sk, state::State, strings, theme::*};
+use neuromita::localization::i18n;
 use neuromita::{character::character_definition, timeline::conversation::ConversationSpeaker};
 use rune::{Anim, El, Transition, el, row};
 use std::collections::BTreeSet;
@@ -16,7 +16,10 @@ pub(super) fn marker(s: &State, key: String, participants: &Participants, active
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let title = format!("{}: {names}", local(s, "Участники", "Participants"));
+    let title = format!(
+        "{}: {names}",
+        s.t(i18n("rune.chat-panel.participants", "Участники"))
+    );
     let line = if active { "#CE60918C" } else { "#9D9BAB40" };
     let ink = if active { "#F7A4CF" } else { "#A6A5B5" };
     row()

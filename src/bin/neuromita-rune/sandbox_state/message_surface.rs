@@ -5,7 +5,7 @@ use crate::desktop::{
     features::chat::media::{ThumbnailKey, image_keys},
     sandbox_messages::{
         MessageDialogBinding, MessageEditRead, MessageImageRead, MessageMenuBinding,
-        MessageMenuIntent, MessageMenuRead, MessageScope, bubble_text,
+        MessageMenuIntent, MessageMenuRead, MessageScope, VoiceReplay, bubble_text,
     },
 };
 use neuromita::{
@@ -106,6 +106,10 @@ impl State {
             copy_text,
             can_edit,
             can_hide,
+            replaying: match &self.sandbox_ui.messages.replay {
+                Some(replay) => (replay.event == event).then_some(true),
+                None => (self.sandbox_live() && snapshot.can_replay_voice(event)).then_some(false),
+            },
             diagnostic_request,
         })
     }
@@ -131,6 +135,32 @@ impl State {
         let read = self.message_menu_read()?;
         match intent {
             MessageMenuIntent::Close => unreachable!(),
+            MessageMenuIntent::ReplayVoice(stopping)
+                if read.replaying == Some(stopping) && read.binding.fence == binding.fence =>
+            {
+                let origin = self.origin()?;
+                self.sandbox_ui.messages.menu.close(binding.dialog.ticket);
+                if stopping {
+                    self.sandbox_ui.messages.replay = None;
+                } else {
+                    let ticket = Uuid::new_v4();
+                    let stop = tokio_util::sync::CancellationToken::new();
+                    if self.dispatch(super::Command::ReplayVoice(
+                        ticket,
+                        origin,
+                        binding.fence,
+                        read.event,
+                        stop.clone(),
+                    )) {
+                        self.sandbox_ui.messages.replay = Some(VoiceReplay {
+                            ticket,
+                            event: read.event,
+                            stop,
+                        });
+                    }
+                }
+                None
+            }
             MessageMenuIntent::Copy(expected) => {
                 self.sandbox_ui.messages.menu.close(binding.dialog.ticket);
                 (expected == read.copy_text).then_some(read.copy_text)

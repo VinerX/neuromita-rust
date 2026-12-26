@@ -9,17 +9,37 @@ use tokio::sync::broadcast;
 use super::{record::AdmittedConfiguration, *};
 use crate::timeline::selection::TimelineAdmission;
 
+fn accepted_response(complete: bool, requested: bool, outcome: Option<&DiagnosticOutcome>) -> bool {
+    complete
+        && requested
+        && matches!(
+            outcome,
+            Some(
+                DiagnosticOutcome::Success { .. }
+                    | DiagnosticOutcome::PartialError { .. }
+                    | DiagnosticOutcome::AcceptedElsewhere { .. }
+            )
+        )
+}
+
 impl RequestTrace {
     fn has_accepted_response(&self) -> bool {
-        self.complete
-            && self.provider_request.is_some()
-            && matches!(
-                self.outcome,
-                Some(
-                    DiagnosticOutcome::Success { .. }
-                        | DiagnosticOutcome::PartialError { .. }
-                        | DiagnosticOutcome::AcceptedElsewhere { .. }
-                )
+        accepted_response(
+            self.complete,
+            self.provider_request.is_some(),
+            self.outcome.as_ref(),
+        )
+    }
+}
+
+impl DiagnosticView {
+    fn archived_for(&self, id: RequestId) -> bool {
+        self.request.id == id.0
+            && self.schema_version == diagnostics::DIAGNOSTIC_SCHEMA_VERSION
+            && accepted_response(
+                self.complete,
+                self.provider_request.is_some(),
+                self.outcome.as_ref(),
             )
     }
 }
@@ -55,6 +75,9 @@ impl RequestRegistry {
         struct Entry {
             schema_version: u32,
             request: Identity,
+            complete: bool,
+            outcome: Option<DiagnosticOutcome>,
+            provider_request: Option<serde::de::IgnoredAny>,
             provider_response: Option<Response>,
         }
         let archive = self.inner.diagnostic_archive.as_ref()?;
@@ -67,7 +90,7 @@ impl RequestRegistry {
             return Some(answer);
         }
         if let Some(view) = archive.pending(id) {
-            if view.request.character != owner || view.request.id != id.0 {
+            if view.request.character != owner || !view.archived_for(id) {
                 return None;
             }
             let response = view.provider_response.as_ref()?;
@@ -78,6 +101,11 @@ impl RequestRegistry {
         if entry.request.id != id.0
             || entry.request.character != owner
             || entry.schema_version != diagnostics::DIAGNOSTIC_SCHEMA_VERSION
+            || !accepted_response(
+                entry.complete,
+                entry.provider_request.is_some(),
+                entry.outcome.as_ref(),
+            )
         {
             return None;
         }
@@ -169,7 +197,7 @@ impl RegistryInner {
     fn archived_view(&self, id: RequestId) -> Option<DiagnosticView> {
         let archive = self.diagnostic_archive.as_ref()?;
         if let Some(view) = archive.pending(id) {
-            return Some((*view).clone());
+            return view.archived_for(id).then(|| (*view).clone());
         }
         let bytes = match archive.read(id) {
             Ok(bytes) => bytes,
@@ -180,10 +208,7 @@ impl RegistryInner {
             }
         };
         match serde_json::from_slice::<DiagnosticView>(&bytes) {
-            Ok(mut view)
-                if view.request.id == id.0
-                    && view.schema_version == super::diagnostics::DIAGNOSTIC_SCHEMA_VERSION =>
-            {
+            Ok(mut view) if view.archived_for(id) => {
                 view.archive_copy = Some(archive.opened_copy(id, &bytes));
                 Some(view)
             }
@@ -741,8 +766,8 @@ mod tests {
         );
         record.set_redaction_values(vec!["fixture-secret".to_owned()]);
         record.provider_requested(PreparedRequest {
-            protocol: "google".into(),
-            dialect: "gemini".into(),
+            protocol: "google fixture-secret".into(),
+            dialect: "gemini fixture-secret".into(),
             provider: ProviderKind::Gemini,
             model: "fixture".into(),
             endpoint: "https://example.test".into(),
@@ -813,6 +838,11 @@ mod tests {
                 Some("reply [REDACTED]")
             );
             assert!(registry.diagnostic_view(request).unwrap().complete);
+            assert!(
+                !serde_json::to_string(&registry.diagnostic_view(request).unwrap())
+                    .unwrap()
+                    .contains("fixture-secret")
+            );
             assert_eq!(std::fs::read(&root).unwrap(), b"not a directory");
             std::fs::remove_file(root).unwrap();
             return;
@@ -896,6 +926,22 @@ mod tests {
         )
         .unwrap();
         assert!(reopened.answer(other, CharacterId::Kind).is_none());
+        assert!(reopened.diagnostic_view(other).is_none());
+        let other_path = root.join(format!("{other}.json"));
+        let invalid: [fn(&mut DiagnosticView); 4] = [
+            |view| view.complete = false,
+            |view| view.outcome = Some(DiagnosticOutcome::Cancelled),
+            |view| view.provider_request = None,
+            |view| view.schema_version += 1,
+        ];
+        for invalidate in invalid {
+            let mut copy = original.clone();
+            copy.request.id = other.0;
+            invalidate(&mut copy);
+            std::fs::write(&other_path, serde_json::to_vec(&copy).unwrap()).unwrap();
+            assert!(reopened.answer(other, CharacterId::Kind).is_none());
+            assert!(reopened.diagnostic_view(other).is_none());
+        }
         assert!(
             RequestRegistry::new(4)
                 .answer(request, CharacterId::Kind)

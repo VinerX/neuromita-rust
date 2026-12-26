@@ -431,7 +431,7 @@ pub fn view(s: &State, animate_menu: bool) -> El {
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .linear_gradient(
                     std::f32::consts::PI,
-                    &[
+                    [
                         (0.0, c(SCRIM_TOP)),
                         (0.26, c(TRANSPARENT)),
                         (0.55, c(TRANSPARENT)),

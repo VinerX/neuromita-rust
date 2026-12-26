@@ -6,8 +6,6 @@ use super::contracts::*;
 #[cfg(not(feature = "rune-ui"))]
 pub use super::contracts::*;
 use super::native_jobs::NativeJobs;
-#[cfg(not(feature = "rune-ui"))]
-pub(crate) use super::native_jobs::native_backend;
 use super::observations::{
     CoreViewInputs, CoreViews, DirectViews, ViewDemand, character_debug_snapshot,
 };
@@ -15,11 +13,11 @@ use super::{
     beat_jobs::BeatJobs, dataset::DatasetJobs, speech_jobs::SpeechTasks, updater_jobs::UpdaterJobs,
 };
 use super::{
-    cloud_tasks::{CloudTasks, TelegramTasks},
+    cloud_tasks::{CloudTasks, execute_telegram},
     game_tasks::GameTasks,
 };
 use super::{
-    command_bus::{DesktopCommands, Inboxes, serve_models},
+    command_bus::{DesktopCommands, Inboxes, serve_models, serve_telegram},
     native_control::NativeControl,
 };
 use super::{conversation_tasks::ConversationTasks, media_tasks::MediaTasks};
@@ -134,7 +132,7 @@ impl DesktopRuntime {
         + 'static,
         publish: impl Fn(Update) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let (commands, receive) = DesktopCommands::split();
+        let (commands, mut receive) = DesktopCommands::split();
         let stop = CancellationToken::new();
         let stopped = stop.clone();
         let game_link_address = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -155,14 +153,13 @@ impl DesktopRuntime {
                         Update::WorkerCatalogError(_) => Some((2, "worker_catalog")),
                         Update::NativeError(_) => Some((3, "native_model")),
                         Update::ReleaseError(_) => Some((4, "release")),
-                        Update::MemoryError(_) | Update::MemoryEditError(..) => Some((5, "memory")),
-                        Update::ConversationError(..) | Update::ChatError(..) => Some((6, "conversation")),
+                        Update::CharacterMemory(_, _, Err(_)) | Update::MemoryRecallResult(_, Err(_)) => Some((5, "memory")),
+                        Update::ChatError(..) => Some((6, "conversation")),
                         #[cfg(feature = "rune-ui")]
                         Update::ChatReceipt(_, _, Err(_)) | Update::CaptureReceipt(_, _, Err(_))
                         | Update::RosterReceipt(_, _, Err(_)) | Update::ChangePreviewReceipt(_, _, Err(_))
                         | Update::ChangeDecisionReceipt(_, _, Err(_)) | Update::GroupActionError(..) => Some((6, "conversation")),
                         Update::InterfaceLanguageError(_) => Some((7, "localization")),
-                        Update::CharacterProfileError(..) => Some((8, "character")),
                         #[cfg(feature = "rune-ui")]
                         Update::CharacterProfileReceipt(_, _, Err(_)) => Some((8, "character")),
                         Update::GuideRejected { .. } => Some((9, "guide")),
@@ -189,14 +186,23 @@ impl DesktopRuntime {
                     .build()
                 {
                     Ok(runtime) => {
-                        runtime.block_on(run(directory, model, capture, receive, stopped, publish, thread_started,
+                        let launch = DesktopLaunch {
+                            directory,
+                            initial_model: model,
+                            capture,
+                            thread_started,
                             link_address,
-                        ));
+                        };
+                        runtime.block_on(run(launch, receive, stopped, publish));
                         // Runtime drop otherwise waits indefinitely for detached blocking I/O.
                         runtime.shutdown_timeout(JOB_SHUTDOWN_GRACE);
                         tracing::info!(target: "neuromita::diagnostics::desktop", "desktop runtime thread finished");
                     }
-                    Err(error) => publish(Update::Error(error.to_string())),
+                    Err(error) => {
+                        receive.close_all(&publish);
+                        publish(Update::Error(error.to_string()));
+                        publish(Update::Stopped);
+                    }
                 }
             })?;
         Ok(Self {
@@ -217,16 +223,27 @@ impl Drop for DesktopRuntime {
     }
 }
 
-async fn run(
+struct DesktopLaunch {
     directory: PathBuf,
     initial_model: Option<String>,
     capture: Option<neuromita::video_capture::VideoCapture>,
+    thread_started: std::time::Instant,
+    link_address: Arc<std::sync::OnceLock<std::net::SocketAddr>>,
+}
+
+async fn run(
+    launch: DesktopLaunch,
     mut receive: Inboxes,
     stop: CancellationToken,
     publish: impl Fn(Update) + Send + Sync,
-    thread_started: std::time::Instant,
-    link_address: std::sync::Arc<std::sync::OnceLock<std::net::SocketAddr>>,
 ) {
+    let DesktopLaunch {
+        directory,
+        initial_model,
+        capture,
+        thread_started,
+        link_address,
+    } = launch;
     tracing::debug!(directory = %directory.display(), "desktop runtime thread started");
     let runtime_ready = thread_started.elapsed();
     publish(Update::Connecting);
@@ -264,9 +281,7 @@ async fn run(
         Err(error) => {
             publish(Update::Error(error));
             publish(Update::Stopped);
-            receive.models.close();
-            #[cfg(feature = "rune-ui")]
-            receive.inspector.close();
+            receive.close_services(&publish);
             serve_offline_guide(&directory, &mut receive.input, &stop, &publish).await;
             return;
         }
@@ -281,15 +296,13 @@ async fn run(
     publish(Update::GraphCapability(
         app.presenter().graph.reindex_available().unwrap_or(false),
     ));
-    publish(Update::CharacterCatalog(
-        app.presenter().characters.catalog(),
-    ));
     let startup = StartupTimings {
         thread_started,
         runtime_ready,
         core_ready,
     };
     if let Err(error) = observe(&app, &directory, &mut receive, &stop, &publish, startup).await {
+        receive.close_all(&publish);
         publish(Update::Error(error));
     }
     if let Err(error) = app.shutdown().await {
@@ -308,10 +321,10 @@ async fn serve_offline_guide(
     loop {
         let command = tokio::select! {
             biased;
-            () = stop.cancelled() => return,
+            () = stop.cancelled() => break,
             command = receive.recv() => command,
         };
-        let Some(command) = command else { return };
+        let Some(command) = command else { break };
         if let Command::ChangeGuide { request_id, change } = command {
             let directory = directory.to_owned();
             let operation = change.clone();
@@ -323,20 +336,81 @@ async fn serve_offline_guide(
                 Ok(()) => publish(Update::GuidePersisted { request_id, change }),
                 Err(error) => publish(Update::GuideRejected { request_id, error }),
             }
+        } else if let Some(update) = super::command_bus::reject_queued(command) {
+            publish(update);
         }
     }
+    super::command_bus::close_inbox(receive, publish);
 }
 
-pub fn native_download_configured() -> bool {
-    neuromita::ai_runtime::native_service::native_download_configured()
+#[cfg(all(test, feature = "rune-ui"))]
+#[tokio::test]
+async fn offline_guide_retires_service_and_input_tickets_without_waiting_for_release() {
+    let (sender, mut inboxes) = DesktopCommands::split();
+    let stop = CancellationToken::new();
+    let inspector = uuid::Uuid::new_v4();
+    let model = uuid::Uuid::new_v4();
+    let dataset = uuid::Uuid::new_v4();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let publish = |update| {
+        if matches!(&update, Update::Dataset(id, Err(_)) if *id == dataset) {
+            stop.cancel();
+        }
+        tx.send(update).unwrap();
+    };
+    let held = sender.speech_input().try_reserve().unwrap();
+    sender
+        .try_send(Command::CharacterInspector(
+            inspector,
+            CharacterId::Kind,
+            InspectorAction::Read,
+        ))
+        .unwrap();
+    sender
+        .try_send(Command::Native(NativeCommand::CleanupNativeRuntime(model)))
+        .unwrap();
+    inboxes.close_services(&publish);
+    assert!(!sender.is_closed());
+    sender
+        .try_send(Command::Dataset(
+            dataset,
+            dataset::Action::Refresh,
+            Default::default(),
+        ))
+        .unwrap();
+    sender
+        .try_send(Command::RetryGuideChange { request_id: 17 })
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_offline_guide(
+            std::path::Path::new("unused"),
+            &mut inboxes.input,
+            &stop,
+            &publish,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(sender.is_closed());
+    drop(held);
+    assert!(matches!(rx.try_recv(), Ok(Update::NativeRuntimeCleaned(id, Err(_))) if id == model));
+    assert!(
+        matches!(rx.try_recv(), Ok(Update::CharacterInspector(id, CharacterId::Kind, Err(_))) if id == inspector)
+    );
+    assert!(matches!(rx.try_recv(), Ok(Update::Dataset(id, Err(_))) if id == dataset));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Update::GuideRejected { request_id: 17, .. })
+    ));
+    assert!(rx.try_recv().is_err());
 }
 
 #[cfg(feature = "rune-ui")]
 async fn execute_settings_mutation(
     api: &GuiPresenter,
-    telegram: &TelegramTasks<'_>,
+    telegram_refresh: &tokio::sync::Notify,
     mutation: SettingsMutation,
-    publish: &impl Fn(Update),
 ) -> Result<u64, String> {
     use super::administration::execute;
     use SettingsMutation as M;
@@ -352,7 +426,7 @@ async fn execute_settings_mutation(
         M::Tts(value) => {
             execute(api, Command::SaveTts(value))?;
             // Refreshing the voice provider is a separate effect, not a settings-write receipt.
-            telegram.refresh_voice(publish).await;
+            telegram_refresh.notify_one();
         }
         M::VoiceInLauncher(on) => execute(api, Command::VoiceInLauncher(on))?,
         M::VoiceInGame(on) => execute(api, Command::VoiceInGame(on))?,
@@ -372,6 +446,49 @@ async fn execute_settings_mutation(
         .snapshot()
         .map(|snapshot| snapshot.revision)
         .map_err(|e| e.to_string())
+}
+
+async fn persist_desktop_edit(
+    api: &GuiPresenter,
+    #[cfg_attr(not(feature = "rune-ui"), allow(unused_variables))]
+    telegram_refresh: &tokio::sync::Notify,
+    command: Command,
+) -> Option<Update> {
+    Some(match command {
+        #[cfg(feature = "rune-ui")]
+        Command::SettingsEdit(ticket, edit) => Update::SettingsReceipt(
+            ticket,
+            execute_settings_mutation(api, telegram_refresh, edit).await,
+        ),
+        Command::PresetEditor(ticket, action) => {
+            let result = super::administration::edit_preset(api, action).await;
+            Update::PresetEditor(ticket, result.map(Box::new))
+        }
+        Command::SetLocalControlEnabled(enabled) => {
+            let error = api
+                .settings
+                .set_local_control_enabled(enabled)
+                .await
+                .err()?;
+            Update::AdminError(error.to_string())
+        }
+        Command::SetInterfaceLanguage(language) => {
+            match api.settings.interface.save_language(language.clone()).await {
+                Ok(()) => Update::InterfaceLanguage(language),
+                Err(error) => Update::InterfaceLanguageError(error.to_string()),
+            }
+        }
+        Command::CharacterHistoryAction(ticket, character, action) => {
+            let result = super::administration::character_history_action(
+                &api.conversation,
+                character,
+                action,
+            )
+            .await;
+            Update::CharacterHistoryAction(ticket, character, result)
+        }
+        _ => Update::AdminError("Unexpected persistence command".into()),
+    })
 }
 
 async fn await_desktop_command_until_stop(
@@ -455,39 +572,103 @@ async fn observe(
         owner: native_owner.clone(),
         settings: administration.settings.clone(),
     };
-    // The input loop owns job shutdown even when the command channels close together.
+    let shutdown = stop.child_token();
+    let telegram = administration
+        .telegram
+        .as_ref()
+        .ok_or("Telegram Presenter is not configured")?;
+    let telegram_refresh = tokio::sync::Notify::new();
     let input = observe_input(
         app,
         directory,
-        &mut inboxes.input,
-        #[cfg(feature = "rune-ui")]
-        &mut inboxes.inspector,
-        stop,
+        InputQueues {
+            receive: &mut inboxes.input,
+            telegram_refresh: &telegram_refresh,
+            #[cfg(feature = "rune-ui")]
+            inspector_inbox: &mut inboxes.inspector,
+        },
+        &shutdown,
         publish,
         startup,
         native_owner,
     );
-    tokio::select! {
-        result = input => result,
-        Err(error) = serve_models(
-            &mut inboxes.models,
-            async |cmd| control.execute(cmd,publish).await,
-            async || control.reconcile_worker(publish).await,
-            LIVENESS_INTERVAL,
-        ) => Err(error),
-    }
+    let (main, models, account, (), ()) = tokio::join!(
+        async {
+            let result = input.await;
+            shutdown.cancel();
+            result
+        },
+        async {
+            let result = serve_models(
+                &mut inboxes.models,
+                async |cmd| control.execute(cmd, publish).await,
+                async || control.reconcile_worker(publish).await,
+                LIVENESS_INTERVAL,
+                &shutdown,
+                JOB_SHUTDOWN_GRACE,
+                publish,
+            )
+            .await;
+            if result.is_err() {
+                shutdown.cancel();
+            }
+            result
+        },
+        async {
+            let result = serve_telegram(
+                &mut inboxes.telegram,
+                &telegram_refresh,
+                async |cmd| execute_telegram(telegram, cmd, publish).await,
+                &shutdown,
+                JOB_SHUTDOWN_GRACE,
+                publish,
+            )
+            .await;
+            if result.is_err() {
+                shutdown.cancel();
+            }
+            result
+        },
+        super::command_bus::durable::serve(
+            &mut inboxes.preferences,
+            async |command| persist_desktop_edit(administration, &telegram_refresh, command).await,
+            &shutdown,
+            JOB_SHUTDOWN_GRACE,
+            publish,
+        ),
+        super::command_bus::durable::serve(
+            &mut inboxes.history,
+            async |command| persist_desktop_edit(administration, &telegram_refresh, command).await,
+            &shutdown,
+            JOB_SHUTDOWN_GRACE,
+            publish,
+        ),
+    );
+    main.and(models).and(account)
+}
+
+struct InputQueues<'a> {
+    receive: &'a mut mpsc::Receiver<Command>,
+    telegram_refresh: &'a tokio::sync::Notify,
+    #[cfg(feature = "rune-ui")]
+    inspector_inbox: &'a mut mpsc::Receiver<Command>,
 }
 
 async fn observe_input(
     app: &ApplicationLifecycle,
     directory: &std::path::Path,
-    receive: &mut mpsc::Receiver<Command>,
-    #[cfg(feature = "rune-ui")] inspector_inbox: &mut mpsc::Receiver<Command>,
+    queues: InputQueues<'_>,
     stop: &CancellationToken,
     publish: &impl Fn(Update),
     startup: StartupTimings,
     native_owner: &neuromita::presentation::NativeHubApi,
 ) -> Result<(), String> {
+    let InputQueues {
+        receive,
+        telegram_refresh,
+        #[cfg(feature = "rune-ui")]
+        inspector_inbox,
+    } = queues;
     let administration = app.presenter();
     let mut cloud = CloudTasks::new(administration, publish)?;
     let mut direct_views = DirectViews::new(administration);
@@ -503,7 +684,7 @@ async fn observe_input(
     let mut dataset_jobs = DatasetJobs::new(directory);
     let mut beat_jobs = BeatJobs::new(stop);
     media.publish(publish);
-    let mut memories = MemoryJobs::new(administration, stop)?;
+    let mut memories = MemoryJobs::new(administration, stop);
     cloud.telegram.initial(publish);
     let mut selected = administration.selection.observe();
     let mut conversation = ConversationTasks::new(administration, *selected.borrow_and_update());
@@ -522,7 +703,6 @@ async fn observe_input(
         .settings
         .observe()
         .map_err(|e| e.to_string())?;
-    let mut mcp_configuration = settings.borrow().values.mcp.clone();
     let catalog_preferences = |values: &neuromita::settings::AppSettings| {
         (
             values.speech.tts_model.clone(),
@@ -536,7 +716,6 @@ async fn observe_input(
         )
     };
     let mut observed_catalog_preferences = catalog_preferences(&settings.borrow().values);
-    publish(Update::McpConfiguration(mcp_configuration.clone()));
     let mut presets = presenter.observe_presets();
     let mut selection = presenter.observe_selection().map_err(|e| e.to_string())?;
     let read_selection = selection.clone();
@@ -636,11 +815,6 @@ async fn observe_input(
                 observed_catalog_preferences = preferences;
                 native_jobs.invalidate_catalog();
             }
-            let mcp = &observed_settings.values.mcp;
-            if &mcp_configuration != mcp {
-                mcp_configuration = mcp.clone();
-                publish(Update::McpConfiguration(mcp_configuration.clone()));
-            }
         }
         if changes.administration {
             publish(core_views.administration(administration));
@@ -695,7 +869,6 @@ async fn observe_input(
                 if draft.selection == value { publish(Update::SpeechDraft(draft)); }
                 #[cfg(feature = "rune-ui")]
                 publish(Update::SpeechReview(speech_reviews.borrow_and_update().clone().filter(|r| r.selection == value)));
-                publish(Update::Confirmation(value.into(), None));
             },
             changed = group_turns.changed() => {
                 changed.map_err(|_| "Group dialogue observation closed")?;
@@ -721,6 +894,7 @@ async fn observe_input(
             command = next_command => {
                 match command {
                 Some(Command::Native(_)) => return Err("Model operation on desktop input queue".into()),
+                Some(Command::Telegram(_)) => return Err("Telegram operation on desktop input queue".into()),
                 Some(Command::GlobalMaintenance(ticket, intent)) => {
                     let owner = presenter.clone();
                     let root = directory.to_owned();
@@ -739,10 +913,7 @@ async fn observe_input(
                     });
                 },
                 #[cfg(feature = "rune-ui")]
-                Some(Command::SettingsEdit(ticket, edit)) => {
-                    let result = execute_settings_mutation(administration, &cloud.telegram, edit, publish).await;
-                    publish(Update::SettingsReceipt(ticket, result));
-                },
+                Some(Command::SettingsEdit(..)) => return Err("Settings operation on desktop input queue".into()),
                 Some(Command::CheckNativeUpdate(ticket)) => {
                     if let Some(update) = update_jobs.check(ticket) { publish(update); }
                 },
@@ -779,33 +950,9 @@ async fn observe_input(
                     let result = super::administration::save_character_profile(administration, character, revision, edited);
                     publish(Update::CharacterProfileReceipt(ticket, character, result));
                 },
-                Some(command @ Command::SaveCharacterProfile(character, ..)) |
-                Some(command @ Command::RetryCharacterProfileSave(character)) => {
-                    match super::administration::execute(administration, command) {
-                        Ok(()) => publish(Update::AdminSaved),
-                        Err(error) => publish(Update::CharacterProfileError(character, error)),
-                    }
-                },
-                Some(Command::PresetEditor(ticket, action)) => {
-                    let result = super::administration::edit_preset(administration, action).await;
-                    publish(Update::PresetEditor(ticket, result.map(Box::new)));
-                },
-                Some(command @ Command::UpdatePreset(id, _)) => {
-                    match super::administration::execute(administration, command) {
-                        Ok(()) => publish(Update::PresetSaved(id)),
-                        Err(error) => publish(Update::AdminError(error)),
-                    }
-                },
-                Some(Command::SetLocalControlEnabled(enabled)) => {
-                    if let Err(error) = administration.settings.set_local_control_enabled(enabled).await {
-                        publish(Update::AdminError(error.to_string()));
-                    }
-                },
-                Some(Command::SaveMcp(settings)) => {
-                    if let Err(error) = administration.settings.set_mcp(settings) {
-                        publish(Update::AdminError(error.to_string()));
-                    }
-                },
+                Some(Command::PresetEditor(..) | Command::SetLocalControlEnabled(_) |
+                    Command::SetInterfaceLanguage(_) | Command::CharacterHistoryAction(..)) =>
+                    return Err("Persistence operation on desktop input queue".into()),
                 Some(Command::ChangeGuide { request_id, change }) => {
                     match administration.guide_persistence.change(change.clone()).await {
                         Ok(()) => publish(Update::GuidePersisted { request_id, change }),
@@ -813,13 +960,6 @@ async fn observe_input(
                             publish(Update::GuideFailed { request_id, error }),
                         Err(neuromita::presentation::GuideSaveError::Rejected(error)) =>
                             publish(Update::GuideRejected { request_id, error }),
-                    }
-                },
-                Some(Command::SetInterfaceLanguage(language)) => {
-                    let result = administration.settings.interface.save_language(language.clone()).await;
-                    match result {
-                        Ok(()) => publish(Update::InterfaceLanguage(language)),
-                        Err(error) => publish(Update::InterfaceLanguageError(error.to_string())),
                     }
                 },
                 #[cfg(feature = "rune-ui")]
@@ -835,7 +975,14 @@ async fn observe_input(
                             publish(Update::GuideRejected { request_id, error }),
                     }
                 },
-                Some(command @ (Command::DeletePreset(_) | Command::MovePreset(..) | Command::ActivePreset(_) | Command::AssignPreset(..) | Command::AssignAllPresets(..) | Command::SelectPromptSet(..) | Command::VoiceInLauncher(_) | Command::VoiceInGame(_) | Command::VoiceName(_) | Command::SectionVisibility(..) | Command::HidePrivate(_) | Command::StructuredDisplay(_) | Command::SetToolOption(..) | Command::SetToolDepth(_) | Command::SetMemoryDedupEnabled(_) | Command::SetMemoryDedupThreshold(_) | Command::SaveAsr(..) | Command::SaveCharacterVoice(..))) => {
+                #[cfg(test)]
+                Some(command @ (Command::ActivePreset(_) | Command::AssignAllPresets(..))) => {
+                    match super::administration::execute(administration, command) {
+                        Ok(()) => publish(Update::AdminSaved),
+                        Err(error) => publish(Update::AdminError(error)),
+                    }
+                },
+                Some(command @ (Command::MovePreset(..) | Command::VoiceInLauncher(_) | Command::VoiceInGame(_) | Command::SectionVisibility(..) | Command::HidePrivate(_) | Command::StructuredDisplay(_) | Command::SaveAsr(..))) => {
                     match super::administration::execute(administration, command) {
                         Ok(()) => publish(Update::AdminSaved),
                         Err(error) => publish(Update::AdminError(error)),
@@ -879,12 +1026,6 @@ async fn observe_input(
                         Err(error) => publish(Update::AdminError(error)),
                     }
                 },
-                Some(Command::AsrWorkerEnabled(enabled)) => {
-                    match administration.settings.set_asr_enabled(enabled) {
-                        Ok(()) => publish(Update::AdminSaved),
-                        Err(error) => publish(Update::AdminError(error.to_string())),
-                    }
-                },
                 Some(Command::RestartAsrWorker) => {
                     tracing::info!(target: "neuromita::diagnostics::capture", "ASR restart requested");
                     if let Err(error) = administration.ai_runtime.restart_asr() {
@@ -894,22 +1035,14 @@ async fn observe_input(
                 },
                 Some(Command::SaveTts(value)) => {
                     match super::administration::execute(administration, Command::SaveTts(value)) {
-                        Ok(()) => { cloud.telegram.refresh_voice(publish).await; publish(Update::AdminSaved); }
+                        Ok(()) => { telegram_refresh.notify_one(); publish(Update::AdminSaved); }
                         Err(error) => publish(Update::AdminError(error)),
                     }
                 },
-                Some(Command::TelegramConnect { api_id, api_hash, phone }) => cloud.telegram.connect(api_id, api_hash, phone, publish).await,
-                Some(Command::TelegramCode(code)) => cloud.telegram.code(code, publish).await,
-                Some(Command::TelegramPassword(password)) => cloud.telegram.password(password, publish).await,
-                Some(Command::TelegramDisconnect) => cloud.telegram.disconnect(publish).await,
                 #[cfg(not(feature = "rune-ui"))]
                 Some(Command::RemoteVoice(action)) => cloud.remote.remote_action(action, publish),
                 #[cfg(feature = "rune-ui")]
                 Some(Command::RemoteVoiceRequest(ticket, revision, action)) => cloud.remote.remote_request(ticket, revision, action, publish),
-                Some(Command::NewPreset) => match administration.presets.create_unconfigured() {
-                    Ok((id, record)) => publish(Update::PresetCreated(id, record)),
-                    Err(error) => publish(Update::AdminError(error.to_string())),
-                },
                 #[cfg(not(feature = "rune-ui"))]
                 Some(Command::SpeechSessionEnabled(enabled)) => media.speech_session_enabled(enabled, conversation.scope().selection, publish).await,
                 #[cfg(not(feature = "rune-ui"))]
@@ -918,7 +1051,6 @@ async fn observe_input(
                 Some(Command::ChatSpeechToggle(ticket, origin, expected, enabled)) => media.chat_speech_toggle(ticket, origin, expected, enabled, conversation.scope().selection, publish).await,
                 Some(Command::SpeechPushToTalk(pressed)) => media.speech_push_to_talk(pressed, publish).await,
                 Some(Command::MicrophoneTest(enabled, backend, device)) => media.microphone_test(enabled, backend, device, publish).await,
-                Some(Command::RefreshNativeModels) => native_jobs.refresh(),
                 Some(Command::CheckWorkerUpdates(explicit)) => native_jobs.check_updates(explicit, publish),
                 #[cfg(feature = "rune-ui")]
                 Some(Command::HubWorkerAt(ticket, action)) => {
@@ -932,10 +1064,6 @@ async fn observe_input(
                 Some(Command::RefreshPromptCatalog) => {
                     demand.prompts = true;
                     demand.administration = true;
-                },
-                Some(Command::CharacterHistoryAction(ticket, character, action)) => {
-                    let result = super::administration::character_history_action(presenter, character, action).await;
-                    publish(Update::CharacterHistoryAction(ticket, character, result));
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::CharacterInspector(ticket, character, action)) => {
@@ -988,17 +1116,24 @@ async fn observe_input(
                     return Ok(());
                 },
                 Some(Command::CharacterMemory(ticket, character, action)) => memories.character_memory(ticket, character, action, publish).await,
-                Some(Command::MemorySelect(id)) => memories.select(id).await?,
-                Some(Command::GraphPreview(request_id, selected, memory_id, mode)) => memories.graph_preview(request_id, selected, memory_id, mode, publish).await,
-                Some(Command::GraphApply(request_id, selected)) => memories.graph_apply(request_id, selected, publish).await,
-                Some(Command::GraphAbort(request_id)) => memories.graph_abort(request_id).await,
+                #[cfg(test)]
                 Some(Command::MemoryEdit(edit_id, expected, commands)) => memories.edit(edit_id, expected, commands, publish).await,
                 Some(Command::MemoryRecall(request_id, character, memory_id, query)) => memories.recall(request_id, character, memory_id, query),
-                Some(Command::Preview(origin, operation)) => conversation.preview(origin, operation, publish).await,
                 #[cfg(feature = "rune-ui")]
                 Some(Command::PreviewAt(ticket, origin, fence, operation)) => conversation.preview_at(ticket, origin, fence, operation, publish).await,
                 #[cfg(feature = "rune-ui")]
                 Some(Command::DecideChangeAt(ticket, origin, confirm)) => conversation.decide_change_at(ticket, origin, confirm, publish),
+                #[cfg(feature = "rune-ui")]
+                Some(Command::ReplayVoice(ticket, origin, fence, event, stop)) => {
+                    let chat = administration.speech_chat.clone();
+                    background_jobs.replay_voice(ticket, origin, async move {
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => Ok(()),
+                            result = chat.replay_voice(origin.selection(), fence, event) => result,
+                        }
+                    });
+                },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::ReadReplyText(ticket, selection, event, request, compact)) => {
                     let history = administration.conversation.clone();
@@ -1008,8 +1143,6 @@ async fn observe_input(
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => conversation.read_message_image(origin, fence, event, part, ticket, publish).await,
-                Some(Command::Confirm(origin)) => conversation.confirm(origin, publish),
-                Some(Command::Abort(origin)) => conversation.abort(origin, publish),
                 #[cfg(feature = "rune-ui")]
                 Some(Command::RemoveArchiveCopy(ticket,copy)) => {
                     let chat = administration.chat.clone();
@@ -1018,7 +1151,7 @@ async fn observe_input(
                     });
                 },
                 Some(Command::DiagnosticView(origin, ticket, request)) => conversation.diagnostic_view(origin, ticket, request, publish),
-                Some(Command::Diagnostics(origin)) => conversation.diagnostics(origin, publish),
+                #[cfg(test)]
                 Some(Command::Select(origin, new_character)) => conversation.select(origin, new_character, publish).await,
                 #[cfg(feature = "rune-ui")]
                 Some(Command::SelectRoster(ticket, origin, roster)) => conversation.select_roster(ticket, origin, roster, publish).await,
@@ -1029,8 +1162,6 @@ async fn observe_input(
                     personal.start(administration.conversation.clone(), administration.personal_sandbox.clone(), administration.speech_chat.clone(), ticket, action);
                 }
                 Some(Command::Refresh) => { demand.conversation = true; },
-                Some(Command::LoadOlder(origin, ticket, at, expected, offset)) => conversation.load_older(origin, ticket, at, expected, offset, publish).await,
-                Some(Command::DraftChanged(origin, text)) => conversation.draft_changed(origin, text, publish).await,
                 #[cfg(feature = "rune-ui")]
                 Some(Command::EditDraft(origin, ticket, text)) => conversation.edit_draft(origin, ticket, text, publish).await,
                 #[cfg(feature = "rune-ui")]
@@ -1043,21 +1174,10 @@ async fn observe_input(
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::CaptureAt(ticket, origin, action)) => media.capture_at(ticket, origin, action, conversation.scope().selection, publish).await,
-                Some(Command::Send(origin, text)) => conversation.send(origin, text, publish).await,
-                Some(Command::AttachFile(origin, text, source)) => {
-                    if !await_desktop_command_until_stop(stop, conversation.attach_file(origin, text, source, publish)).await {
-                        return Ok(());
-                    }
-                },
-                Some(Command::Capture(origin, action)) => media.capture(origin, action, conversation.scope().selection, publish).await,
                 Some(Command::Cancel(origin, id)) => conversation.cancel(origin, id, publish),
                 #[cfg(feature = "rune-ui")]
                 Some(Command::RetryGroup(origin, attempt)) => conversation.retry_group(origin, attempt, publish).await,
                 Some(Command::Retry(origin, id)) => conversation.retry(origin, id, publish).await,
-                Some(Command::Volume(value)) => match Volume::new(value).map_err(SettingsError::from).and_then(|v| presenter.set_volume(v)) {
-                    Ok(()) => {},
-                    Err(error) => publish(Update::AdminError(error.to_string())),
-                },
                 }
             },
             changed = cloud.remote.changed() => cloud.remote.publish_change(changed, publish)?,
@@ -1079,7 +1199,7 @@ async fn observe_input(
                 changed.map_err(|_| "Speech draft Presenter observation closed")?;
                 publish(Update::SpeechDraft(draft_updates.borrow_and_update().clone()));
             },
-            update = memories.next() => publish(update),
+            Some(update) = memories.next(), if memories.busy() => publish(update),
             update = direct_views.changed() => {
                 publish(update?);
             },
@@ -1107,7 +1227,7 @@ async fn observe_input(
                 demand.administration = true;
                 speech_receipt = Some(receipt);
             },
-            event = native_jobs.next() => native_jobs.apply(event, publish).await?,
+            event = native_jobs.next() => native_jobs.apply(event, publish)?,
             update = inventory.next() => {
                 if let Some(update) = update { publish(update); }
             },
@@ -1120,31 +1240,30 @@ async fn observe_input(
     } }.await;
     receive.close();
     character_reads.shutdown(publish);
-    let background = background_jobs.shutdown(JOB_SHUTDOWN_GRACE, publish);
+    preset_checks.shutdown(publish);
+    if let Some((ticket, selector, result)) = speech_receipt.take() {
+        publish_speech_selection(ticket, selector, result);
+    }
+    let background = async {
+        tokio::join!(
+            speech_model_tasks.shutdown(JOB_SHUTDOWN_GRACE, &publish_speech_selection),
+            native_jobs.shutdown(JOB_SHUTDOWN_GRACE, publish),
+            memories.shutdown(JOB_SHUTDOWN_GRACE, publish),
+            background_jobs.shutdown(JOB_SHUTDOWN_GRACE, publish),
+            update_jobs.shutdown(JOB_SHUTDOWN_GRACE, publish),
+            beat_jobs.shutdown(JOB_SHUTDOWN_GRACE, publish),
+            dataset_jobs.shutdown(JOB_SHUTDOWN_GRACE, publish),
+        );
+    };
     #[cfg(feature = "rune-ui")]
-    tokio::join!(inspector.shutdown(JOB_SHUTDOWN_GRACE, publish), background);
+    tokio::join!(
+        inspector.shutdown(JOB_SHUTDOWN_GRACE, publish),
+        personal.shutdown(JOB_SHUTDOWN_GRACE, publish),
+        background,
+    );
     #[cfg(not(feature = "rune-ui"))]
     background.await;
-    // A held microphone release permit must not keep shutdown waiting.
-    while let Ok(command) = receive.try_recv() {
-        match command {
-            Command::ReadCharacterHistory(ticket, character, ..) => {
-                publish(Update::CharacterHistory(
-                    ticket,
-                    character,
-                    Err("Desktop stopped".into()),
-                ));
-            }
-            other => {
-                if let Some(update) = BackgroundJobs::reject_queued(other) {
-                    publish(update);
-                }
-            }
-        }
-    }
-    update_jobs.shutdown().await;
-    beat_jobs.shutdown().await;
-    dataset_jobs.shutdown().await;
+    super::command_bus::close_inbox(receive, publish);
     outcome
 }
 

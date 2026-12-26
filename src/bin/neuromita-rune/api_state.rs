@@ -157,6 +157,7 @@ impl ApiUi {
     pub fn field_mut(&mut self, f: Field) -> &mut TextEdit {
         self.draft.field_mut(f)
     }
+    #[cfg(test)]
     fn value(&self, f: Field) -> &str {
         self.draft.value(f)
     }
@@ -370,15 +371,14 @@ impl ApiUi {
     }
     pub fn discard(&mut self) {
         self.set_target(None);
-        if let Some(id) = self.selected {
-            if self
+        if let Some(id) = self.selected
+            && self
                 .catalog
                 .as_ref()
                 .is_some_and(|c| c.records.iter().any(|r| r.id == id))
-            {
-                self.select(id);
-                return;
-            }
+        {
+            self.select(id);
+            return;
         }
         if let Some(c) = &self.catalog {
             self.load(c.records.first().cloned(), c.revision);
@@ -891,7 +891,7 @@ impl State {
         }
         if let Some(id) = self.api_ui.selected {
             match self.api_ui.edit() {
-                Ok(edit) => self.api_mutate(Action::Save(id, self.api_ui.revision, edit)),
+                Ok(edit) => self.api_mutate(Action::Save(id, self.api_ui.revision, Box::new(edit))),
                 Err(_) => self.api_ui.error = Some(self.t(tr::api_invalid())),
             }
         }

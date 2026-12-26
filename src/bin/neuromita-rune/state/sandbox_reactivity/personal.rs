@@ -529,6 +529,45 @@ fn select(s: &mut State, epoch: u64, id: CharacterId) {
 }
 
 #[test]
+fn sandbox_history_refresh_retires_diagnostics_only_when_the_reply_disappears() {
+    let (mut s, mut rx) = fixture(true);
+    s.choose_history(s.navigation_epoch(), false);
+    let id = RequestId(uuid::Uuid::new_v4());
+    let refresh = |rx: &mut Receiver<Command>, keep: bool| {
+        let load = read(rx, CharacterId::Crazy);
+        let mut reply = message(2, MessageRole::Assistant);
+        reply.speaker = Some(CharacterId::Crazy.to_string());
+        reply.diagnostic_request_id = Some(id);
+        let mut rows = Vec::new();
+        if keep {
+            rows.push(reply);
+        }
+        rows.push(message(3, MessageRole::User));
+        Update::Personal(PersonalReceipt {
+            ticket: load,
+            admitted: false,
+            failure: None,
+            history: Ok(snapshot(2, 3, vec![], rows)),
+        })
+    };
+    assert!(s.apply(refresh(&mut rx, true)));
+    let epoch = s.navigation_epoch();
+    s.personal_diagnostics(epoch);
+    let Command::DiagnosticView(owner, ticket, Some(_)) = rx.try_recv().unwrap() else {
+        panic!("expected a scoped reply")
+    };
+    s.personal_reload(epoch);
+    assert!(s.apply(refresh(&mut rx, true)));
+    assert!(s.sandbox_ui.diagnostics.open);
+    assert!(s.apply(Update::DiagnosticView(owner, ticket, None)));
+    s.personal_reload(epoch);
+    assert!(s.apply(refresh(&mut rx, false)));
+    assert!(!s.sandbox_ui.diagnostics.open);
+    s.personal_diagnostics(epoch);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn personal_diagnostics_only_accept_explicit_requests_in_the_displayed_history() {
     let (mut s, mut rx) = fixture(true);
     s.choose_history(s.navigation_epoch(), false);

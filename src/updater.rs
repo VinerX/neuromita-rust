@@ -318,6 +318,16 @@ impl UpdateStager {
         asset: &UpdateAsset,
         cancel: &CancellationToken,
     ) -> Result<StagedArtifact, UpdateError> {
+        self.stage_with_probe(asset, cancel, crate::portable::space::available)
+            .await
+    }
+
+    async fn stage_with_probe(
+        &self,
+        asset: &UpdateAsset,
+        cancel: &CancellationToken,
+        available: impl FnOnce(&Path) -> io::Result<u64> + Send + 'static,
+    ) -> Result<StagedArtifact, UpdateError> {
         if cancel.is_cancelled() {
             return Err(UpdateError::Cancelled);
         }
@@ -329,6 +339,12 @@ impl UpdateStager {
         if fs::try_exists(&final_path).await? {
             return self.reuse_verified(asset, cancel).await;
         }
+        let stage = self.stage_directory.clone();
+        let bytes = tokio::select! {
+            _ = cancel.cancelled() => return Err(UpdateError::Cancelled),
+            result = tokio::task::spawn_blocking(move || available(&stage)) => result.map_err(io::Error::other)??,
+        };
+        crate::portable::space::check(asset.size(), bytes)?;
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(UpdateError::Cancelled),
             result = self.client.get(asset.url.clone()).send() => result.map_err(UpdateError::Network)?,
@@ -560,9 +576,54 @@ mod tests {
         assert!(!first.reused());
         assert!(first.path().starts_with(root.path()));
         assert_eq!(fs::read(first.path()).await.unwrap(), b"safe update");
-        let second = stage.stage(&asset, &token).await.unwrap();
+        let second = stage
+            .stage_with_probe(&asset, &token, |_| {
+                panic!("cached bytes need no new allocation")
+            })
+            .await
+            .unwrap();
         assert!(second.reused());
         assert_eq!(first.path(), second.path());
+        std::fs::remove_dir_all(root.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn insufficient_space_prevents_download_and_retry_keeps_existing_data() {
+        let root = scratch("low-space");
+        let settings = root.path().join("settings.json");
+        fs::write(&settings, b"preserve").await.unwrap();
+        let addr = serve(b"safe update", 11).await;
+        let asset = UpdateAsset::new(
+            "update.zip",
+            &format!("http://{addr}/package"),
+            11,
+            &digest(b"safe update"),
+        )
+        .unwrap();
+        let stage = UpdateStager::new(&root).unwrap();
+        let expected = stage.stage_directory.clone();
+        let token = CancellationToken::new();
+        let result = stage
+            .stage_with_probe(&asset, &token, move |path| {
+                assert_eq!(path, expected);
+                Ok(10)
+            })
+            .await;
+        assert!(
+            matches!(result, Err(UpdateError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert!(
+            fs::read_dir(&stage.stage_directory)
+                .await
+                .unwrap()
+                .next_entry()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let retry = stage.stage(&asset, &token).await.unwrap();
+        assert!(!retry.reused());
+        assert_eq!(fs::read(settings).await.unwrap(), b"preserve");
         std::fs::remove_dir_all(root.path()).unwrap();
     }
 

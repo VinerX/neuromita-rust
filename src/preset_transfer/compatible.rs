@@ -1,6 +1,7 @@
 //! Offline preparation into an exclusively created disposable directory.
 //! Only the migration coordinator can publish a reviewed result.
 use super::PythonSchemaDirectoryReview;
+use crate::portable::{file_publication::write_new_private, space};
 use crate::{
     generation::{ApplicationPresetCredentials, JsonPresetRepository, PresetCatalog},
     settings::{
@@ -9,7 +10,15 @@ use crate::{
     },
 };
 use serde_json::{Value, json};
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, io, path::Path, sync::Arc};
+
+fn space_error(error: io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::StorageFull {
+        "insufficient_space"
+    } else {
+        "space_probe_failed"
+    }
+}
 
 fn open(target: &Path) -> Result<Arc<PresetCatalog>, &'static str> {
     PresetCatalog::open(
@@ -24,6 +33,14 @@ fn open(target: &Path) -> Result<Arc<PresetCatalog>, &'static str> {
 }
 
 pub fn stage_compatible_profile(source: &Path, target: &Path) -> Result<Value, &'static str> {
+    stage_profile(source, target, space::require)
+}
+
+fn stage_profile(
+    source: &Path,
+    target: &Path,
+    mut preflight: impl FnMut(&Path, u64) -> io::Result<()>,
+) -> Result<Value, &'static str> {
     if !source.is_absolute()
         || !target.is_absolute()
         || source
@@ -37,8 +54,16 @@ pub fn stage_compatible_profile(source: &Path, target: &Path) -> Result<Value, &
     schemas
         .require_representable()
         .map_err(|_| "unrepresented_schemas")?;
-    fs::create_dir(target).map_err(|_| "target_not_new")?;
-    let catalog = open(target)?;
+    let parent = target.parent().ok_or("invalid_profile_paths")?;
+    if parent
+        .canonicalize()
+        .map_err(|_| "invalid_profile_paths")?
+        .starts_with(source.canonicalize().map_err(|_| "invalid_profile_paths")?)
+    {
+        return Err("invalid_profile_paths");
+    }
+    let stage = super::directory::Stage::create(target).map_err(|_| "target_not_new")?;
+    let catalog = open(stage.path())?;
     let mut review = catalog
         .python_review(source.to_owned())
         .map_err(|_| "catalog_review_failed")?;
@@ -60,7 +85,7 @@ pub fn stage_compatible_profile(source: &Path, target: &Path) -> Result<Value, &
         persistence: PersistenceState::Pending,
         values: AppSettings::initial_profile(),
     };
-    let preferences = PythonFolderReview::inspect(source.to_owned(), &baseline)
+    let preferences = PythonFolderReview::inspect_with_catalog(source.to_owned(), &baseline)
         .map_err(|_| "preferences_review_failed")?;
     report["skipped_preferences"] = json!(preferences.skipped().len());
     report["selected_preferences"] = json!(
@@ -87,12 +112,32 @@ pub fn stage_compatible_profile(source: &Path, target: &Path) -> Result<Value, &
     .map_err(|_| "invalid_preferences")?;
     review.switch_active = true;
     review.assign_characters = true;
+    // The catalog owns conversion and serialization. Estimate from the reviewed
+    // inputs, then check the exact remaining write after it publishes privately.
+    let input_size = |name| {
+        fs::metadata(source.join(name))
+            .map(|meta| meta.len())
+            .map_err(|_| "catalog_review_failed")
+    };
+    let settings_size = encoded.len() as u64;
+    let estimated = space::total([
+        input_size("api_presets.json")?,
+        input_size("api_templates.json")?,
+        settings_size,
+    ])
+    .map_err(space_error)?;
+    preflight(stage.path(), estimated).map_err(space_error)?;
     catalog
         .python_apply(review)
         .map_err(|_| "catalog_apply_failed")?;
     drop(catalog);
-    fs::write(target.join("settings.json"), encoded).map_err(|_| "settings_write_failed")?;
-    let reopened = open(target)?;
+    preflight(stage.path(), settings_size).map_err(space_error)?;
+    let settings_path = stage.path().join("settings.json");
+    write_new_private(&settings_path, &encoded).map_err(|_| "settings_write_failed")?;
+    if fs::read(&settings_path).map_err(|_| "settings_read_failed")? != encoded {
+        return Err("settings_reopen_failed");
+    }
+    let reopened = open(stage.path())?;
     if reopened.observe().borrow().assignments.active != Some(active)
         || reopened.get(active).ok().flatten().is_none()
     {
@@ -105,5 +150,96 @@ pub fn stage_compatible_profile(source: &Path, target: &Path) -> Result<Value, &
         return Err("catalog_replay_changed");
     }
     schemas.verify_unchanged().map_err(|_| "schemas_changed")?;
+    drop(reopened);
+    stage.publish().map_err(|error| match error {
+        super::PythonPresetStageError::PublishedButNotSynced(_) => "profile_published_sync_failed",
+        _ => "profile_publish_failed",
+    })?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset_transfer::fixtures::{Root, fixture_input};
+
+    #[test]
+    fn compatible_copy_cleans_unpublished_catalog_on_disk_full_and_retries() {
+        let root = Root::new();
+        let source = root.path().join("Settings");
+        let target = root.path().join("copy");
+        fs::create_dir(&source).unwrap();
+        let (presets, templates) = fixture_input(18);
+        let settings = br#"{"LAST_API_PRESET_ID":18}"#;
+        fs::write(source.join("api_presets.json"), &presets).unwrap();
+        fs::write(source.join("api_templates.json"), &templates).unwrap();
+        fs::write(source.join("settings.json"), settings).unwrap();
+        let mut probes = 0;
+        let result = stage_profile(&source, &target, |dir, bytes| {
+            probes += 1;
+            assert!(!target.exists());
+            if probes == 1 {
+                assert!(bytes > (presets.len() + templates.len()) as u64);
+                assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+                return Ok(());
+            }
+            assert!(dir.join("presets.json").is_file());
+            assert!(dir.join("preset-credentials.json").is_file());
+            assert!(!dir.join("settings.json").exists());
+            space::check(bytes, 0)
+        });
+        assert_eq!(result, Err("insufficient_space"));
+        assert_eq!(probes, 2);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        let report = stage_compatible_profile(&source, &target).unwrap();
+        assert_eq!(report["selected_preferences"], json!([]));
+        let saved = fs::read(target.join("settings.json")).unwrap();
+        SettingsTransfer::decode_store(&saved).unwrap();
+        assert_eq!(
+            stage_compatible_profile(&source, &target),
+            Err("target_not_new")
+        );
+        assert_eq!(fs::read(target.join("settings.json")).unwrap(), saved);
+        assert_eq!(fs::read(source.join("api_presets.json")).unwrap(), presets);
+        assert_eq!(
+            fs::read(source.join("api_templates.json")).unwrap(),
+            templates
+        );
+        assert_eq!(fs::read(source.join("settings.json")).unwrap(), settings);
+    }
+
+    #[test]
+    fn valid_catalog_cannot_hide_invalid_preferences() {
+        let root = Root::new();
+        let source = root.path().join("Settings");
+        let target = root.path().join("copy");
+        fs::create_dir(&source).unwrap();
+        let (presets, templates) = fixture_input(18);
+        fs::write(source.join("api_presets.json"), presets).unwrap();
+        fs::write(source.join("api_templates.json"), templates).unwrap();
+        fs::write(
+            source.join("settings.json"),
+            br#"{"LAST_API_PRESET_ID":18,"LANGUAGE":"invalid"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            stage_compatible_profile(&source, &target),
+            Err("preferences_review_failed")
+        );
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn directory_publication_preserves_a_racing_empty_destination() {
+        let root = Root::new();
+        let target = root.path().join("copy");
+        let stage = crate::preset_transfer::directory::Stage::create(&target).unwrap();
+        let private = stage.path().to_owned();
+        write_new_private(&private.join("settings.json"), b"fixture").unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(stage.publish().is_err());
+        assert!(!private.exists());
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+    }
 }

@@ -83,6 +83,7 @@ pub(super) struct LogsBinding {
 }
 
 pub(super) enum LogsIntent {
+    Activity(super::state::activity::Activity),
     Refresh,
     Copy,
     Diagnostics,
@@ -158,12 +159,10 @@ impl State {
             && intent
                 .beat_epoch
                 .is_none_or(|scope| self.beat_scope() == scope)
-        {
-            if let Err(error) =
+            && let Err(error) =
                 result.and_then(|()| tx.open_path(&intent.path).map_err(|e| e.to_string()))
-            {
-                self.folder_error(kind, error);
-            }
+        {
+            self.folder_error(kind, error);
         }
         // A stale receipt may clear a visible busy indicator, but never dirties another page.
         kind.visible(self)
@@ -214,6 +213,11 @@ impl State {
                 tx.live_only();
             }
             LogsIntent::Diagnostics => self.open_sandbox_diagnostics(),
+            LogsIntent::Activity(activity) => {
+                if !self.open_activity(activity) {
+                    tx.live_only();
+                }
+            }
             LogsIntent::OpenFolder => {
                 let Some(folder) = self.log_ui.model().path().and_then(Path::parent) else {
                     tx.live_only();

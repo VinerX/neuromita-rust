@@ -6,6 +6,7 @@ use super::super::{
     strings as tr,
     theme::*,
 };
+use neuromita::localization::i18n;
 use neuromita::{
     generation::PresetId,
     presentation::{PresetsPresenter, ProviderOption},
@@ -1347,11 +1348,7 @@ pub fn view(s: &State, layer: &mut Vec<El>) -> El {
         .handle_size(9.0)
         .divider_color(rune::Color::TRANSPARENT)
         .active_color(c(SETTINGS_BUTTON_HOVER))
-        .label(if s.locale.as_str() == "ru" {
-            "Изменить ширину панелей"
-        } else {
-            "Resize panels"
-        })
+        .label(s.t(i18n("rune.panels.resize-panels", "Изменить ширину панелей")))
         .tab_stop(true)
         .on_change(move |s: &mut State, ratio| s.api_resize_at(nav, ratio))
         .build(&sk::form_kit())

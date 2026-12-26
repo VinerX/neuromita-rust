@@ -178,19 +178,15 @@ async fn all_http_profiles_execute_through_the_presenter_with_their_own_wire_for
         }
         if protocol == OpenAiProtocol::Aiio {
             assert!(body.get("response_format").is_none());
-            assert!(
-                body["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|m| m["role"] != "system")
-            );
-            assert!(
-                body["messages"][0]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("[SYSTEM CONTEXT]")
-            );
+            // The Python transform targets the first user message, after any assistant context.
+            let messages = body["messages"].as_array().unwrap();
+            assert!(messages.iter().all(|m| m["role"] != "system"));
+            let player = messages.iter().find(|m| m["role"] == "user").unwrap();
+            let text = player["content"].as_str().unwrap();
+            assert!(text.starts_with("[SYSTEM CONTEXT] "));
+            assert!(text.contains("Return only JSON conforming to this response schema:"));
+            assert!(text.ends_with("\n\nhello"));
+            assert_eq!(messages.last(), Some(player));
         }
     }
 }

@@ -1,5 +1,4 @@
 //! PyQt ImageWidget and ImageSeriesWidget counterparts.
-use super::local;
 use crate::desktop::{
     features::chat::media::{ThumbnailKey, image_keys},
     sandbox_messages::MessageScope,
@@ -89,17 +88,21 @@ pub(super) fn tile(
             .fill(c("#00000026"))
             .hover_fill(c(CONTROL))
             .child(tile)
-            .child(label(local(s, "Изображение", "Image"), 12.0, 500.0, TEXT))
+            .child(label(
+                s.t(i18n("rune.chat-panel.image", "Изображение")),
+                12.0,
+                500.0,
+                TEXT,
+            ))
             .child(sk::glyph('\u{f08e}', 10.0, MUTED))
     };
     let title = if failed {
-        local(
-            s,
+        s.t(i18n(
+            "rune.chat-panel.load-failed-open-image",
             "Ошибка загрузки; открыть изображение",
-            "Load failed; open image",
-        )
+        ))
     } else {
-        local(s, "Открыть изображение", "Open image")
+        s.t(i18n("rune.chat-panel.open-image", "Открыть изображение"))
     };
     let visible_key = key.clone();
     rune_kit::headless::Button::new(
@@ -132,9 +135,9 @@ pub(super) fn series_card(
     let expanded = publication.value();
     let title = format!(
         "{} · {} {}",
-        local(s, "Серия изображений", "Image sequence"),
+        s.t(i18n("rune.chat-panel.image-sequence", "Серия изображений")),
         keys.len(),
-        local(s, "кадров", "frames")
+        s.t(i18n("rune.chat-panel.frames", "кадров"))
     );
     let visual = row()
         .key(format!("sandbox-image-series-toggle-{}", id.0))
@@ -159,7 +162,7 @@ pub(super) fn series_card(
         .controls(format!("sandbox-image-series-strip-{}", id.0))
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if s.message_series_toggle(scope, id, &expected, publication) {
-                tx.keep_on_screen(&format!("sandbox-image-series-toggle-{}", id.0));
+                tx.keep_on_screen(format!("sandbox-image-series-toggle-{}", id.0));
             } else {
                 tx.live_only();
             }

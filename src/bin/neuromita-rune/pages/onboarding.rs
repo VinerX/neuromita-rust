@@ -94,6 +94,7 @@ pub fn consent(s: &State) -> El {
 mod guide_content;
 
 use super::super::{components::action_visual, settings_state::Tab, state::Page};
+use neuromita::localization::i18n;
 use neuromita::settings::SettingsArea;
 use rune::{SurfaceFit, el};
 
@@ -123,20 +124,19 @@ impl GuideTarget {
         Self::Home,
         Self::Logs,
     ];
-    fn title(self, ru: bool) -> &'static str {
-        let (r, e) = match self {
-            Self::Api => ("API", "API"),
-            Self::Voice => ("Озвучка", "Voice"),
-            Self::Asr => ("ASR", "ASR"),
-            Self::Models => ("Модели", "Models"),
-            Self::Characters => ("Персонажи", "Characters"),
-            Self::Images => ("Изображения", "Images"),
-            Self::Hub => ("AI Hub", "AI Hub"),
-            Self::Sandbox => ("Песочница", "Sandbox"),
-            Self::Home => ("Главная", "Home"),
-            Self::Logs => ("Логи", "Logs"),
-        };
-        if ru { r } else { e }
+    fn title(self, labels: &GuideLabels) -> &str {
+        match self {
+            Self::Api => "API",
+            Self::Voice => &labels.voice,
+            Self::Asr => "ASR",
+            Self::Models => &labels.models,
+            Self::Characters => &labels.characters,
+            Self::Images => &labels.images,
+            Self::Hub => "AI Hub",
+            Self::Sandbox => &labels.sandbox,
+            Self::Home => &labels.home,
+            Self::Logs => &labels.logs,
+        }
     }
     fn icon(self) -> char {
         match self {
@@ -185,8 +185,67 @@ pub(in crate::desktop) enum GuideAction {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+struct GuideLabels {
+    title: String,
+    finish: String,
+    next: String,
+    previous: String,
+    voice: String,
+    models: String,
+    characters: String,
+    images: String,
+    sandbox: String,
+    home: String,
+    logs: String,
+    quick_start: String,
+    voice_input: String,
+    everything: String,
+    retry_save: String,
+    camera: String,
+}
+
+impl GuideLabels {
+    fn new(s: &State, russian: bool) -> Self {
+        use neuromita::localization::LocaleId;
+        let locale = if russian {
+            LocaleId::russian()
+        } else {
+            LocaleId::english()
+        };
+        Self {
+            title: s.translate_for(&locale, strings::guide_title()),
+            finish: s.translate_for(&locale, strings::guide_finish()),
+            next: s.translate_for(&locale, strings::guide_next()),
+            previous: s.translate_for(&locale, strings::guide_prev()),
+            voice: s.translate_for(&locale, i18n("rune.guide.ui-voice", "Озвучка")),
+            models: s.translate_for(&locale, i18n("rune.guide.ui-models", "Модели")),
+            characters: s.translate_for(&locale, i18n("rune.guide.ui-characters", "Персонажи")),
+            images: s.translate_for(&locale, i18n("rune.guide.ui-images", "Изображения")),
+            sandbox: s.translate_for(&locale, i18n("rune.guide.ui-sandbox", "Песочница")),
+            home: s.translate_for(&locale, i18n("rune.guide.ui-home", "Главная")),
+            logs: s.translate_for(&locale, i18n("rune.guide.ui-logs", "Логи")),
+            quick_start: s
+                .translate_for(&locale, i18n("rune.guide.ui-quick-start", "Быстрый старт")),
+            voice_input: s
+                .translate_for(&locale, i18n("rune.guide.ui-voice-input", "Голос и ввод")),
+            everything: s
+                .translate_for(&locale, i18n("rune.guide.ui-everything", "Все возможности")),
+            retry_save: s.translate_for(
+                &locale,
+                i18n("rune.guide.ui-retry-save", "Повторить сохранение"),
+            ),
+            camera: s.translate_for(
+                &locale,
+                i18n("rune.guide.ui-camera", "Камера — нативный захват"),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(in crate::desktop) struct GuideSnapshot {
     pub binding: Option<GuideBinding>,
+    labels: GuideLabels,
     level: GuideLevel,
     index: usize,
     russian: bool,
@@ -197,11 +256,13 @@ pub(in crate::desktop) struct GuideSnapshot {
 }
 impl GuideSnapshot {
     pub(in crate::desktop) fn from_state(s: &State, links: bool) -> Self {
+        let russian = s.guide_code() == "ru";
         Self {
             binding: s.guide_binding(links),
+            labels: GuideLabels::new(s, russian),
             level: s.onboarding.guide_level,
             index: s.guide_index(),
-            russian: s.guide_code() == "ru",
+            russian,
             pending: s.guide_pending(),
             retry_required: s.guide_retry_required(),
             available: if links {
@@ -215,23 +276,16 @@ impl GuideSnapshot {
             error: s.error.clone(),
         }
     }
-    fn local(&self, ru: &str, en: &str) -> String {
-        if self.russian { ru.into() } else { en.into() }
-    }
     fn code(&self) -> &'static str {
         if self.russian { "ru" } else { "en" }
     }
 }
 
-fn page_title(page: &onboarding::guide::GuidePage, code: &str) -> String {
+fn page_title(page: &onboarding::guide::GuidePage, model: &GuideSnapshot) -> String {
     if page.id == "cameradependencies" {
-        if code == "ru" {
-            "Камера — нативный захват".into()
-        } else {
-            "Camera — native capture".into()
-        }
+        model.labels.camera.clone()
     } else {
-        page.title(code).into()
+        page.title(model.code()).into()
     }
 }
 
@@ -257,7 +311,7 @@ pub(in crate::desktop) fn guide_view<S: 'static>(
             contents = contents.child(eyebrow(section.title(code)));
             current_section = Some(section);
         }
-        let title = page_title(item, code);
+        let title = page_title(item, model);
         let selected = i == index;
         contents = contents.child(
             rune_kit::headless::Button::new(
@@ -279,10 +333,10 @@ pub(in crate::desktop) fn guide_view<S: 'static>(
     if let Some(page) = page {
         detail = detail
             .child(eyebrow(page.section().title(code)))
-            .child(label(page_title(page, code), 24.0, 700.0, TEXT).wrap());
+            .child(label(page_title(page, model), 24.0, 700.0, TEXT).wrap());
         for (i, step) in guide_content::steps(page.id).iter().enumerate() {
             let target = step.target;
-            let title = target.title(model.russian);
+            let title = target.title(&model.labels);
             let card = panel().w_full().padding(13.0).gap(10.0).child(
                 row()
                     .w_full()
@@ -330,12 +384,7 @@ pub(in crate::desktop) fn guide_view<S: 'static>(
                 .items_center()
                 .gap(12.0)
                 .child(logo)
-                .child(label(
-                    model.local("Руководство", "Guide"),
-                    30.0,
-                    750.0,
-                    TEXT,
-                ))
+                .child(label(model.labels.title.clone(), 30.0, 750.0, TEXT))
                 .child(spacer())
                 .child(
                     button("guide-language-ru", "RU".into(), |visual| {
@@ -360,7 +409,7 @@ pub(in crate::desktop) fn guide_view<S: 'static>(
                 .child(
                     button(
                         "guide-close",
-                        model.local("Завершить", "Finish"),
+                        model.labels.finish.clone(),
                         std::convert::identity,
                     )
                     .disabled(
@@ -378,18 +427,9 @@ pub(in crate::desktop) fn guide_view<S: 'static>(
         .child(
             row().gap(8.0).children(
                 [
-                    (
-                        GuideLevel::Basic,
-                        model.local("Быстрый старт", "Quick start"),
-                    ),
-                    (
-                        GuideLevel::Advanced,
-                        model.local("Голос и ввод", "Voice & input"),
-                    ),
-                    (
-                        GuideLevel::Full,
-                        model.local("Все возможности", "Everything"),
-                    ),
+                    (GuideLevel::Basic, model.labels.quick_start.clone()),
+                    (GuideLevel::Advanced, model.labels.voice_input.clone()),
+                    (GuideLevel::Full, model.labels.everything.clone()),
                 ]
                 .into_iter()
                 .map(|(l, title)| {
@@ -438,7 +478,7 @@ pub(in crate::desktop) fn guide_view<S: 'static>(
                 .child(
                     button(
                         "guide-prev",
-                        model.local("Назад", "Back"),
+                        model.labels.previous.clone(),
                         std::convert::identity,
                     )
                     .disabled(index == 0 || blocked)
@@ -450,9 +490,9 @@ pub(in crate::desktop) fn guide_view<S: 'static>(
                     primary(
                         "guide-next",
                         if index + 1 >= count {
-                            model.local("Завершить", "Finish")
+                            model.labels.finish.clone()
                         } else {
-                            model.local("Далее", "Next")
+                            model.labels.next.clone()
                         },
                         std::convert::identity,
                     )
@@ -474,7 +514,7 @@ pub(in crate::desktop) fn guide_view<S: 'static>(
         content = content.child(
             button(
                 "guide-retry-save",
-                model.local("Повторить сохранение", "Retry save"),
+                model.labels.retry_save.clone(),
                 std::convert::identity,
             )
             .disabled(model.pending)
@@ -681,7 +721,8 @@ mod scroll_probe {
                 );
             }
         }
-        let logo = State::fixture().assets.logo.clone();
+        let state = State::fixture();
+        let logo = state.assets.logo.clone();
         for (size, dpi) in [((1180., 820.), 1.), ((820., 560.), 1.25)] {
             for russian in [false, true] {
                 let index = onboarding::guide::pages(GuideLevel::Full)
@@ -697,6 +738,7 @@ mod scroll_probe {
                 let fixture = || GuideFixture {
                     model: GuideSnapshot {
                         binding: None,
+                        labels: GuideLabels::new(&state, russian),
                         level: GuideLevel::Full,
                         index,
                         russian,
@@ -731,7 +773,8 @@ mod scroll_probe {
 
     #[test]
     fn guide_contents_scroll_copy_parity() {
-        let logo = State::fixture().assets.logo.clone();
+        let state = State::fixture();
+        let logo = state.assets.logo.clone();
         for (size, dpi, links) in [
             ((1180., 820.), 1., true),
             ((820., 560.), 1.25, true),
@@ -742,6 +785,7 @@ mod scroll_probe {
                 let fixture = || GuideFixture {
                     model: GuideSnapshot {
                         binding: None,
+                        labels: GuideLabels::new(&state, russian),
                         level: GuideLevel::Full,
                         index: 0,
                         russian,

@@ -186,7 +186,9 @@ pub struct WorkerVoiceConversionEdit {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct WorkerInferenceSettings(BTreeMap<String, BTreeMap<String, WorkerInferenceOptions>>);
+pub struct WorkerInferenceSettings(
+    pub(super) BTreeMap<String, BTreeMap<String, WorkerInferenceOptions>>,
+);
 
 impl WorkerInferenceSettings {
     pub fn options(&self, package: &str, model: &str) -> WorkerInferenceOptions {

@@ -310,6 +310,8 @@ impl Fixture {
         let app = bounded(ApplicationLifecycle::start(config)).await.unwrap();
         bounded(SettingsApi::flush()).await.unwrap();
         if enabled {
+            SettingsApi::edit::<neuromita::settings::SpeechSettings>(|s| s.tts.enabled = true)
+                .unwrap();
             SettingsApi::edit::<VoiceSettings>(|voice| voice.in_game = true).unwrap();
         }
         Self {
@@ -482,6 +484,7 @@ fn active(id: Uuid) -> RequestHandle {
 #[tokio::test]
 async fn voice_failure_keeps_the_accepted_message_identity_in_status_and_replay() {
     let mut fixture = Fixture::start(|_| {}).await;
+    SettingsApi::edit::<neuromita::settings::SpeechSettings>(|s| s.tts.enabled = true).unwrap();
     SettingsApi::edit::<VoiceSettings>(|voice| voice.in_launcher = true).unwrap();
     let mut client = fixture.connect().await;
     let command_id = Uuid::new_v4();
@@ -4516,7 +4519,7 @@ async fn remote_voice_gui_and_mcp_share_catalog_with_versioned_safe_responses() 
 
     let mut save = command("presenter_action");
     save["action"] = json!({"action":"remote_voice_save","expected_revision":1,
-        "preset":{"id":id,"name":"Mita voice","speed_percent":130}});
+        "preset":{"id":id,"name":"Mita voice","model":"s1","speed_percent":130}});
     client.send(save.clone()).await;
     let saved = client
         .until(|frame| frame["command_id"] == save["command_id"])
@@ -4524,6 +4527,19 @@ async fn remote_voice_gui_and_mcp_share_catalog_with_versioned_safe_responses() 
     assert_eq!(saved["type"], "presenter_action", "{saved}");
     assert_eq!(saved["result"]["result"]["status"]["revision"], 2);
     assert!(!saved.to_string().contains("api_key"));
+
+    let mut settings = command("presenter_admin_read");
+    settings["query"] = json!({"query":"settings","area":"tts"});
+    client.send(settings.clone()).await;
+    let read = client
+        .until(|frame| frame["command_id"] == settings["command_id"])
+        .await;
+    assert_eq!(read["type"], "presenter_admin_read");
+    let tts = &read["snapshot"]["values"];
+    assert_eq!(tts["api_profile"], id);
+    assert_eq!(tts["api_model"], "s1");
+    assert_eq!(tts["api_speed_percent"], 130);
+    assert!(!tts.to_string().contains("api_key"));
 
     let mut stale = command("presenter_action");
     stale["action"] = json!({"action":"remote_voice_delete","expected_revision":1});

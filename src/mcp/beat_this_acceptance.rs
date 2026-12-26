@@ -10,6 +10,8 @@ use crate::{
     settings::McpSettings,
 };
 
+mod offline_speech;
+
 struct McpClient {
     request: reqwest::RequestBuilder,
     next_id: u64,

@@ -380,7 +380,7 @@ impl ReminderService {
         };
         drop(timeline);
         let mut deadline = cap;
-        for (_, projection) in projections {
+        for projection in projections.values() {
             for delivery in projection.delivery_views().into_iter().filter(|delivery| {
                 matches!(
                     delivery.state,
@@ -443,7 +443,7 @@ impl ReminderService {
         let mut reminders = Vec::new();
         let mut deliveries = Vec::new();
         let mut next_number = 1;
-        for (_, projection) in projections {
+        for projection in projections.values() {
             next_number = next_number.max(projection.next_number());
             reminders.extend(projection.reminder_views());
             deliveries.extend(projection.delivery_views());
@@ -535,7 +535,7 @@ impl ReminderService {
             let branch = timeline.selection().branch_id;
             let (_, projections) = self.index.refresh(&timeline)?;
             let mut pending = Vec::new();
-            for (_, projection) in projections {
+            for projection in projections.values() {
                 for delivery in projection.pending_deliveries(now) {
                     if let Some(fired) = projection.fired_of(delivery.fired_event_id) {
                         let generation = projection

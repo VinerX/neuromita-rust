@@ -7,7 +7,12 @@ pub use mcp::McpSettings;
 pub use roleplay::RoleplayMode;
 mod persistence;
 mod runtime_selection;
+#[cfg(test)]
+mod runtime_version_tests;
+mod runtime_versions;
+use runtime_versions::{RuntimeEdit, RuntimeVersions};
 mod speech;
+pub(crate) mod speech_input;
 pub use persistence::SettingsDomain;
 mod profile;
 pub(crate) mod python_folder;
@@ -94,6 +99,26 @@ pub struct SettingsSnapshot {
     pub persistence: PersistenceState,
 }
 
+/// Session-local identity of the selected microphone, including coalesced round trips.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsrDeviceSnapshot {
+    pub audio_backend: String,
+    pub device_id: String,
+    pub epoch: u64,
+    pub closed: bool,
+}
+
+impl AsrDeviceSnapshot {
+    fn new(asr: &AsrPreferences, epoch: u64) -> Self {
+        Self {
+            audio_backend: asr.audio_backend.clone(),
+            device_id: asr.device_id.clone(),
+            epoch,
+            closed: false,
+        }
+    }
+}
+
 pub enum SettingsSource {
     Initial(Box<AppSettings>),
     Stored,
@@ -114,6 +139,9 @@ struct State {
     atomic_revision: Option<u64>,
     initial_revision: u64,
     sections: model::SectionVersions,
+    runtime: RuntimeVersions,
+    font_size_revision: u64,
+    chat_presentation_revision: u64,
     snapshot: Arc<SettingsSnapshot>,
     closed: bool,
     save_generation: u64,
@@ -129,11 +157,13 @@ impl SectionKey {
     }
 }
 
-enum RevisionScope {
+enum RevisionScope<'a> {
     All,
     Section(SectionKey),
+    FontSize,
+    ChatPresentation,
     MemoryProfile,
-    WorkerConfiguration { conversion: bool },
+    Runtime(RuntimeEdit<'a>),
     WorkerRecipe,
 }
 
@@ -151,26 +181,21 @@ impl State {
     fn section_revision<T: SettingsSection>(&self) -> u64 {
         self.last_change(RevisionScope::Section(SectionKey::of::<T>()))
     }
-    fn last_change(&self, scope: RevisionScope) -> u64 {
+    fn last_change(&self, scope: RevisionScope<'_>) -> u64 {
         match scope {
             RevisionScope::All => self.snapshot.revision,
             RevisionScope::Section(key) => self.sections.last(key.0, self.initial_revision),
+            RevisionScope::FontSize => self.font_size_revision,
+            RevisionScope::ChatPresentation => self.chat_presentation_revision,
             RevisionScope::MemoryProfile => self
                 .section_revision::<MemorySettings>()
                 .max(self.section_revision::<HistoryGenerationSettings>()),
-            RevisionScope::WorkerConfiguration { conversion } => {
-                let revision = self
-                    .section_revision::<NativeWorkerSettings>()
-                    .max(self.section_revision::<WorkerInferenceSettings>())
-                    .max(self.section_revision::<TensorRtSettings>());
-                if conversion {
-                    revision.max(self.section_revision::<SpeechSettings>())
-                } else {
-                    revision
-                }
-            }
+            RevisionScope::Runtime(edit) => self.runtime.last_change(edit, self),
             RevisionScope::WorkerRecipe => self
-                .last_change(RevisionScope::WorkerConfiguration { conversion: true })
+                .section_revision::<NativeWorkerSettings>()
+                .max(self.section_revision::<WorkerInferenceSettings>())
+                .max(self.section_revision::<TensorRtSettings>())
+                .max(self.section_revision::<SpeechSettings>())
                 .max(self.section_revision::<NativeKnowledgeSettings>()),
         }
     }
@@ -179,12 +204,17 @@ impl State {
 pub(crate) struct SettingsOwner {
     state: Mutex<State>,
     updates: watch::Sender<Arc<SettingsSnapshot>>,
+    asr_device: watch::Sender<AsrDeviceSnapshot>,
     save: Notify,
 }
 
 impl SettingsOwner {
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<SettingsSnapshot>> {
         self.updates.subscribe()
+    }
+
+    pub(crate) fn observe_asr_device(&self) -> watch::Receiver<AsrDeviceSnapshot> {
+        self.asr_device.subscribe()
     }
 
     pub(crate) fn asr_policy(&self) -> (AsrPreferences, u64) {
@@ -277,11 +307,25 @@ impl SettingsOwner {
         &self,
         edit: impl FnOnce(&mut T),
     ) -> Result<SectionSnapshot<T>, SettingsError> {
-        let snapshot = self.change(None, move |settings| {
-            let mut value = T::read(settings);
-            edit(&mut value);
-            value.replace(settings);
-        })?;
+        self.edit_section(None, edit)
+    }
+
+    pub(crate) fn edit_section<T: SettingsSection>(
+        &self,
+        expected: Option<u64>,
+        edit: impl FnOnce(&mut T),
+    ) -> Result<SectionSnapshot<T>, SettingsError> {
+        let snapshot = self.try_change_owned(
+            expected,
+            RevisionScope::Section(SectionKey::of::<T>()),
+            false,
+            move |settings| {
+                let mut value = T::read(settings);
+                edit(&mut value);
+                value.replace(settings);
+                Ok(())
+            },
+        )?;
         Ok(SectionSnapshot {
             revision: snapshot.revision,
             value: T::read(&snapshot.values),
@@ -377,6 +421,31 @@ impl SettingsOwner {
         self.save.notify_one();
         Ok(())
     }
+    pub(crate) fn apply_font_size(&self, revision: u64, size: u16) -> Result<(), SettingsError> {
+        self.try_change_owned(Some(revision), RevisionScope::FontSize, false, |values| {
+            values.interface.font_size = size;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn apply_chat_presentation(
+        &self,
+        revision: u64,
+        presentation: ChatPresentationSettings,
+    ) -> Result<(), SettingsError> {
+        self.try_change_owned(
+            Some(revision),
+            RevisionScope::ChatPresentation,
+            false,
+            |values| {
+                values.interface.chat_presentation = presentation;
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn apply_memory_profile(
         &self,
         revision: u64,
@@ -415,7 +484,7 @@ impl SettingsOwner {
     fn try_change_owned(
         &self,
         expected: Option<u64>,
-        scope: RevisionScope,
+        scope: RevisionScope<'_>,
         knowledge_owner: bool,
         change: impl FnOnce(&mut AppSettings) -> Result<(), SettingsError>,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
@@ -467,9 +536,29 @@ impl SettingsOwner {
         state
             .sections
             .record(&before.values, &snapshot.values, revision);
+        state
+            .runtime
+            .record(&before.values, &snapshot.values, revision);
+        if before.values.interface.font_size != snapshot.values.interface.font_size {
+            state.font_size_revision = revision;
+        }
+        if before.values.interface.chat_presentation != snapshot.values.interface.chat_presentation
+        {
+            state.chat_presentation_revision = revision;
+        }
         state.save_generation = generation;
         state.asr_policy_epoch = asr_policy_epoch;
         state.snapshot = Arc::clone(&snapshot);
+        let previous = &before.values.speech.asr;
+        let current = &snapshot.values.speech.asr;
+        if previous.audio_backend != current.audio_backend
+            || previous.device_id != current.device_id
+        {
+            // At most one increment per successful, overflow-checked settings revision.
+            self.asr_device.send_modify(|device| {
+                *device = AsrDeviceSnapshot::new(current, device.epoch + 1);
+            });
+        }
         self.updates.send_replace(Arc::clone(&snapshot));
         self.save.notify_one();
         Ok(snapshot)
@@ -480,6 +569,7 @@ impl SettingsOwner {
         let mut snapshot = (*state.snapshot).clone();
         snapshot.closed = true;
         state.snapshot = Arc::new(snapshot);
+        self.asr_device.send_modify(|device| device.closed = true);
         self.updates.send_replace(Arc::clone(&state.snapshot));
     }
 }
@@ -519,6 +609,8 @@ impl SettingsLifecycle {
             persistence: PersistenceState::Pending,
         });
         let (updates, _) = watch::channel(Arc::clone(&snapshot));
+        let (asr_device, _) =
+            watch::channel(AsrDeviceSnapshot::new(&snapshot.values.speech.asr, 0));
         Ok(Self {
             owner: Arc::new(SettingsOwner {
                 state: Mutex::new(State {
@@ -526,12 +618,16 @@ impl SettingsLifecycle {
                     atomic_revision: None,
                     initial_revision: stored.revision,
                     sections: Default::default(),
+                    runtime: Default::default(),
+                    font_size_revision: stored.revision,
+                    chat_presentation_revision: stored.revision,
                     snapshot,
                     closed: false,
                     save_generation: 0,
                     asr_policy_epoch: 0,
                 }),
                 updates,
+                asr_device,
                 save: Notify::new(),
             }),
             repository: config.repository,
@@ -932,7 +1028,7 @@ mod tests {
             .unwrap();
         assert!(
             owner
-                .commit_rvc_selection(Some(&a), None, Some(rvc.clone()), rvc.clone(), None)
+                .commit_rvc_selection(snapshot.revision, None, &rvc, None)
                 .is_err()
         );
         lifecycle.persist().await.unwrap();
@@ -958,14 +1054,15 @@ mod tests {
             backend: crate::ai_contract::NativeBackend::Cpu,
             gpu: None,
         };
+        let revision = lifecycle.owner.snapshot_all().unwrap().revision;
         lifecycle
             .owner
-            .commit_rvc_selection(None, None, None, model.clone(), Some(preference))
+            .commit_rvc_selection(revision, None, &model, Some(preference))
             .unwrap();
         assert!(
             lifecycle
                 .owner
-                .commit_rvc_selection(None, None, None, model.clone(), None)
+                .commit_rvc_selection(revision, None, &model, None)
                 .is_err()
         );
         lifecycle.persist().await.unwrap();

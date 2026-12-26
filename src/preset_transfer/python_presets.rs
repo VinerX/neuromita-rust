@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{self, Write},
+    fs, io,
     path::Path,
 };
 
@@ -295,17 +294,18 @@ impl PythonPresetStage {
     ) -> Result<(), PythonPresetStageError> {
         schemas.require_representable()?;
         schemas.verify_unchanged()?;
-        self.stage_new_directory_inner(destination, Some(schemas))
+        self.stage_new_directory_inner(destination, Some(schemas), crate::portable::space::require)
     }
 
     pub fn stage_new_directory(&self, destination: &Path) -> Result<(), PythonPresetStageError> {
-        self.stage_new_directory_inner(destination, None)
+        self.stage_new_directory_inner(destination, None, crate::portable::space::require)
     }
 
     fn stage_new_directory_inner(
         &self,
         destination: &Path,
         schema_review: Option<&PythonSchemaDirectoryReview>,
+        preflight: impl FnOnce(&Path, u64) -> io::Result<()>,
     ) -> Result<(), PythonPresetStageError> {
         if self.preview.blocked_count() != 0 {
             return Err(PythonPresetStageError::Blocked(
@@ -326,56 +326,33 @@ impl PythonPresetStage {
         if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
             return Err(PythonPresetStageError::UnsafeDestination);
         }
-        let sibling = destination.with_file_name(format!(
-            ".python-presets-stage-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        crate::portable::create_private_directory(&sibling)?;
-        let result = (|| -> Result<(), PythonPresetStageError> {
-            for (name, bytes) in &self.files {
-                let mut options = fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options.open(sibling.join(name))?;
-                file.write_all(bytes)?;
-                file.sync_all()?;
-            }
-            if let Some(review) = schema_review {
-                let bytes = serde_json::to_vec_pretty(review).map_err(|_| {
-                    PythonPresetStageError::Invalid("cannot encode schema source inventory".into())
-                })?;
-                let mut options = fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options.open(sibling.join("python-source-schema-inventory.json"))?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-                review.verify_unchanged()?;
-            }
-            #[cfg(unix)]
-            fs::File::open(&sibling)?.sync_all()?;
-            if symlink_or_exists(destination) {
-                return Err(PythonPresetStageError::UnsafeDestination);
-            }
-            fs::rename(&sibling, destination)?;
-            #[cfg(unix)]
-            fs::File::open(parent)
-                .and_then(|file| file.sync_all())
-                .map_err(PythonPresetStageError::PublishedButNotSynced)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&sibling);
+        let inventory = schema_review
+            .map(serde_json::to_vec_pretty)
+            .transpose()
+            .map_err(|_| {
+                PythonPresetStageError::Invalid("cannot encode schema source inventory".into())
+            })?;
+        let required = crate::portable::space::total(
+            self.files
+                .iter()
+                .map(|(_, bytes)| bytes.len() as u64)
+                .chain(inventory.iter().map(|bytes| bytes.len() as u64)),
+        )?;
+        preflight(parent, required)?;
+        let stage = super::directory::Stage::create(destination)?;
+        for (name, bytes) in &self.files {
+            crate::portable::file_publication::write_new_private(&stage.path().join(name), bytes)?;
         }
-        result
+        if let Some(bytes) = inventory {
+            crate::portable::file_publication::write_new_private(
+                &stage.path().join("python-source-schema-inventory.json"),
+                &bytes,
+            )?;
+        }
+        if let Some(review) = schema_review {
+            review.verify_unchanged()?;
+        }
+        stage.publish()
     }
 }
 
@@ -396,4 +373,47 @@ pub(super) fn parse_credentials(
 
 fn symlink_or_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset_transfer::fixtures::{Root, fixture_input};
+
+    #[test]
+    fn stage_preflight_includes_review_sources_and_schema_inventory() {
+        let root = Root::new();
+        let destination = root.path().join("review");
+        let schemas =
+            PythonSchemaDirectoryReview::inspect(&root.path().join("APIModelSchemas")).unwrap();
+        let (presets, templates) = fixture_input(18);
+        let (stage, _) = PythonPresetStage::prepare(&presets, &templates)
+            .unwrap()
+            .with_preferences(br#"{"LAST_API_PRESET_ID":18}"#)
+            .unwrap();
+        let inventory = serde_json::to_vec_pretty(&schemas).unwrap();
+        let size = stage
+            .files
+            .iter()
+            .map(|(_, bytes)| bytes.len())
+            .sum::<usize>()
+            + inventory.len();
+        let result = stage.stage_new_directory_inner(&destination, Some(&schemas), |dir, bytes| {
+            assert_eq!(dir, root.path());
+            assert_eq!(bytes, size as u64);
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+            crate::portable::space::check(bytes, bytes - 1)
+        });
+        assert!(
+            matches!(result, Err(PythonPresetStageError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        stage
+            .stage_new_directory_with_schemas(&destination, &schemas)
+            .unwrap();
+        assert_eq!(
+            fs::read(destination.join("python-source-schema-inventory.json")).unwrap(),
+            inventory
+        );
+    }
 }

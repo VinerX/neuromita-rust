@@ -92,8 +92,9 @@ async fn native_sandbox_graph_requires_live_topic_across_reselection_and_restart
     };
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
+    let profile = native_profile(&db);
     for pass in 0..2 {
-        let mut game = start_native(&db).await;
+        let mut game = start_profile(&db, profile.clone(), None).await;
         let actor = CharacterId::Kind;
         if pass == 0 {
             let owner = CharacterApi::get(actor).unwrap();
@@ -177,6 +178,13 @@ async fn native_sandbox_graph_requires_live_topic_across_reselection_and_restart
 async fn native_pair_ready_on_repeated_startup() {
     use neuromita::ai_runtime::{AiService, runtime_status::RuntimePhase};
     let _lock = TEST_LOCK.lock().await;
+    let _startup_trace = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("neuromita::diagnostics::startup=debug")
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .finish(),
+    );
     let db = Database::new();
     let profile = native_profile(&db);
     for pass in 0..3 {

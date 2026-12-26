@@ -1,15 +1,13 @@
 use super::contracts::*;
 use neuromita::{
-    character::CharacterId,
     presentation::{ChatScope, ConversationChange, ConversationChangePreview, GuiPresenter},
     request::{CancelResult, RequestId, TimelineFence},
-    timeline::{ContextAnchor, selection::TimelineSelection},
 };
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
 
 struct PendingChange {
-    ticket: Option<Uuid>,
+    ticket: Uuid,
     origin: ChatOrigin,
     preview: ConversationChangePreview,
 }
@@ -53,7 +51,7 @@ impl<'a> ConversationTasks<'a> {
 
     fn take_pending(
         &mut self,
-        ticket: Option<Uuid>,
+        ticket: Uuid,
         origin: ChatOrigin,
     ) -> Option<ConversationChangePreview> {
         if self
@@ -64,60 +62,6 @@ impl<'a> ConversationTasks<'a> {
             self.pending.take().map(|pending| pending.preview)
         } else {
             None
-        }
-    }
-
-    pub(super) async fn preview(
-        &mut self,
-        origin: ChatOrigin,
-        operation: ConversationChange,
-        publish: &impl Fn(Update),
-    ) {
-        if self.group_busy() {
-            publish(Update::Confirmation(origin, None));
-            publish(Update::ConversationError(
-                origin,
-                "Wait for the group turn to finish".into(),
-            ));
-            return;
-        }
-        if !self.accepts(origin) {
-            return;
-        }
-        self.pending = None;
-        let scope = self.api.selection.scope();
-        let result = if scope.roster.is_group() {
-            match self.api.conversation.current_fence() {
-                Ok(fence) => {
-                    self.api
-                        .conversation
-                        .preview_scope_change(scope, fence, operation)
-                        .await
-                }
-                Err(_) => Err(neuromita::presentation::ConversationError::TimelineUnavailable),
-            }
-        } else {
-            self.api
-                .conversation
-                .preview_change(origin.character, operation)
-                .await
-        };
-        match result {
-            Ok(preview) => {
-                publish(Update::Confirmation(
-                    origin,
-                    Some((preview.operation(), preview.message_count())),
-                ));
-                self.pending = Some(PendingChange {
-                    ticket: None,
-                    origin,
-                    preview,
-                });
-            }
-            Err(error) => {
-                publish(Update::Confirmation(origin, None));
-                publish(Update::ConversationError(origin, error.to_string()));
-            }
         }
     }
 
@@ -148,7 +92,7 @@ impl<'a> ConversationTasks<'a> {
                 Ok(preview) if self.api.selection.snapshot() == expected => {
                     let summary = (preview.operation(), preview.message_count());
                     self.pending = Some(PendingChange {
-                        ticket: Some(ticket),
+                        ticket,
                         origin,
                         preview,
                     });
@@ -169,7 +113,7 @@ impl<'a> ConversationTasks<'a> {
         confirm: bool,
         publish: &impl Fn(Update),
     ) {
-        let result = match self.take_pending(Some(ticket), origin) {
+        let result = match self.take_pending(ticket, origin) {
             Some(_) if !confirm => Ok(()),
             Some(_) if self.api.selection.snapshot() != origin.selection() => {
                 Err("Chat selection changed before confirmation".into())
@@ -184,24 +128,6 @@ impl<'a> ConversationTasks<'a> {
             None => Err("Conversation preview is no longer available".into()),
         };
         publish(Update::ChangeDecisionReceipt(ticket, origin, result));
-    }
-
-    pub(super) fn confirm(&mut self, origin: ChatOrigin, publish: &impl Fn(Update)) {
-        if self.accepts(origin)
-            && self.api.selection.snapshot() == origin.selection()
-            && let Some(preview) = self.take_pending(None, origin)
-        {
-            if let Err(error) = self.api.conversation.apply_change(preview) {
-                publish(Update::ConversationError(origin, error.to_string()));
-            }
-            publish(Update::Confirmation(origin, None));
-        }
-    }
-
-    pub(super) fn abort(&mut self, origin: ChatOrigin, publish: &impl Fn(Update)) {
-        if self.take_pending(None, origin).is_some() {
-            publish(Update::Confirmation(origin, None));
-        }
     }
 
     #[cfg(feature = "rune-ui")]
@@ -272,29 +198,11 @@ impl<'a> ConversationTasks<'a> {
         ));
     }
 
-    pub(super) fn diagnostics(&mut self, origin: ChatOrigin, publish: &impl Fn(Update)) {
-        if self.accepts(origin) && self.api.selection.snapshot() == origin.selection() {
-            let text = match self
-                .api
-                .conversation
-                .current_diagnostic_view(origin.character)
-                .map(|view| serde_json::to_string_pretty(&view))
-                .transpose()
-            {
-                Ok(Some(text)) => text,
-                Ok(None) => "No retained request trace".into(),
-                Err(error) => format!("Cannot export request diagnostics: {error}"),
-            };
-            if self.api.selection.snapshot() == origin.selection() {
-                publish(Update::Diagnostics(origin, text));
-            }
-        }
-    }
-
+    #[cfg(test)]
     pub(super) async fn select(
         &mut self,
         origin: ChatOrigin,
-        new_character: CharacterId,
+        new_character: neuromita::character::CharacterId,
         publish: &impl Fn(Update),
     ) {
         let expected = origin.selection();
@@ -331,43 +239,6 @@ impl<'a> ConversationTasks<'a> {
         let expected = origin.selection();
         if let Err(error) = self.api.speech_chat.cancel_group(expected, attempt).await {
             publish(Update::GroupActionError(origin, attempt, error));
-        }
-    }
-
-    pub(super) async fn load_older(
-        &mut self,
-        origin: ChatOrigin,
-        ticket: u64,
-        at: ContextAnchor,
-        expected: TimelineSelection,
-        offset: usize,
-        publish: &impl Fn(Update),
-    ) {
-        if !self.accepts(origin) {
-            return;
-        }
-        let page = self
-            .api
-            .conversation
-            .history_page(origin.character, at, expected, offset)
-            .await
-            .map_err(|error| error.to_string());
-        publish(Update::OlderPage(origin, ticket, page));
-    }
-
-    pub(super) async fn draft_changed(
-        &mut self,
-        origin: ChatOrigin,
-        text: String,
-        publish: &impl Fn(Update),
-    ) {
-        if let Err(error) = self
-            .api
-            .speech_chat
-            .set_draft(origin.selection(), text)
-            .await
-        {
-            publish(Update::ChatError(origin, error));
         }
     }
 
@@ -472,27 +343,6 @@ impl<'a> ConversationTasks<'a> {
         }
     }
 
-    async fn submit(
-        &self,
-        origin: ChatOrigin,
-        text: String,
-        file: Option<&Path>,
-        stale: &str,
-    ) -> Result<(), String> {
-        if !self.accepts(origin) {
-            return Err(stale.into());
-        }
-        match file {
-            Some(path) => self
-                .api
-                .speech_chat
-                .attach_file(origin.selection(), text, path)
-                .await
-                .map(|_| ()),
-            None => self.api.speech_chat.send(origin.selection(), text).await,
-        }
-    }
-
     #[cfg(feature = "rune-ui")]
     pub(super) async fn submit_chat(
         &mut self,
@@ -501,68 +351,19 @@ impl<'a> ConversationTasks<'a> {
         submission: ChatSubmission,
         publish: &impl Fn(Update),
     ) {
-        let result = match submission {
-            ChatSubmission::Text(text) => {
-                self.submit(
-                    origin,
-                    text,
-                    None,
-                    "Chat selection changed before submission",
-                )
-                .await
-            }
-            ChatSubmission::File(text, source) => {
-                self.submit(
-                    origin,
-                    text,
-                    Some(Path::new(&source)),
-                    "Chat selection changed before submission",
-                )
-                .await
+        let result = if !self.accepts(origin) {
+            Err("Chat selection changed before submission".into())
+        } else {
+            let chat = &self.api.speech_chat;
+            match submission {
+                ChatSubmission::Text(text) => chat.send(origin.selection(), text).await,
+                ChatSubmission::File(text, source) => chat
+                    .attach_file(origin.selection(), text, Path::new(&source))
+                    .await
+                    .map(|_| ()),
             }
         };
         publish(Update::ChatReceipt(ticket, origin, result));
-    }
-
-    pub(super) async fn send(
-        &mut self,
-        origin: ChatOrigin,
-        text: String,
-        publish: &impl Fn(Update),
-    ) {
-        match self
-            .submit(
-                origin,
-                text.clone(),
-                None,
-                "Chat selection changed before send",
-            )
-            .await
-        {
-            Ok(()) => publish(Update::Sent(origin, text)),
-            Err(error) => publish(Update::ChatError(origin, error)),
-        }
-    }
-
-    pub(super) async fn attach_file(
-        &mut self,
-        origin: ChatOrigin,
-        text: String,
-        source: String,
-        publish: &impl Fn(Update),
-    ) {
-        match self
-            .submit(
-                origin,
-                text.clone(),
-                Some(Path::new(&source)),
-                "Chat selection changed before attachment",
-            )
-            .await
-        {
-            Ok(()) => publish(Update::FileAttached(origin, text, source)),
-            Err(error) => publish(Update::ChatError(origin, error)),
-        }
     }
 }
 
@@ -571,6 +372,7 @@ mod tests {
     use super::*;
     use neuromita::{
         app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
+        character::CharacterId,
         generation::{
             GenerationPreset, GenerationProvider, ProviderTemplate, ResponseGenerator,
             gemini::{GeminiProvider, GeminiTemplate, GenerationSettings},

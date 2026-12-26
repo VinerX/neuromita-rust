@@ -19,7 +19,7 @@ use neuromita::{
     },
     settings::{
         AppSettings, DocumentGenerationSettings, JsonSettingsRepository, SettingsApi,
-        SettingsConfig, SettingsError, SettingsRepository, SettingsSource,
+        SettingsConfig, SettingsError, SettingsRepository, SettingsSource, VoiceSettings, Volume,
     },
 };
 use tokio::{
@@ -114,14 +114,18 @@ async fn generated(
     assert!(text.contains(expected), "missing {expected} in {text}");
     assert!(text.contains("source_sha256") && text.contains("chunk_index"));
     call.reply.send("verified".into()).unwrap();
-    assert!(matches!(
-        timeout(Duration::from_secs(8), handle.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        RequestState::Finished(RequestOutcome::Success(_))
-    ));
+    let response = timeout(Duration::from_secs(8), handle.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            response.state,
+            RequestState::Finished(RequestOutcome::Success(_))
+        ),
+        "document reply failed: {:?}",
+        response.state
+    );
 }
 
 async fn rejected_before_provider(
@@ -181,7 +185,16 @@ async fn persistent_document_revisions_survive_restart_and_fail_closed_until_exp
     let first_revision = SettingsApi::snapshot::<DocumentGenerationSettings>()
         .unwrap()
         .revision;
+    let voice = SettingsApi::edit::<VoiceSettings>(|s| {
+        s.volume = Volume::new(if s.volume.get() == 37 { 38 } else { 37 }).unwrap();
+    })
+    .unwrap();
+    assert!(voice.revision > first_revision);
     let first = DocumentRevisionApi::activate(&v1, first_revision).unwrap();
+    assert_eq!(
+        SettingsApi::snapshot::<VoiceSettings>().unwrap().value,
+        voice.value
+    );
     let both = DocumentRevisionApi::activate(&kind, first.revision).unwrap();
     SettingsApi::flush().await.unwrap();
     let saved = repo.load().unwrap();
@@ -260,6 +273,7 @@ async fn persistent_document_revisions_survive_restart_and_fail_closed_until_exp
         DocumentRevisionStatus::Ready { settings_revision, revision } if settings_revision == repaired.revision && revision == v2
     ));
     assert_eq!(repo.load().unwrap().revision, repaired.revision);
+
     std::fs::write(&v2.index, b"not-json").unwrap();
     assert!(matches!(
         DocumentRevisionApi::inspect(CharacterId::Crazy).unwrap(),
@@ -296,6 +310,18 @@ async fn persistent_document_revisions_survive_restart_and_fail_closed_until_exp
         } if settings_revision == repaired.revision
     ));
     assert_eq!(repo.load().unwrap().revision, repaired.revision);
+    SettingsApi::edit::<VoiceSettings>(|s| s.in_launcher = !s.in_launcher).unwrap();
+    let off = DocumentRevisionApi::deactivate(CharacterId::Crazy, repaired.revision).unwrap();
+    assert!(!off.value.sources.contains_key(&CharacterId::Crazy));
+    assert!(off.value.sources.contains_key(&CharacterId::Kind));
+    assert!(matches!(
+        DocumentRevisionApi::deactivate(CharacterId::Kind, repaired.revision),
+        Err(
+            neuromita::document_revision::DocumentRevisionError::Settings(
+                SettingsError::Conflict { .. }
+            )
+        )
+    ));
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }

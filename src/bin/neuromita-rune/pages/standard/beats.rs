@@ -1,5 +1,5 @@
 //! Presentation of the shared GameLink DSP cache and explicit music scope.
-use super::{State, button, local, note, sk};
+use super::{State, button, i18n, sk};
 use crate::desktop::features::beat_cache::Action;
 use neuromita::settings::BeatSettings;
 use rune::{El, col, row};
@@ -13,16 +13,15 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
     let scope = ui.scope;
     let folder_scope = ui.folder_scope;
     let section = ui.section;
-    let title = local(
-        s,
+    let title = s.t(i18n(
+        "rune.standard.beats.enable-beat-synchronization",
         "Синхронизация покачивания от бита",
-        "Enable beat synchronization",
-    );
+    ));
     let current = v
         .media_root
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| local(s, "Не выбрана", "Not selected"));
+        .unwrap_or_else(|| s.t(i18n("rune.standard.not-selected", "Не выбрана")));
     let mut body = col()
         .w_full()
         .gap(8.0)
@@ -48,16 +47,21 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
                 )),
         )
         .child(sk::value_row(
-            local(s, "Режим обработки", "Processing backend"),
+            s.t(i18n(
+                "rune.standard.beats.processing-backend",
+                "Режим обработки",
+            )),
             "DSP (WAV)".into(),
         ))
-        .child(note(
-            s,
+        .child(sk::hint(s.t(i18n(
+            "rune.standard.beats.auto-description",
             "Auto использует нативный DSP. Beat This и Librosa пока не подключены.",
-            "Auto uses native DSP. Beat This and Librosa are not connected.",
-        ))
+        ))))
         .child(sk::value_row(
-            local(s, "Музыкальная папка", "Music directory"),
+            s.t(i18n(
+                "rune.standard.beats.music-directory",
+                "Музыкальная папка",
+            )),
             current,
         ))
         .child(
@@ -67,7 +71,7 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
                 .child(
                     sk::button_enabled(
                         "beats-folder",
-                        local(s, "Выбрать папку", "Choose folder"),
+                        s.t(i18n("rune.standard.beats.choose-folder", "Выбрать папку")),
                         None,
                         false,
                         editable && !ui.folder_pending,
@@ -81,7 +85,7 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
                 .child(button(
                     s,
                     "beats-clear",
-                    local(s, "Сбросить", "Clear"),
+                    s.t(i18n("rune.standard.beats.clear", "Сбросить")),
                     editable && v.media_root.is_some(),
                     move |s| s.beat_action(scope, Action::Clear),
                 )),
@@ -96,28 +100,40 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
     let mut cache = col().w_full().gap(8.0);
     if let Some(Ok(view)) = ui.view {
         let status = if view.enabled != v.enabled || view.media_root != v.media_root {
-            local(s, "Обновите статус", "Refresh status")
+            s.t(i18n(
+                "rune.standard.beats.refresh-status",
+                "Обновите статус",
+            ))
         } else if view.ready {
-            local(s, "Готов", "Ready")
+            s.t(i18n("rune.standard.beats.ready", "Готов"))
         } else if v.enabled {
-            local(s, "Папка недоступна", "Directory unavailable")
+            s.t(i18n(
+                "rune.standard.beats.directory-unavailable",
+                "Папка недоступна",
+            ))
         } else {
-            local(s, "Выключено", "Disabled")
+            s.t(super::strings::settings_off())
         };
         cache = cache
-            .child(sk::value_row(local(s, "Статус", "Status"), status))
             .child(sk::value_row(
-                local(s, "Записей в кеше", "Cache entries"),
+                s.t(i18n("rune.standard.beats.status", "Статус")),
+                status,
+            ))
+            .child(sk::value_row(
+                s.t(i18n("rune.standard.beats.cache-entries", "Записей в кеше")),
                 view.stats.entries.to_string(),
             ))
             .child(sk::value_row(
-                local(s, "Размер кеша", "Cache size"),
+                s.t(i18n("rune.standard.beats.cache-size", "Размер кеша")),
                 format!("{:.1} KiB", view.stats.bytes as f64 / 1024.0),
             ));
         cache = cache.child(
             sk::button_enabled(
                 "beats-cache-open",
-                local(s, "Открыть папку кеша", "Open cache folder"),
+                s.t(i18n(
+                    "rune.standard.beats.open-cache-folder",
+                    "Открыть папку кеша",
+                )),
                 None,
                 false,
                 live && !busy && !ui.cache_folder_pending,
@@ -131,11 +147,10 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
     } else if let Some(Err(e)) = ui.view {
         cache = cache.child(sk::hint(e.clone()));
     } else {
-        cache = cache.child(note(
-            s,
+        cache = cache.child(sk::hint(s.t(i18n(
+            "rune.standard.beats.cache-unavailable",
             "Статистика ещё не получена.",
-            "Cache status has not been loaded.",
-        ));
+        ))));
     }
     cache = cache.child(
         row()
@@ -144,14 +159,17 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
             .child(button(
                 s,
                 "beats-refresh",
-                local(s, "Обновить", "Refresh"),
+                s.t(i18n("rune.standard.beats.refresh", "Обновить")),
                 live && !busy,
                 move |s| s.beat_action(scope, Action::Refresh),
             ))
             .child(button(
                 s,
                 "beats-index",
-                local(s, "Индексировать WAV", "Index WAV files"),
+                s.t(i18n(
+                    "rune.standard.beats.index-wav-files",
+                    "Индексировать WAV",
+                )),
                 live && editable && v.enabled && !busy,
                 move |s| s.beat_action(scope, Action::Index),
             )),
@@ -161,9 +179,9 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
             s,
             "beats-cancel",
             if ui.cancelling {
-                local(s, "Отмена…", "Cancelling…")
+                s.t(i18n("rune.standard.beats.cancelling", "Отмена…"))
             } else {
-                local(s, "Отменить", "Cancel")
+                s.t(i18n("rune.standard.beats.cancel", "Отменить"))
             },
             live && !ui.cancelling,
             move |s| s.beat_action(scope, Action::Cancel(ticket)),
@@ -176,11 +194,10 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
                 .gap(10.0)
                 .items_center()
                 .child(
-                    sk::ink(local(
-                        s,
+                    sk::ink(s.t(i18n(
+                        "rune.standard.beats.processed-hits-generated-failed",
                         "Обработано / из кеша / новых / ошибок",
-                        "Processed / hits / generated / failed",
-                    ))
+                    )))
                     .grow(1.0)
                     .wrap(),
                 )
@@ -194,16 +211,22 @@ pub(super) fn view(s: &State, v: &BeatSettings) -> El {
     }
     if let Some(result) = ui.result {
         cache = cache.child(sk::hint(match result {
-            Ok(_) => local(s, "Индексирование завершено", "Indexing completed"),
+            Ok(_) => s.t(i18n(
+                "rune.standard.beats.indexing-completed",
+                "Индексирование завершено",
+            )),
             Err(e) => e.clone(),
         }));
     }
-    cache=cache.child(note(s,"Индексируются только WAV внутри выбранной папки. Готовые записи переиспользуются; кеш не удаляется.","Only WAV files inside the selected directory are indexed. Existing entries are reused; the cache is not deleted."));
+    cache=cache.child(sk::hint(s.t(i18n("rune.standard.beats.wav-only", "Индексируются только WAV внутри выбранной папки. Готовые записи переиспользуются; кеш не удаляется."))));
     body = body.child(super::section(
         s,
         "beats-cache",
-        local(s, "Кеш", "Cache"),
-        local(s, "Статистика и индексирование", "Statistics and indexing"),
+        s.t(i18n("rune.standard.beats.cache", "Кеш")),
+        s.t(i18n(
+            "rune.standard.beats.statistics-and-indexing",
+            "Статистика и индексирование",
+        )),
         '\u{f07b}',
         true,
         cache,

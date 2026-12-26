@@ -7,14 +7,8 @@ use super::super::{
     features::gallery::Action,
     gallery_state::{GalleryIntent, GalleryRead},
 };
+use neuromita::localization::i18n;
 use rune::{El, ScrollSpec, SurfaceFit, col, el, row};
-fn local(s: &State, ru: &str, en: &str) -> String {
-    if s.locale.as_str() == "ru" {
-        ru.into()
-    } else {
-        en.into()
-    }
-}
 fn picture(s: &State, image: &rune::Image) -> El {
     let p = el()
         .w_full()
@@ -23,13 +17,13 @@ fn picture(s: &State, image: &rune::Image) -> El {
         .clip_rounded(8.0)
         .fill(c(CONTROL));
     if image.error().is_some() {
-        p.center().child(body(local(
-            s,
+        p.center().child(body(s.t(i18n(
+            "rune.library.gallery.image-error",
             "Не удалось прочитать изображение",
-            "Image could not be decoded",
-        )))
+        ))))
     } else if !image.is_ready() {
-        p.center().child(body(local(s, "Загрузка…", "Loading…")))
+        p.center()
+            .child(body(s.t(i18n("rune.library.gallery.loading", "Загрузка…"))))
     } else {
         p.pixels_fit(image.pixels(), SurfaceFit::Fit)
     }
@@ -38,7 +32,12 @@ fn metadata(s: &State, photo: &super::super::gallery_state::Photo, image: &rune:
     let dimensions = image
         .size()
         .map(|[w, h]| format!("{w} × {h} px"))
-        .unwrap_or_else(|| local(s, "Размер неизвестен", "Dimensions unavailable"));
+        .unwrap_or_else(|| {
+            s.t(i18n(
+                "rune.library.gallery.dimensions-unknown",
+                "Размер неизвестен",
+            ))
+        });
     let date = if photo.modified == std::time::SystemTime::UNIX_EPOCH {
         "—".into()
     } else {
@@ -49,7 +48,7 @@ fn metadata(s: &State, photo: &super::super::gallery_state::Photo, image: &rune:
     format!(
         "{dimensions} · {:.1} KiB · {}: {date}",
         photo.bytes as f64 / 1024.0,
-        local(s, "Изменён", "Modified")
+        s.t(i18n("rune.library.gallery.modified", "Изменён"))
     )
 }
 fn preview(s: &State, u: &GalleryRead<'_>, image: &rune::Image) -> El {
@@ -61,10 +60,10 @@ fn preview(s: &State, u: &GalleryRead<'_>, image: &rune::Image) -> El {
         )
         .grows(true)
         .labels(
-            local(s, "Увеличить", "Zoom in"),
-            local(s, "Уменьшить", "Zoom out"),
-            local(s, "Вписать", "Fit"),
-            local(s, "Масштаб", "Zoom controls"),
+            s.t(i18n("rune.library.gallery.zoom-in", "Увеличить")),
+            s.t(i18n("rune.library.gallery.zoom-out", "Уменьшить")),
+            s.t(i18n("rune.library.gallery.fit", "Вписать")),
+            s.t(i18n("rune.library.gallery.zoom-controls", "Масштаб")),
         )
         .build(
             u.zoom,
@@ -101,7 +100,10 @@ pub fn view(s: &State) -> El {
             header(
                 s,
                 Page::Gallery,
-                local(s, "Снимки, сохранённые в игре", "Photos saved in the game"),
+                s.t(i18n(
+                    "rune.library.gallery.subtitle",
+                    "Снимки, сохранённые в игре",
+                )),
             )
             .grow(1.0)
             .min_w(0.0),
@@ -109,7 +111,7 @@ pub fn view(s: &State) -> El {
         .child(
             button(
                 "gallery-refresh",
-                local(s, "Обновить", "Refresh"),
+                s.t(i18n("rune.refresh", "Обновить")),
                 std::convert::identity,
             )
             .disabled(u.loading || folder.is_none())
@@ -121,7 +123,7 @@ pub fn view(s: &State) -> El {
         .child(
             button(
                 "gallery-folder",
-                local(s, "Открыть папку", "Open folder"),
+                s.t(i18n("rune.library.gallery.open-folder", "Открыть папку")),
                 std::convert::identity,
             )
             .disabled(folder.is_none() || u.folder_pending)
@@ -166,7 +168,7 @@ pub fn view(s: &State) -> El {
                     .child(
                         button(
                             "gallery-back",
-                            local(s, "Назад", "Back"),
+                            s.t(i18n("rune.guide.prev", "Назад")),
                             std::convert::identity,
                         )
                         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -210,7 +212,7 @@ pub fn view(s: &State) -> El {
                     .child(
                         button(
                             "gallery-open-file",
-                            local(s, "Открыть файл", "Open file"),
+                            s.t(i18n("rune.library.gallery.open-file", "Открыть файл")),
                             std::convert::identity,
                         )
                         .disabled(photo.is_none())
@@ -238,7 +240,8 @@ pub fn view(s: &State) -> El {
             .items_center()
             .child(
                 label(
-                    format!("{}: {count}", local(s, "Снимки", "Photos")),
+                    s.t(i18n("rune.library.gallery.photos-count", "Снимки: {count}")
+                        .arg("count", count.to_string())),
                     13.0,
                     600.0,
                     MUTED,
@@ -249,9 +252,9 @@ pub fn view(s: &State) -> El {
                 button(
                     "gallery-order",
                     if u.newest_first {
-                        local(s, "Сначала новые", "Newest first")
+                        s.t(i18n("rune.library.gallery.newest-first", "Сначала новые"))
                     } else {
-                        local(s, "Сначала старые", "Oldest first")
+                        s.t(i18n("rune.library.gallery.oldest-first", "Сначала старые"))
                     },
                     std::convert::identity,
                 )
@@ -303,13 +306,12 @@ pub fn view(s: &State) -> El {
     let body = match u.scan_error {
         Some(e) => label(e, 13.0, 400.0, DANGER).wrap(),
         None if count == 0 => panel().padding(24.0).child(body(if u.loading {
-            local(s, "Поиск снимков…", "Scanning photos…")
+            s.t(i18n("rune.library.gallery.scanning", "Поиск снимков…"))
         } else {
-            local(
-                s,
+            s.t(i18n(
+                "rune.library.gallery.empty",
                 "Здесь появятся снимки, сделанные в Unity.",
-                "Photos taken in Unity will appear here.",
-            )
+            ))
         })),
         _ => grid,
     };

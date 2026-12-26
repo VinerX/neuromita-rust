@@ -238,6 +238,9 @@ impl DatasetFeature {
     pub fn busy(&self) -> bool {
         self.operation.is_some()
     }
+    pub fn exporting(&self) -> bool {
+        matches!(self.operation, Some(DatasetOperation::Export(_)))
+    }
     pub fn folder_pending(&self) -> bool {
         self.folder.is_some()
     }

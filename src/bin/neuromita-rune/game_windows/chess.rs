@@ -1,5 +1,5 @@
 use super::super::theme::*;
-use super::{GameWindow, Intent, button, local, note, sk};
+use super::{GameWindow, Intent, button, sk};
 use neuromita::{
     character::character_definition,
     games::chess::{ChessDifficulty, ChessResult, ChessSide},
@@ -21,7 +21,7 @@ pub(super) fn view(s: &GameWindow) -> El {
         body = body
             .child(
                 sk::value_row(
-                    local(s, "Персонаж", "Character"),
+                    s.t(i18n("rune.chess.character", "Персонаж")),
                     s.t(character_definition(id).name),
                 )
                 .key("chess-character"),
@@ -103,27 +103,29 @@ pub(super) fn view(s: &GameWindow) -> El {
     }
     if !s.policy().start && s.policy().ready {
         body = body.child(
-            note(
-                s,
+            sk::hint(s.t(i18n(
+                "rune.chess.new-matches-are-blocked-by",
                 "Новые партии запрещены настройками игр.",
-                "New matches are blocked by game settings.",
-            )
+            )))
             .key("chess-policy"),
         );
     }
     if blocked {
         body = body.child(
-            note(
-                s,
+            sk::hint(s.t(i18n(
+                "rune.chess.close-this-character-s-sea",
                 "Сначала завершите партию в морской бой этого персонажа.",
-                "Close this character’s Sea Battle match first.",
-            )
+            )))
             .key("chess-blocked-by-sea"),
         );
     }
     if u.window().busy() {
         body = body.child(
-            note(s, "Ожидание владельца игры…", "Waiting for game owner…").key("chess-pending"),
+            sk::hint(s.t(i18n(
+                "rune.chess.waiting-for-game-owner",
+                "Ожидание владельца игры…",
+            )))
+            .key("chess-pending"),
         );
     }
     if let Some(e) = u.window().error() {

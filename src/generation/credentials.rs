@@ -206,10 +206,10 @@ impl<'a> CredentialEdit<'a> {
         &self,
         reference: &CredentialReference,
     ) -> Result<String, PresetCatalogError> {
-        if let CredentialReference::Local(name) = reference {
-            if let Some((_, value)) = self.staged.iter().find(|(candidate, _)| candidate == name) {
-                return Ok(value.expose().to_owned());
-            }
+        if let CredentialReference::Local(name) = reference
+            && let Some((_, value)) = self.staged.iter().find(|(candidate, _)| candidate == name)
+        {
+            return Ok(value.expose().to_owned());
         }
         self.backing.resolve(reference)
     }
@@ -242,7 +242,7 @@ impl ApplicationPresetCredentials {
                 "credential store exceeds bounds".into(),
             ));
         }
-        crate::portable::file_publication::atomic_replace_report(&self.path, &bytes)
+        crate::portable::file_publication::atomic_replace_private(&self.path, &bytes)
             .map_err(|_| PresetCatalogError::Storage("cannot save local credential store".into()))
     }
 
@@ -253,12 +253,11 @@ impl ApplicationPresetCredentials {
         };
         let before = values.len();
         values.retain(|name, _| !managed_name(name) || !remove(name));
-        if values.len() != before {
-            if let crate::portable::PublicationDurability::PublishedDurabilityUnconfirmed(reason) =
+        if values.len() != before
+            && let crate::portable::PublicationDurability::PublishedDurabilityUnconfirmed(reason) =
                 self.publish_local(&values)?
-            {
-                tracing::warn!(%reason, "managed credential retirement durability unconfirmed");
-            }
+        {
+            tracing::warn!(%reason, "managed credential retirement durability unconfirmed");
         }
         Ok(())
     }
@@ -414,7 +413,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 #[test]
-#[ignore = "host ACL probe: result depends on the Windows temporary profile permissions"]
+#[ignore = "host ACL probe requires Windows PowerShell"]
 fn windows_fixture_credential_store_has_no_broad_read_allow_entry() {
     // Use the real store and no real credential; inspect only this isolated profile.
     let profile = std::env::temp_dir().join(format!("neuromita-acl-{}", uuid::Uuid::new_v4()));
@@ -425,10 +424,17 @@ fn windows_fixture_credential_store_has_no_broad_read_allow_entry() {
         .store(&SecretKey::new("unusable-acl-fixture-value"))
         .unwrap();
     assert!(matches!(credential, CredentialReference::Local(_)));
+    store
+        .store(&SecretKey::new("other-acl-fixture-value"))
+        .unwrap();
+    assert_eq!(
+        store.resolve(&credential).unwrap(),
+        "unusable-acl-fixture-value"
+    );
     let probe = std::process::Command::new("powershell.exe")
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", r#"
           $ErrorActionPreference = 'Stop'
-          $acl = Get-Acl -LiteralPath $env:NEUROMITA_TEST_ACL_FILE
+          $acl = [IO.File]::GetAccessControl($env:NEUROMITA_TEST_ACL_FILE)
           $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
           $broad = @('S-1-1-0','S-1-5-7','S-1-5-11','S-1-5-32-545','S-1-5-32-546')
           $read = [Security.AccessControl.FileSystemRights]::ReadData
@@ -437,7 +443,9 @@ fn windows_fixture_credential_store_has_no_broad_read_allow_entry() {
             ($_.FileSystemRights -band $read) -ne 0
           })
           Write-Output "broad_read_allow_entries=$($matches.Count); inheritance_protected=$($acl.AreAccessRulesProtected)"
-          if ($matches.Count) { exit 3 }
+          $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          if ($matches.Count -or !$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+              $rules[0].IdentityReference -ne $me -or $rules[0].AccessControlType -ne 'Allow') { exit 3 }
         "#])
         .env("NEUROMITA_TEST_ACL_FILE", &path)
         .output();

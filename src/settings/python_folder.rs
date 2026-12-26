@@ -152,6 +152,18 @@ impl PythonFolderReview {
     }
 
     pub fn inspect(root: PathBuf, current: &SettingsSnapshot) -> Result<Self, SettingsError> {
+        let review = Self::inspect_with_catalog(root, current)?;
+        if review.imported.is_empty() {
+            return Err(invalid("No supported Python preferences found"));
+        }
+        Ok(review)
+    }
+
+    // A validated preset catalog can be the only portable part of a profile.
+    pub(crate) fn inspect_with_catalog(
+        root: PathBuf,
+        current: &SettingsSnapshot,
+    ) -> Result<Self, SettingsError> {
         let bytes = read(&root)?;
         let (mut review, _) = Self::prepare(root, current, bytes)?;
         if let Some(i) = review.imported.iter().position(|name| name == "AUDIO_BOT") {
@@ -166,7 +178,7 @@ impl PythonFolderReview {
         bytes: Vec<u8>,
     ) -> Result<(Self, AppSettings), SettingsError> {
         let plan = PythonSettingsMigration
-            .preview(
+            .preview_fields(
                 &bytes,
                 &StoredSettings {
                     revision: current.revision,

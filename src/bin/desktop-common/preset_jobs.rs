@@ -29,6 +29,11 @@ impl PresetJobs {
     pub(super) fn cancel(&mut self, ticket: u64) {
         self.checks.cancel(PresetProbeOperation(ticket));
     }
+    pub(super) fn shutdown(&mut self, publish: &impl Fn(Update)) {
+        if let Some(update) = self.checks.stop() {
+            publish(update);
+        }
+    }
     pub(super) fn busy(&self) -> bool {
         self.checks.busy()
     }

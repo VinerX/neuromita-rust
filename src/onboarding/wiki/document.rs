@@ -34,15 +34,14 @@ impl WikiDocument {
                 .chars()
                 .next()
                 .filter(|c| matches!(c, '\u{60}' | '~'))
+                && line.trim_start().chars().take_while(|c| *c == ch).count() >= 3
             {
-                if line.trim_start().chars().take_while(|c| *c == ch).count() >= 3 {
-                    if fence == Some(ch) {
-                        fence = None;
-                    } else if fence.is_none() {
-                        fence = Some(ch);
-                    }
-                    continue;
+                if fence == Some(ch) {
+                    fence = None;
+                } else if fence.is_none() {
+                    fence = Some(ch);
                 }
+                continue;
             }
             let count = line.bytes().take_while(|c| *c == b'#').count();
             if fence.is_some() || !(1..=6).contains(&count) {

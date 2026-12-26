@@ -380,12 +380,76 @@ async fn desktop_cannot_cross_pending_or_committed_hardcore_boundary() {
 }
 
 #[tokio::test]
+async fn desktop_audio_remains_readable_after_disconnect_for_slow_clients() {
+    use neuromita::{
+        audio::segment::SpeechSegment,
+        settings::{SettingsApi, VoiceSettings},
+        voice::{AudioArtifact, AudioFormat, VoiceFuture, VoiceOptions, VoiceProvider},
+    };
+    use std::{path::Path, sync::Arc};
+
+    struct Speech(Arc<[u8]>);
+    impl VoiceProvider for Speech {
+        fn synthesize(&self, text: Arc<str>, options: VoiceOptions) -> VoiceFuture<'_> {
+            assert_eq!(text.as_ref(), "slow reader");
+            assert_eq!(options.character, Some(CharacterId::Kind));
+            Box::pin(async {
+                Ok(AudioArtifact {
+                    format: AudioFormat::Wave,
+                    bytes: self.0.clone(),
+                })
+            })
+        }
+    }
+
+    let _lock = TEST_LOCK.lock().await;
+    let (mut cfg, mut calls) = setup();
+    let expected: Arc<[u8]> = SpeechSegment {
+        samples: vec![12i16; 320],
+    }
+    .as_wav()
+    .unwrap()
+    .into();
+    cfg.voice = Arc::new(Speech(expected.clone()));
+    let app = ApplicationLifecycle::start(cfg).await.unwrap();
+    crate::enable_fixture_tts();
+    SettingsApi::edit::<VoiceSettings>(|settings| settings.in_game = true).unwrap();
+    let mut overlay = Client::desktop(app.game_link().unwrap().address(), "Kind").await;
+    overlay.send(answer("Kind", "audio", "hello")).await;
+    let pending = overlay.update("audio", "PENDING").await;
+    let generated = timeout(WAIT, calls.recv()).await.unwrap().unwrap();
+    generated.reply.send("slow reader".into()).unwrap();
+    let audio = loop {
+        let frame = overlay.next().await;
+        assert_eq!(frame["uid"], pending["uid"]);
+        if frame["status"] == "VOICING" {
+            continue;
+        }
+        assert_eq!(frame["status"], "SUCCESS", "{frame}");
+        break frame["body"]["result"]["voiceover_path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    };
+    drop(overlay);
+    app.shutdown().await.unwrap();
+    let id = Uuid::parse_str(Path::new(&audio).file_stem().unwrap().to_str().unwrap()).unwrap();
+    let path = std::env::temp_dir()
+        .join("neuromita-unity-voice")
+        .join(format!("{id}.wav"));
+    assert_eq!(Path::new(&audio), path);
+    assert_eq!(std::fs::read(&path).unwrap(), expected.as_ref());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
 async fn voice_failure_preserves_text_and_desktop_permission_can_be_revoked() {
     use neuromita::settings::{GameLinkSettings, SettingsApi, VoiceSettings};
     let _lock = TEST_LOCK.lock().await;
     let (cfg, mut calls) = setup();
     let app = ApplicationLifecycle::start(cfg).await.unwrap();
     let addr = app.game_link().unwrap().address();
+    crate::enable_fixture_tts();
     SettingsApi::edit::<VoiceSettings>(|settings| settings.in_game = true).unwrap();
     let mut overlay = Client::desktop(addr, "Kind").await;
     overlay.send(answer("Kind", "voice", "hello")).await;

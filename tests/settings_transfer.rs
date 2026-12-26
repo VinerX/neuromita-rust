@@ -67,6 +67,22 @@ fn temporary_files(directory: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn profile_copy_preserves_an_existing_destination_and_retries_in_a_new_file() {
+    let directory = TempDir::new();
+    let existing = directory.path("existing.json");
+    let copy = directory.path("copy.json");
+    let transfer = SettingsTransfer::with_requirements(stored(7, 42)).unwrap();
+    fs::write(&existing, b"preserve").unwrap();
+    assert!(transfer.save_profile_copy(&existing).is_err());
+    assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+    assert!(temporary_files(&directory.path).is_empty());
+    transfer.save_profile_copy(&copy).unwrap();
+    let bytes = fs::read(&copy).unwrap();
+    assert_eq!(bytes, transfer.encode().unwrap());
+    assert_eq!(SettingsTransfer::decode(&bytes).unwrap(), transfer);
+}
+
+#[test]
 fn export_is_a_complete_canonical_envelope() {
     let directory = TempDir::new();
     let store_path = directory.path("store.json");

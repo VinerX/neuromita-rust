@@ -25,7 +25,7 @@ pub struct MonitorSnapshot {
 
 enum MonitorSource {
     Native(NativeMonitorCapture),
-    Ffmpeg(FfmpegCapture),
+    Ffmpeg(Box<FfmpegCapture>),
 }
 
 impl MonitorSource {
@@ -41,6 +41,7 @@ impl MonitorSource {
                 backend,
                 identity,
             )
+            .map(Box::new)
             .map(Self::Ffmpeg),
         }
     }

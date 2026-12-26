@@ -349,9 +349,12 @@ fn reconcile_semantic_knowledge(
     knowledge: &KnowledgeRetrieval,
     character: CharacterId,
 ) -> Result<(), String> {
+    if !knowledge.tracks_character(character) {
+        return Ok(());
+    }
     let timeline = timeline.lock().map_err(|error| error.to_string())?;
     let turn = timeline
-        .capture_turn(character, None, timeline.anchor())
+        .current_primary_turn(character)
         .map_err(|error| error.to_string())?;
     if !knowledge.needs_authoritative_refresh(character, turn) {
         return Ok(());
@@ -1401,7 +1404,7 @@ impl ApplicationLifecycle {
         let stop = CancellationToken::new();
         let audio_input = Arc::new(crate::audio::input_owner::AudioInputOwner::new(
             Arc::clone(&speech_controller),
-            bindings.settings.subscribe(),
+            &bindings.settings,
             audio_media_root,
             stop.child_token(),
         ));
@@ -1499,12 +1502,19 @@ impl ApplicationLifecycle {
         let selection_presenter = std::sync::Arc::new(
             crate::presentation::ChatSelectionPresenter::new(speech_capture.clone()),
         );
+        let remote_voice_presenter = remote_voice_admin
+            .as_ref()
+            .map(|owner| crate::presentation::RemoteVoicePresenter::new(Arc::clone(owner)));
         let speech_chat_presenter = crate::presentation::SpeechChatPresenter::new(
             chat.clone(),
             conversation_presenter.clone(),
             Arc::clone(&selection_presenter),
             Arc::clone(&settings_presenter),
             speech_capture.transcripts(),
+            crate::presentation::PlaybackSources {
+                voice: voice.clone(),
+                catalog: remote_voice_presenter.as_ref().map(|voice| voice.observe()),
+            },
             owners_stop.child_token(),
         );
         let telegram_presenter = telegram_admin.as_ref().map(|owner| {
@@ -1526,9 +1536,6 @@ impl ApplicationLifecycle {
                 }
             }));
         }
-        let remote_voice_presenter = remote_voice_admin
-            .as_ref()
-            .map(|owner| crate::presentation::RemoteVoicePresenter::new(Arc::clone(owner)));
         let native_hub_presenter = ai_hub_native
             .as_ref()
             .map(|owner| crate::presentation::NativeHubApi::new(Arc::clone(owner)));

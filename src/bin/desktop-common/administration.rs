@@ -1,10 +1,7 @@
 #[cfg(not(feature = "rune-ui"))]
 pub use super::contracts::AdministrationSnapshot;
 use super::contracts::Command;
-use neuromita::{
-    presentation::{GuiPresenter, PresetSlot},
-    settings::PersistenceState,
-};
+use neuromita::presentation::GuiPresenter;
 
 pub async fn edit_preset(
     api: &GuiPresenter,
@@ -20,7 +17,7 @@ pub async fn edit_preset(
         ),
         Action::Save(id, revision, edit) => {
             api.presets
-                .update_connection_checked(id, revision, edit)
+                .update_connection_checked(id, revision, *edit)
                 .map_err(|e| e.to_string())?;
             Some(id)
         }
@@ -243,40 +240,11 @@ pub(super) fn save_character_profile(
 
 pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
     match command {
-        Command::SaveCharacterProfile(character, revision, edited) => {
-            save_character_profile(api, character, revision, edited)?;
-        }
-        Command::RetryCharacterProfileSave(_character) => {
-            if !matches!(
-                api.settings
-                    .snapshot()
-                    .map_err(|error| error.to_string())?
-                    .persistence,
-                PersistenceState::Failed { .. }
-            ) {
-                return Err("There is no failed settings write to retry".into());
-            }
-            api.settings
-                .retry_failed_save()
-                .map_err(|error| error.to_string())?;
-        }
-        Command::SelectPromptSet(character, name) => {
-            api.settings
-                .characters
-                .for_character(character)
-                .prompt_set
-                .set(Some(name))
-                .map_err(|e| e.to_string())?;
-        }
-        Command::UpdatePreset(id, record) => api
-            .presets
-            .update_connection(id, record)
-            .map_err(|e| e.to_string())?,
-        Command::DeletePreset(id) => api.presets.delete(id).map_err(|e| e.to_string())?,
         Command::MovePreset(id, step) => api
             .presets
             .move_one(id, step)
             .map_err(|error| error.to_string())?,
+        #[cfg(test)]
         Command::ActivePreset(id) => {
             api.presets
                 .require_configured(id)
@@ -287,6 +255,7 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
                 .set(Some(id))
                 .map_err(|e| e.to_string())?;
         }
+        #[cfg(test)]
         Command::AssignAllPresets(character, selection) => {
             api.settings
                 .characters
@@ -299,24 +268,10 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        Command::AssignPreset(character, operation, selection) => {
-            let settings = api.settings.characters.for_character(character);
-            let target = match operation {
-                PresetSlot::Reply => &settings.reply,
-                PresetSlot::React => &settings.react,
-                PresetSlot::Initiate => &settings.initiate,
-            };
-            target.set(selection).map_err(|e| e.to_string())?;
-        }
         Command::SaveTts(value) => api
             .settings
             .tts
             .save_preferences(value)
-            .map_err(|e| e.to_string())?,
-        Command::SaveCharacterVoice(character, voice_id) => api
-            .settings
-            .tts
-            .save_character_voice(character, voice_id)
             .map_err(|e| e.to_string())?,
         Command::SaveAsr(value, language) => {
             #[cfg(not(feature = "rune-ui"))]
@@ -360,28 +315,6 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
             .interface
             .structured_display
             .set(mode)
-            .map_err(|e| e.to_string())?,
-        Command::SetToolOption(option, enabled) => api
-            .settings
-            .set_tool_option(option, enabled)
-            .map_err(|e| e.to_string())?,
-        Command::SetMemoryDedupEnabled(enabled) => api
-            .settings
-            .set_memory_dedup_enabled(enabled)
-            .map_err(|e| e.to_string())?,
-        Command::SetMemoryDedupThreshold(value) => api
-            .settings
-            .set_memory_dedup_threshold(value)
-            .map_err(|e| e.to_string())?,
-        Command::SetToolDepth(value) => api
-            .settings
-            .set_tool_depth(value)
-            .map_err(|e| e.to_string())?,
-        Command::VoiceName(value) => api
-            .settings
-            .voice
-            .voice
-            .set(value)
             .map_err(|e| e.to_string())?,
         _ => return Err("Unsupported administration command".into()),
     }

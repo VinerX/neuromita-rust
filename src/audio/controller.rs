@@ -10,13 +10,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    ai_runtime::{
-        AiService,
-        runtime_status::{RuntimePhase, RuntimeSnapshot},
-    },
-    settings::{AsrPreferences, SettingsSnapshot, SpeechModelReference, SpeechSettings},
-};
+use crate::settings::{AsrPreferences, SettingsSnapshot, SpeechModelReference, SpeechSettings};
 
 use super::{
     device::{CaptureBackend, FfmpegCapture, FfplayOutput},
@@ -136,7 +130,6 @@ pub enum SpeechCaptureError {
 pub(crate) struct CaptureInput {
     pub(crate) preferences: AsrPreferences,
     model: Option<SpeechModelReference>,
-    options: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl CaptureInput {
@@ -144,7 +137,6 @@ impl CaptureInput {
         Self {
             preferences: speech.asr.clone(),
             model: speech.asr_model.clone(),
-            options: speech.asr_model_options.clone(),
         }
     }
 
@@ -152,18 +144,26 @@ impl CaptureInput {
         self.model == snapshot.values.speech.asr_model && self.same_input(snapshot)
     }
 
+    pub(super) fn guard(
+        self: Arc<Self>,
+        settings: watch::Receiver<Arc<SettingsSnapshot>>,
+    ) -> super::ticket::InputGuard {
+        Arc::new(move || self.matches(&settings.borrow()))
+    }
+
     fn same_input(&self, snapshot: &SettingsSnapshot) -> bool {
         let speech = &snapshot.values.speech;
-        !snapshot.closed
-            && speech.asr.enabled
-            && self.options == speech.asr_model_options
-            && self.preferences.same_capture_input(&speech.asr)
+        !snapshot.closed && speech.asr.enabled && self.preferences.same_capture_input(speech)
     }
+}
+
+pub(crate) trait AsrReadiness: Send + Sync {
+    fn is_ready(&self, model_id: &str, revision: &str) -> bool;
 }
 
 struct CaptureGate {
     settings: watch::Receiver<Arc<SettingsSnapshot>>,
-    runtime: watch::Receiver<RuntimeSnapshot>,
+    asr: Box<dyn AsrReadiness>,
     ready: Option<CaptureInput>,
 }
 
@@ -179,15 +179,10 @@ impl CaptureGate {
         let Some(revision) = model.source_key() else {
             return false;
         };
-        let status = self.runtime.borrow().service(AiService::Asr);
         ready.matches(&settings)
             && input.same_input(&settings)
             && (resuming || input.model == ready.model)
-            && status.phase == RuntimePhase::ModelReady
-            && status.active_model.is_some_and(|active| {
-                active.plugin_id == model.model_id
-                    && active.asset_revision.as_deref() == Some(revision)
-            })
+            && self.asr.is_ready(&model.model_id, revision)
     }
 }
 
@@ -213,6 +208,19 @@ pub enum CaptureMode {
 }
 
 impl CaptureMode {
+    pub fn configured(id: &str) -> Option<Self> {
+        match id {
+            "continuous" => Some(Self::Continuous),
+            "radio" => Some(Self::Radio),
+            "push_to_talk" => Some(Self::PushToTalk),
+            _ => None,
+        }
+    }
+
+    pub(super) fn validate_hold(self, hold: Option<uuid::Uuid>) -> Result<(), SpeechCaptureError> {
+        self.initial_hold(hold).map(|_| ())
+    }
+
     fn segmentation(self) -> SpeechMode {
         match self {
             Self::Continuous | Self::GameContinuous => SpeechMode::Automatic,
@@ -239,12 +247,13 @@ impl CaptureMode {
 impl SpeechCaptureConfig {
     pub(crate) fn bind_input(mut self, input: CaptureInput) -> Result<Self, SpeechCaptureError> {
         let preferences = &input.preferences;
-        if self.device != preferences.device_id
-            || CaptureBackend::from_name(&preferences.audio_backend).ok() != Some(self.backend)
-            || self
-                .native_host
-                .as_ref()
-                .is_some_and(|host| host != &preferences.audio_backend)
+        let current =
+            Self::from_preferences(preferences, self.ffmpeg.clone(), self.ffplay.clone())?;
+        if self.device != current.device
+            || self.backend != current.backend
+            || self.native_host != current.native_host
+            || self.threshold != current.threshold
+            || self.segment != current.segment
         {
             return Err(SpeechCaptureError::StaleSession);
         }
@@ -282,16 +291,12 @@ impl SpeechCaptureConfig {
     ) -> Result<Self, SpeechCaptureError> {
         let backend = CaptureBackend::from_name(&preferences.audio_backend)
             .map_err(|error| SpeechCaptureError::Invalid(error.to_string()))?;
-        let mode = match preferences.input_mode.as_str() {
-            "continuous" => CaptureMode::Continuous,
-            "radio" => CaptureMode::Radio,
-            "push_to_talk" => CaptureMode::PushToTalk,
-            other => {
-                return Err(SpeechCaptureError::Invalid(format!(
-                    "unsupported input mode: {other}"
-                )));
-            }
-        };
+        let mode = CaptureMode::configured(&preferences.input_mode).ok_or_else(|| {
+            SpeechCaptureError::Invalid(format!(
+                "unsupported input mode: {}",
+                preferences.input_mode
+            ))
+        })?;
         if backend != CaptureBackend::Native
             && (!ffmpeg.is_absolute()
                 || !ffplay.is_absolute()
@@ -471,11 +476,11 @@ fn report_capture_health(
 impl SpeechSessionController {
     pub(crate) fn with_sources(
         settings: watch::Receiver<Arc<SettingsSnapshot>>,
-        runtime: watch::Receiver<RuntimeSnapshot>,
+        asr: impl AsrReadiness + 'static,
     ) -> Self {
         Self::new(Some(CaptureGate {
             settings,
-            runtime,
+            asr: Box::new(asr),
             ready: None,
         }))
     }
@@ -502,6 +507,12 @@ impl SpeechSessionController {
         config: &SpeechCaptureConfig,
     ) -> Result<(), SpeechCaptureError> {
         self.validate_input(config, false)
+    }
+
+    pub(crate) fn game_owned(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            !active.task.is_finished() && active.restart.config.mode().game_owned()
+        })
     }
 
     fn validate_input(
@@ -620,11 +631,14 @@ impl SpeechSessionController {
 
     fn start_session(
         &mut self,
-        restart: CaptureRequest,
+        mut restart: CaptureRequest,
         initial_hold: HoldOwner,
         resuming: bool,
     ) -> Result<(), SpeechCaptureError> {
         self.validate_start(&restart.config, resuming)?;
+        if resuming && let Some(gate) = &self.gate {
+            restart.config.input = gate.ready.clone().map(Arc::new);
+        }
         if restart.stop.is_cancelled() {
             return Err(SpeechCaptureError::Invalid(
                 "application is shutting down".into(),
@@ -661,9 +675,13 @@ impl SpeechSessionController {
             }
         };
         let (control, receive) = mpsc::channel(8);
-        if let Err(error) = self.validate_start(config, resuming) {
+        if let Err(error) = self.validate_start(config, false) {
             self.publish(SpeechSessionSnapshot::default());
             return Err(error);
+        }
+        if restart.stop.is_cancelled() {
+            self.publish(SpeechSessionSnapshot::default());
+            return Err(SpeechCaptureError::Stopped);
         }
         if initial_hold != HoldOwner::Released {
             control
@@ -680,6 +698,12 @@ impl SpeechSessionController {
         });
         let sender = self.sender.clone();
         let handler = restart.handler.clone();
+        let handler = match (&self.gate, &config.input) {
+            (Some(gate), Some(input)) => {
+                handler.with_input(input.clone().guard(gate.settings.clone()))
+            }
+            _ => handler,
+        };
         let run_stop = restart.stop.child_token();
         let session_stop = run_stop.clone();
         tracing::info!(target: CAPTURE_LOG_TARGET, %capture_session_id, ?mode, native_capture, "capture listening");
@@ -721,16 +745,39 @@ impl SpeechSessionController {
         Ok(())
     }
 
+    fn active_input_current(&self) -> bool {
+        self.gate.as_ref().is_none_or(|gate| {
+            self.active
+                .as_ref()
+                .and_then(|active| active.restart.config.input.as_ref())
+                .is_some_and(|input| input.matches(&gate.settings.borrow()))
+        })
+    }
+
     pub async fn press(&mut self, pressed: bool) -> Result<(), SpeechCaptureError> {
         self.reap().await;
-        if !pressed && self.suspended_hold.upgrade().is_some() {
+        if !pressed && let Some(hold) = self.suspended_hold.upgrade() {
+            if *hold != HoldOwner::Unscoped {
+                return Err(SpeechCaptureError::HoldConflict);
+            }
             self.stop().await;
             return Ok(());
         }
-        let active = self.active.as_mut().ok_or(SpeechCaptureError::NotRunning)?;
-        if active.restart.config.mode() == CaptureMode::GameHold {
+        let active = self.active.as_ref().ok_or(SpeechCaptureError::NotRunning)?;
+        if !matches!(
+            active.restart.config.mode(),
+            CaptureMode::PushToTalk | CaptureMode::Radio
+        ) || matches!(active.hold, HoldOwner::Scoped(_))
+        {
             return Err(SpeechCaptureError::HoldConflict);
         }
+        if !self.active_input_current() {
+            if !pressed {
+                self.stop().await;
+            }
+            return Err(SpeechCaptureError::StaleSession);
+        }
+        let active = self.active.as_mut().ok_or(SpeechCaptureError::NotRunning)?;
         active
             .control
             .send(SpeechControl::PushToTalk(pressed))
@@ -752,6 +799,9 @@ impl SpeechSessionController {
         self.require_stamp(expected).await?;
         if expected.phase != SpeechSessionPhase::Listening {
             return Err(SpeechCaptureError::HoldConflict);
+        }
+        if !self.active_input_current() {
+            return Err(SpeechCaptureError::StaleSession);
         }
         let active = self.active.as_mut().ok_or(SpeechCaptureError::NotRunning)?;
         if active.restart.config.mode() != CaptureMode::PushToTalk {
@@ -778,10 +828,15 @@ impl SpeechSessionController {
             self.stop().await;
             return;
         }
+        let current = self.active_input_current();
         if let Some(active) = self.active.as_mut().filter(|active| {
             active.hold == HoldOwner::Scoped(hold)
                 && active.restart.config.mode() == CaptureMode::PushToTalk
         }) {
+            if !current {
+                self.stop().await;
+                return;
+            }
             active.hold = HoldOwner::Released;
             let _ = active.control.send(SpeechControl::PushToTalk(false)).await;
         }
@@ -789,6 +844,7 @@ impl SpeechSessionController {
 
     pub(crate) async fn finish_hold(&mut self, hold: uuid::Uuid) -> Result<(), SpeechCaptureError> {
         self.reap().await;
+        let current = self.active_input_current();
         let active = self
             .active
             .as_mut()
@@ -797,6 +853,10 @@ impl SpeechSessionController {
                     && active.restart.config.mode() == CaptureMode::GameHold
             })
             .ok_or(SpeechCaptureError::HoldConflict)?;
+        if !current {
+            self.stop().await;
+            return Err(SpeechCaptureError::StaleSession);
+        }
         active
             .control
             .send(SpeechControl::FinishHold)
@@ -942,15 +1002,14 @@ impl SpeechSessionController {
             .as_ref()
             .is_some_and(|active| active.task.is_finished())
             && let Some(active) = self.active.take()
+            && let Err(error) = active.task.await
         {
-            if let Err(error) = active.task.await {
-                tracing::warn!(target: CAPTURE_LOG_TARGET, panicked = error.is_panic(),
-                    cancelled = error.is_cancelled(), "capture task join failed while reaping");
-                self.publish(SpeechSessionSnapshot {
-                    phase: SpeechSessionPhase::Failed,
-                    last_error: Some("speech task failed".to_owned()),
-                });
-            }
+            tracing::warn!(target: CAPTURE_LOG_TARGET, panicked = error.is_panic(),
+                cancelled = error.is_cancelled(), "capture task join failed while reaping");
+            self.publish(SpeechSessionSnapshot {
+                phase: SpeechSessionPhase::Failed,
+                last_error: Some("speech task failed".to_owned()),
+            });
         }
     }
 }
@@ -1105,21 +1164,15 @@ mod tests {
         })
     }
 
-    fn ready_runtime(model: &str, revision: char) -> RuntimeSnapshot {
-        use crate::ai_runtime::runtime_status::{LoadedModel, ServiceRuntimeStatus};
-        let mut runtime = RuntimeSnapshot::default();
-        runtime.services.insert(
-            AiService::Asr,
-            ServiceRuntimeStatus {
-                phase: RuntimePhase::ModelReady,
-                active_model: Some(LoadedModel {
-                    plugin_id: model.into(),
-                    asset_revision: Some(revision.to_string().repeat(64)),
-                }),
-                ..Default::default()
-            },
-        );
-        runtime
+    impl AsrReadiness for watch::Receiver<SpeechModelReference> {
+        fn is_ready(&self, model_id: &str, revision: &str) -> bool {
+            let active = self.borrow();
+            active.model_id == model_id && active.source_key() == Some(revision)
+        }
+    }
+
+    fn ready_runtime(model: &str, revision: char) -> SpeechModelReference {
+        SpeechModelReference::rust(model, revision.to_string().repeat(64))
     }
 
     fn bound_config(settings: &SettingsSnapshot) -> SpeechCaptureConfig {
@@ -1137,8 +1190,9 @@ mod tests {
             |s| {
                 s.values
                     .speech
-                    .asr_model_options
-                    .insert("changed".into(), true.into());
+                    .asr
+                    .model_languages
+                    .insert("first".into(), "ru".into());
             },
             |s| s.closed = true,
         ];
@@ -1188,6 +1242,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Listening);
+        assert!(owner.active_input_current());
         owner.stop().await;
     }
 
@@ -1404,8 +1459,18 @@ mod tests {
             owner.active.as_ref().unwrap().hold,
             HoldOwner::Scoped(hold_d)
         );
-        owner.press(true).await.unwrap();
+        for pressed in [true, false] {
+            assert!(matches!(
+                owner.press(pressed).await,
+                Err(SpeechCaptureError::HoldConflict)
+            ));
+        }
+        assert_eq!(
+            owner.active.as_ref().unwrap().hold,
+            HoldOwner::Scoped(hold_d)
+        );
         owner.end_hold(hold_d).await;
+        owner.press(true).await.unwrap();
         assert_eq!(owner.active.as_ref().unwrap().hold, HoldOwner::Unscoped);
         let d = owner.observation().stamp();
         assert!(matches!(
@@ -1416,6 +1481,101 @@ mod tests {
         assert_eq!(owner.active.as_ref().unwrap().hold, HoldOwner::Released);
         owner.stop().await;
         assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
+    }
+
+    #[test]
+    fn binding_rejects_stale_mode_threshold_and_segmentation() {
+        let initial = fixture_settings();
+        let changes: [fn(&mut AsrPreferences); 3] = [
+            |p| p.input_mode = "radio".into(),
+            |p| p.vad_threshold_milli += 1,
+            |p| p.silence_ms += 32,
+        ];
+        for change in changes {
+            let mut input = CaptureInput::new(&initial.values.speech);
+            change(&mut input.preferences);
+            assert!(matches!(
+                fixture_config_with_mode("continuous").bind_input(input),
+                Err(SpeechCaptureError::StaleSession)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_ptt_cannot_start_or_flush_before_reconciliation() {
+        let changes: [fn(&mut SpeechSettings); 4] = [
+            |s| s.asr.device_id = "other".into(),
+            |s| s.asr.input_mode = "continuous".into(),
+            |s| s.asr.recognition_mode = crate::settings::AsrRecognitionMode::Streaming,
+            |s| s.asr_model = Some(ready_runtime("first", 'b')),
+        ];
+        for change in changes {
+            for game in [false, true] {
+                let mut initial = fixture_settings();
+                Arc::make_mut(&mut initial).values.speech.asr.input_mode = "push_to_talk".into();
+                let (settings, updates) = watch::channel(initial.clone());
+                let (_runtime, status) = watch::channel(ready_runtime("first", 'a'));
+                let mut owner = SpeechSessionController::with_sources(updates, status);
+                owner.reconciled_input(&initial.values.speech);
+                let config = fixture_config()
+                    .bind_input(CaptureInput::new(&initial.values.speech))
+                    .unwrap();
+                let config = if game {
+                    config.with_one_shot_hold()
+                } else {
+                    config
+                };
+                let hold = uuid::Uuid::new_v4();
+                let _send = start_fixture_with_config(&mut owner, Some(hold), config).await;
+                let stamp = owner.observation().stamp();
+                settings.send_modify(|s| change(&mut Arc::make_mut(s).values.speech));
+                owner.end_hold(uuid::Uuid::new_v4()).await;
+                assert_eq!(owner.observation().stamp(), stamp);
+                if game {
+                    assert!(matches!(
+                        owner.finish_hold(hold).await,
+                        Err(SpeechCaptureError::StaleSession)
+                    ));
+                } else {
+                    assert!(matches!(
+                        owner.begin_hold(stamp, hold).await,
+                        Err(SpeechCaptureError::StaleSession)
+                    ));
+                    owner.end_hold(hold).await;
+                }
+                assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unscoped_ptt_cannot_interrupt_vad_or_suspended_scoped_hold() {
+        for hold in [None, Some(uuid::Uuid::new_v4())] {
+            let mut owner = SpeechSessionController::default();
+            let config = if hold.is_some() {
+                fixture_config()
+            } else {
+                fixture_config().with_voice_activity()
+            };
+            let _send = start_fixture_with_config(&mut owner, hold, config).await;
+            for pressed in [true, false] {
+                assert!(matches!(
+                    owner.press(pressed).await,
+                    Err(SpeechCaptureError::HoldConflict)
+                ));
+            }
+            let suspended = owner.suspend().await.unwrap();
+            assert!(matches!(
+                owner.press(false).await,
+                Err(SpeechCaptureError::HoldConflict)
+            ));
+            owner.resume(suspended).await.unwrap();
+            assert_eq!(
+                owner.active.as_ref().unwrap().hold,
+                hold.map_or(HoldOwner::Released, HoldOwner::Scoped)
+            );
+            owner.stop().await;
+        }
     }
 
     #[tokio::test]

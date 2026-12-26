@@ -446,7 +446,10 @@ impl LlmConversation {
             runtime.executor == crate::game_context::GameExecutor::Unity
                 && runtime.hardcore_scope.is_none()
         }) {
-            segments.extend(crate::game_context::unity_prompt::system_sections(runtime));
+            segments.extend(crate::game_context::unity_prompt::system_sections(
+                runtime,
+                context.character_id,
+            ));
         }
         segments
             .into_iter()

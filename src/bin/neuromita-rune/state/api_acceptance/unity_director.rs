@@ -121,7 +121,7 @@ fn assign_loopback(
         s.api_ui.model_changed();
         s.api_ui
             .field_mut(Field::Retries)
-            .replace_text(&retries.to_string());
+            .replace_text(retries.to_string());
         s.api_ui.draft.stream = false;
         s.api_save();
         true
@@ -180,8 +180,7 @@ fn read_model_request_for(mut socket: &mut std::net::TcpStream, expected_model: 
     reader.read_exact(&mut body).unwrap();
     let request: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(request["model"], expected_model);
-    let prompt = request["messages"].to_string();
-    prompt
+    request["messages"].to_string()
 }
 
 #[test]

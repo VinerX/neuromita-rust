@@ -10,8 +10,8 @@ use neuromita::{
     },
     presentation::ChatPresenter,
     request::{
-        CancelResult, ReactRequest, ReplyRequest, RequestHandle, RequestId, RequestOutcome,
-        RequestSource, RequestState, SubmitError, UserInput,
+        CancelReason, CancelResult, ReactRequest, ReplyRequest, RequestHandle, RequestId,
+        RequestOutcome, RequestSource, RequestState, SubmitError, UserInput,
     },
     timeline::EventContent,
 };
@@ -740,14 +740,11 @@ async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_at
 #[cfg(feature = "sqlite-system")]
 #[tokio::test]
 async fn external_timeline_changes_cancel_running_and_queued_requests() {
-    use neuromita::{
-        request::CancelReason,
-        timeline::{
-            TimelineConfig,
-            domain::{BranchId, EventDraft, EventKind, SessionId, TimelineRepository},
-            selection::TimelineSelectionRepository,
-            storage::SqliteTimelineRepository,
-        },
+    use neuromita::timeline::{
+        TimelineConfig,
+        domain::{BranchId, EventDraft, EventKind, SessionId, TimelineRepository},
+        selection::TimelineSelectionRepository,
+        storage::SqliteTimelineRepository,
     };
 
     let _serial = CORE_TEST_MUTEX.lock().await;
@@ -2439,6 +2436,14 @@ async fn character_reset_cancels_only_its_running_generation_and_keeps_input_fac
 
     let selected = app.timeline_selection();
     let reset_id = neuromita::timeline::EventId::new();
+    let api = app.presenter();
+    let current = |character| {
+        api.conversation
+            .current_diagnostic_view(character)
+            .map(|view| view.request.id)
+    };
+    assert_eq!(current(CharacterId::Crazy), Some(mita.id().0));
+    assert_eq!(current(CharacterId::Kind), Some(kind.id().0));
     assert_eq!(
         app.reset_character_context(selected, CharacterId::Crazy, reset_id),
         Ok(reset_id)
@@ -2448,6 +2453,8 @@ async fn character_reset_cancels_only_its_running_generation_and_keeps_input_fac
         RequestState::Cancelled
     ));
     assert!(matches!(kind.snapshot().state, RequestState::Processing(_)));
+    assert_eq!(current(CharacterId::Crazy), None);
+    assert_eq!(current(CharacterId::Kind), Some(kind.id().0));
     assert_eq!(app.at().through, 3);
     assert_eq!(
         app.reset_character_context(selected, CharacterId::Crazy, reset_id),
@@ -2557,8 +2564,51 @@ async fn stale_reset_is_rejected_without_cancelling_current_request() {
 
 struct PausedVoice(mpsc::UnboundedSender<oneshot::Sender<()>>);
 
+fn accepted_voice_reply(
+    app: &ApplicationLifecycle,
+    request: &RequestHandle,
+    expected: &str,
+) -> neuromita::timeline::EventId {
+    let snapshot = request.snapshot();
+    let RequestState::Processing(neuromita::request::ProcessingStage::GeneratingVoice {
+        event_id,
+        text,
+    }) = &snapshot.state
+    else {
+        panic!("expected blocked voice, got {:?}", snapshot.state);
+    };
+    assert_eq!(text.as_ref(), expected);
+    let history = app.timeline();
+    let mut replies = history.iter().filter_map(|event| match &event.content {
+        EventContent::CharacterReply { text, .. } if event.request_id == Some(request.id()) => {
+            Some((event.id, text.as_ref()))
+        }
+        _ => None,
+    });
+    let (id, text) = replies.next().unwrap();
+    assert_eq!(id, *event_id);
+    assert_eq!(text, expected);
+    assert!(replies.next().is_none());
+    id
+}
+
+async fn interrupted_voice(
+    request: &RequestHandle,
+    reason: CancelReason,
+    event_id: neuromita::timeline::EventId,
+) -> neuromita::character::AcceptedResponse {
+    let snapshot = finished(request).await;
+    assert_eq!(snapshot.cancel_reason, Some(reason));
+    let RequestState::Finished(RequestOutcome::Success(response)) = &snapshot.state else {
+        panic!("unexpected voice result: {:?}", snapshot.state);
+    };
+    assert_eq!(response.event_id, event_id);
+    assert!(response.audio.is_none());
+    response.clone()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancelling_voice_discards_memory_state_and_working_state_before_the_next_turn() {
+async fn cancelling_voice_preserves_accepted_history_and_effects_for_the_next_turn() {
     let _serial = CORE_TEST_MUTEX.lock().await;
     let mut server = GeminiServer::start().await;
     let (voiced, mut voices) = mpsc::unbounded_channel();
@@ -2571,6 +2621,10 @@ async fn cancelling_voice_discards_memory_state_and_working_state_before_the_nex
     );
     config.voice = Arc::new(PausedVoice(voiced));
     let app = ApplicationLifecycle::start(config).await.unwrap();
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::SpeechSettings>(|s| {
+        s.tts.enabled = true;
+    })
+    .unwrap();
     app.presenter()
         .settings
         .voice
@@ -2582,33 +2636,75 @@ async fn cancelling_voice_discards_memory_state_and_working_state_before_the_nex
         .chat
         .reply(CharacterId::Crazy, "first turn".into())
         .unwrap();
-    server.next().await.respond.send(Reply::Structured(r#"{"segments":[{"text":"unaccepted reply"}],"attitude_change":2.0,"memory_add":["high|hidden-unaccepted-secret"],"working_state":{"focus":"discard this focus"}}"#)).unwrap();
+    server
+        .next()
+        .await
+        .respond
+        .send(Reply::Structured(
+            r#"{"segments":[{"text":"accepted reply"}],"attitude_change":2.0,"memory_add":["high|The player likes mint tea"],"working_state":{"focus":"Prepare mint tea"}}"#,
+        ))
+        .unwrap();
     let release = timeout(Duration::from_secs(5), voices.recv())
         .await
         .unwrap()
         .unwrap();
-    let before = app
-        .character(CharacterId::Crazy)
-        .unwrap()
-        .get_context(app.at())
+    let assert_effects = async || {
+        let context = app
+            .character(CharacterId::Crazy)
+            .unwrap()
+            .get_context(app.at())
+            .await
+            .unwrap();
+        assert_eq!(context.state.accepted_replies, 1);
+        assert_eq!(context.state.attitude, 62.0);
+        assert_eq!(context.memories.len(), 1);
+        assert_eq!(context.memories[0].content, "The player likes mint tea");
+        assert_eq!(context.working_state.focus, "Prepare mint tea");
+    };
+    let event_id = accepted_voice_reply(&app, &request, "accepted reply");
+    assert_effects().await;
+    let accepted_at = app.at();
+    let conversation = &app.presenter().conversation;
+    let before = conversation.snapshot(CharacterId::Crazy).await.unwrap();
+    let fence = neuromita::request::TimelineFence {
+        at: before.at,
+        selection: before.selection,
+    };
+    let preview = conversation
+        .preview_regenerate(CharacterId::Crazy, event_id, fence)
         .await
         .unwrap();
-    assert_eq!(before.state.accepted_replies, 0);
-    assert_eq!(before.state.attitude, 60.0);
-    assert!(before.memories.is_empty());
-    assert!(before.working_state.is_empty());
+    assert_eq!(preview.accepted_request(), request.id());
+    assert_eq!(preview.accepted_message(), event_id);
     assert_eq!(request.cancel(), CancelResult::Requested);
-    assert!(matches!(
-        finished(&request).await.state,
-        RequestState::Cancelled
-    ));
+    let response = interrupted_voice(&request, CancelReason::User, event_id).await;
+    assert_eq!(response.text.as_ref(), "accepted reply");
+    assert_eq!(response.effects.len(), 3);
     assert!(release.is_closed());
-    assert!(
-        !app.timeline()
-            .iter()
-            .any(|event| event.request_id == Some(request.id())
-                && matches!(event.content, EventContent::CharacterReply { .. }))
-    );
+    assert_eq!(app.at(), accepted_at);
+    let after_cancel = conversation
+        .preview_regenerate(CharacterId::Crazy, event_id, fence)
+        .await
+        .unwrap();
+    assert_eq!(after_cancel.original_input(), preview.original_input());
+    assert_eq!(after_cancel.accepted_request(), request.id());
+    assert_effects().await;
+    let chat = app.presenter().speech_chat.clone();
+    let selection = app.presenter().selection.snapshot();
+    let replay = tokio::spawn(async move { chat.replay_voice(selection, fence, event_id).await });
+    let mut second_voice = timeout(Duration::from_secs(5), voices.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.at(), accepted_at);
+    assert_effects().await;
+    replay.abort();
+    assert!(replay.await.unwrap_err().is_cancelled());
+    timeout(Duration::from_secs(5), second_voice.closed())
+        .await
+        .unwrap();
+    assert_eq!(app.at(), accepted_at);
+    assert_effects().await;
     app.presenter()
         .settings
         .voice
@@ -2620,11 +2716,18 @@ async fn cancelling_voice_discards_memory_state_and_working_state_before_the_nex
         .chat
         .reply(CharacterId::Crazy, "next turn".into())
         .unwrap();
+    assert!(
+        app.presenter()
+            .speech_chat
+            .replay_voice(selection, fence, event_id)
+            .await
+            .is_err()
+    );
     let call = server.next().await;
     let prompt = call.body.to_string();
-    assert!(!prompt.contains("hidden-unaccepted-secret"));
-    assert!(!prompt.contains("unaccepted reply"));
-    assert!(!prompt.contains("discard this focus"));
+    assert!(prompt.contains("The player likes mint tea"));
+    assert!(prompt.contains("accepted reply"));
+    assert!(prompt.contains("Prepare mint tea"));
     call.respond
         .send(Reply::Text("accepted next turn"))
         .unwrap();
@@ -2638,10 +2741,17 @@ async fn cancelling_voice_discards_memory_state_and_working_state_before_the_nex
         .get_context(app.at())
         .await
         .unwrap();
-    assert_eq!(after.state.accepted_replies, 1);
-    assert_eq!(after.state.attitude, 60.0);
-    assert!(after.memories.is_empty());
-    assert!(after.working_state.is_empty());
+    assert_eq!(after.state.accepted_replies, 2);
+    assert_eq!(after.state.attitude, 62.0);
+    assert_eq!(after.memories.len(), 1);
+    assert_eq!(after.memories[0].content, "The player likes mint tea");
+    assert_eq!(after.working_state.focus, "Prepare mint tea");
+    assert!(matches!(
+        conversation
+            .preview_regenerate(CharacterId::Crazy, event_id, fence)
+            .await,
+        Err(neuromita::presentation::ConversationError::StalePreview)
+    ));
     app.shutdown().await.unwrap();
     server.shutdown().await;
 }
@@ -2665,7 +2775,7 @@ impl neuromita::voice::VoiceProvider for PausedVoice {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reset_during_voice_discards_the_unaccepted_response() {
+async fn reset_during_voice_preserves_the_reply_in_history_and_resets_context() {
     let _serial = CORE_TEST_MUTEX.lock().await;
     let mut server = GeminiServer::start().await;
     let preset = preset(&server.endpoint);
@@ -2679,6 +2789,10 @@ async fn reset_during_voice_discards_the_unaccepted_response() {
     );
     config.voice = Arc::new(PausedVoice(voice_started));
     let app = ApplicationLifecycle::start(config).await.unwrap();
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::SpeechSettings>(|s| {
+        s.tts.enabled = true;
+    })
+    .unwrap();
     app.presenter()
         .settings
         .voice
@@ -2723,25 +2837,32 @@ async fn reset_during_voice_discards_the_unaccepted_response() {
             .await
             .unwrap()
             .accepted_replies,
-        0
+        1
     );
+    let event_id = accepted_voice_reply(&app, &reply, "spoken reply");
     let reset_id = neuromita::timeline::EventId::new();
     assert_eq!(
         app.reset_character_context(app.timeline_selection(), CharacterId::Crazy, reset_id),
         Ok(reset_id)
     );
-    assert!(matches!(
-        finished(&reply).await.state,
-        RequestState::Cancelled
-    ));
+    let response = interrupted_voice(&reply, CancelReason::ContextChanged, event_id).await;
+    assert_eq!(response.text.as_ref(), "spoken reply");
+    assert!(app.timeline().iter().any(|event| event.id == event_id));
+    let reset = app
+        .character(CharacterId::Crazy)
+        .unwrap()
+        .get_context(app.at())
+        .await
+        .unwrap();
+    assert!(reset.view.messages().is_empty());
+    assert_eq!(reset.state.accepted_replies, 1);
     assert_eq!(
-        app.character(CharacterId::Crazy)
+        app.accepted_reply_at(CharacterId::Crazy, reply.id(), app.at())
             .unwrap()
-            .state()
-            .await
             .unwrap()
-            .accepted_replies,
-        0
+            .draft
+            .id,
+        event_id
     );
     assert!(voice_release.is_closed());
     app.shutdown().await.unwrap();
@@ -2749,7 +2870,7 @@ async fn reset_during_voice_discards_the_unaccepted_response() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_during_voice_discards_the_unaccepted_reply() {
+async fn shutdown_during_voice_keeps_the_accepted_reply_without_audio() {
     let _serial = CORE_TEST_MUTEX.lock().await;
     let mut server = GeminiServer::start().await;
     let preset = preset(&server.endpoint);
@@ -2763,6 +2884,10 @@ async fn shutdown_during_voice_discards_the_unaccepted_reply() {
     );
     config.voice = Arc::new(PausedVoice(voice_started));
     let app = ApplicationLifecycle::start(config).await.unwrap();
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::SpeechSettings>(|s| {
+        s.tts.enabled = true;
+    })
+    .unwrap();
     app.presenter()
         .settings
         .voice
@@ -2789,9 +2914,10 @@ async fn shutdown_during_voice_discards_the_unaccepted_reply() {
         .await
         .unwrap()
         .unwrap();
+    let event_id = accepted_voice_reply(&app, &reply, "accepted text");
     let stopping = tokio::spawn(async move { app.shutdown().await });
-    let result = finished(&reply).await;
-    assert!(matches!(result.state, RequestState::Cancelled));
+    let response = interrupted_voice(&reply, CancelReason::Shutdown, event_id).await;
+    assert_eq!(response.text.as_ref(), "accepted text");
     assert!(release.send(()).is_err());
     timeout(Duration::from_secs(10), stopping)
         .await
@@ -4008,6 +4134,75 @@ async fn preset_api_exposes_separate_catalog_crud_without_touching_settings() {
         PresetApi::list(),
         Err(PresetCatalogError::Unavailable)
     ));
+}
+
+#[cfg(feature = "sqlite-system")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleared_chat_cannot_reopen_diagnostics_through_the_last_request() {
+    use neuromita::{
+        presentation::ConversationChange,
+        settings::{RequestArchiveSettings, SettingsApi},
+    };
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let mut server = GeminiServer::start().await;
+    let root = std::env::temp_dir().join(format!("nm-cleared-chat-{}", Uuid::new_v4()));
+    let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
+    let config = ApplicationConfig::persistent(
+        preset(&server.endpoint),
+        ResponseGenerator::new([provider]).unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+        &root,
+    )
+    .unwrap();
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    SettingsApi::edit::<RequestArchiveSettings>(|settings| settings.enabled = true).unwrap();
+    let actor = CharacterId::Crazy;
+    let conversation = &app.presenter().conversation;
+    let handle = conversation.reply(actor, "Hidden question".into()).unwrap();
+    server
+        .next()
+        .await
+        .respond
+        .send(Reply::Text("Hidden answer"))
+        .unwrap();
+    assert!(matches!(
+        finished(&handle).await.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+    let snapshot = conversation.snapshot(actor).await.unwrap();
+    let event = snapshot
+        .messages
+        .iter()
+        .find(|m| m.diagnostic_request() == Some(handle.id()))
+        .unwrap()
+        .event_id;
+    let archived =
+        || conversation.archived_reply_text(snapshot.selection, event, handle.id(), false);
+    assert_eq!(
+        conversation
+            .current_diagnostic_view(actor)
+            .unwrap()
+            .request
+            .id,
+        handle.id().0
+    );
+    assert!(archived().is_some());
+    let preview = conversation
+        .preview_change(actor, ConversationChange::ClearMessages)
+        .await
+        .unwrap();
+    conversation.apply_change(preview).unwrap();
+    assert!(archived().is_none());
+    assert!(conversation.current_diagnostic_view(actor).is_none());
+    app.shutdown().await.unwrap();
+    server.shutdown().await;
+    assert!(
+        root.join("RequestContexts")
+            .join(format!("{}.json", handle.id().0))
+            .is_file()
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[cfg(feature = "sqlite-system")]

@@ -1,6 +1,6 @@
 use super::{
     contracts::{Command, GlobalReceipt, ProfileResult, Update},
-    receipt_task::{ReceiptKey, TicketTasks, UNKNOWN_OUTCOME},
+    receipt_task::{ReceiptKey, TicketTasks},
 };
 #[cfg(feature = "rune-ui")]
 use neuromita::timeline::EventId;
@@ -15,6 +15,8 @@ enum BackgroundKey {
     ReplyText(Uuid, EventId),
     #[cfg(feature = "rune-ui")]
     ArchiveCopyRemoved(Uuid),
+    #[cfg(feature = "rune-ui")]
+    VoiceReplay(Uuid, super::contracts::ChatOrigin),
 }
 
 impl ReceiptKey for BackgroundKey {
@@ -26,6 +28,10 @@ impl ReceiptKey for BackgroundKey {
             Self::ReplyText(ticket, event) => Update::ReplyText(ticket, event, None),
             #[cfg(feature = "rune-ui")]
             Self::ArchiveCopyRemoved(ticket) => Update::ArchiveCopyRemoved(ticket, false),
+            #[cfg(feature = "rune-ui")]
+            Self::VoiceReplay(ticket, origin) => {
+                Update::VoiceReplayFinished(ticket, origin, Err(error))
+            }
         }
     }
 }
@@ -83,6 +89,19 @@ impl BackgroundJobs {
             });
     }
 
+    #[cfg(feature = "rune-ui")]
+    pub(super) fn replay_voice(
+        &mut self,
+        ticket: Uuid,
+        origin: super::contracts::ChatOrigin,
+        work: impl Future<Output = Result<(), String>> + Send + 'static,
+    ) {
+        self.tasks
+            .start(BackgroundKey::VoiceReplay(ticket, origin), async move {
+                Ok(Update::VoiceReplayFinished(ticket, origin, work.await))
+            });
+    }
+
     pub(super) async fn next(&mut self) -> Option<Update> {
         let (key, result) = self.tasks.complete().await?;
         Some(result.unwrap_or_else(|error| key.failed(error)))
@@ -96,6 +115,8 @@ impl BackgroundJobs {
             Command::ReadReplyText(id, _, event, ..) => BackgroundKey::ReplyText(id, event),
             #[cfg(feature = "rune-ui")]
             Command::RemoveArchiveCopy(id, _) => BackgroundKey::ArchiveCopyRemoved(id),
+            #[cfg(feature = "rune-ui")]
+            Command::ReplayVoice(id, origin, ..) => BackgroundKey::VoiceReplay(id, origin),
             _ => return None,
         };
         Some(key.failed("Desktop stopped".into()))
@@ -103,18 +124,17 @@ impl BackgroundJobs {
 
     pub(super) async fn shutdown(&mut self, grace: Duration, publish: &impl Fn(Update)) {
         self.tasks.abort_all();
-        let deadline = tokio::time::Instant::now() + grace;
-        while let Ok(Some(update)) = tokio::time::timeout_at(deadline, self.next()).await {
-            publish(update);
-        }
-        for key in std::mem::take(&mut self.tasks).keys() {
-            publish(key.failed(UNKNOWN_OUTCOME.into()));
-        }
+        self.tasks
+            .drain(grace, |key, result| {
+                publish(result.unwrap_or_else(|error| key.failed(error)))
+            })
+            .await;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::receipt_task::UNKNOWN_OUTCOME;
     use super::*;
     use std::cell::RefCell;
 

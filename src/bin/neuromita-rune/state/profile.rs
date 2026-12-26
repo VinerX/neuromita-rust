@@ -89,6 +89,10 @@ pub(in crate::desktop) struct ProfileUi {
 }
 
 impl ProfileUi {
+    pub(super) fn busy(&self) -> bool {
+        self.ticket.is_some()
+    }
+
     fn begin_file_dialog(&mut self, ticket: Uuid) {
         *self = Self {
             ticket: Some(ticket),
@@ -150,24 +154,36 @@ fn send(s: &mut State, ticket: Uuid, action: ProfileAction) {
     }
 }
 
-fn status(value: ComponentStatus, ru: bool) -> &'static str {
+fn status(s: &State, value: ComponentStatus) -> String {
     use ComponentStatus::*;
-    let (a, b) = match value {
-        Installed => ("Установлено", "Installed"),
-        MissingWorker => ("Нет воркера", "Worker missing"),
-        MissingWeights => ("Нет весов", "Weights missing"),
-        MissingVoiceSet => ("Нет набора голосов", "Voice set missing"),
-        UnsupportedModel => ("Модель не поддерживается", "Unsupported model"),
-        IncompatibleBackend => ("Бэкенд несовместим", "Incompatible backend"),
-        MissingRuntime => ("Нет библиотек бэкенда", "Runtime missing"),
-        InventoryError => ("Не удалось проверить", "Check failed"),
-    };
-    if ru { a } else { b }
+    match value {
+        Installed => s.t(i18n("rune.hub.installed", "Установлено")),
+        MissingWorker => s.t(i18n("rune.profile.status.worker-missing", "Нет воркера")),
+        MissingWeights => s.t(i18n("rune.profile.status.weights-missing", "Нет весов")),
+        MissingVoiceSet => s.t(i18n(
+            "rune.profile.status.voice-set-missing",
+            "Нет набора голосов",
+        )),
+        UnsupportedModel => s.t(i18n(
+            "rune.profile.status.unsupported-model",
+            "Модель не поддерживается",
+        )),
+        IncompatibleBackend => s.t(i18n(
+            "rune.profile.status.incompatible-backend",
+            "Бэкенд несовместим",
+        )),
+        MissingRuntime => s.t(i18n(
+            "rune.profile.status.runtime-missing",
+            "Нет библиотек бэкенда",
+        )),
+        InventoryError => s.t(i18n(
+            "rune.profile.status.check-failed",
+            "Не удалось проверить",
+        )),
+    }
 }
 
 pub(in crate::desktop) fn panel(s: &State) -> El {
-    let ru = s.locale.as_str() == "ru";
-    let t = |a: &str, b: &str| if ru { a.to_owned() } else { b.to_owned() };
     let epoch = s.navigation_epoch();
     let ui = &s.profile_ui;
     let enabled = ui.ticket.is_none() && !s.settings_locked();
@@ -175,17 +191,20 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
     for (id, title, export) in [
         (
             "profile-save",
-            t("Экспорт настроек", "Export preferences"),
+            s.t(i18n("rune.profile.export", "Экспорт настроек")),
             Some(false),
         ),
         (
             "profile-components",
-            t("Экспорт со списком моделей", "Export with model list"),
+            s.t(i18n(
+                "rune.profile.export-components",
+                "Экспорт со списком моделей",
+            )),
             Some(true),
         ),
         (
             "profile-open",
-            t("Предпросмотр импорта", "Preview import"),
+            s.t(i18n("rune.profile.import-preview", "Предпросмотр импорта")),
             None,
         ),
     ] {
@@ -335,7 +354,7 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
         )));
     }
     if ui.ticket.is_some() {
-        body = body.child(sk::hint(t("Обработка…", "Working…")));
+        body = body.child(sk::hint(s.t(i18n("rune.profile.working", "Обработка…"))));
     }
     match &ui.result {
         Some(Ok(result @ (ProfileResult::CatalogReview(_) | ProfileResult::CatalogApplied(_)))) => {
@@ -544,39 +563,34 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                         "{} / {} — {}",
                         m.worker,
                         m.model,
-                        status(*state, ru)
+                        status(s, *state)
                     )));
                 }
                 if let Some((id, state)) = &review.voice_set {
-                    body = body.child(sk::hint(format!(
-                        "VoiceSet {} — {}",
-                        id,
-                        status(*state, ru)
-                    )));
+                    body = body.child(sk::hint(format!("VoiceSet {} — {}", id, status(s, *state))));
                 }
                 if review.models.is_empty() && review.voice_set.is_none() {
-                    body = body.child(sk::hint(t(
-                        "Список моделей пуст",
-                        "No components requested",
-                    )));
+                    body = body.child(sk::hint(
+                        s.t(i18n("rune.profile.models-empty", "Список моделей пуст")),
+                    ));
                 }
             } else {
-                body = body.child(sk::hint(t(
+                body = body.child(sk::hint(s.t(i18n(
+                    "rune.profile.models-absent",
                     "В профиле нет списка моделей. Сверка недоступна.",
-                    "No model list. Compatibility unknown.",
-                )));
+                ))));
             }
             let fresh = s.settings.as_ref().is_some_and(|v| v.revision == *revision);
             if !fresh {
-                body = body.child(sk::hint(t(
+                body = body.child(sk::hint(s.t(i18n(
+                    "rune.profile.reopen",
                     "Настройки изменились. Откройте файл заново.",
-                    "Settings changed. Reopen the file.",
-                )));
+                ))));
             }
             body = body.child(
                 sk::button_enabled(
                     "profile-apply",
-                    t("Применить настройки", "Apply preferences"),
+                    s.t(i18n("rune.profile.apply", "Применить настройки")),
                     None,
                     true,
                     enabled && fresh,
@@ -875,10 +889,14 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
             ))))
         }
         Some(Ok(ProfileResult::Applied)) => {
-            body = body.child(sk::hint(t("Настройки сохранены", "Preferences saved")))
+            body = body.child(sk::hint(
+                s.t(i18n("rune.profile.saved", "Настройки сохранены")),
+            ))
         }
         Some(Ok(ProfileResult::Exported)) => {
-            body = body.child(sk::hint(t("Профиль экспортирован", "Profile exported")))
+            body = body.child(sk::hint(
+                s.t(i18n("rune.profile.exported", "Профиль экспортирован")),
+            ))
         }
         Some(Err(message)) => body = body.child(sk::hint(message.clone())),
         None => {}
@@ -913,11 +931,11 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
     sk::collapsible(
         s,
         "profile-transfer",
-        t("Перенос настроек", "Transfer preferences"),
-        Some(t(
+        s.t(i18n("rune.profile.transfer", "Перенос настроек")),
+        Some(s.t(i18n(
+            "rune.profile.transfer-note",
             "Устройства, разрешения и выбор моделей сохранятся. Недостающие компоненты устанавливаются в AI Hub.",
-            "Devices, permissions and model selections stay local. Install missing components in AI Hub.",
-        )),
+        ))),
         char::from_u32(0xf56f).unwrap(),
         false,
         body,

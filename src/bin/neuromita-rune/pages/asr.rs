@@ -12,23 +12,31 @@ use neuromita::{
         AiService, runtime_status::RuntimePhase, speech_languages::asr_language_capability,
     },
     audio::controller::SpeechSessionPhase,
-    localization::LocalizedText,
+    localization::{LocalizedText, i18n},
     settings::{AppSettings, AsrPreferences, AsrRecognitionMode},
 };
 use rune::{El, col, el, row};
 use rune_kit::ComboboxOption;
 use std::rc::Rc;
 
-fn select(
-    s: &State,
+struct SelectField {
     kind: Select,
     title: String,
     options: Vec<ComboboxOption>,
     current: Option<String>,
     shown: String,
     enabled: bool,
-    layer: &mut Vec<El>,
-) -> El {
+}
+
+fn select(s: &State, field: SelectField, layer: &mut Vec<El>) -> El {
+    let SelectField {
+        kind,
+        title,
+        options,
+        current,
+        shown,
+        enabled,
+    } = field;
     let search = s.t(match kind {
         Select::Device => tr::asr_search_devices(),
         Select::Language => tr::asr_search_languages(),
@@ -47,6 +55,10 @@ fn select(
     };
     let kit = sk::form_kit();
     let navigation = s.navigation_epoch();
+    let model = s
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.values.speech.asr_model.clone());
     let render_option = if is_device {
         let font = kit.ty.ui_compact;
         let color = kit.c.text_base;
@@ -78,7 +90,7 @@ fn select(
     .build(
         s.speech.picker_binding(kind),
         move |s: &mut State| s.speech_input_combo_at(navigation, kind),
-        move |s: &mut State, id, _| s.choose_speech_input(navigation, kind, id),
+        move |s: &mut State, id, _| s.choose_speech_input(navigation, kind, model.as_ref(), id),
         &kit,
         layer,
     )
@@ -319,18 +331,20 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
                 device_title.clone(),
                 select(
                     s,
-                    Select::Device,
-                    device_title,
-                    devices,
-                    Some(device_key(&p.audio_backend, &p.device_id)),
-                    selected_name.unwrap_or_else(|| {
-                        s.t(if inventory_empty {
-                            tr::ref_asr_device_empty()
-                        } else {
-                            tr::ref_asr_device_choose()
-                        })
-                    }),
-                    true,
+                    SelectField {
+                        kind: Select::Device,
+                        title: device_title,
+                        options: devices,
+                        current: Some(device_key(&p.audio_backend, &p.device_id)),
+                        shown: selected_name.unwrap_or_else(|| {
+                            s.t(if inventory_empty {
+                                tr::ref_asr_device_empty()
+                            } else {
+                                tr::ref_asr_device_choose()
+                            })
+                        }),
+                        enabled: true,
+                    },
                     layer,
                 ),
             )
@@ -346,16 +360,18 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
         backend_title.clone(),
         select(
             s,
-            Select::Backend,
-            backend_title,
-            backends,
-            Some(p.audio_backend.clone()),
-            if p.audio_backend.is_empty() {
-                "—".into()
-            } else {
-                p.audio_backend.clone()
+            SelectField {
+                kind: Select::Backend,
+                title: backend_title,
+                options: backends,
+                current: Some(p.audio_backend.clone()),
+                shown: if p.audio_backend.is_empty() {
+                    "—".into()
+                } else {
+                    p.audio_backend.clone()
+                },
+                enabled: true,
             },
-            true,
             layer,
         ),
     );
@@ -421,6 +437,17 @@ fn numeric(s: &State, n: Number, title: LocalizedText, hint: LocalizedText, icon
     sk::icon_setting_row(&key, title, s.t(hint), icon, control)
 }
 fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
+    let (send_title, send_note) = if p.delayed_send {
+        (
+            i18n("rune.asr.auto-send", "Автоотправка"),
+            i18n(
+                "rune.asr.auto-send-delay-note",
+                "После паузы сообщение отправится автоматически. Если выключить автоотправку, текст останется в черновике.",
+            ),
+        )
+    } else {
+        (tr::ref_asr_instant(), tr::ref_asr_instant_note())
+    };
     let mut card = sk::card("settings-asr-behavior", 16.0, 9.0)
         .child(sk::heading(
             s.t(tr::ref_asr_behavior()),
@@ -431,8 +458,8 @@ fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
         .child(check(
             s,
             "settings-instant",
-            tr::ref_asr_instant(),
-            tr::ref_asr_instant_note(),
+            send_title,
+            send_note,
             '\u{f0e7}',
             p.instant_send,
             SettingToggle::InstantSend,
@@ -491,18 +518,24 @@ fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
         '\u{f11c}',
         col().w(215.0).child(select(
             s,
-            Select::Mode,
-            mode_title,
-            modes
-                .into_iter()
-                .map(|(id, t)| ComboboxOption::new(id, s.t(t)))
-                .collect(),
-            Some(p.input_mode.clone()),
-            shown,
-            true,
+            SelectField {
+                kind: Select::Mode,
+                title: mode_title,
+                options: modes
+                    .into_iter()
+                    .map(|(id, t)| ComboboxOption::new(id, s.t(t)))
+                    .collect(),
+                current: Some(p.input_mode.clone()),
+                shown,
+                enabled: true,
+            },
             layer,
         )),
     ))
+    .child(sk::hint(s.t(i18n(
+        "rune.asr.sandbox-vad-note",
+        "Кнопка микрофона в чате включает автоматическое определение речи (VAD) при любом режиме ввода. Повторное нажатие останавливает запись.",
+    ))))
 }
 
 fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<El>) -> El {
@@ -560,19 +593,27 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
             '\u{f130}',
             col().w(180.0).child(select(
                 s,
-                Select::Recognition,
-                mode_title,
-                vec![ComboboxOption::new("batch", batch), stream_option],
-                Some(selected.into()),
-                shown,
-                true,
+                SelectField {
+                    kind: Select::Recognition,
+                    title: mode_title,
+                    options: vec![ComboboxOption::new("batch", batch), stream_option],
+                    current: Some(selected.into()),
+                    shown,
+                    enabled: true,
+                },
                 layer,
             )),
         ))
         .child(check(
             s,
             "settings-asr-confirm-streamed",
-            tr::asr_confirm_streamed_text(),
+            match p.recognition_mode {
+                AsrRecognitionMode::Batch => i18n(
+                    "rune.asr.confirm-streaming-only",
+                    "Подтверждать текст только в потоковом режиме",
+                ),
+                AsrRecognitionMode::Streaming => tr::asr_confirm_streamed_text(),
+            },
             tr::asr_confirm_streamed_text_note(),
             '\u{f00c}',
             p.confirm_streamed_text,
@@ -582,12 +623,14 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
             title.clone(),
             select(
                 s,
-                Select::Language,
-                title,
-                options,
-                current,
-                current_label,
-                available,
+                SelectField {
+                    kind: Select::Language,
+                    title,
+                    options,
+                    current,
+                    shown: current_label,
+                    enabled: available,
+                },
                 layer,
             ),
         ))
@@ -684,6 +727,7 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
 }
 fn monitor(s: &State, p: &AsrPreferences) -> El {
     let m = s.speech.monitor();
+    let generation = m.generation();
     let selected = s
         .speech
         .devices()
@@ -701,6 +745,7 @@ fn monitor(s: &State, p: &AsrPreferences) -> El {
             &p.audio_backend,
             &p.device_id,
             epoch,
+            generation,
         ),
         || {
             let running = m.status.running;
@@ -736,7 +781,9 @@ fn monitor(s: &State, p: &AsrPreferences) -> El {
                                 std::convert::identity,
                             )
                             .on_press(move |s: &mut State| {
-                                s.microphone_test_at(epoch, running, &backend, &device)
+                                if s.speech.monitor().generation() == generation {
+                                    s.microphone_test_at(epoch, running, &backend, &device)
+                                }
                             })
                             .build(),
                         ),

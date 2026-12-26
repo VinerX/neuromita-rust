@@ -5,6 +5,7 @@ use super::super::{
     theme::*,
 };
 use super::super::{features::releases::Surface, release_state::ReleaseIntent};
+use neuromita::localization::i18n;
 use neuromita::presentation::ReleaseLoadState;
 use rune::{El, ScrollSpec, col, row};
 pub fn view(s: &State) -> El {
@@ -34,13 +35,6 @@ pub fn view(s: &State) -> El {
         let open_id = record.id.clone();
         let id = record.id.clone();
         let expanded = feed.expanded == Some(id.as_str());
-        let local = |ru: &str, en: &str| {
-            if s.locale.as_str() == "ru" {
-                ru.to_owned()
-            } else {
-                en.to_owned()
-            }
-        };
         list = list.child(
             panel()
                 .key(&record.id)
@@ -52,11 +46,9 @@ pub fn view(s: &State) -> El {
                         .gap(8.0)
                         .child(heading(&record.title).grow(1.0).wrap())
                         .child(label(&record.date, 12.0, 500.0, MUTED))
-                        .children(
-                            record
-                                .prerelease
-                                .then(|| eyebrow(local("Предрелиз", "Prerelease"))),
-                        ),
+                        .children(record.prerelease.then(|| {
+                            eyebrow(s.t(i18n("rune.library.releases.prerelease", "Предрелиз")))
+                        })),
                 )
                 .child(
                     body(if expanded {
@@ -75,9 +67,9 @@ pub fn view(s: &State) -> El {
                             button(
                                 &format!("release-details-{id}"),
                                 if expanded {
-                                    local("Свернуть", "Collapse")
+                                    s.t(i18n("rune.library.releases.collapse", "Свернуть"))
                                 } else {
-                                    local("Подробнее", "Details")
+                                    s.t(i18n("rune.library.releases.details", "Подробнее"))
                                 },
                                 std::convert::identity,
                             )
@@ -198,25 +190,7 @@ mod scroll_tests {
             .unwrap();
         out
     }
-    fn compare_pixels(a: &[u8], b: &[u8], px: [u32; 2]) -> (usize, u8, Option<[usize; 4]>) {
-        let mut count = 0;
-        let mut max = 0;
-        let mut bounds = None::<[usize; 4]>;
-        for (i, (a, b)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
-            let delta = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-            if delta > 0 {
-                count += 1;
-                max = max.max(delta);
-                let x = i % px[0] as usize;
-                let y = i / px[0] as usize;
-                bounds = Some(match bounds {
-                    None => [x, y, x, y],
-                    Some([l, t, r, b]) => [l.min(x), t.min(y), r.max(x), b.max(y)],
-                });
-            }
-        }
-        (count, max, bounds)
-    }
+    use super::super::super::paint_probe::compare_pixels;
     fn release_control_runtime(count: usize, production: bool) -> Runtime<State> {
         let view: fn(&State, &mut Cx<State>) -> El = if production {
             super::super::super::view
@@ -642,14 +616,10 @@ mod scroll_tests {
                         format!("release-details-release-{i}"),
                         format!("release-open-release-{i}"),
                     ] {
-                        if let Some((_, y)) = reference.find(&key) {
-                            if (160.0..size.1 - 40.).contains(&y) {
-                                assert_eq!(
-                                    copied.presented(&key),
-                                    reference.presented(&key),
-                                    "{key}"
-                                );
-                            }
+                        if let Some((_, y)) = reference.find(&key)
+                            && (160.0..size.1 - 40.).contains(&y)
+                        {
+                            assert_eq!(copied.presented(&key), reference.presented(&key), "{key}");
                         }
                     }
                 }

@@ -113,7 +113,7 @@ async fn b83_foreign_knowledge_change_rejects_post_dispatch_acceptance(
         turn: context.turn,
         game: context.game_key,
         game_guard: context.game_guard,
-        require_exact_timeline_prefix: false,
+        require_current_history: false,
         memory_capacity: None,
         retrieved_facts: Vec::new(),
     };

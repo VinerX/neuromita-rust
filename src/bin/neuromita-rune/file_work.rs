@@ -17,10 +17,10 @@ impl<T: Send + 'static> FileWork<T> {
         rune::task::spawn(name, move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                 .unwrap_or_else(|_| Err("Filesystem task panicked".into()));
-            if send.send(outcome).is_ok() {
-                if let Some(handle) = wake {
-                    handle.wake();
-                }
+            if send.send(outcome).is_ok()
+                && let Some(handle) = wake
+            {
+                handle.wake();
             }
         })
         .map_err(|e| e.to_string())?;

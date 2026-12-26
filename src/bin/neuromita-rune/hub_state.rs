@@ -17,8 +17,8 @@ pub(super) use download::{DownloadChange, DownloadUi};
 use neuromita::{
     ai_runtime::{
         AiService,
-        native_model::{NativeBackend, NativeModelSnapshot},
-        native_worker_package::{IndexedCatalog, WorkerBackendDependency, WorkerPackagePlan},
+        native_model::NativeBackend,
+        native_worker_package::{IndexedCatalog, WorkerBackendDependency},
         native_worker_weights::WorkerModelRequest,
     },
     character::CharacterId,
@@ -62,7 +62,6 @@ pub struct Hub {
     pub error: Option<String>,
     pub notice: Option<neuromita::localization::LocalizedText>,
     pub download: DownloadUi,
-    pub session: Option<NativeModelSnapshot>,
 }
 impl Hub {
     pub fn new() -> Self {
@@ -74,7 +73,6 @@ impl Hub {
             error: None,
             notice: None,
             download: DownloadUi::default(),
-            session: None,
         }
     }
     pub(super) fn browser(&self) -> &HubBrowser {
@@ -313,8 +311,8 @@ impl Hub {
     ) -> bool {
         self.catalog.observe_voice_inventory(result)
     }
-    fn replace_plan(&mut self, plan: &WorkerPackagePlan) {
-        let Some(key) = self.catalog.replace_plan(plan) else {
+    fn replace_package(&mut self, package: Package) {
+        let Some(key) = self.catalog.replace_package(package) else {
             return;
         };
         if self.browser.reconcile_plan(&self.catalog, key) {
@@ -400,7 +398,7 @@ impl Hub {
                 }
             }
             Ok(VoiceSetUpdate::Requested) => self.notice = Some(strings::hub_install_started()),
-            Ok(VoiceSetUpdate::Refreshed | VoiceSetUpdate::Exported) => self.notice = None,
+            Ok(VoiceSetUpdate::Refreshed) => self.notice = None,
             Err(error) => self.error = Some(error),
         }
         true
@@ -414,13 +412,12 @@ impl Hub {
         let completion = match &result {
             Err(_) => WorkerCompletion::Failed,
             Ok(WorkerBrowserUpdate::UpdatesChecked) => WorkerCompletion::Kind(Pending::Refresh),
-            Ok(WorkerBrowserUpdate::ExecutionSaved(model, _)) => WorkerCompletion::Execution(model),
-            Ok(WorkerBrowserUpdate::Plan(plan)) => {
+            Ok(WorkerBrowserUpdate::ConfigurationSaved(model, plan)) => {
                 plan_key = Key {
                     package_id: plan.package.package_id.clone(),
                     archive_sha256: plan.package.archive.sha256.clone(),
                 };
-                WorkerCompletion::Configuration(&plan_key)
+                WorkerCompletion::Configuration(&plan_key, model)
             }
             Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) => {
                 WorkerCompletion::WeightsReview(request)
@@ -453,10 +450,6 @@ impl Hub {
             Ok(WorkerBrowserUpdate::Stopped) => WorkerCompletion::Kind(Pending::Stop),
             Ok(WorkerBrowserUpdate::KnowledgeSelected) => {
                 WorkerCompletion::Kind(Pending::KnowledgeSelection)
-            }
-            Ok(WorkerBrowserUpdate::WeightsRequested) => WorkerCompletion::Kind(Pending::Weights),
-            Ok(WorkerBrowserUpdate::Started(_) | WorkerBrowserUpdate::VoiceConversionSaved) => {
-                WorkerCompletion::Unsupported
             }
         };
         let Some(operation) = self.operations.take_worker(ticket, completion) else {
@@ -493,13 +486,20 @@ impl Hub {
             Ok(update) => {
                 self.error = None;
                 let install_warning = match &update {
-                    WorkerBrowserUpdate::Installed { warning, .. } => warning.clone(),
+                    WorkerBrowserUpdate::Installed { reused, warning } => {
+                        tracing::debug!(%ticket, reused, "worker installation complete");
+                        warning.clone()
+                    }
+                    WorkerBrowserUpdate::RuntimeInstalled(dependency, reused) => {
+                        tracing::debug!(%ticket, ?dependency, reused, "runtime installation complete");
+                        None
+                    }
                     _ => None,
                 };
                 self.notice = match update {
                     WorkerBrowserUpdate::UpdatesChecked => Some(strings::hub_updates_checked()),
-                    WorkerBrowserUpdate::Plan(plan) => {
-                        self.replace_plan(&plan);
+                    WorkerBrowserUpdate::ConfigurationSaved(_, plan) => {
+                        self.replace_package(Package::project(&plan));
                         if pending == Some(Pending::Inference) {
                             if current_model {
                                 self.browser.clear_conversion_draft();
@@ -516,7 +516,7 @@ impl Hub {
                         already_installed,
                     } => {
                         if let Some(package) = package {
-                            self.replace_plan(&package);
+                            self.replace_package(Package::project(&package));
                         }
                         if let Some(completed) =
                             self.operations
@@ -541,67 +541,44 @@ impl Hub {
                         }
                         None
                     }
-                    WorkerBrowserUpdate::ExecutionSaved(id, choice) => {
-                        if let Some(origin) = operation.origin() {
-                            self.catalog.save_execution(
-                                origin.key(),
-                                &id,
-                                (choice.backend, choice.gpu_luid.clone(), choice.available),
-                            );
-                        }
-                        Some(strings::hub_saved())
-                    }
                     WorkerBrowserUpdate::Installed { .. }
                     | WorkerBrowserUpdate::RuntimeInstalled(..) => {
                         if pending == Some(Pending::Weights) && current_model {
                             self.browser.set_review(None);
                         }
 
-                        if pending == Some(Pending::RecipeInstall) {
-                            if let Some(recipe_key) =
+                        if pending == Some(Pending::RecipeInstall)
+                            && let Some(recipe_key) =
                                 self.operations.complete_recipe(install_warning.clone())
+                        {
+                            if current_presentation && self.browser.selected() == Some(&recipe_key)
                             {
-                                if current_presentation
-                                    && self.browser.selected() == Some(&recipe_key)
-                                {
-                                    self.browser.set_review(None);
-                                }
-                                if let Some(Confirm::CancelRecipe {
-                                    key,
-                                    return_to_recipe,
-                                    ..
-                                }) = self.browser.confirmation()
-                                {
-                                    if key == &recipe_key {
-                                        self.browser.set_confirmation(
-                                            return_to_recipe.then(|| Confirm::Package(key.clone())),
-                                        );
-                                    }
-                                }
+                                self.browser.set_review(None);
+                            }
+                            if let Some(Confirm::CancelRecipe {
+                                key,
+                                return_to_recipe,
+                                ..
+                            }) = self.browser.confirmation()
+                                && key == &recipe_key
+                            {
+                                self.browser.set_confirmation(
+                                    return_to_recipe.then(|| Confirm::Package(key.clone())),
+                                );
                             }
                         }
                         self.error = install_warning;
                         (pending != Some(Pending::RecipeInstall)).then(strings::hub_installed)
                     }
-                    WorkerBrowserUpdate::WeightsRequested => Some(strings::hub_install_started()),
-                    WorkerBrowserUpdate::KnowledgeSelected
-                    | WorkerBrowserUpdate::VoiceConversionSaved => Some(strings::hub_saved()),
-                    WorkerBrowserUpdate::Started(s) => {
-                        self.session = Some(s);
-                        Some(strings::hub_ready())
-                    }
+                    WorkerBrowserUpdate::KnowledgeSelected => Some(strings::hub_saved()),
                     WorkerBrowserUpdate::Removed(warning) => {
-                        self.session = None;
                         if current_removal {
                             self.clear_selection();
                         }
                         self.error = warning;
                         Some(strings::hub_removed())
                     }
-                    WorkerBrowserUpdate::Stopped => {
-                        self.session = None;
-                        Some(strings::hub_stopped())
-                    }
+                    WorkerBrowserUpdate::Stopped => Some(strings::hub_stopped()),
                 };
             }
         }
@@ -920,9 +897,7 @@ impl State {
             Command::HubWorkerAt(
                 _,
                 HubWorkerAction::Browse(
-                    WorkerBrowserCommand::SaveExecution { request, .. }
-                    | WorkerBrowserCommand::SaveConfiguration { request, .. }
-                    | WorkerBrowserCommand::SaveInference { request, .. }
+                    WorkerBrowserCommand::SaveConfiguration { request, .. }
                     | WorkerBrowserCommand::PreviewWeights { request, .. }
                     | WorkerBrowserCommand::InstallWeights(request),
                 ),
@@ -1792,7 +1767,6 @@ mod tests {
 
     #[test]
     fn late_execution_receipt_cannot_update_another_selected_package() {
-        use neuromita::ai_runtime::native_worker_package::SavedWorkerExecution;
         let (mut state, mut commands) = State::fixture_with_command_channel();
         state.hub = open("f5-tts");
         let origin = state.hub.request().unwrap();
@@ -1809,33 +1783,52 @@ mod tests {
             package.key.clone()
         };
         state.hub_browse(
-            Pending::Execution,
-            WorkerBrowserCommand::SaveExecution {
+            Pending::Inference,
+            WorkerBrowserCommand::SaveConfiguration {
                 request: origin.clone(),
-                backend: NativeBackend::Cpu,
-                gpu_luid: None,
+                execution: Some((NativeBackend::Wgpu, None)),
+                edits: vec![],
+                conversions: vec![],
             },
         );
         let Command::HubWorkerAt(
             ticket,
-            HubWorkerAction::Browse(WorkerBrowserCommand::SaveExecution { .. }),
+            HubWorkerAction::Browse(WorkerBrowserCommand::SaveConfiguration { .. }),
         ) = commands.try_recv().unwrap()
         else {
             panic!("expected execution command")
         };
+        let mut saved = state.hub.package().unwrap().clone();
+        let original_key = saved.key.clone();
+        saved
+            .models
+            .iter_mut()
+            .find(|m| m.id == origin.model_id)
+            .unwrap()
+            .execution = Some((NativeBackend::Wgpu, None, true));
         state.hub.select_package(other.clone());
         let before = state.hub.model().unwrap().execution.clone();
-        let receipt = || {
-            Ok(WorkerBrowserUpdate::ExecutionSaved(
-                origin.model_id.clone(),
-                SavedWorkerExecution {
-                    backend: NativeBackend::Wgpu,
-                    gpu_luid: None,
-                    available: true,
-                },
-            ))
-        };
-        assert!(state.hub_worker_result(ticket, receipt()));
+        assert!(
+            state
+                .hub
+                .operations
+                .take_worker(
+                    ticket,
+                    WorkerCompletion::Configuration(&other, &origin.model_id)
+                )
+                .is_none()
+        );
+        assert!(
+            state
+                .hub
+                .operations
+                .take_worker(
+                    ticket,
+                    WorkerCompletion::Configuration(&original_key, &origin.model_id)
+                )
+                .is_some()
+        );
+        state.hub.replace_package(saved);
         assert_eq!(state.hub.browser.selected(), Some(&other));
         assert_eq!(state.hub.model().unwrap().execution, before);
         let first = state
@@ -1854,7 +1847,16 @@ mod tests {
                 .execution,
             Some((NativeBackend::Wgpu, None, true))
         );
-        assert!(!state.hub_worker_result(ticket, receipt()));
+        assert!(
+            state
+                .hub
+                .operations
+                .take_worker(
+                    ticket,
+                    WorkerCompletion::Configuration(&original_key, &origin.model_id)
+                )
+                .is_none()
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use super::contracts::{RemoteVoiceAction, Update};
+use super::contracts::{RemoteVoiceAction, TelegramCommand, Update};
 use neuromita::{
     presentation::{GuiPresenter, RemoteVoicePresenter, TelegramPresenter},
     remote_voice::{RemoteVoiceAdminSnapshot, RemoteVoiceCatalogAction},
@@ -63,6 +63,7 @@ pub(super) struct RemoteVoiceTasks<'a> {
 
 fn publish_auth(status: TelegramAdminSnapshot, publish: &impl Fn(Update)) {
     publish(Update::TelegramAuth {
+        runtime: status.runtime,
         phase: i32::from(status.phase),
         status: format!("Telegram: {}", status.status),
     });
@@ -109,39 +110,28 @@ impl<'a> TelegramTasks<'a> {
             self.closed = true;
         }
     }
-    pub(super) async fn refresh_voice(&self, publish: &impl Fn(Update)) {
-        if let Err(error) = self.owner.refresh_voice().await {
-            publish(Update::AdminError(error));
-        }
-        publish_auth(self.owner.snapshot(), publish);
+}
+
+pub(super) async fn execute_telegram(
+    owner: &TelegramPresenter,
+    command: TelegramCommand,
+    publish: &impl Fn(Update),
+) {
+    let result = match command {
+        TelegramCommand::Connect {
+            api_id,
+            api_hash,
+            phone,
+        } => owner.connect(&api_id, &api_hash, &phone).await,
+        TelegramCommand::Code(code) => owner.submit_code(&code).await,
+        TelegramCommand::Password(password) => owner.submit_password(&password).await,
+        TelegramCommand::Disconnect => Ok(owner.disconnect().await),
+        TelegramCommand::RefreshVoice => owner.refresh_voice().await,
+    };
+    if let Err(error) = result {
+        publish(Update::AdminError(error));
     }
-    pub(super) async fn connect(
-        &self,
-        api_id: String,
-        api_hash: String,
-        phone: String,
-        publish: &impl Fn(Update),
-    ) {
-        if let Err(error) = self.owner.connect(&api_id, &api_hash, &phone).await {
-            publish(Update::AdminError(error));
-        }
-        publish_auth(self.owner.snapshot(), publish);
-    }
-    pub(super) async fn code(&self, code: String, publish: &impl Fn(Update)) {
-        if let Err(error) = self.owner.submit_code(&code).await {
-            publish(Update::AdminError(error));
-        }
-        publish_auth(self.owner.snapshot(), publish);
-    }
-    pub(super) async fn password(&self, password: String, publish: &impl Fn(Update)) {
-        if let Err(error) = self.owner.submit_password(&password).await {
-            publish(Update::AdminError(error));
-        }
-        publish_auth(self.owner.snapshot(), publish);
-    }
-    pub(super) async fn disconnect(&self, publish: &impl Fn(Update)) {
-        publish_auth(self.owner.disconnect().await, publish);
-    }
+    publish_auth(owner.snapshot(), publish);
 }
 
 impl<'a> RemoteVoiceTasks<'a> {

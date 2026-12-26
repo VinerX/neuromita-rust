@@ -11,14 +11,22 @@ struct Generation {
     stop: CancellationToken,
 }
 
+pub(super) type InputGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub struct SpeechStream {
     stop: CancellationToken,
     generation: Mutex<Generation>,
+    input: Option<InputGuard>,
 }
 
 impl SpeechStream {
     pub fn new(stop: CancellationToken) -> Arc<Self> {
+        Self::with_input(stop, None)
+    }
+
+    pub(super) fn with_input(stop: CancellationToken, input: Option<InputGuard>) -> Arc<Self> {
         Arc::new(Self {
+            input,
             generation: Mutex::new(Generation {
                 id: Uuid::new_v4(),
                 stop: stop.child_token(),
@@ -65,6 +73,17 @@ pub struct SpeechTicket {
 }
 
 impl SpeechTicket {
+    fn current(&self, generation: &Generation) -> bool {
+        if generation.id != self.generation || self.stop.is_cancelled() {
+            return false;
+        }
+        if self.stream.input.as_ref().is_some_and(|current| !current()) {
+            self.stop.cancel();
+            return false;
+        }
+        true
+    }
+
     pub fn cancellation(&self) -> CancellationToken {
         self.stop.clone()
     }
@@ -75,7 +94,7 @@ impl SpeechTicket {
             .generation
             .lock()
             .expect("speech generation poisoned");
-        generation.id == self.generation && !self.stop.is_cancelled()
+        self.current(&generation)
     }
 
     pub fn id(&self) -> Uuid {
@@ -88,10 +107,7 @@ impl SpeechTicket {
             .generation
             .lock()
             .expect("speech generation poisoned");
-        (generation.id == self.generation
-            && !self.stop.is_cancelled()
-            && !self.admitted.load(Ordering::Acquire))
-        .then(publish)
+        (self.current(&generation) && !self.admitted.load(Ordering::Acquire)).then(publish)
     }
 
     pub fn admit<T>(&self, admission: impl FnOnce() -> T) -> Option<T> {
@@ -100,10 +116,7 @@ impl SpeechTicket {
             .generation
             .lock()
             .expect("speech generation poisoned");
-        if generation.id != self.generation
-            || self.stop.is_cancelled()
-            || self.admitted.swap(true, Ordering::AcqRel)
-        {
+        if !self.current(&generation) || self.admitted.swap(true, Ordering::AcqRel) {
             return None;
         }
         Some(admission())

@@ -17,15 +17,22 @@ pub(crate) fn status_with_audio(snapshot: &RequestSnapshot, include_audio: bool)
                 ProcessingStage::GeneratingVoice { .. } => message["stage"] = json!("voice"),
                 ProcessingStage::Accepting { .. } => message["stage"] = json!("accepting"),
             }
-            if let Some(text) = snapshot.provisional_text() {
+            if let Some((event_id, text)) = snapshot.accepted_reply() {
                 message["text"] = json!(text);
-                message["provisional"] = json!(true);
-            }
-            if let Some(partial) = &snapshot.streamed_json {
-                message["streamed_bytes"] = json!(partial.len());
-                if let Some(text) = &snapshot.streamed_text {
-                    message["preview_text"] = json!(text);
+                message["event_id"] = json!(event_id);
+                message["provisional"] = json!(false);
+                message["cancel_scope"] = json!("voice");
+            } else {
+                if let Some(text) = snapshot.provisional_text() {
+                    message["text"] = json!(text);
                     message["provisional"] = json!(true);
+                }
+                if let Some(partial) = &snapshot.streamed_json {
+                    message["streamed_bytes"] = json!(partial.len());
+                    if let Some(text) = &snapshot.streamed_text {
+                        message["preview_text"] = json!(text);
+                        message["provisional"] = json!(true);
+                    }
                 }
             }
         }

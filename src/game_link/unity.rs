@@ -11,6 +11,7 @@ use crate::{
     },
     settings::{CaptureSettings, GameLinkSettings, SectionKey, SettingsOwner, SettingsSnapshot},
     timeline::{
+        SessionCommand,
         camera_observation::{CameraFrame, CameraMode, CameraObservation},
         conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
         domain::{EventKind, RequestEvidence, TimelineError, TimelineMessagePart},
@@ -31,6 +32,7 @@ mod cartridge;
 mod cartridge_link;
 mod cartridge_runtime;
 mod delivery;
+mod directives;
 mod voice_file;
 pub(super) use voice_file::VoiceFile;
 mod runtime_events;
@@ -126,6 +128,8 @@ struct Task {
     data: Map<String, Value>,
     #[serde(default)]
     context: Map<String, Value>,
+    #[serde(skip)]
+    directives: directives::TurnDirectives,
 }
 
 // Python also accepts opaque string request IDs. Keep their wire spelling
@@ -156,6 +160,7 @@ fn unity_id(id: Uuid) -> String {
 #[derive(Default)]
 pub(super) struct Connection {
     role: Option<SessionProtocol>,
+    directives: directives::Queue,
     speech: super::unity_speech::ManualCapture,
 }
 
@@ -276,6 +281,7 @@ impl Connection {
                         "owns_player_input": hub.owns(lease.connection),
                         "local_install_discovery": cfg!(windows) && hub.owns(lease.connection),
                         "cartridge_protocol_version": cartridge::CartridgeSession::PROTOCOL_VERSION,
+                        "scene_directives_version": 1,
                         "novel_protocol_version": crate::game_context::novel::VERSION,
                     }),
                 )
@@ -351,15 +357,20 @@ impl Connection {
             } => {
                 let result = if protocol_version != PROTOCOL_VERSION {
                     Err(TimelineError::Invalid("unsupported Unity session protocol"))
+                } else if command == "sandbox_observations"
+                    && directives::contains_reserved_order(&wire)
+                {
+                    Err(TimelineError::Invalid(
+                        "reserved directive in Sandbox observation",
+                    ))
                 } else {
-                    let read_only = matches!(
-                        command.as_str(),
-                        "catalog" | "hardcore_readiness" | "status"
-                    );
-                    if read_only {
-                        timeline_command(api, &command, wire)
-                    } else {
-                        hub.write(lease.connection, || timeline_command(api, &command, wire))
+                    let mut wire = wire;
+                    if matches!(command.as_str(), "prepare" | "reconnect") {
+                        directives::redact_checkpoint(&mut wire);
+                    }
+                    match SessionCommand::decode(&command, wire) {
+                        Ok(command) if command.read_only() => timeline_command(api, command),
+                        decoded => hub.write(lease.connection, || timeline_command(api, decoded?)),
                     }
                 };
                 let response = match result {
@@ -374,12 +385,15 @@ impl Connection {
                 };
                 send(tx, response).await
             }
-            Command::CreateTask(task) => {
+            Command::CreateTask(mut task) => {
                 let mut route = TaskRoute::new(
                     wire["req_id"].as_str().expect("decoded task id"),
                     task.character.as_str(),
                     &task.kind,
                 );
+                let selected =
+                    self.directives
+                        .prepare(&mut task, &mut route, hub, lease.connection, api);
                 let result = hub.admit(
                     lease,
                     api,
@@ -389,7 +403,10 @@ impl Connection {
                     &mut route,
                 );
                 match result {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        self.directives.commit(&selected);
+                        Ok(())
+                    }
                     Err(reason) => send(tx, route.rejected(reason)).await,
                 }
             }
@@ -414,11 +431,13 @@ impl Connection {
                     )
                     .await;
                 };
-                if !lease
-                    .session
-                    .is_some_and(|session| unity_id(session) == session_id)
-                    || (active && cancelled)
-                {
+                let Some(action) = super::unity_speech::HoldAction::from_wire(active, cancelled)
+                    .filter(|_| {
+                        lease
+                            .session
+                            .is_some_and(|session| unity_id(session) == session_id)
+                    })
+                else {
                     return send(
                         tx,
                         error(
@@ -428,7 +447,7 @@ impl Connection {
                         ),
                     )
                     .await;
-                }
+                };
                 self.speech
                     .command(
                         &api.speech_capture,
@@ -436,8 +455,7 @@ impl Connection {
                         &input,
                         session_id,
                         generation,
-                        active,
-                        cancelled,
+                        action,
                     )
                     .await;
                 Ok(())
@@ -658,7 +676,7 @@ pub(crate) fn recover_committed_deliveries(
         .collect::<Vec<_>>();
     let snapshots = timeline.behaviors_after_replies(&targets)?;
     for ((request, character, fact), stats) in pending.into_iter().zip(snapshots) {
-        let route = TaskRoute::new(&unity_id(request), character.as_str(), "answer");
+        let route = TaskRoute::new(unity_id(request), character.as_str(), "answer");
         let frame = recovered_reply(stats, &route, RequestId(request), &fact)
             .map_err(TimelineError::Storage)?;
         timeline.finish_unity_player_task(RequestId(request), &frame)?;
@@ -666,7 +684,7 @@ pub(crate) fn recover_committed_deliveries(
     // Only after committed replies have receipts can a remaining claim be
     // classified as interrupted. A transport duplicate must never spend it again.
     for (request, character, attempt) in timeline.interrupted_unity_retries()? {
-        let route = TaskRoute::new(&unity_id(request), character.as_str(), "answer");
+        let route = TaskRoute::new(unity_id(request), character.as_str(), "answer");
         let frame = route.frame(
             attempt,
             1,
@@ -722,15 +740,15 @@ pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
 
 fn timeline_command(
     api: &GameLinkServices,
-    command: &str,
-    intent: Value,
+    command: SessionCommand,
 ) -> Result<Value, TimelineError> {
+    let readiness = command.readiness();
     let mut result = api
         .timeline
         .lock()
         .map_err(|_| TimelineError::Storage("timeline poisoned".into()))?
-        .unity_session_command(command, intent)?;
-    if command == "hardcore_readiness" {
+        .apply_session(command)?;
+    if readiness {
         let enabled = api.settings.snapshot_all().is_ok_and(|settings| {
             settings.values.game_link.enabled && !settings.values.game_link.ignore_requests
         });
@@ -858,6 +876,25 @@ impl Task {
         Ok(Some(scope))
     }
 
+    fn worlds(&self) -> (Option<&str>, Option<&str>) {
+        fn name(value: &Value) -> Option<&str> {
+            value.as_str().map(str::trim).filter(|s| !s.is_empty())
+        }
+        let legacy = self
+            .context
+            .get("world_id")
+            .and_then(name)
+            .or_else(|| name(self.context.get("dialogue")?.get("world_id")?));
+        let player = self.context.get("worldPlayer").and_then(name).or(legacy);
+        let scene = self
+            .context
+            .get("worldMita")
+            .and_then(name)
+            .or(legacy)
+            .or(player);
+        (player, scene)
+    }
+
     fn game_context(
         &self,
         scope: Option<HardcoreTurnScope>,
@@ -899,34 +936,12 @@ impl Task {
             }
             None
         } else {
-            let name = |value: &Value| {
-                value
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            };
-            let legacy = self
-                .context
-                .get("world_id")
-                .and_then(name)
-                .or_else(|| name(self.context.get("dialogue")?.get("world_id")?));
-            let player = self
-                .context
-                .get("worldPlayer")
-                .and_then(name)
-                .or_else(|| legacy.clone());
-            let scene = self
-                .context
-                .get("worldMita")
-                .and_then(name)
-                .or(legacy)
-                .or_else(|| player.clone());
+            let (player, scene) = self.worlds();
             if let Some(player) = player {
-                world.insert("worldPlayer".into(), Value::String(player));
+                world.insert("worldPlayer".into(), Value::from(player));
             }
-            if let Some(scene) = &scene {
-                world.insert("worldMita".into(), Value::String(scene.clone()));
+            if let Some(scene) = scene {
+                world.insert("worldMita".into(), Value::from(scene));
             }
             for key in [
                 "world_state",
@@ -966,10 +981,16 @@ impl Task {
                 self.character,
                 &mut world,
             );
-            scene
+            scene.map(str::to_owned)
         };
         let context = GameRuntimeContext {
             revision: 1,
+            scene_directives: if scope.is_none() {
+                self.directives
+                    .for_turn(self.req_id, self.character, scene.as_deref())
+            } else {
+                None
+            },
             scene,
             world,
             capabilities: Vec::new(),
@@ -1094,10 +1115,10 @@ impl Task {
         context: &mut Arc<GameRuntimeContext>,
     ) -> Result<(), String> {
         self.attach_tv_observation(api, context)?;
-        if self.context.get("image_source").and_then(Value::as_str) == Some("mita_camera") {
-            if let Some(event) = self.publish_camera_frames(api, session, CameraMode::Continuous)? {
-                Arc::make_mut(context).current_observation = Some(event);
-            }
+        if self.context.get("image_source").and_then(Value::as_str) == Some("mita_camera")
+            && let Some(event) = self.publish_camera_frames(api, session, CameraMode::Continuous)?
+        {
+            Arc::make_mut(context).current_observation = Some(event);
         }
         Ok(())
     }
@@ -1428,12 +1449,16 @@ impl Task {
                 }
                 let reply = ReplyRequest::new(self.character, message.id, source)
                     .with_audience(audience)
-                    .with_game_context(context);
+                    .with_game_context(context.clone());
                 if exact {
                     route.hardcore = Some(ExactCommand::Reply(reply.clone()));
                 }
                 if durable.is_some() && !drawing {
-                    route.retry = Some((session, reply.clone()));
+                    let mut retry_context = context;
+                    if retry_context.scene_directives.is_some() {
+                        Arc::make_mut(&mut retry_context).scene_directives = None;
+                    }
+                    route.retry = Some((session, reply.clone().with_game_context(retry_context)));
                 }
                 match durable {
                     Some((id, exists)) => api.chat.unity_player_reply(reply, (!exists).then_some((message, fence)), id),
@@ -1541,6 +1566,7 @@ enum ExactCommand {
 
 #[derive(Clone)]
 pub(super) struct TaskRoute {
+    observation: Option<directives::Observation>,
     hardcore: Option<ExactCommand>,
     retry: Option<(Uuid, ReplyRequest)>,
     data: Value,
@@ -1550,6 +1576,7 @@ pub(super) struct TaskRoute {
 impl TaskRoute {
     pub(super) fn new(req_id: impl serde::Serialize, character: &str, event: &str) -> Self {
         Self {
+            observation: None,
             retry: None,
             hardcore: None,
             data: json!({"req_id": req_id, "character": character, "event_type": event}),
@@ -1647,9 +1674,12 @@ impl TaskRoute {
         uid: Uuid,
         revision: u64,
         status: &str,
-        result: Value,
+        mut result: Value,
         error: Option<&str>,
     ) -> Value {
+        if status == "SUCCESS" && self.data["event_type"] == "game_master_observe" {
+            directives::control_result(self.observation.as_ref(), uid, &mut result);
+        }
         json!({
             "type": "task_update", "uid": uid, "status": status,
             "body": { "uid": uid, "revision": revision, "status": status, "type": self.kind,
@@ -2003,7 +2033,7 @@ mod tests {
             cancel_reason: None,
             durable_resolution: None,
         };
-        let mut route = TaskRoute::new(&unity_id(request.0), "Kind", "answer");
+        let mut route = TaskRoute::new(unity_id(request.0), "Kind", "answer");
         let sandbox = route.update(&snapshot).await.0;
         route.data["hardcore_actor_memory"] = json!({
             "session_id": unity_id(session),

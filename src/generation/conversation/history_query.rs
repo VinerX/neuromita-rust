@@ -2,6 +2,7 @@ use super::{LlmConversation, message_text};
 use crate::{
     character::CharacterContext,
     identity::EventId,
+    knowledge::history_selection::{HistoryQueryBudget, QueryExclusions},
     knowledge::history_window::HistoryWindow,
     settings::{HistoryQueryRole, HistoryQueryTail},
     timeline::{
@@ -22,7 +23,7 @@ impl LlmConversation {
         focus: Option<EventId>,
         tail: Option<HistoryQueryTail>,
         question: Option<EventId>,
-    ) -> (String, Option<String>) {
+    ) -> (String, Option<String>, HistoryQueryBudget) {
         let event = focus.and_then(|id| event_text(&context.view, id));
         let base = QueryBase {
             input: &context.current_input,
@@ -36,11 +37,17 @@ impl LlmConversation {
             event: event.as_deref().unwrap_or_default(),
             fallback: &context.description,
         };
-        let recent = recent_messages(&context.view, window, focus, tail, question);
-        let full = base.render(&recent, QUERY_LIMIT);
-        let compact = (tail.is_none() && full.chars().nth(WITHOUT_TAIL_LIMIT).is_some())
-            .then(|| base.render(&[], WITHOUT_TAIL_LIMIT));
-        (full, compact)
+        let (recent, exclusions) = recent_messages(&context.view, window, focus, tail, question);
+        let (full, mut budget) = base.render(&recent, QUERY_LIMIT);
+        if tail.is_none() {
+            if budget.used > WITHOUT_TAIL_LIMIT {
+                let (compact, budget) = base.render(&[], WITHOUT_TAIL_LIMIT);
+                return (full, Some(compact), budget);
+            }
+            budget.limit = WITHOUT_TAIL_LIMIT;
+        }
+        budget.exclusions = exclusions;
+        (full, None, budget)
     }
 }
 
@@ -60,23 +67,19 @@ fn recent_messages(
     current: Option<EventId>,
     tail: Option<HistoryQueryTail>,
     question: Option<EventId>,
-) -> Vec<String> {
+) -> (Vec<String>, Option<QueryExclusions>) {
     let Some(tail) = tail.filter(|tail| tail.messages > 0) else {
         tracing::debug!("history query tail disabled");
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut messages = view.messages();
     messages.reverse();
-    let mut inactive = 0usize;
-    let mut excluded_current = 0usize;
-    let mut non_dialogue = 0usize;
-    let mut wrong_role = 0usize;
-    let mut empty = 0usize;
+    let mut excluded = QueryExclusions::default();
     messages.retain(|message| {
         if Some(message.event_id) == current {
-            excluded_current += 1;
+            excluded.current += 1;
         } else if !window.is_active(message.event_id) {
-            inactive += 1;
+            excluded.outside_window += 1;
         } else if message.speaker.as_deref() == Some("World")
             || !matches!(
                 (message.kind, message.role),
@@ -84,15 +87,15 @@ fn recent_messages(
                     | (EventKind::CharacterMessage, MessageRole::Assistant)
             )
         {
-            non_dialogue += 1;
+            excluded.non_dialogue += 1;
         } else if matches!(
             (tail.role, message.role),
             (HistoryQueryRole::Player, MessageRole::Assistant)
                 | (HistoryQueryRole::Assistant, MessageRole::User)
         ) {
-            wrong_role += 1;
+            excluded.wrong_role += 1;
         } else if message.content.trim().is_empty() {
-            empty += 1;
+            excluded.empty += 1;
         } else {
             return true;
         }
@@ -105,16 +108,9 @@ fn recent_messages(
         messages[..=index].rotate_right(1);
     }
     let slots = usize::from(tail.messages);
-    tracing::debug!(
-        inactive,
-        excluded_current,
-        non_dialogue,
-        wrong_role,
-        empty,
-        over_slots = messages.len().saturating_sub(slots),
-        "history query exclusions"
-    );
-    messages
+    excluded.over_slots = messages.len().saturating_sub(slots);
+    tracing::debug!(?excluded, "history query exclusions");
+    let recent = messages
         .into_iter()
         .take(slots)
         .map(|message| {
@@ -125,7 +121,8 @@ fn recent_messages(
                 .take(usize::from(tail.max_chars_per_message))
                 .collect()
         })
-        .collect()
+        .collect();
+    (recent, Some(excluded))
 }
 
 struct QueryBase<'a> {
@@ -137,7 +134,7 @@ struct QueryBase<'a> {
 }
 
 impl QueryBase<'_> {
-    fn render(&self, recent: &[String], limit: usize) -> String {
+    fn render(&self, recent: &[String], limit: usize) -> (String, HistoryQueryBudget) {
         let input = self.input.trim();
         let reaction = self.reaction.trim();
         let event = self.event.trim();
@@ -154,7 +151,17 @@ impl QueryBase<'_> {
         let count = parts.iter().filter(|part| !part.is_empty()).count() + recent.len();
         if count == 0 {
             tracing::debug!(limit, "history query using character description");
-            return self.fallback.trim().chars().take(limit).collect();
+            let query: String = self.fallback.trim().chars().take(limit).collect();
+            let used = query.chars().count();
+            return (
+                query,
+                HistoryQueryBudget {
+                    limit,
+                    used,
+                    description: used,
+                    ..Default::default()
+                },
+            );
         }
         let lengths = parts.map(|part| part.chars().take(limit).count());
         let messages: Vec<_> = recent.iter().map(|text| text.chars().count()).collect();
@@ -184,7 +191,20 @@ impl QueryBase<'_> {
             }
             query.extend(text.chars().take(size));
         }
-        query
+        let used = shares.iter().sum::<usize>() + count - 1;
+        (
+            query,
+            HistoryQueryBudget {
+                limit,
+                used,
+                input,
+                reaction,
+                focus,
+                event,
+                history,
+                ..Default::default()
+            },
+        )
     }
 }
 

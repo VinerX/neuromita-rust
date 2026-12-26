@@ -11,6 +11,7 @@ use crate::desktop::{
     sandbox_state::SandboxUi,
 };
 use crate::desktop_common::contracts::{ChatOrigin, ChatSubmission, Command, capture::Action};
+use neuromita::localization::i18n;
 use neuromita::{
     presentation::ConversationChange,
     request::{RequestId, TimelineFence},
@@ -219,17 +220,17 @@ impl State {
     }
 
     pub(in crate::desktop) fn sandbox_open_preset_setup(&mut self, stamp: ChatSurfaceStamp) {
-        if self.chat_surface_current(stamp) && self.sandbox_requires_preset_setup() {
-            if !self.navigate_settings(super::super::settings_state::Tab::Section(
+        if self.chat_surface_current(stamp)
+            && self.sandbox_requires_preset_setup()
+            && !self.navigate_settings(super::super::settings_state::Tab::Section(
                 neuromita::settings::SettingsArea::Api,
-            )) {
-                let message = if self.locale.as_str() == "ru" {
-                    "Раздел API скрыт. Включите его в общих настройках."
-                } else {
-                    "API settings are hidden. Enable that section in General settings."
-                };
-                self.error = Some(message.into());
-            }
+            ))
+        {
+            let message = self.t(i18n(
+                "rune.chat-panel.api-settings-are-hidden-enable",
+                "Раздел API скрыт. Включите его в общих настройках.",
+            ));
+            self.error = Some(message);
         }
     }
 
@@ -459,6 +460,9 @@ impl State {
             .expect("admitted snapshot")
             .hardcore;
         self.follow_history_mode(hardcore);
+        if !self.personal.active && (observation.reset || observation.timeline_changed) {
+            self.reconcile_diagnostic_reply();
+        }
         Some(observation)
     }
 
@@ -562,6 +566,7 @@ impl State {
     ) {
         let all = roster.is_none();
         self.sandbox_ui.set_all_mitas_history(all);
+        self.reconcile_diagnostic_reply();
         let Some(settings) = &self.settings else {
             return;
         };

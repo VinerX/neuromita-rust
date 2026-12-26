@@ -25,11 +25,25 @@ pub struct TtsPreferences {
     pub local_language: String,
     pub local_auto_load: bool,
     pub local_lazy_init: bool,
+    // Kept for round trips. RemoteVoicePreset owns live API synthesis.
     pub api_profile: String,
     pub api_model: String,
     pub api_speed_percent: u16,
     pub default_voice_id: String,
     pub character_voice_ids: BTreeMap<crate::identity::CharacterId, String>,
+}
+
+impl TtsPreferences {
+    pub(crate) fn local_voice_for(
+        &self,
+        actor: Option<crate::identity::CharacterId>,
+    ) -> Option<&str> {
+        let voice = actor
+            .and_then(|id| self.character_voice_ids.get(&id))
+            .filter(|voice| !voice.is_empty())
+            .unwrap_or(&self.default_voice_id);
+        (!voice.is_empty()).then_some(voice.as_str())
+    }
 }
 
 impl Default for TtsPreferences {
@@ -88,11 +102,29 @@ pub enum AsrRecognitionMode {
 }
 
 impl AsrPreferences {
-    pub(crate) fn same_capture_input(&self, other: &Self) -> bool {
+    pub(crate) fn language_for(&self, model: &str) -> &str {
+        self.model_languages
+            .get(model)
+            .map(String::as_str)
+            .or_else(|| {
+                crate::ai_contract::speech_languages::asr_language_capability(model)
+                    .map(|capability| capability.default.as_str())
+            })
+            .unwrap_or("auto")
+    }
+
+    pub(crate) fn same_capture_input(&self, current: &SpeechSettings) -> bool {
+        let other = &current.asr;
         if self == other {
             return true;
         }
+        if let Some(model) = current.selected_model_id(crate::ai_contract::AiService::Asr)
+            && self.language_for(model) != other.language_for(model)
+        {
+            return false;
+        }
         let mut input = self.clone();
+        input.model_languages.clone_from(&other.model_languages);
         input.instant_send = other.instant_send;
         input.delayed_send = other.delayed_send;
         input.send_delay_ms = other.send_delay_ms;
@@ -159,8 +191,9 @@ pub struct SpeechSettings {
     pub tts_conversion: BTreeMap<String, BTreeSet<String>>,
     pub tts: TtsPreferences,
     pub asr: AsrPreferences,
-    pub tts_model_options: BTreeMap<String, serde_json::Value>,
-    pub asr_model_options: BTreeMap<String, serde_json::Value>,
+    // Preserve stored plugin data. Native workers use WorkerInferenceSettings and AsrPreferences.
+    tts_model_options: BTreeMap<String, serde_json::Value>,
+    asr_model_options: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tts_model: Option<SpeechModelReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +212,36 @@ struct LocalVoiceProfile {
 }
 
 impl SpeechSettings {
+    pub(crate) fn same_synthesis_input(
+        &self,
+        current: &Self,
+        actor: Option<crate::identity::CharacterId>,
+    ) -> bool {
+        let (old, new) = (&self.tts, &current.tts);
+        if old.backend != new.backend || old.enabled != new.enabled {
+            return false;
+        }
+        match old.backend {
+            TtsBackend::Api => true,
+            TtsBackend::Telegram => {
+                old.telegram_service == new.telegram_service
+                    && old.telegram_wait_seconds == new.telegram_wait_seconds
+                    && old.telegram_interval_seconds == new.telegram_interval_seconds
+            }
+            TtsBackend::Local => {
+                self.tts_model == current.tts_model
+                    && old.local_language == new.local_language
+                    && old.local_voice_for(actor) == new.local_voice_for(actor)
+                    && self.voice_set == current.voice_set
+                    && self.tts_model.as_ref().is_some_and(|model| {
+                        let enabled = self.rvc_enabled_for(model);
+                        enabled == current.rvc_enabled_for(model)
+                            && (!enabled || self.rvc_model == current.rvc_model)
+                    })
+            }
+        }
+    }
+
     fn current_voice_profile(&self, model: SpeechModelReference) -> LocalVoiceProfile {
         LocalVoiceProfile {
             model,
@@ -512,6 +575,98 @@ impl SpeechSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn synthesis_checks_only_the_selected_route_and_speaker() {
+        use crate::identity::CharacterId::{Crazy, Kind};
+        let mut before = SpeechSettings {
+            tts_model: Some(SpeechModelReference::rust("first", "a".repeat(64))),
+            ..Default::default()
+        };
+        before.tts.enabled = true;
+        before.tts.backend = TtsBackend::Local;
+        before.tts.default_voice_id = "fallback".into();
+        let mut current = before.clone();
+        current.tts.api_speed_percent = 120;
+        current.tts.telegram_service = "@other".into();
+        current
+            .tts
+            .character_voice_ids
+            .insert(Kind, "another".into());
+        assert!(before.same_synthesis_input(&current, Some(Crazy)));
+        assert!(!before.same_synthesis_input(&current, Some(Kind)));
+        current.tts.default_voice_id.clear();
+        assert!(!before.same_synthesis_input(&current, Some(Crazy)));
+        current.tts.backend = TtsBackend::Telegram;
+        assert!(!before.same_synthesis_input(&current, Some(Crazy)));
+        before.tts.backend = TtsBackend::Telegram;
+        assert!(!before.same_synthesis_input(&current, Some(Crazy)));
+        current
+            .tts
+            .telegram_service
+            .clone_from(&before.tts.telegram_service);
+        current.tts_model = None;
+        assert!(before.same_synthesis_input(&current, Some(Crazy)));
+        current.tts.enabled = false;
+        assert!(!before.same_synthesis_input(&current, Some(Crazy)));
+    }
+
+    #[test]
+    fn asr_language_restores_per_model_and_explicit_default_keeps_capture() {
+        use crate::ai_contract::AiService::Asr;
+        let whisper = SpeechModelReference::rust("whisper_large_v3", "whisper");
+        let giga = SpeechModelReference::rust("gigaam_v3_ctc", "gigaam-v3");
+        let mut speech = SpeechSettings::default();
+        speech.select_model(Asr, Some(whisper.clone())).unwrap();
+        speech
+            .asr
+            .model_languages
+            .insert(whisper.model_id.clone(), "en".into());
+        speech.select_model(Asr, Some(giga.clone())).unwrap();
+        let before = speech.asr.clone();
+        assert_eq!(before.language_for(&giga.model_id), "ru");
+        speech
+            .asr
+            .model_languages
+            .insert(giga.model_id.clone(), "ru".into());
+        assert!(before.same_capture_input(&speech));
+        speech.validate().unwrap();
+        let mut loaded: SpeechSettings =
+            serde_json::from_slice(&serde_json::to_vec(&speech).unwrap()).unwrap();
+        loaded.select_model(Asr, Some(whisper.clone())).unwrap();
+        assert_eq!(loaded.asr.language_for(&whisper.model_id), "en");
+        loaded.select_model(Asr, Some(giga.clone())).unwrap();
+        assert_eq!(loaded.asr.language_for(&giga.model_id), "ru");
+    }
+
+    #[test]
+    fn plugin_options_round_trip_without_overriding_native_input() {
+        let speech = SpeechSettings {
+            asr_model: Some(SpeechModelReference::rust("first", "gigaam-v3")),
+            ..Default::default()
+        };
+        let before = speech.asr.clone();
+        let mut stored = serde_json::to_value(&speech).unwrap();
+        stored["asr_model_options"] = serde_json::json!({"old_asr": {"beam": 4}});
+        stored["tts_model_options"] = serde_json::json!({"old_tts": {"speed": 0.9}});
+        let mut restored: SpeechSettings = serde_json::from_value(stored.clone()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(serde_json::to_value(&restored).unwrap(), stored);
+        restored
+            .asr
+            .model_languages
+            .insert("another".into(), "en".into());
+        restored
+            .asr
+            .model_languages
+            .insert("first".into(), "auto".into());
+        assert!(before.same_capture_input(&restored));
+        restored
+            .asr
+            .model_languages
+            .insert("first".into(), "ru".into());
+        assert!(!before.same_capture_input(&restored));
+    }
+
     #[tokio::test]
     async fn typed_selection_is_independent_of_preference_edits() {
         use crate::settings::{

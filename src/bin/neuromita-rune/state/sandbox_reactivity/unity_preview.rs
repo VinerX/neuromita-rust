@@ -7,7 +7,8 @@ use neuromita::{
         ProviderTemplate, ResponseGenerator, StructuredResponse,
         gemini::{GeminiTemplate, GenerationSettings},
     },
-    settings::{SettingsApi, VoiceSettings},
+    request::{CancelReason, RequestOutcome},
+    settings::{SettingsApi, SpeechSettings, VoiceSettings},
     voice::{VoiceError, VoiceFuture, VoiceOptions, VoiceProvider},
 };
 use serde_json::{Value, json};
@@ -53,6 +54,22 @@ impl VoiceProvider for DelayedVoice {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unity_reply_visible_in_rune_while_synthesis_is_blocked() {
+    check_unity_reply(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_late_voice_cancel_keeps_one_accepted_reply_without_audio() {
+    check_unity_reply(true).await;
+}
+
+fn visible_answers(rt: &Runtime<State>) -> usize {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.text.as_deref() == Some(ANSWER))
+        .count()
+}
+
+async fn check_unity_reply(cancel_voice: bool) {
     let _serial = crate::CORE_TEST_MUTEX.lock().await;
     let limit = NonZeroUsize::new(8).unwrap();
     let deadline = Duration::from_secs(10);
@@ -79,6 +96,7 @@ async fn unity_reply_visible_in_rune_while_synthesis_is_blocked() {
     config.voice = voice.clone();
     config.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
     let app = ApplicationLifecycle::start(config).await.unwrap();
+    SettingsApi::edit::<SpeechSettings>(|s| s.tts.enabled = true).unwrap();
     SettingsApi::edit::<VoiceSettings>(|s| s.in_game = true).unwrap();
     let api = app.presenter();
     let scope = api.selection.scope();
@@ -148,27 +166,36 @@ async fn unity_reply_visible_in_rune_while_synthesis_is_blocked() {
         .unwrap();
     let id = row.metadata.id;
     assert!(row.snapshot.can_cancel());
-    assert_eq!(row.snapshot.provisional_text(), Some(ANSWER));
-    assert!(
-        pending
-            .messages
-            .iter()
-            .all(|m| m.role != MessageRole::Assistant)
-    );
+    let RequestState::Processing(ProcessingStage::GeneratingVoice { text, event_id }) =
+        &row.snapshot.state
+    else {
+        panic!("expected blocked synthesis");
+    };
+    assert_eq!(text.as_ref(), ANSWER);
+    let event_id = *event_id;
+    assert!(pending.messages.iter().any(|m| {
+        m.event_id == event_id && m.role == MessageRole::Assistant && m.content == ANSWER
+    }));
 
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, Box::new(pending)), tx));
     frame(&mut rt);
     rt.settle_all();
     frame(&mut rt);
-    assert!(rt.presented(&pending_text_key(id)).is_some());
-    assert_eq!(text(&rt, &pending_text_key(id)).as_deref(), Some(ANSWER));
+    assert!(rt.presented(&pending_text_key(id)).is_none());
+    assert_eq!(visible_answers(&rt), 1);
 
-    voice.release.notify_one();
+    let expected_status = if cancel_voice {
+        api.conversation.cancel(id).unwrap();
+        "SUCCESS"
+    } else {
+        voice.release.notify_one();
+        "FAILED_ON_VOICEOVER"
+    };
     timeout(deadline, async {
         while let Some(line) = lines.next_line().await.unwrap() {
             let frame: Value = serde_json::from_str(&line).unwrap();
             if frame["type"] == "task_update" && frame["status"] != "PENDING" {
-                assert_eq!(frame["status"], "FAILED_ON_VOICEOVER");
+                assert_eq!(frame["status"], expected_status);
                 assert_eq!(frame["body"]["result"]["response"], ANSWER);
                 return;
             }
@@ -190,6 +217,19 @@ async fn unity_reply_visible_in_rune_while_synthesis_is_blocked() {
     .unwrap()
     .unwrap();
     let done = api.conversation.snapshot_scope(scope, None).await.unwrap();
+    if cancel_voice {
+        let row = done
+            .requests
+            .requests
+            .iter()
+            .find(|r| r.metadata.id == id)
+            .unwrap();
+        assert!(matches!(
+            &row.snapshot.state,
+            RequestState::Finished(RequestOutcome::Success(response))
+                if response.event_id == event_id && response.audio.is_none()
+        ));
+    }
     assert_eq!(
         done.messages.iter().filter(|m| m.content == ANSWER).count(),
         1
@@ -199,6 +239,7 @@ async fn unity_reply_visible_in_rune_while_synthesis_is_blocked() {
     rt.settle_all();
     frame(&mut rt);
     assert!(rt.presented(&pending_text_key(id)).is_none());
+    assert_eq!(visible_answers(&rt), 1);
     app.shutdown().await.unwrap();
 }
 
@@ -221,6 +262,7 @@ fn unity_preview_respects_history_filter_and_cancellation() {
         TurnIntent::Initiate,
         RequestState::Processing(ProcessingStage::GeneratingVoice {
             text: "private".into(),
+            event_id: EventId::new(),
         }),
     );
     let id = game.metadata.id;
@@ -274,13 +316,14 @@ fn unity_preview_respects_history_filter_and_cancellation() {
     assert!(text(&rt, &pending_text_key(id)).is_none());
 }
 
-fn voice_preview(id: u128, character: CharacterId, answer: &str) -> RequestView {
+fn voice_preview(id: u128, character: CharacterId, answer: &str, event_id: EventId) -> RequestView {
     let mut view = request(
         id,
         character,
         TurnIntent::Initiate,
         RequestState::Processing(ProcessingStage::GeneratingVoice {
             text: answer.into(),
+            event_id,
         }),
     );
     view.metadata.source = RequestSource::Game(uuid::Uuid::new_v4());
@@ -289,21 +332,45 @@ fn voice_preview(id: u128, character: CharacterId, answer: &str) -> RequestView 
 }
 
 #[test]
+fn unity_voice_preview_waits_for_its_event_even_during_late_cancel() {
+    let mut ui = ConversationUi::default();
+    let mut reply = message(2, MessageRole::Assistant);
+    reply.content = ANSWER.into();
+    let mut prior = message(1, MessageRole::Assistant);
+    prior.content = ANSWER.into();
+    let mut turn = voice_preview(7, CharacterId::Crazy, ANSWER, reply.event_id);
+    let id = turn.metadata.id;
+    let pending = Arc::make_mut(&mut turn.snapshot);
+    pending.cancel_reason = Some(CancelReason::User);
+    ui.observe(snapshot(1, 1, vec![turn.clone()], vec![prior.clone()]));
+    assert_eq!(ui.streaming_content(), Some((id, ANSWER)));
+    assert_eq!(
+        ui.game_requests(true).next().unwrap().game_text(),
+        Some(ANSWER)
+    );
+
+    ui.observe(snapshot(2, 2, vec![turn], vec![prior, reply]));
+    assert!(ui.streaming_content().is_none());
+    assert!(ui.game_requests(true).next().is_none());
+    assert!(ui.request_visual().unwrap().phase == RequestPhase::Voice);
+}
+
+#[test]
 fn unity_parallel_previews_accept_either_kind_first() {
     for first in [0_usize, 1] {
         let (mut rt, origin, _) = stream_runtime((1120.0, 680.0), 1.0, 0);
-        let answers = ["First reply", "Second reply"];
+        let events = [EventId::new(), EventId::new()];
         let turns = [
-            voice_preview(10, CharacterId::Kind, answers[0]),
-            voice_preview(10 + (1 << 32), CharacterId::Kind, answers[1]),
+            voice_preview(10, CharacterId::Kind, ANSWER, events[0]),
+            voice_preview(10 + (1 << 32), CharacterId::Kind, ANSWER, events[1]),
         ];
         let ids = turns.each_ref().map(|r| r.metadata.id);
         let keys = ids.map(pending_text_key);
-        // Timeline can arrive before the request observation catches up.
+        // Neither the identical content nor the arrival order identifies the reply.
         let history = [first, 1 - first].map(|index| {
             let mut reply = message(if index == first { 1 } else { 2 }, MessageRole::Assistant);
-            reply.request_id = Some(ids[index]);
-            reply.content = answers[index].into();
+            reply.event_id = events[index];
+            reply.content = ANSWER.into();
             reply
         });
         for step in 0..=2 {
@@ -319,13 +386,11 @@ fn unity_parallel_previews_accept_either_kind_first() {
             frame(&mut rt);
             rt.settle_all();
             frame(&mut rt);
-            for i in 0..2 {
+            for (i, key) in keys.iter().enumerate() {
                 let pending = step == 0 || (step == 1 && i != first);
-                assert_eq!(
-                    text(&rt, &keys[i]).as_deref(),
-                    pending.then_some(answers[i])
-                );
+                assert_eq!(text(&rt, key).as_deref(), pending.then_some(ANSWER));
             }
+            assert_eq!(visible_answers(&rt), 2);
             if step == 0 {
                 let names =
                     ids.map(|id| text(&rt, &format!("game-pending-name-{}", id.0)).unwrap());
@@ -338,8 +403,8 @@ fn unity_parallel_previews_accept_either_kind_first() {
 #[test]
 fn unity_parallel_previews_filter_and_cancel_independently() {
     let (mut rt, origin, _) = stream_runtime((1120.0, 680.0), 1.0, 0);
-    let mut kind = voice_preview(7, CharacterId::Kind, "Kind reply");
-    let mut crazy = voice_preview(8, CharacterId::Crazy, "Follow-up");
+    let mut kind = voice_preview(7, CharacterId::Kind, "Kind reply", EventId::new());
+    let mut crazy = voice_preview(8, CharacterId::Crazy, "Follow-up", EventId::new());
     crazy.metadata.source = RequestSource::GameFollowUp;
     Arc::make_mut(&mut crazy.snapshot).metadata = crazy.metadata.clone();
     let a = pending_text_key(kind.metadata.id);

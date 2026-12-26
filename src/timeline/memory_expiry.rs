@@ -6,7 +6,7 @@ use std::{
 use super::{
     ContextAnchor, SessionTimeline,
     character_projection::extend_memories,
-    domain::{EventKind, TimelineError, TimelineFact},
+    domain::{ActorKey, EventKind, TimelineError, TimelineFact},
     prefix::CommittedPrefix,
     selection::TimelineTurn,
 };
@@ -47,6 +47,7 @@ impl SharedMemoryProjection {
 #[derive(Default)]
 pub(super) struct MemoryProjection {
     prefix: Option<CommittedPrefix>,
+    private_owner: Option<ActorKey>,
     books: BTreeMap<CharacterId, CharacterMemories>,
     #[cfg(test)]
     pub(super) replayed: usize,
@@ -64,7 +65,12 @@ impl MemoryProjection {
             return Err(TimelineError::ConcurrentWrite);
         }
         self.update(timeline, at)?;
-        if timeline.capture_turn(turn.character, turn.trigger, timeline.anchor())? != turn {
+        let current = if turn.trigger.is_none() {
+            timeline.current_primary_turn(turn.character)?
+        } else {
+            timeline.capture_turn(turn.character, turn.trigger, timeline.anchor())?
+        };
+        if current != turn {
             return Err(TimelineError::ConcurrentWrite);
         }
         Ok(self
@@ -79,7 +85,13 @@ impl MemoryProjection {
         timeline: &SessionTimeline,
         at: ContextAnchor,
     ) -> Result<(), TimelineError> {
-        let read = timeline.read_projection_prefix(at, self.prefix)?;
+        // Private journals share the branch and may reuse external event IDs.
+        let owner = timeline
+            .store
+            .instance_binding()
+            .map(|(owner, _, _)| owner.key());
+        let previous = self.prefix.filter(|_| self.private_owner == owner);
+        let read = timeline.read_projection_prefix(at, previous)?;
         if !read.extends {
             self.books.clear();
         }
@@ -92,6 +104,7 @@ impl MemoryProjection {
         {
             self.replayed = read.facts.len();
         }
+        self.private_owner = owner;
         self.prefix = Some(read.prefix);
 
         Ok(())

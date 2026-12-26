@@ -64,6 +64,18 @@ impl SpeechTasks {
         self.tasks.busy()
     }
 
+    pub(super) async fn shutdown(
+        &mut self,
+        grace: std::time::Duration,
+        publish: &impl Fn(uuid::Uuid, SpeechSelector, Result<(), String>),
+    ) {
+        self.tasks
+            .drain(grace, |(ticket, selector), result| {
+                publish(ticket, selector, result)
+            })
+            .await;
+    }
+
     pub(super) async fn complete(
         &mut self,
     ) -> Option<(uuid::Uuid, SpeechSelector, Result<(), String>)> {
@@ -76,6 +88,34 @@ impl SpeechTasks {
 mod speech_task_tests {
     use super::*;
     use neuromita::{ai_runtime::AiService, settings::SpeechModelReference};
+
+    #[tokio::test]
+    async fn shutdown_retires_stalled_selection_once_and_keeps_completed_result() {
+        let mut tasks = SpeechTasks::new();
+        let asr = SpeechSelector::Model(AiService::Asr, SpeechModelReference::rust("asr", "pkg"));
+        let tts = SpeechSelector::Model(AiService::Tts, SpeechModelReference::rust("tts", "pkg"));
+        let pending = uuid::Uuid::new_v4();
+        let done = uuid::Uuid::new_v4();
+        tasks.start_work(pending, asr.clone(), std::future::pending());
+        tasks.start_work(done, tts.clone(), async { Ok(()) });
+        tokio::task::yield_now().await;
+        let seen = std::cell::RefCell::new(Vec::new());
+        let publish = |ticket, picker, result| seen.borrow_mut().push((ticket, picker, result));
+        for _ in 0..2 {
+            tasks
+                .shutdown(std::time::Duration::from_millis(50), &publish)
+                .await;
+        }
+        let seen = seen.into_inner();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.contains(&(done, tts, Ok(()))));
+        assert!(seen.contains(&(
+            pending,
+            asr,
+            Err(super::super::receipt_task::UNKNOWN_OUTCOME.into())
+        )));
+        assert!(!tasks.busy());
+    }
 
     #[tokio::test]
     async fn speech_picker_tasks_keep_identity_across_duplicates_conflicts_and_panic() {

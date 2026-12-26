@@ -1,5 +1,5 @@
 //! PyQt MessageWidget, BubbleFrame and StructuredOutputPanel presentation.
-use super::{character_avatar, letter_avatar, local, message_media};
+use super::{character_avatar, letter_avatar, message_media};
 use crate::desktop::{
     sandbox_messages::{MessageMenuIntent, MessageScope, segments, speech_groups},
     settings_kit as sk,
@@ -137,7 +137,7 @@ fn sender(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
         return s.t(i18n("rune.media.camera", "Камера Миты"));
     }
     if message.role == MessageRole::System {
-        return local(s, "ⓘ Система", "ⓘ System");
+        return s.t(i18n("rune.messages.system", "ⓘ Система"));
     }
     match message.speaker.as_deref() {
         Some("player") => s.t(strings::chat_you()),
@@ -205,10 +205,10 @@ fn attachments(s: &State, message: &ProjectedMessage) -> Vec<El> {
             let (icon, kind, asset) = match part {
                 TimelineMessagePart::Image { .. } => return None,
                 TimelineMessagePart::Audio { asset } => {
-                    ('\u{f001}', local(s, "Аудио", "Audio"), asset)
+                    ('\u{f001}', s.t(i18n("rune.messages.audio", "Аудио")), asset)
                 }
                 TimelineMessagePart::File { asset } => {
-                    ('\u{f15b}', local(s, "Файл", "File"), asset)
+                    ('\u{f15b}', s.t(i18n("rune.messages.file", "Файл")), asset)
                 }
                 TimelineMessagePart::Text { .. } => return None,
             };
@@ -515,7 +515,7 @@ pub(super) fn menu_overlay(s: &State, layer: &mut Vec<El>) {
             s.message_menu_intent(binding, MessageMenuIntent::Close);
         })
         .item(
-            MenuItem::new(local(s, "Копировать всё", "Copy all"))
+            MenuItem::new(s.t(i18n("rune.messages.copy-all", "Копировать всё")))
                 .key("sandbox-message-copy")
                 .on_select_tx(move |s: &mut State, tx| {
                     if let Some(text) = s.message_menu_intent(
@@ -533,6 +533,20 @@ pub(super) fn menu_overlay(s: &State, layer: &mut Vec<El>) {
                 s.message_menu_intent(binding, MessageMenuIntent::Record);
             }),
     );
+    if let Some(stopping) = read.replaying {
+        let label = if stopping {
+            s.t(i18n("rune.messages.stop-replay", "Остановить озвучку"))
+        } else {
+            s.t(i18n("rune.messages.replay-voice", "Озвучить ещё раз"))
+        };
+        menu = menu.item(
+            MenuItem::new(label)
+                .key("sandbox-message-replay-voice")
+                .on_select(move |s: &mut State| {
+                    s.message_menu_intent(binding, MessageMenuIntent::ReplayVoice(stopping));
+                }),
+        );
+    }
     if let Some(request) = read.diagnostic_request {
         use crate::desktop::sandbox_diagnostics::Section;
         menu = menu
@@ -579,7 +593,7 @@ pub(super) fn menu_overlay(s: &State, layer: &mut Vec<El>) {
     }
     if read.can_edit {
         menu = menu.item(
-            MenuItem::new(local(s, "Редактировать", "Edit"))
+            MenuItem::new(s.t(i18n("rune.messages.edit", "Редактировать")))
                 .key("sandbox-message-edit")
                 .on_select(move |s: &mut State| {
                     s.message_menu_intent(binding, MessageMenuIntent::Edit);
@@ -713,7 +727,7 @@ fn structured(
         .controls(format!("sandbox-structured-body-{key}"))
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if s.message_structured_toggle(scope, id, mode, expansion) {
-                tx.keep_on_screen(&format!("sandbox-structured-{key}"));
+                tx.keep_on_screen(format!("sandbox-structured-{key}"));
             } else {
                 tx.live_only();
             }
@@ -766,7 +780,10 @@ pub(super) fn edit_dialog(s: &State, layer: &mut Vec<El>) {
     let expected = read.text.text.clone();
     Dialog::new(
         "sandbox-edit-message",
-        local(s, "Редактировать сообщение", "Edit message"),
+        s.t(i18n(
+            "rune.messages.edit-message",
+            "Редактировать сообщение",
+        )),
     )
     .open(true)
     .fit()
@@ -790,7 +807,7 @@ pub(super) fn edit_dialog(s: &State, layer: &mut Vec<El>) {
                     .child(
                         text_input(read.text, TextStyle::new(font(s), 400.0))
                             .key("sandbox-message-edit-input")
-                            .label(local(s, "Текст сообщения", "Message text"))
+                            .label(s.t(i18n("rune.messages.message-text", "Текст сообщения")))
                             .w_full()
                             .wrap_anywhere()
                             .color(c(TEXT))
@@ -804,7 +821,7 @@ pub(super) fn edit_dialog(s: &State, layer: &mut Vec<El>) {
                     .child(
                         sk::button(
                             "sandbox-message-edit-cancel",
-                            local(s, "Отмена", "Cancel"),
+                            s.t(i18n("rune.messages.cancel", "Отмена")),
                             None,
                             false,
                             std::convert::identity,
@@ -815,7 +832,7 @@ pub(super) fn edit_dialog(s: &State, layer: &mut Vec<El>) {
                     .child(
                         sk::button_enabled(
                             "sandbox-message-edit-save",
-                            local(s, "Сохранить", "Save"),
+                            s.t(i18n("rune.messages.save", "Сохранить")),
                             None,
                             true,
                             read.can_save,
@@ -846,26 +863,29 @@ pub(super) fn image_dialog(s: &State, layer: &mut Vec<El>) {
         }
         Some(Err(error)) => label(error, 13.0, 500.0, DANGER).wrap(),
         _ => label(
-            local(s, "Загрузка изображения…", "Loading image…"),
+            s.t(i18n("rune.messages.loading-image", "Загрузка изображения…")),
             13.0,
             500.0,
             MUTED,
         )
         .wrap(),
     };
-    Dialog::new("sandbox-image", local(s, "Изображение", "Image"))
-        .open(true)
-        .fit()
-        .width(900.0)
-        .on_close(move |s: &mut State| s.message_image_close(binding))
-        .child(
-            col()
-                .w_full()
-                .padding(8.0)
-                .shrink()
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(body),
-        )
-        .build(&sk::form_kit(), layer);
+    Dialog::new(
+        "sandbox-image",
+        s.t(i18n("rune.messages.image", "Изображение")),
+    )
+    .open(true)
+    .fit()
+    .width(900.0)
+    .on_close(move |s: &mut State| s.message_image_close(binding))
+    .child(
+        col()
+            .w_full()
+            .padding(8.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(body),
+    )
+    .build(&sk::form_kit(), layer);
 }

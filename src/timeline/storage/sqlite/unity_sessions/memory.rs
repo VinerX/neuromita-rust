@@ -5,13 +5,7 @@ use crate::timeline::domain::{EventKind, TimelineFact};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(super) fn valid_actor(actor: &str) -> bool {
-    !actor.is_empty()
-        && actor != "Player"
-        && actor == actor.trim()
-        && actor.len() <= 192
-        && !actor.chars().any(char::is_control)
-}
+pub(super) use crate::timeline::session_command::valid_actor;
 
 pub(super) fn death_receipt(
     session: SessionId,
@@ -163,8 +157,12 @@ pub(super) fn validate(
     Ok(())
 }
 
+pub(super) fn reaction_key(event: super::EventId) -> String {
+    format!("semantic:unity:react:{}", event.0)
+}
+
 /// The physical save cannot roll back a later world change. Private messages,
-/// their effects and verified deaths live on the Timeline independently.
+/// their effects, primary reminders and verified deaths live independently on the Timeline.
 pub(super) fn validate_resume(
     connection: &Connection,
     checkpoint: &super::Checkpoint,
@@ -200,12 +198,20 @@ pub(super) fn validate_resume(
             | EventKind::CharacterVariablesChanged
             | EventKind::CharacterMemoryChanged
             | EventKind::CharacterWorkingStateReplaced
+            | EventKind::ReminderScheduled
+            | EventKind::ReminderUpdated
+            | EventKind::ReminderDeleted
+            | EventKind::ReminderFired
+            | EventKind::ReminderDeliveryFailed
+            | EventKind::ReminderDeliverySettled
+            | EventKind::ReminderDeliveryRetried
+            | EventKind::ReminderToolResult
                 if actor == Some(template.as_str()) => {}
             EventKind::CharacterContextReset if draft.payload.contains_key("hardcore_death_id") => {
             }
             EventKind::UnityEvent => {
                 // In a batched react, only the last ID is the Unity request ID.
-                let key = format!("semantic:unity:react:{}", draft.id.0);
+                let key = reaction_key(draft.id);
                 let receipt =
                     super::append_receipt(connection, branch, &key)?.ok_or_else(conflict)?;
                 let batch = receipt.result();

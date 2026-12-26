@@ -206,9 +206,9 @@ fn attachments(s: &State, layer: &mut Vec<El>) {
     let selected = permissions
         .and_then(|v| v.camera.device_id.as_deref())
         .map(str::to_owned);
-    let title = local(s, "Выберите файл", "Choose file");
+    let title = s.t(i18n("rune.chat-panel.choose-file", "Выберите файл"));
     let menu = rune_kit::headless::Menu::new("sandbox-attachment")
-        .label(local(s, "Прикрепить", "Attach"))
+        .label(s.t(i18n("rune.chat-panel.attach", "Прикрепить")))
         .container(
             col()
                 .w(216.0)
@@ -220,22 +220,22 @@ fn attachments(s: &State, layer: &mut Vec<El>) {
         )
         .item(attachment_item(
             "file",
-            local(s, "Файл", "File"),
+            s.t(i18n("rune.chat-panel.file", "Файл")),
             '\u{f15b}',
             true,
         ))
         .item(attachment_item(
             "screen",
-            local(s, "Снимок экрана", "Screenshot"),
+            s.t(i18n("rune.chat-panel.screenshot", "Снимок экрана")),
             '\u{f108}',
             screen_allowed,
         ))
         .item(attachment_item(
             "camera",
             if selected.is_some() {
-                local(s, "Кадр с веб-камеры", "Webcam snapshot")
+                s.t(i18n("rune.chat-panel.webcam-snapshot", "Кадр с веб-камеры"))
             } else {
-                local(s, "Выбрать веб-камеру…", "Choose webcam…")
+                s.t(i18n("rune.chat-panel.choose-webcam", "Выбрать веб-камеру…"))
             },
             '\u{f030}',
             webcam_allowed,
@@ -272,23 +272,28 @@ fn preset_setup(s: &State) -> Option<El> {
             .gap(6.0)
             .child(
                 label(
-                    local(s, "Настройте сначала пресет", "Configure a preset first"),
+                    s.t(i18n(
+                        "rune.chat-panel.configure-a-preset-first",
+                        "Настройте сначала пресет",
+                    )),
                     14.0,
                     700.0,
                     TEXT,
                 )
                 .wrap(),
             )
-            .child(sk::hint(local(
-                s,
+            .child(sk::hint(s.t(i18n(
+                "rune.chat-panel.create-and-select-an-api",
                 "Без API-пресета отправка недоступна.",
-                "Create and select an API preset to send messages.",
-            )))
+            ))))
             .child(
                 row().child(
                     sk::button(
                         "sandbox-open-preset-settings",
-                        local(s, "Открыть API-настройки", "Open API settings"),
+                        s.t(i18n(
+                            "rune.chat-panel.open-api-settings",
+                            "Открыть API-настройки",
+                        )),
                         None,
                         false,
                         std::convert::identity,
@@ -308,21 +313,25 @@ fn composer(s: &State) -> El {
         TextStyle::new(14.0, 450.0),
     )
     .key("chat-input")
-    .label(local(s, "Сообщение", "Message"))
+    .label(s.t(i18n("rune.chat-panel.message", "Сообщение")))
     .w_full()
     .min_w(0.0)
     .min_h(36.0)
     .padding(5.0)
     .color(c(TEXT))
     .placeholder(
-        local(s, "Напиши что-нибудь Мите…", "Write something to Mita…"),
+        s.t(i18n(
+            "rune.chat-panel.write-something-to-mita",
+            "Напиши что-нибудь Мите…",
+        )),
         c(MUTED),
     )
     .disabled(!read.live || read.pending);
     let input = if read.preview.is_some() {
-        input
-            .read_only(true)
-            .label(local(s, "Распознавание речи", "Recognizing speech"))
+        input.read_only(true).label(s.t(i18n(
+            "rune.chat-panel.recognizing-speech",
+            "Распознавание речи",
+        )))
     } else {
         input
             .on_edit_opt(rune::edit_access_opt(move |s: &mut State| {
@@ -361,7 +370,7 @@ fn composer(s: &State) -> El {
         .child(
             icon_button(
                 ATTACH_TRIGGER,
-                local(s, "Прикрепить", "Attach"),
+                s.t(i18n("rune.chat-panel.attach", "Прикрепить")),
                 '\u{f0c6}',
                 32.0,
                 can_attach(s),
@@ -377,7 +386,10 @@ fn composer(s: &State) -> El {
         .children(read.retry.map(|binding| {
             icon_button(
                 "sandbox-draft-retry",
-                local(s, "Повторить синхронизацию черновика", "Retry draft sync"),
+                s.t(i18n(
+                    "rune.chat-panel.retry-draft-sync",
+                    "Повторить синхронизацию черновика",
+                )),
                 '\u{f021}',
                 32.0,
                 read.retry_enabled,
@@ -445,28 +457,31 @@ fn confirmation(s: &State) -> Option<El> {
         )),
     };
     let detail = match flow.phase {
-        ChangePhase::Preview => local(s, "Подготовка операции…", "Preparing operation…"),
+        ChangePhase::Preview => s.t(i18n(
+            "rune.chat-panel.preparing-operation",
+            "Подготовка операции…",
+        )),
         ChangePhase::Confirm(_) if !s.can_confirm_change(flow) => s.t(i18n(
             "rune.conversation.stale",
             "Диалог или права изменились. Отмените операцию и проверьте историю.",
         )),
         ChangePhase::Confirm(count) => format!(
             "{}: {count}",
-            local(
-                s,
-                "Сообщений в предварительном просмотре",
-                "Messages in preview"
-            )
+            s.t(i18n(
+                "rune.chat-panel.messages-in-preview",
+                "Сообщений в предварительном просмотре"
+            ))
         ),
-        ChangePhase::Finishing { .. } => {
-            local(s, "Ожидание результата…", "Waiting for the result…")
-        }
+        ChangePhase::Finishing { .. } => s.t(i18n(
+            "rune.chat-panel.waiting-for-the-result",
+            "Ожидание результата…",
+        )),
     };
     Some(panel().key("sandbox-confirmation").w_full().padding(10.0).gap(6.0).border(1.0,c(DANGER))
         .child(label(title,13.0,700.0,TEXT)).child(sk::hint(detail))
-        .children(matches!(flow.kind,ChangeKind::Hide(_)).then(||sk::hint(if s.group_mode(){local(s,"Сообщение скрывается для участников текущего диалога. Исходное событие сохраняется.","The message is hidden for current participants. The original event is retained.")}else{local(s,"Сообщение скрывается только для выбранного персонажа. Исходное событие сохраняется.","The message is hidden only for the selected character. The original event is retained.")})))
+        .children(matches!(flow.kind,ChangeKind::Hide(_)).then(||sk::hint(if s.group_mode(){s.t(i18n("rune.chat-panel.the-message-is-hidden-for", "Сообщение скрывается для участников текущего диалога. Исходное событие сохраняется."))}else{s.t(i18n("rune.chat-panel.the-message-is-hidden-only", "Сообщение скрывается только для выбранного персонажа. Исходное событие сохраняется."))})))
         .child(row().gap(8.0).child(spacer())
-            .child(sk::button_enabled("sandbox-change-abort",local(s,"Отмена","Cancel"),None,false,!matches!(flow.phase,ChangePhase::Finishing{..}), |visual| visual.h(32.0)).on_press(move |s: &mut State|s.chat_decide_change_at(binding, false)).build())
+            .child(sk::button_enabled("sandbox-change-abort",s.t(i18n("rune.chat-panel.cancel", "Отмена")),None,false,!matches!(flow.phase,ChangePhase::Finishing{..}), |visual| visual.h(32.0)).on_press(move |s: &mut State|s.chat_decide_change_at(binding, false)).build())
             .child(sk::button_enabled("sandbox-change-confirm",s.t(i18n("rune.conversation.confirm", "Подтвердить")),None,true,s.can_confirm_change(flow), |visual| visual.h(32.0)).on_press(move |s: &mut State|s.chat_decide_change_at(binding, true)).build())))
 }
 
@@ -570,7 +585,10 @@ fn empty_conversation(s: &State, centered: bool) -> El {
         .child(portrait)
         .child(label(name, 23.0, 700.0, TEXT))
         .child(label(
-            local(s, "Начните разговор", "Start a conversation"),
+            s.t(i18n(
+                "rune.chat-panel.start-a-conversation",
+                "Начните разговор",
+            )),
             14.0,
             450.0,
             MUTED,
@@ -578,17 +596,15 @@ fn empty_conversation(s: &State, centered: bool) -> El {
         .child(
             label(
                 if voice_enabled {
-                    local(
-                        s,
+                    s.t(i18n(
+                        "rune.chat-panel.write-a-message-or-use",
                         "Напишите сообщение или воспользуйтесь голосовым вводом.",
-                        "Write a message or use voice input.",
-                    )
+                    ))
                 } else {
-                    local(
-                        s,
+                    s.t(i18n(
+                        "rune.chat-panel.write-a-message-to-start",
                         "Напишите сообщение, чтобы начать диалог.",
-                        "Write a message to start the dialogue.",
-                    )
+                    ))
                 },
                 12.0,
                 400.0,
@@ -666,7 +682,10 @@ fn chat_history(s: &State, empty: bool, centered: bool) -> El {
         host = host.child(
             icon_button(
                 "sandbox-jump-latest",
-                local(s, "К последнему сообщению", "Jump to latest"),
+                s.t(i18n(
+                    "rune.chat-panel.jump-to-latest",
+                    "К последнему сообщению",
+                )),
                 '\u{f107}',
                 36.0,
                 true,
@@ -780,14 +799,6 @@ fn messages(s: &State) -> El {
     list
 }
 
-fn local(s: &State, ru: &str, en: &str) -> String {
-    if s.locale.as_str() == "ru" {
-        ru.into()
-    } else {
-        en.into()
-    }
-}
-
 fn media_controls(s: &State, composer: &crate::desktop::state::ChatComposerRead<'_>) -> Option<El> {
     let file = s.staged_file();
     let has_status = s.capture_view().is_some_and(|v| !v.status.is_empty());
@@ -833,7 +844,7 @@ fn media_controls(s: &State, composer: &crate::desktop::state::ChatComposerRead<
                 .child(
                     icon_button(
                         "sandbox-file-discard",
-                        local(s, "Убрать файл", "Remove file"),
+                        s.t(i18n("rune.chat-panel.remove-file", "Убрать файл")),
                         '\u{f00d}',
                         28.0,
                         idle,
@@ -870,16 +881,15 @@ fn capture_panel(s: &State, composer: &crate::desktop::state::ChatComposerRead<'
                 .key("sandbox-capture-busy")
                 .items_center()
                 .gap(8.0)
-                .child(body(local(
-                    s,
+                .child(body(s.t(i18n(
+                    "rune.chat-panel.capture-in-progress",
                     "Захват выполняется…",
-                    "Capture in progress…",
-                )))
+                ))))
                 .child(spacer())
                 .child(
                     icon_button(
                         "sandbox-capture-cancel",
-                        local(s, "Отменить снимок", "Cancel snapshot"),
+                        s.t(i18n("rune.chat-panel.cancel-snapshot", "Отменить снимок")),
                         '\u{f00d}',
                         28.0,
                         live && !composer.pending,
@@ -895,7 +905,7 @@ fn capture_panel(s: &State, composer: &crate::desktop::state::ChatComposerRead<'
         );
     }
     if let Some(id) = s.capture_view().and_then(|view| view.preview_id) {
-        let title = local(s, "Снимок", "Snapshot");
+        let title = s.t(i18n("rune.chat-panel.snapshot", "Снимок"));
         let binding = s.capture_preview_binding();
         let stamp = s.chat_surface_stamp();
         let trigger = rune_kit::headless::Button::new(
@@ -933,7 +943,7 @@ fn capture_panel(s: &State, composer: &crate::desktop::state::ChatComposerRead<'
                 .child(
                     icon_button(
                         "sandbox-capture-discard",
-                        local(s, "Убрать снимок", "Discard snapshot"),
+                        s.t(i18n("rune.chat-panel.discard-snapshot", "Убрать снимок")),
                         '\u{f00d}',
                         28.0,
                         live && !composer.pending,
@@ -960,7 +970,7 @@ fn capture_panel(s: &State, composer: &crate::desktop::state::ChatComposerRead<'
                             .clip_rounded(6.0);
                         if image.error().is_some() {
                             item.center().child(label(
-                                local(s, "Ошибка JPEG", "JPEG error"),
+                                s.t(i18n("rune.chat-panel.jpeg-error", "Ошибка JPEG")),
                                 11.0,
                                 500.0,
                                 DANGER,
@@ -991,11 +1001,10 @@ fn capture_panel(s: &State, composer: &crate::desktop::state::ChatComposerRead<'
         if s.media_idle() && !composer.editor.text.trim().is_empty() {
             panel = panel.child(
                 label(
-                    local(
-                        s,
+                    s.t(i18n(
+                        "rune.chat-panel.you-can-send-the-text",
                         "Можно отправить текст без снимка.",
-                        "You can send the text without a snapshot.",
-                    ),
+                    )),
                     11.0,
                     400.0,
                     MUTED,

@@ -2,6 +2,16 @@
 
 use std::{io::Write, path::Path};
 
+#[cfg(windows)]
+mod windows_private;
+
+#[derive(Clone, Copy)]
+enum Publication {
+    Create,
+    Replace,
+    ReplacePrivate,
+}
+
 /// Explicitly releases the OS lock independently of inherited file handles.
 pub(crate) struct FileWriterLease {
     file: std::fs::File,
@@ -35,7 +45,7 @@ pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), std::io::E
 }
 
 pub(crate) fn atomic_create(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    report_warning(publish(path, bytes, false, sync_parent)?);
+    report_warning(publish(path, bytes, Publication::Create, sync_parent)?);
     Ok(())
 }
 
@@ -43,10 +53,17 @@ pub(crate) fn atomic_replace_report(
     path: &Path,
     bytes: &[u8],
 ) -> Result<super::PublicationDurability, std::io::Error> {
-    publish(path, bytes, true, sync_parent)
+    publish(path, bytes, Publication::Replace, sync_parent)
 }
 
-fn report_warning(outcome: super::PublicationDurability) {
+pub(crate) fn atomic_replace_private(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<super::PublicationDurability, std::io::Error> {
+    publish(path, bytes, Publication::ReplacePrivate, sync_parent)
+}
+
+pub(crate) fn report_warning(outcome: super::PublicationDurability) {
     if let super::PublicationDurability::PublishedDurabilityUnconfirmed(reason) = outcome {
         tracing::warn!(%reason, "file published; durability unconfirmed");
     }
@@ -55,7 +72,7 @@ fn report_warning(outcome: super::PublicationDurability) {
 fn publish(
     path: &Path,
     bytes: &[u8],
-    replace: bool,
+    mode: Publication,
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<super::PublicationDurability, std::io::Error> {
     let name = path.file_name().ok_or_else(|| {
@@ -64,6 +81,41 @@ fn publish(
     let mut temporary = name.to_os_string();
     temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let temporary = path.with_file_name(temporary);
+    match mode {
+        Publication::ReplacePrivate => write_new_private(&temporary, bytes)?,
+        _ => write_staging(&temporary, bytes, create_temporary)?,
+    }
+    let replace = !matches!(mode, Publication::Create);
+    let publication = publish_staged_with_sync(&temporary, path, replace, sync);
+    if publication.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    publication
+}
+
+pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    use self::create_temporary as create;
+    #[cfg(windows)]
+    use windows_private::create;
+    write_staging(path, bytes, create)
+}
+
+fn write_staging(
+    path: &Path,
+    bytes: &[u8],
+    create: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+) -> std::io::Result<()> {
+    let mut file = create(path)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+fn create_temporary(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -71,15 +123,7 @@ fn publish(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temporary)?;
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    let publication =
-        result.and_then(|_| publish_staged_with_sync(&temporary, path, replace, sync));
-    if publication.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    publication
+    options.open(path)
 }
 
 /// The caller has synced and closed a same-directory staging file. Only a
@@ -133,21 +177,9 @@ fn publish_name(temporary: &Path, path: &Path, replace: bool) -> std::io::Result
 
 #[cfg(windows)]
 fn publish_name(temporary: &Path, path: &Path, replace: bool) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
-    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        if units.contains(&0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "NUL in publication path",
-            ));
-        }
-        units.push(0);
-        Ok(units)
-    }
     let from = wide(temporary)?;
     let to = wide(path)?;
     let flags = MOVEFILE_WRITE_THROUGH
@@ -160,6 +192,20 @@ fn publish_name(temporary: &Path, path: &Path, replace: bool) -> std::io::Result
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+    if units.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "NUL in publication path",
+        ));
+    }
+    units.push(0);
+    Ok(units)
 }
 
 #[cfg(unix)]
@@ -184,12 +230,24 @@ fn sync_parent(_: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn private_staging_never_replaces_or_unlinks_an_existing_file() {
+        let path = std::env::temp_dir().join(format!("private-{}", uuid::Uuid::new_v4()));
+        write_new_private(&path, b"existing").unwrap();
+        assert_eq!(
+            write_new_private(&path, b"replacement").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists,
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn directory_sync_failure_is_not_an_unpublished_error() {
         let root = std::env::temp_dir().join(format!("publication-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("state.json");
         std::fs::write(&path, b"old").unwrap();
-        let outcome = publish(&path, b"new", true, |parent| {
+        let outcome = publish(&path, b"new", Publication::Replace, |parent| {
             assert_eq!(parent, root);
             assert_eq!(std::fs::read(&path).unwrap(), b"new");
             Err(std::io::Error::other("fixture sync failure"))

@@ -19,10 +19,8 @@ pub enum Pending {
     RecipeDiscover,
     RecipeInstall,
     VoiceSet,
-    Install,
     Review,
     Weights,
-    Execution,
     Inference,
     SpeechSelection,
     KnowledgeSelection,
@@ -47,10 +45,7 @@ impl Pending {
     }
 
     fn requires_model_origin(self) -> bool {
-        matches!(
-            self,
-            Self::Execution | Self::Inference | Self::Review | Self::Weights
-        )
+        matches!(self, Self::Inference | Self::Review | Self::Weights)
     }
 }
 
@@ -74,10 +69,6 @@ impl ModelOrigin {
     pub fn key(&self) -> &Key {
         &self.key
     }
-    pub fn model_id(&self) -> &str {
-        &self.model_id
-    }
-
     pub fn matches_selection(&self, key: Option<&Key>, model: Option<&str>) -> bool {
         key == Some(&self.key) && model == Some(self.model_id.as_str())
     }
@@ -167,19 +158,12 @@ impl PendingOperation {
                     && (!kind.requires_model_origin() || kind == Pending::Weights)
                     && !kind.recipe()
             }
-            WorkerCompletion::Execution(model) => {
-                self.kind == Pending::Execution
-                    && self
-                        .origin
-                        .as_ref()
-                        .is_some_and(|origin| origin.model_id() == model)
-            }
-            WorkerCompletion::Configuration(key) => {
+            WorkerCompletion::Configuration(key, model) => {
                 self.kind == Pending::Inference
                     && self
                         .origin
                         .as_ref()
-                        .is_some_and(|origin| origin.key() == key)
+                        .is_some_and(|origin| origin.key() == key && origin.model_id == model)
             }
             WorkerCompletion::WeightsReview(request) => {
                 self.kind == Pending::Review
@@ -192,11 +176,9 @@ impl PendingOperation {
             WorkerCompletion::RecipePlan(_) => {
                 matches!(self.kind, Pending::RecipeReview | Pending::RecipeDiscover)
             }
-            WorkerCompletion::Installed => matches!(
-                self.kind,
-                Pending::Install | Pending::Weights | Pending::RecipeInstall
-            ),
-            WorkerCompletion::Unsupported => false,
+            WorkerCompletion::Installed => {
+                matches!(self.kind, Pending::Weights | Pending::RecipeInstall)
+            }
         }
     }
 }
@@ -206,13 +188,11 @@ impl PendingOperation {
 pub enum WorkerCompletion<'a> {
     Failed,
     Kind(Pending),
-    Execution(&'a str),
-    Configuration(&'a Key),
+    Configuration(&'a Key, &'a str),
     WeightsReview(&'a WorkerModelRequest),
     RecipePrepared(&'a WorkerRecipeSelection),
     RecipePlan(&'a WorkerRecipeSelection),
     Installed,
-    Unsupported,
 }
 
 pub enum RecipeApply {
@@ -383,11 +363,10 @@ impl HubOperations {
             .recipe
             .as_mut()
             .filter(|r| &r.key == key && r.stage == RecipeStage::Review && !r.updating)
+            && !recipe.model_menu
         {
-            if !recipe.model_menu {
-                recipe.republish();
-                recipe.model_menu = true;
-            }
+            recipe.republish();
+            recipe.model_menu = true;
         }
     }
 
@@ -593,10 +572,10 @@ impl HubOperations {
     }
 
     pub fn mark_cancelling(&mut self, key: &Key, ticket: Uuid) {
-        if self.cancel_ticket(key) == Some(ticket) {
-            if let Some(recipe) = self.recipe.as_mut() {
-                recipe.transition(RecipeStage::Cancelling);
-            }
+        if self.cancel_ticket(key) == Some(ticket)
+            && let Some(recipe) = self.recipe.as_mut()
+        {
+            recipe.transition(RecipeStage::Cancelling);
         }
     }
 

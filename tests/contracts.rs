@@ -19,8 +19,8 @@ use neuromita::{
     },
     presentation::ChatPresenter,
     request::{
-        CancelResult, EffectPhase, RequestHandle, RequestId, RequestOutcome, RequestState,
-        UserInput,
+        CancelReason, CancelResult, EffectPhase, RequestHandle, RequestId, RequestOutcome,
+        RequestState, UserInput,
     },
     settings::{
         AppSettings, CaptureSettings, JsonSettingsRepository, SettingsApi, SettingsConfig,
@@ -321,6 +321,8 @@ async fn complete_minimal_contracts() {
     SettingsApi::retry_save().unwrap();
     SettingsApi::flush().await.unwrap();
 
+    // The launcher route alone must leave accepted text successful and silent.
+    presenter.settings.voice.in_launcher.set(true).unwrap();
     let origin = app.at();
     let observation = presenter
         .characters
@@ -429,7 +431,7 @@ async fn complete_minimal_contracts() {
         1
     );
 
-    presenter.settings.voice.in_launcher.set(true).unwrap();
+    SettingsApi::edit::<neuromita::settings::SpeechSettings>(|s| s.tts.enabled = true).unwrap();
     let speaking = presenter
         .chat
         .reply(CharacterId::Crazy, "with voice".into())
@@ -447,19 +449,23 @@ async fn complete_minimal_contracts() {
         RequestState::Processing(neuromita::request::ProcessingStage::GeneratingVoice { .. })
     ));
     let preliminary = speaking.snapshot();
-    assert_eq!(preliminary.provisional_text(), Some("spoken answer"));
+    assert_eq!(preliminary.provisional_text(), None);
+    let (accepted_id, accepted_text) = preliminary.accepted_reply().unwrap();
+    assert_eq!(accepted_text, "spoken answer");
     assert!(preliminary.can_cancel());
     let network_projection = neuromita::server::status(&preliminary);
     assert_eq!(network_projection["stage"], "voice");
     assert_eq!(network_projection["text"], "spoken answer");
-    assert_eq!(network_projection["provisional"], true);
+    assert_eq!(network_projection["provisional"], false);
+    assert_eq!(network_projection["cancel_scope"], "voice");
+    assert_eq!(network_projection["event_id"], json!(accepted_id));
     assert_eq!(network_projection["can_cancel"], true);
     timeout(Duration::from_secs(5), async {
         let mut observer = presenter.chat.observe();
         loop {
             if observer.borrow_and_update().requests.iter().any(|row| {
                 row.metadata.id == speaking.id()
-                    && row.snapshot.provisional_text() == Some("spoken answer")
+                    && row.snapshot.accepted_reply() == Some((accepted_id, "spoken answer"))
             }) {
                 break;
             }
@@ -475,7 +481,7 @@ async fn complete_minimal_contracts() {
             .await
             .unwrap()
             .accepted_replies,
-        1
+        2
     );
     speech
         .reply
@@ -486,6 +492,7 @@ async fn complete_minimal_contracts() {
         .unwrap();
     let response = done(&speaking).await;
     assert_eq!(response.provisional_text(), None);
+    assert_eq!(response.accepted_reply(), preliminary.accepted_reply());
     assert!(!response.can_cancel());
     assert!(
         matches!(&response.state, RequestState::Finished(RequestOutcome::Success(response)) if response.audio.is_some())
@@ -528,37 +535,54 @@ async fn complete_minimal_contracts() {
         .send(Ok(Arc::from("already accepted")))
         .unwrap();
     let speech = next(&mut voices).await;
+    let assert_accepted = async || {
+        assert_eq!(
+            presenter
+                .characters
+                .state(CharacterId::Crazy)
+                .await
+                .unwrap()
+                .accepted_replies,
+            4
+        );
+        let history = app.timeline();
+        let mut replies = history.iter().filter(|event| {
+            event.request_id == Some(committed.id())
+                && matches!(event.content, EventContent::CharacterReply { .. })
+        });
+        let reply = replies.next().unwrap();
+        assert!(matches!(
+            &reply.content,
+            EventContent::CharacterReply { text, .. } if text.as_ref() == "already accepted"
+        ));
+        assert!(replies.next().is_none());
+        reply.id
+    };
+    let event_id = assert_accepted().await;
     assert_eq!(committed.cancel(), CancelResult::Requested);
-
+    let result = done(&committed).await;
+    assert_eq!(result.cancel_reason, Some(CancelReason::User));
     assert!(matches!(
-        done(&committed).await.state,
-        RequestState::Cancelled
+        &result.state,
+        RequestState::Finished(RequestOutcome::Success(response))
+            if response.event_id == event_id && response.audio.is_none()
+                && response.text.as_ref() == "already accepted"
     ));
-    assert_eq!(
-        presenter
-            .characters
-            .state(CharacterId::Crazy)
-            .await
-            .unwrap()
-            .accepted_replies,
-        3
-    );
-    assert!(
-        !app.timeline()
-            .iter()
-            .any(|event| event.request_id == Some(committed.id())
-                && matches!(event.content, EventContent::CharacterReply { .. }))
-    );
+    assert_eq!(assert_accepted().await, event_id);
     assert!(speech.reply.is_closed());
     let trace = ChatApi::trace(committed.id()).unwrap().unwrap();
     assert_eq!(trace.generated_text.as_deref(), Some("already accepted"));
     assert!(trace.context.is_some());
     assert!(!trace.preset_description.contains("fixture-secret-key"));
+    assert_eq!(
+        trace.transitions.last().unwrap().phase,
+        EffectPhase::Applied
+    );
     assert!(
         trace
             .transitions
             .iter()
-            .any(|change| change.phase == EffectPhase::Discarded)
+            .all(|change| change.phase != EffectPhase::Discarded)
     );
 
     let cancelled = presenter
@@ -567,10 +591,13 @@ async fn complete_minimal_contracts() {
         .unwrap();
     let generation = next(&mut generations).await;
     assert_eq!(cancelled.cancel(), CancelResult::Requested);
-    assert!(matches!(
-        done(&cancelled).await.state,
-        RequestState::Cancelled
-    ));
+    let result = done(&cancelled).await;
+    assert!(matches!(result.state, RequestState::Cancelled));
+    assert_eq!(result.cancel_reason, Some(CancelReason::User));
+    assert!(!app.timeline().iter().any(|event| {
+        event.request_id == Some(cancelled.id())
+            && matches!(event.content, EventContent::CharacterReply { .. })
+    }));
     drop(generation);
     let trace = ChatApi::trace(cancelled.id()).unwrap().unwrap();
     assert!(
@@ -612,7 +639,7 @@ async fn complete_minimal_contracts() {
             .await
             .unwrap()
             .accepted_replies,
-        4
+        5
     );
     presenter
         .settings
@@ -721,22 +748,25 @@ async fn complete_minimal_contracts() {
     next(&mut generations)
         .await
         .reply
-        .send(Ok(Arc::from("provisional network answer")))
+        .send(Ok(Arc::from("accepted network answer")))
         .unwrap();
     let speech = next(&mut voices).await;
-    let provisional_frame = frame(&mut reader, |value| {
+    let voice_frame = frame(&mut reader, |value| {
         value["type"] == "request_status"
             && value["request_id"] == id.0.to_string()
             && value["stage"] == "voice"
     })
     .await;
-    assert_eq!(provisional_frame["text"], "provisional network answer");
-    assert_eq!(provisional_frame["provisional"], true);
-    assert_eq!(provisional_frame["can_cancel"], true);
-    assert_eq!(
-        network_request.snapshot().provisional_text(),
-        Some("provisional network answer")
-    );
+    assert_eq!(voice_frame["text"], "accepted network answer");
+    assert_eq!(voice_frame["provisional"], false);
+    assert_eq!(voice_frame["cancel_scope"], "voice");
+    assert!(!voice_frame["event_id"].is_null());
+    assert_eq!(voice_frame["can_cancel"], true);
+    let during_voice = network_request.snapshot();
+    assert_eq!(during_voice.provisional_text(), None);
+    let (event, text) = during_voice.accepted_reply().unwrap();
+    assert_eq!(voice_frame["event_id"], json!(event));
+    assert_eq!(text, "accepted network answer");
     shown(&presenter.chat, id, false).await;
     let command = json!({"command_id":Uuid::new_v4(),"command":"cancel","request_id":id.0});
     write
@@ -744,30 +774,35 @@ async fn complete_minimal_contracts() {
         .await
         .unwrap();
     let mut cancellation = None;
-    let mut cancelled_frame = None;
-    while cancellation.is_none() || cancelled_frame.is_none() {
+    let mut finished_frame = None;
+    while cancellation.is_none() || finished_frame.is_none() {
         let message = frame(&mut reader, |value| {
             value["type"] == "cancel"
                 || (value["type"] == "request_status"
                     && value["request_id"] == id.0.to_string()
-                    && value["state"] == "cancelled")
+                    && value["state"] == "finished")
         })
         .await;
         if message["type"] == "cancel" {
             cancellation = Some(message);
         } else {
-            cancelled_frame = Some(message);
+            finished_frame = Some(message);
         }
     }
     assert_eq!(cancellation.unwrap()["result"], "Requested");
-    assert!(matches!(
-        done(&network_request).await.state,
-        RequestState::Cancelled
-    ));
-    let cancelled_frame = cancelled_frame.unwrap();
-    assert_eq!(cancelled_frame["can_cancel"], false);
-    assert!(cancelled_frame.get("provisional").is_none());
-    assert!(cancelled_frame.get("text").is_none());
+    let result = done(&network_request).await;
+    assert_eq!(result.cancel_reason, Some(CancelReason::User));
+    let RequestState::Finished(RequestOutcome::Success(response)) = &result.state else {
+        panic!("unexpected network result: {:?}", result.state);
+    };
+    assert!(response.audio.is_none());
+    let finished_frame = finished_frame.unwrap();
+    assert_eq!(finished_frame["outcome"], "success");
+    assert_eq!(finished_frame["event_id"], json!(response.event_id));
+    assert_eq!(finished_frame["text"], "accepted network answer");
+    assert_eq!(finished_frame["can_cancel"], false);
+    assert!(finished_frame.get("provisional").is_none());
+    assert!(finished_frame.get("audio").is_none());
     shown(&presenter.chat, id, true).await;
     assert!(speech.reply.is_closed());
     assert_eq!(
@@ -777,7 +812,7 @@ async fn complete_minimal_contracts() {
             .await
             .unwrap()
             .accepted_replies,
-        before
+        before + 1
     );
 
     verify_roleplay_delivery(&app, &presenter.chat, &mut generations, &mut voices).await;

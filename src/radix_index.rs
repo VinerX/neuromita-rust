@@ -206,6 +206,9 @@ impl<K: RadixKey, V, M: Measure<V>> MeasuredRadixIndex<K, V, M> {
     pub fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |node| node.len())
     }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
     pub fn get(&self, id: &K) -> Option<&V> {
         self.0.as_ref()?.get(id)
     }
@@ -585,10 +588,10 @@ fn difference<K: RadixKey, V, M: Measure<V>>(
                 {
                     difference(Some(al), Some(bl), equal, emit);
                     difference(Some(ar), Some(br), equal, emit);
-                } else if let (Node::Leaf(id, a), Node::Leaf(_, b)) = (a.as_ref(), b.as_ref()) {
-                    if !equal(a, b) {
-                        emit(*id);
-                    }
+                } else if let (Node::Leaf(id, a), Node::Leaf(_, b)) = (a.as_ref(), b.as_ref())
+                    && !equal(a, b)
+                {
+                    emit(*id);
                 }
             } else if da < db {
                 let Node::Branch { left, right: r, .. } = a.as_ref() else {

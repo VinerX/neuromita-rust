@@ -251,3 +251,6 @@ fn reminder_sqlite_idle_scale() {
     drop(timeline);
     std::fs::remove_file(path).unwrap();
 }
+
+#[cfg(feature = "sqlite-system")]
+mod joint_load;

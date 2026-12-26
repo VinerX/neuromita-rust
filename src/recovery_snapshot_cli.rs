@@ -1,12 +1,14 @@
 use std::{error::Error, ffi::OsString, io, path::PathBuf};
 
 use neuromita::recovery_snapshot;
+use neuromita::recovery_snapshot::SnapshotOperation;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Create {
         root: PathBuf,
         destination: PathBuf,
+        preview: bool,
     },
     Verify {
         snapshot: PathBuf,
@@ -14,6 +16,7 @@ enum Action {
     Restore {
         snapshot: PathBuf,
         destination: PathBuf,
+        preview: bool,
     },
     Help,
 }
@@ -30,7 +33,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut root = None;
     let mut output = None;
     let mut snapshot = None;
+    let mut preview = false;
     while let Some(flag) = args.next() {
+        if flag == "--preview" {
+            if preview || verb == "verify" {
+                return Err("unexpected --preview".into());
+            }
+            preview = true;
+            continue;
+        }
         let value = PathBuf::from(args.next().ok_or("missing path after option")?);
         if !value.is_absolute() {
             return Err("all paths must be absolute".into());
@@ -49,6 +60,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     }
     if verb == "create" {
         Ok(Action::Create {
+            preview,
             root: root.ok_or("--root is required")?,
             destination: output.ok_or("--output is required")?,
         })
@@ -58,6 +70,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
         })
     } else {
         Ok(Action::Restore {
+            preview,
             snapshot: snapshot.ok_or("--snapshot is required")?,
             destination: output.ok_or("--output is required")?,
         })
@@ -67,9 +80,41 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
 pub fn run(args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     match parse(args).map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))? {
         Action::Help => println!(
-            "neuromita recovery-snapshot create --root ABSOLUTE_DATA_DIRECTORY --output NEW_ABSOLUTE_DIRECTORY\nneuromita recovery-snapshot verify --snapshot ABSOLUTE_DIRECTORY\nneuromita recovery-snapshot restore --snapshot VERIFIED_ABSOLUTE_DIRECTORY --output NEW_ABSOLUTE_DATA_DIRECTORY\n\nOffline operator only. Stop all writers. Captures a verified SQLite Timeline plus four optional configuration JSONs, preserving their contents. This is an incomplete known-file snapshot: NO SessionArchive, models, external assets, cross-owner lock or live restore. Output cannot overwrite an existing directory."
+            "neuromita recovery-snapshot create --root ABSOLUTE_DATA_DIRECTORY --output NEW_ABSOLUTE_DIRECTORY [--preview]\nneuromita recovery-snapshot verify --snapshot ABSOLUTE_DIRECTORY\nneuromita recovery-snapshot restore --snapshot VERIFIED_ABSOLUTE_DIRECTORY --output NEW_ABSOLUTE_DATA_DIRECTORY [--preview]\n\nUse --preview to verify the source and list known files, exclusions and estimated space without creating the output. The estimate does not reserve space. Protect copies as private data, including credentials. Offline operator only. Stop all writers. Captures a verified SQLite Timeline plus four optional configuration JSONs, preserving their contents. This is an incomplete known-file snapshot: NO SessionArchive, models, external assets, cross-owner lock or live restore. Output cannot overwrite an existing directory."
         ),
-        Action::Create { root, destination } => {
+        Action::Create {
+            root,
+            destination,
+            preview: true,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&recovery_snapshot::preview(
+                    SnapshotOperation::Create,
+                    root,
+                    destination
+                )?)?
+            );
+        }
+        Action::Restore {
+            snapshot,
+            destination,
+            preview: true,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&recovery_snapshot::preview(
+                    SnapshotOperation::Restore,
+                    snapshot,
+                    destination
+                )?)?
+            );
+        }
+        Action::Create {
+            root,
+            destination,
+            preview: false,
+        } => {
             let manifest = recovery_snapshot::create(&root, &destination)?;
             println!("published known-files snapshot: {}", destination.display());
             println!("timeline fingerprint: {}", manifest.timeline.fingerprint);
@@ -78,6 +123,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         Action::Restore {
             snapshot,
             destination,
+            preview: false,
         } => {
             let manifest = recovery_snapshot::restore_into_new(&snapshot, &destination)?;
             println!(

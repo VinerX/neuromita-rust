@@ -1,9 +1,8 @@
 //! Fish Audio cloud voice presets. Credentials are stored separately from exported AppSettings.
-//! The storage file is access-restricted on Unix but is not encrypted at rest.
+//! Files use private permissions on Unix and Windows. Contents are unencrypted.
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
-    io::{self, Write},
+    fs, io,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -60,6 +59,18 @@ impl RemoteVoicePreset {
         normalize_voice_id(voice)
     }
 
+    fn same_synthesis_input(&self, other: &Self, character: Option<CharacterId>) -> bool {
+        self.id == other.id
+            && self.model == other.model
+            && self.speed_percent == other.speed_percent
+            && self.api_key == other.api_key
+            && self.voice_for(character).is_ok_and(|voice| {
+                other
+                    .voice_for(character)
+                    .is_ok_and(|current| current == voice)
+            })
+    }
+
     pub fn validate(&self) -> Result<(), RemoteVoiceError> {
         if uuid::Uuid::parse_str(&self.id).is_err() && self.id != "fish_audio_default" {
             return Err(RemoteVoiceError::InvalidPreset("invalid preset ID".into()));
@@ -104,7 +115,28 @@ impl Default for RemoteVoiceConfig {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteVoiceReadiness {
+    MissingPreset,
+    MissingKey,
+    MissingVoice,
+    Configured,
+}
+
 impl RemoteVoiceConfig {
+    pub fn readiness(&self, character: Option<CharacterId>) -> RemoteVoiceReadiness {
+        let Ok(preset) = self.active() else {
+            return RemoteVoiceReadiness::MissingPreset;
+        };
+        if preset.api_key.is_empty() {
+            return RemoteVoiceReadiness::MissingKey;
+        }
+        if preset.voice_for(character).is_err() {
+            return RemoteVoiceReadiness::MissingVoice;
+        }
+        RemoteVoiceReadiness::Configured
+    }
+
     pub fn validate(&self) -> Result<(), RemoteVoiceError> {
         if self.version != 1 || self.presets.is_empty() || self.presets.len() > 32 {
             return Err(RemoteVoiceError::InvalidPreset(
@@ -294,30 +326,13 @@ impl RemoteVoiceStore {
             .parent()
             .ok_or_else(|| RemoteVoiceError::InvalidPreset("no catalog directory".into()))?;
         fs::create_dir_all(parent)?;
-        let temp = self
-            .path
-            .with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<(), RemoteVoiceError> {
-            let mut options = fs::OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp)?;
-            serde_json::to_writer(&mut file, config).map_err(|_| {
-                RemoteVoiceError::InvalidPreset("cannot serialize voice catalog".into())
-            })?;
-            file.flush()?;
-            file.sync_all()?;
-            fs::rename(&temp, &self.path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
+        let bytes = serde_json::to_vec(config).map_err(|_| {
+            RemoteVoiceError::InvalidPreset("cannot serialize voice catalog".into())
+        })?;
+        let outcome =
+            crate::portable::file_publication::atomic_replace_private(&self.path, &bytes)?;
+        crate::portable::file_publication::report_warning(outcome);
+        Ok(())
     }
 }
 
@@ -330,6 +345,12 @@ pub struct RemoteVoiceAdminSnapshot {
     pub presets: Vec<RemoteVoicePresetSummary>,
     pub phase: String,
     pub busy: bool,
+}
+
+impl RemoteVoiceAdminSnapshot {
+    pub fn active(&self) -> Option<&RemoteVoicePresetSummary> {
+        self.presets.iter().find(|p| p.id == self.active_id)
+    }
 }
 
 /// Coherent configuration and operation state for the trusted desktop editor.
@@ -483,6 +504,15 @@ impl RemoteVoiceAdmin {
             .expect("remote voice admin poisoned")
             .config
             .clone()
+    }
+
+    fn active_preset(&self) -> Result<RemoteVoicePreset, RemoteVoiceError> {
+        self.state
+            .lock()
+            .expect("remote voice admin poisoned")
+            .config
+            .active()
+            .cloned()
     }
 
     pub fn configuration_snapshot(&self) -> RemoteVoiceConfiguration {
@@ -846,10 +876,14 @@ impl crate::voice::VoiceProvider for RemoteVoiceRouter {
     ) -> crate::voice::VoiceFuture<'_> {
         Box::pin(async move {
             use crate::voice::VoiceError;
+            let mut settings_updates = self.settings.subscribe();
             let current = self
                 .settings
                 .snapshot_all()
                 .map_err(|error| VoiceError::Generation(error.to_string()))?;
+            if current.closed {
+                return Err(VoiceError::Unavailable);
+            }
             if current.values.speech.tts.backend != crate::settings::TtsBackend::Api {
                 return self.local.synthesize(text, options).await;
             }
@@ -858,15 +892,49 @@ impl crate::voice::VoiceProvider for RemoteVoiceRouter {
             }
             // Do not cache the credential or voice: every generation observes a
             // complete atomic catalog revision, including after a character switch.
-            let config = self.admin.config();
-            let preset = config
-                .active()
+            let mut catalog_updates = self.admin.observe();
+            let preset = self
+                .admin
+                .active_preset()
                 .map_err(|error| VoiceError::Generation(error.to_string()))?;
             let stop = CancellationToken::new();
-            self.client
-                .synthesize(preset, &text, options.character, &stop)
-                .await
-                .map_err(|error| VoiceError::Generation(error.to_string()))
+            let request = self
+                .client
+                .synthesize(&preset, &text, options.character, &stop);
+            tokio::pin!(request);
+            loop {
+                let result = tokio::select! {
+                    biased;
+                    changed = settings_updates.changed() => {
+                        changed.map_err(|_| VoiceError::Unavailable)?;
+                        None
+                    }
+                    changed = catalog_updates.changed() => {
+                        changed.map_err(|_| VoiceError::Unavailable)?;
+                        None
+                    }
+                    result = &mut request => Some(result),
+                };
+                let latest = self
+                    .settings
+                    .snapshot_all()
+                    .map_err(|error| VoiceError::Generation(error.to_string()))?;
+                if latest.closed
+                    || !current
+                        .values
+                        .speech
+                        .same_synthesis_input(&latest.values.speech, options.character)
+                    || !self
+                        .admin
+                        .active_preset()
+                        .is_ok_and(|active| preset.same_synthesis_input(&active, options.character))
+                {
+                    return Err(VoiceError::Unavailable);
+                }
+                if let Some(result) = result {
+                    return result.map_err(|error| VoiceError::Generation(error.to_string()));
+                }
+            }
         })
     }
 }
@@ -874,6 +942,43 @@ impl crate::voice::VoiceProvider for RemoteVoiceRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn api_voice_tracks_the_active_speaker_and_preset() {
+        let mut saved = RemoteVoicePreset::fresh();
+        saved.default_voice_id = "a".repeat(32);
+        let mut next = saved.clone();
+        next.name = "renamed".into();
+        next.character_voice_ids
+            .insert(CharacterId::Kind, "b".repeat(32));
+        assert!(saved.same_synthesis_input(&next, Some(CharacterId::Crazy)));
+        assert!(!saved.same_synthesis_input(&next, Some(CharacterId::Kind)));
+        next.speed_percent += 1;
+        assert!(!saved.same_synthesis_input(&next, Some(CharacterId::Crazy)));
+        next.speed_percent = saved.speed_percent;
+        next.id = uuid::Uuid::new_v4().to_string();
+        assert!(!saved.same_synthesis_input(&next, None));
+    }
+
+    #[test]
+    fn remote_voice_readiness_follows_saved_preset_and_listener() {
+        use RemoteVoiceReadiness::*;
+        let mut cfg = RemoteVoiceConfig::default();
+        let kind = Some(CharacterId::Kind);
+        assert_eq!(cfg.readiness(kind), MissingKey);
+        cfg.presets[0].api_key = "fixture".into();
+        assert_eq!(cfg.readiness(kind), MissingVoice);
+        cfg.presets[0]
+            .character_voice_ids
+            .insert(CharacterId::Kind, "a".repeat(32));
+        assert_eq!(cfg.readiness(kind), Configured);
+        assert_eq!(cfg.readiness(Some(CharacterId::Crazy)), MissingVoice);
+        cfg.presets[0].default_voice_id = "b".repeat(32);
+        assert_eq!(cfg.readiness(Some(CharacterId::Crazy)), Configured);
+        cfg.add().unwrap();
+        assert_eq!(cfg.readiness(kind), MissingKey);
+        cfg.active_id.clear();
+        assert_eq!(cfg.readiness(kind), MissingPreset);
+    }
     #[test]
     fn catalog_prevents_leaking_character_voices_across_presets() {
         let mut cfg = RemoteVoiceConfig::default();
@@ -1048,24 +1153,139 @@ mod tests {
         assert_eq!(recovered.presets[0].api_key, "test-secret-not-real");
         let _ = fs::remove_file(path);
     }
+    async fn read_fish_request(stream: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let (headers, body) = loop {
+            let mut buffer = [0u8; 2048];
+            let size = stream.read(&mut buffer).await.unwrap();
+            assert!(size > 0 && request.len() + size <= 8192);
+            request.extend_from_slice(&buffer[..size]);
+            let Some(split) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = std::str::from_utf8(&request[..split])
+                .unwrap()
+                .to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            if request.len() >= split + 4 + length {
+                break (headers, &request[split + 4..]);
+            }
+        };
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        (headers, body)
+    }
+
+    #[tokio::test]
+    async fn fish_router_cancels_stale_character_and_retries_with_saved_preset() {
+        use crate::{
+            settings::{
+                AppSettings, MemorySettingsRepository, SettingsConfig, SettingsLifecycle,
+                SettingsSource, TtsBackend, Volume,
+            },
+            voice::{UnavailableVoiceProvider, VoiceError, VoiceOptions, VoiceProvider},
+        };
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        let mut profile = AppSettings::initial_profile();
+        profile.speech.tts.enabled = true;
+        profile.speech.tts.backend = TtsBackend::Api;
+        profile.speech.tts.api_model = "legacy".into();
+        profile.speech.tts.api_speed_percent = 80;
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(profile),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("fish-retry-{}.json", uuid::Uuid::new_v4()));
+        let store = RemoteVoiceStore { path: path.clone() };
+        let mut catalog = RemoteVoiceConfig::default();
+        let preset = &mut catalog.presets[0];
+        preset.model = "s1".into();
+        preset.api_key = "fixture".into();
+        preset.default_voice_id = "a".repeat(32);
+        preset.speed_percent = 125;
+        store.save(&catalog).unwrap();
+        let admin = Arc::new(RemoteVoiceAdmin::new(store).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router = RemoteVoiceRouter {
+            local: Arc::new(UnavailableVoiceProvider),
+            settings: lifecycle.owner(),
+            admin: admin.clone(),
+            client: FishAudioClient::endpoint(&format!(
+                "http://{}/v1/tts",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap(),
+        };
+        let speak = || {
+            router.synthesize(
+                Arc::from("hello"),
+                VoiceOptions {
+                    voice: "ignored".into(),
+                    character: Some(CharacterId::Kind),
+                    volume: Volume::new(100).unwrap(),
+                },
+            )
+        };
+        let serve = async {
+            let (mut stalled, _) = listener.accept().await.unwrap();
+            let (_, body) = read_fish_request(&mut stalled).await;
+            assert_eq!(body["reference_id"], "a".repeat(32));
+            let mut changed = admin.active_preset().unwrap();
+            changed
+                .character_voice_ids
+                .insert(CharacterId::Kind, "b".repeat(32));
+            admin
+                .change(RemoteVoiceCatalogAction::Save(changed), None)
+                .unwrap();
+            for status in ["401 Unauthorized", "200 OK"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_fish_request(&mut stream).await;
+                assert!(headers.lines().any(|line| line == "model: s1"));
+                assert_eq!(body["reference_id"], "b".repeat(32));
+                assert_eq!(body["prosody"]["speed"], 1.25);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\x01\x02"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let client = async {
+            assert!(matches!(speak().await, Err(VoiceError::Unavailable)));
+            assert!(matches!(speak().await, Err(VoiceError::Generation(_))));
+            assert_eq!(&speak().await.unwrap().bytes[44..], &[1, 2]);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, client);
+        })
+        .await
+        .unwrap();
+        let _ = fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn mock_fish_pcm_and_auth_errors() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-        };
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1/tts", listener.local_addr().unwrap());
         let handler = tokio::spawn(async move {
             for status in ["200 OK", "401 Unauthorized"] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buffer = [0u8; 8192];
-                let size = stream.read(&mut buffer).await.unwrap();
-                let request = String::from_utf8_lossy(&buffer[..size]);
-                assert!(request.contains("POST /v1/tts"));
+                let (headers, body) = read_fish_request(&mut stream).await;
+                assert!(headers.lines().any(|line| line == "model: s1"));
+                assert_eq!(body["prosody"]["speed"], 1.25);
+                assert_eq!(body["reference_id"], "a".repeat(32));
+                assert!(headers.starts_with("post /v1/tts "));
                 assert!(
-                    request.contains("authorization: Bearer test-key")
-                        || request.contains("Authorization: Bearer test-key")
+                    headers
+                        .lines()
+                        .any(|line| line == "authorization: bearer test-key")
                 );
                 let content: &[u8] = if status.starts_with("200") {
                     &[0, 1, 2, 3]
@@ -1083,6 +1303,8 @@ mod tests {
         let client = FishAudioClient::endpoint(&url).unwrap();
         let mut preset = RemoteVoicePreset::fresh();
         preset.api_key = "test-key".into();
+        preset.model = "s1".into();
+        preset.speed_percent = 125;
         preset.default_voice_id = "a".repeat(32);
         let stop = CancellationToken::new();
         let wav = client.synthesize(&preset, "hi", None, &stop).await.unwrap();

@@ -99,7 +99,7 @@ impl ResilienceDraft {
                 self.push_key(Some(key.clone()));
             }
             for fallback in &record.fallbacks {
-                self.push_fallback(fallback.clone());
+                self.push_fallback(*fallback);
             }
         }
     }

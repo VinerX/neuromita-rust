@@ -15,6 +15,8 @@ mod registry;
 mod stream_preview;
 mod trace;
 pub(crate) mod unity_service;
+mod voice_delivery;
+pub(crate) use voice_delivery::VoiceDestination;
 
 pub use crate::character::AcceptedResponse;
 pub use crate::identity::RequestId;

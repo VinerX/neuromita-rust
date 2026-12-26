@@ -8,7 +8,7 @@ mod tests;
 use super::{settings_kit as sk, state::State, theme::*};
 use neuromita::{
     games::GameId,
-    localization::{LocaleId, LocalizedText, Localizer},
+    localization::{LocaleId, LocalizedText, Localizer, i18n},
 };
 use rune::{App, AppHandle, AppSpec, Cx, El, ScrollSpec, WindowOptions, WindowSpec, col, row};
 use std::sync::Arc;
@@ -20,10 +20,10 @@ fn index(kind: Kind) -> usize {
         Kind::SeaBattle => 1,
     }
 }
-fn title(kind: Kind) -> (&'static str, &'static str) {
+fn title(kind: Kind) -> LocalizedText {
     match kind {
-        Kind::Chess => ("Шахматы", "Chess"),
-        Kind::SeaBattle => ("Морской бой", "Sea Battle"),
+        Kind::Chess => i18n("rune.games.chess-title", "Шахматы"),
+        Kind::SeaBattle => i18n("rune.games.sea-battle-title", "Морской бой"),
     }
 }
 
@@ -142,10 +142,12 @@ impl Observation {
     }
 }
 
+type IntentSink = Arc<dyn Fn(Kind, u64, Intent) + Send + Sync>;
+
 pub(super) struct GameWindow {
     publication: Arc<Publication>,
     catalog: Localizer,
-    sink: Option<Arc<dyn Fn(Kind, u64, Intent) + Send + Sync>>,
+    sink: Option<IntentSink>,
 }
 impl GameWindow {
     fn empty(kind: Kind) -> Self {
@@ -234,16 +236,6 @@ impl GameWindow {
         self.receive(next)
     }
 }
-fn local(s: &GameWindow, ru: &str, en: &str) -> String {
-    if s.policy().locale.as_str() == "ru" {
-        ru.into()
-    } else {
-        en.into()
-    }
-}
-fn note(s: &GameWindow, ru: &str, en: &str) -> El {
-    sk::hint(local(s, ru, en))
-}
 fn button(
     s: &GameWindow,
     key: &str,
@@ -262,7 +254,7 @@ fn button(
 }
 
 pub(super) fn view(s: &GameWindow, _: &mut Cx<GameWindow>) -> El {
-    let (ru, en) = title(s.kind());
+    let title = title(s.kind());
     let revision = s.publication.revision;
     let body = match s.kind() {
         Kind::Chess => chess::view(s),
@@ -280,11 +272,11 @@ pub(super) fn view(s: &GameWindow, _: &mut Cx<GameWindow>) -> El {
                 .w_full()
                 .items_center()
                 .gap(10.0)
-                .child(label(local(s, ru, en), 24.0, 750.0, TEXT).grow(1.0))
+                .child(label(s.t(title), 24.0, 750.0, TEXT).grow(1.0))
                 .child(
                     sk::button_enabled(
                         "game-window-hide",
-                        local(s, "Закрыть окно", "Close window"),
+                        s.t(i18n("rune.games.close-window", "Закрыть окно")),
                         None,
                         false,
                         true,

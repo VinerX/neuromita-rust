@@ -24,6 +24,20 @@ fn is_sandbox(db: &Connection, branch: BranchId) -> Result<bool, TimelineError> 
         .is_empty())
 }
 
+pub(super) fn guard_branch_change(db: &Connection, branch: BranchId) -> Result<(), TimelineError> {
+    unity_sessions::ensure_ready(db)?;
+    if !is_sandbox(db, branch)? {
+        return Err(TimelineError::Conflict);
+    }
+    if let Some(active) = read_selection(db)?
+        && active.branch_id != branch
+        && !is_sandbox(db, active.branch_id)?
+    {
+        return Err(TimelineError::Conflict);
+    }
+    Ok(())
+}
+
 pub(super) fn remember_sandbox(db: &Connection, branch: BranchId) -> Result<(), TimelineError> {
     if is_sandbox(db, branch)? {
         db.write(

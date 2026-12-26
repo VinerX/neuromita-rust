@@ -35,13 +35,15 @@ enum HubSettingsProjection {
 // High-frequency transfer progress never constructs a catalog-sized projection.
 pub(super) struct HubSettingsObservation(HubSettingsBefore);
 enum HubSettingsBefore {
-    Projection(Option<HubSettingsProjection>),
+    Projection(Option<Box<HubSettingsProjection>>),
     Busy(bool),
 }
 impl HubSettingsObservation {
     pub(super) fn changed(self, state: &State) -> bool {
         match self.0 {
-            HubSettingsBefore::Projection(before) => before != state.hub_settings_projection(),
+            HubSettingsBefore::Projection(before) => {
+                before.as_deref() != state.hub_settings_projection().as_ref()
+            }
             HubSettingsBefore::Busy(before) => before != state.hub.busy(),
         }
     }
@@ -282,7 +284,7 @@ impl State {
             | Update::SpeechSelectionAt(..)
             | Update::NativeError(_)
             | Update::RvcSelected(..) => Some(HubSettingsObservation(
-                HubSettingsBefore::Projection(self.hub_settings_projection()),
+                HubSettingsBefore::Projection(self.hub_settings_projection().map(Box::new)),
             )),
             _ => None,
         }
@@ -316,11 +318,11 @@ impl State {
                     && voice_class(phase(old)) != voice_class(phase(next))
             }
             Page::AiHub if self.hub.browser().selected().is_some() => {
-                let before = self
-                    .engine_ui
-                    .runtime_observed
-                    .then(|| self.hub_stop_targets(old))
-                    .unwrap_or_default();
+                let before = if self.engine_ui.runtime_observed {
+                    self.hub_stop_targets(old)
+                } else {
+                    Default::default()
+                };
                 before != self.hub_stop_targets(next)
             }
             _ => false,
@@ -377,7 +379,7 @@ impl State {
                     })
             }
             Update::TransitionTelegram(_) => true,
-            Update::TelegramAuth { phase, status: _ } => {
+            Update::TelegramAuth { phase, .. } => {
                 voice_backend == Some(TtsBackend::Telegram)
                     && (self.settings_observe(&[Area::Voice])
                         || (self.sandbox_voice_observes(TtsBackend::Telegram)
@@ -444,7 +446,9 @@ impl State {
             Update::SpeechReview(_)
             | Update::SpeechReviewResolved(..)
             | Update::ChatSpeechReceipt(..) => self.page == Page::Sandbox,
-            Update::ReplyText(..) | Update::MessageImage(..) => self.page == Page::Sandbox,
+            Update::ReplyText(..) | Update::MessageImage(..) | Update::VoiceReplayFinished(..) => {
+                self.page == Page::Sandbox
+            }
             Update::GuidePersisted {
                 request_id: _,
                 change: super::GuideChange::Page(_) | super::GuideChange::Level(_),

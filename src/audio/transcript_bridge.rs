@@ -286,6 +286,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_transcript_rechecks_input_but_keeps_delivery_edits() {
+        use crate::audio::controller::{CaptureInput, fixture_settings};
+        let initial = fixture_settings();
+        let (settings, updates) = watch::channel(initial.clone());
+        let input = Arc::new(CaptureInput::new(&initial.values.speech));
+        let stream = SpeechStream::with_input(CancellationToken::new(), Some(input.guard(updates)));
+        let hub = Arc::new(SpeechTranscriptHub::default());
+        let mut consumer = hub.bind_final_consumer();
+        let destination = hub.destination(CharacterId::Kind, 7);
+        let words = Transcript {
+            text: "queued".into(),
+            language: None,
+        };
+        for _ in 0..FINAL_CAPACITY {
+            destination.reply(&stream.ticket(), &words).await.unwrap();
+        }
+        let ticket = stream.ticket();
+        let pending = destination.reply_streamed(&ticket, &words);
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(5), &mut pending)
+                .await
+                .is_err()
+        );
+        settings.send_modify(|current| {
+            let p = &mut Arc::make_mut(current).values.speech.asr;
+            p.instant_send = !p.instant_send;
+        });
+        assert!(ticket.is_current());
+        settings.send_modify(|current| Arc::make_mut(current).values.speech.asr_model = None);
+        destination.partial(&ticket, Some("obsolete"));
+        assert!(hub.observe_partial().borrow().is_none());
+        consumer.recv().await.unwrap();
+        pending.await.unwrap();
+        assert_eq!(hub.latest().unwrap().revision, FINAL_CAPACITY as u64);
+        settings.send_replace(initial);
+        assert!(!ticket.is_current());
+        assert!(stream.ticket().is_current());
+    }
+
+    #[tokio::test]
     async fn cancelled_session_does_not_emit_transcript() {
         let hub = Arc::new(SpeechTranscriptHub::default());
         let stop = CancellationToken::new();

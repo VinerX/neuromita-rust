@@ -319,7 +319,7 @@ impl From<Arc<str>> for InternalFailure {
 pub enum ProcessingStage {
     GeneratingText,
     TextReady { text: Arc<str> },
-    GeneratingVoice { text: Arc<str> },
+    GeneratingVoice { text: Arc<str>, event_id: EventId },
     Accepting { text: Arc<str> },
 }
 
@@ -382,10 +382,22 @@ impl RequestSnapshot {
     pub fn provisional_text(&self) -> Option<&str> {
         match &self.state {
             RequestState::Processing(
-                ProcessingStage::TextReady { text }
-                | ProcessingStage::GeneratingVoice { text }
-                | ProcessingStage::Accepting { text },
+                ProcessingStage::TextReady { text } | ProcessingStage::Accepting { text },
             ) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The committed reply is stable across synthesis, late cancellation and voice failure.
+    pub fn accepted_reply(&self) -> Option<(EventId, &str)> {
+        match &self.state {
+            RequestState::Processing(ProcessingStage::GeneratingVoice { event_id, text }) => {
+                Some((*event_id, text))
+            }
+            RequestState::Finished(
+                RequestOutcome::Success(response)
+                | RequestOutcome::VoiceGenerationFailed { response, .. },
+            ) => Some((response.event_id, &response.text)),
             _ => None,
         }
     }

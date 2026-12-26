@@ -1,5 +1,5 @@
 //! Request-local presentation; accepted messages still come exclusively from Timeline.
-use super::{character_avatar, icon_button, local};
+use super::{character_avatar, icon_button};
 use crate::desktop::{
     features::chat::{RequestPhase, RequestVisual},
     settings_kit as sk,
@@ -7,6 +7,7 @@ use crate::desktop::{
     strings,
     theme::*,
 };
+use neuromita::localization::i18n;
 use neuromita::{
     character::character_definition,
     presentation::{ConversationSnapshot, GroupPhase},
@@ -16,18 +17,26 @@ use rune::{El, LoopSpec, Transition, col, el, row};
 fn phase_text(s: &State, phase: RequestPhase) -> String {
     match phase {
         RequestPhase::Retrieving(stage) => s.t(strings::retrieval_progress(stage)),
-        RequestPhase::Waiting => local(s, "Ожидает…", "Waiting…"),
-        RequestPhase::Thinking => local(s, "Думает…", "Thinking…"),
-        RequestPhase::Typing => local(s, "Печатает…", "Typing…"),
-        RequestPhase::TextReady => local(s, "Ответ готов…", "Response ready…"),
-        RequestPhase::Voice => local(s, "Озвучивает…", "Generating voice…"),
-        RequestPhase::Accepting => local(s, "Завершает ответ…", "Finishing response…"),
-        RequestPhase::VoiceFailed => {
-            local(s, "Не удалось озвучить ответ", "Voice generation failed")
+        RequestPhase::Waiting => s.t(i18n("rune.progress.waiting", "Ожидает…")),
+        RequestPhase::Thinking => s.t(i18n("rune.progress.thinking", "Думает…")),
+        RequestPhase::Typing => s.t(i18n("rune.progress.typing", "Печатает…")),
+        RequestPhase::TextReady => s.t(i18n("rune.progress.response-ready", "Ответ готов…")),
+        RequestPhase::Voice => s.t(i18n("rune.progress.generating-voice", "Озвучивает…")),
+        RequestPhase::Accepting => {
+            s.t(i18n("rune.progress.finishing-response", "Завершает ответ…"))
         }
-        RequestPhase::TextFailed => local(s, "Не удалось получить ответ", "Response failed"),
-        RequestPhase::InternalError => local(s, "Ошибка диалога", "Conversation error"),
-        RequestPhase::Stopped => local(s, "Ответ остановлен", "Response stopped"),
+        RequestPhase::VoiceFailed => s.t(i18n(
+            "rune.progress.voice-generation-failed",
+            "Не удалось озвучить ответ",
+        )),
+        RequestPhase::TextFailed => s.t(i18n(
+            "rune.progress.response-failed",
+            "Не удалось получить ответ",
+        )),
+        RequestPhase::InternalError => {
+            s.t(i18n("rune.progress.conversation-error", "Ошибка диалога"))
+        }
+        RequestPhase::Stopped => s.t(i18n("rune.progress.response-stopped", "Ответ остановлен")),
     }
 }
 
@@ -126,15 +135,18 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
             let turn = snapshot.group.as_ref()?.turn.as_ref()?;
             let (status, error, busy) = match &turn.phase {
                 GroupPhase::Waiting | GroupPhase::Running => {
-                    (local(s, "Ожидает…", "Waiting…"), None, true)
+                    (s.t(i18n("rune.progress.waiting", "Ожидает…")), None, true)
                 }
                 GroupPhase::Failed(error) => (
-                    local(s, "Не удалось продолжить диалог", "Group dialogue failed"),
+                    s.t(i18n(
+                        "rune.progress.group-dialogue-failed",
+                        "Не удалось продолжить диалог",
+                    )),
                     Some(error.as_str()),
                     false,
                 ),
                 GroupPhase::Cancelled => (
-                    local(s, "Диалог остановлен", "Dialogue stopped"),
+                    s.t(i18n("rune.progress.dialogue-stopped", "Диалог остановлен")),
                     None,
                     false,
                 ),
@@ -227,7 +239,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
                 .children(retry.then(|| {
                     icon_button(
                         "chat-retry",
-                        local(s, "Повторить ответ", "Retry response"),
+                        s.t(i18n("rune.progress.retry-response", "Повторить ответ")),
                         '\u{f021}',
                         28.0,
                         s.sandbox_live(),
@@ -250,9 +262,12 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
                         format!(
                             "{} · {}",
                             if *executing {
-                                local(s, "Инструмент", "Tool")
+                                s.t(i18n("rune.progress.tool", "Инструмент"))
                             } else {
-                                local(s, "Подготовка инструмента", "Preparing tool")
+                                s.t(i18n(
+                                    "rune.progress.preparing-tool",
+                                    "Подготовка инструмента",
+                                ))
                             },
                             name
                         ),
@@ -322,7 +337,10 @@ fn group_retry_button(s: &State) -> El {
     let intent = s.group_attempt().map(RequestIntent::RetryGroup);
     icon_button(
         "chat-group-retry",
-        local(s, "Продолжить ответы группы", "Resume group replies"),
+        s.t(i18n(
+            "rune.progress.resume-group-replies",
+            "Продолжить ответы группы",
+        )),
         '\u{f021}',
         28.0,
         s.sandbox_live() && intent.is_some(),

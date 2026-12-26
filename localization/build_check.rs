@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 mod catalog;
 #[path = "../src/localization/error.rs"]
 mod error;
-#[path = "id.rs"]
-mod id;
+use super::id;
 #[path = "../src/localization/message.rs"]
 mod message;
 

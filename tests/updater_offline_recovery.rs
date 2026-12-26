@@ -195,7 +195,7 @@ impl RunningWindowsGui {
         let child = Command::new(executable)
             .args(["--exact", "internal_running_gui_probe", "--ignored"])
             .env("NM_D52_GUI_PROBE_MARKER", marker)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -214,8 +214,12 @@ impl RunningWindowsGui {
     }
 
     fn stop(&mut self) {
-        self.0.kill().unwrap();
-        self.0.wait().unwrap();
+        assert!(
+            self.0.try_wait().unwrap().is_none(),
+            "GUI probe exited during recovery"
+        );
+        drop(self.0.stdin.take());
+        assert!(self.0.wait().unwrap().success());
     }
 }
 
@@ -235,7 +239,8 @@ impl Drop for RunningWindowsGui {
 fn internal_running_gui_probe() {
     let marker = std::env::var_os("NM_D52_GUI_PROBE_MARKER").expect("missing probe marker");
     fs::write(marker, b"running").unwrap();
-    thread::sleep(Duration::from_secs(20));
+    // Keep the installed image live until the parent closes the pipe, even on a cold launch.
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
 }
 
 #[cfg(any(target_os = "linux", windows))]

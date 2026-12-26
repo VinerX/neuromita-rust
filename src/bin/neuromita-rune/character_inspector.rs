@@ -131,13 +131,6 @@ impl InspectorUi {
         self.data.indices().len()
     }
 }
-fn local(s: &State, ru: &str, en: &str) -> String {
-    if s.locale.as_str() == "ru" {
-        ru.into()
-    } else {
-        en.into()
-    }
-}
 impl State {
     fn inspector_scope_current(&self, scope: InspectorScope) -> bool {
         self.characters_live()
@@ -317,11 +310,10 @@ impl State {
         };
         tx.save_file(
             FileDialogOptions {
-                title: local(
-                    self,
+                title: self.t(i18n(
+                    "rune.character-data.export-filtered-rows",
                     "Экспорт отфильтрованных строк",
-                    "Export filtered rows",
-                ),
+                )),
                 file_name: Some(format!("{}-{}.json", character.as_str(), kind.key())),
                 ..Default::default()
             }
@@ -343,7 +335,10 @@ impl State {
 }
 pub(super) fn entry(s: &State) -> El {
     let epoch = s.character_data_entry_epoch();
-    let title = local(s, "Просмотр данных персонажа", "Character data viewer");
+    let title = s.t(i18n(
+        "rune.character-data.character-data-viewer",
+        "Просмотр данных персонажа",
+    ));
     row()
         .w_full()
         .items_center()
@@ -354,11 +349,10 @@ pub(super) fn entry(s: &State) -> El {
                 .min_w(0.0)
                 .gap(3.0)
                 .child(sk::ink(title.clone()))
-                .child(sk::hint(local(
-                    s,
+                .child(sk::hint(s.t(i18n(
+                    "rune.character-data.variables-images-and-embedding-cache",
                     "Переменные, изображения и метаданные embedding-кеша.",
-                    "Variables, images and embedding cache metadata.",
-                ))),
+                )))),
         )
         .child(
             sk::button_enabled(
@@ -389,22 +383,25 @@ fn headers(s: &State, kind: InspectorKind) -> [String; 4] {
             )),
         ],
         InspectorKind::Variables => [
-            local(s, "Имя", "Name"),
-            local(s, "Тип", "Type"),
-            local(s, "Значение", "Value"),
-            local(s, "Размер JSON", "JSON size"),
+            s.t(i18n("rune.character-data.name", "Имя")),
+            s.t(i18n("rune.character-data.type", "Тип")),
+            s.t(i18n("rune.character-data.value", "Значение")),
+            s.t(i18n("rune.character-data.json-size", "Размер JSON")),
         ],
         InspectorKind::Images => [
-            local(s, "Время", "Time"),
-            local(s, "Автор", "Speaker"),
-            local(s, "Файл", "Attachment"),
-            local(s, "Хеш · часть", "Digest · part"),
+            s.t(i18n("rune.character-data.time", "Время")),
+            s.t(i18n("rune.character-data.speaker", "Автор")),
+            s.t(i18n("rune.character-data.attachment", "Файл")),
+            s.t(i18n("rune.character-data.digest-part", "Хеш · часть")),
         ],
         InspectorKind::Embeddings => [
-            local(s, "Бэкенд", "Backend"),
-            local(s, "Модель", "Model"),
-            local(s, "Записей", "Entries"),
-            local(s, "Протокол · размерность", "Protocol · dimensions"),
+            s.t(i18n("rune.character-data.backend", "Бэкенд")),
+            s.t(i18n("rune.character-data.model", "Модель")),
+            s.t(i18n("rune.character-data.entries", "Записей")),
+            s.t(i18n(
+                "rune.character-data.protocol-dimensions",
+                "Протокол · размерность",
+            )),
         ],
     }
 }
@@ -614,14 +611,17 @@ fn combo(s: &State, i: &InspectorUi, kind: Combo, enabled: bool, layer: &mut Vec
     if matches!(kind, Combo::Operator) {
         options.push(ComboboxOption::new(
             "contains",
-            local(s, "Содержит", "Contains"),
+            s.t(i18n("rune.character-data.contains", "Содержит")),
         ));
-        options.push(ComboboxOption::new("exact", local(s, "Равно", "Equals")));
+        options.push(ComboboxOption::new(
+            "exact",
+            s.t(i18n("rune.character-data.equals", "Равно")),
+        ));
     } else {
         if matches!(kind, Combo::Search) {
             options.push(ComboboxOption::new(
                 "all",
-                local(s, "Все колонки", "All columns"),
+                s.t(i18n("rune.character-data.all-columns", "Все колонки")),
             ));
         }
         for (n, title) in headers(s, i.data.kind()).into_iter().enumerate() {
@@ -638,8 +638,8 @@ fn combo(s: &State, i: &InspectorUi, kind: Combo, enabled: bool, layer: &mut Vec
     ScopedCombo {
         key: kind.key(),
         title: shown.clone(),
-        search: local(s, "Поиск…", "Search…"),
-        empty: local(s, "Нет совпадений", "No matches"),
+        search: s.t(i18n("rune.character-data.search-placeholder", "Поиск…")),
+        empty: s.t(i18n("rune.character-data.no-matches", "Нет совпадений")),
         current: Some(current),
         options,
         trigger: sk::field_trigger(s, &format!("{}-value", kind.key()), shown, None).w_full(),
@@ -664,10 +664,15 @@ fn toolbar(s: &State, i: &InspectorUi, enabled: bool, layer: &mut Vec<El>) -> El
         .w_full()
         .items_center()
         .gap(6.0)
-        .child(label(local(s, "Колонка:", "Column:"), 11.0, 500.0, MUTED))
+        .child(label(
+            s.t(i18n("rune.character-data.column", "Колонка:")),
+            11.0,
+            500.0,
+            MUTED,
+        ))
         .child(combo(s, i, Combo::Filter, enabled, layer).w(148.0))
         .child(label(
-            local(s, "Оператор:", "Operator:"),
+            s.t(i18n("rune.character-data.operator", "Оператор:")),
             11.0,
             500.0,
             MUTED,
@@ -677,14 +682,14 @@ fn toolbar(s: &State, i: &InspectorUi, enabled: bool, layer: &mut Vec<El>) -> El
             i.data.filter_text(),
             "inspector-filter-value",
             "Value",
-            local(s, "Значение…", "Value…"),
+            s.t(i18n("rune.character-data.value-placeholder", "Значение…")),
             enabled,
             move |s: &mut State| s.inspector_at(scope)?.data.filter_text_mut(),
         )))
         .child(
             sk::button_enabled(
                 "inspector-filter-apply",
-                local(s, "Применить", "Apply filter"),
+                s.t(i18n("rune.character-data.apply-filter", "Применить")),
                 None,
                 false,
                 enabled,
@@ -702,7 +707,7 @@ fn toolbar(s: &State, i: &InspectorUi, enabled: bool, layer: &mut Vec<El>) -> El
         .child(
             sk::button_enabled(
                 "inspector-filter-clear",
-                local(s, "Сброс", "Clear"),
+                s.t(i18n("rune.character-data.clear", "Сброс")),
                 None,
                 false,
                 enabled && i.data.query().filter.is_some(),
@@ -735,12 +740,20 @@ fn toolbar(s: &State, i: &InspectorUi, enabled: bool, layer: &mut Vec<El>) -> El
         .w_full()
         .items_center()
         .gap(6.0)
-        .child(label(local(s, "Поиск:", "Search:"), 11.0, 500.0, MUTED))
+        .child(label(
+            s.t(i18n("rune.character-data.search", "Поиск:")),
+            11.0,
+            500.0,
+            MUTED,
+        ))
         .child(col().grow(1.0).min_w(0.0).child(sk::line_edit_opt_changed(
             i.data.search(),
             "inspector-search",
             "Search",
-            local(s, "Поиск по строкам…", "Search rows…"),
+            s.t(i18n(
+                "rune.character-data.search-rows-placeholder",
+                "Поиск по строкам…",
+            )),
             enabled,
             move |s: &mut State| s.inspector_at(scope)?.data.search_mut(),
             move |s: &mut State, _| {
@@ -751,11 +764,19 @@ fn toolbar(s: &State, i: &InspectorUi, enabled: bool, layer: &mut Vec<El>) -> El
                 })
             },
         )))
-        .child(label(local(s, "В:", "In:"), 11.0, 500.0, MUTED))
+        .child(label(
+            s.t(i18n("rune.character-data.in", "В:")),
+            11.0,
+            500.0,
+            MUTED,
+        ))
         .child(combo(s, i, Combo::Search, enabled, layer).w(148.0))
         .child(check(
             "inspector-case",
-            local(s, "С учётом регистра", "Case sensitive"),
+            s.t(i18n(
+                "rune.character-data.case-sensitive",
+                "С учётом регистра",
+            )),
             i.data.query().case_sensitive,
             enabled,
             move |s| {
@@ -768,7 +789,7 @@ fn toolbar(s: &State, i: &InspectorUi, enabled: bool, layer: &mut Vec<El>) -> El
         .child(
             sk::button_enabled(
                 "inspector-search-clear",
-                local(s, "Очистить поиск", "Clear search"),
+                s.t(i18n("rune.character-data.clear-search", "Очистить поиск")),
                 None,
                 false,
                 enabled,
@@ -907,11 +928,10 @@ fn table(s: &State, i: &InspectorUi, indices: &[usize], enabled: bool) -> El {
         );
     }
     if indices.is_empty() {
-        rows = rows.child(col().padding(12.0).child(sk::hint(local(
-            s,
+        rows = rows.child(col().padding(12.0).child(sk::hint(s.t(i18n(
+            "rune.character-data.no-records-or-matches",
             "Нет записей или совпадений.",
-            "No records or matches.",
-        ))));
+        )))));
     }
     col()
         .key("inspector-table")
@@ -1013,7 +1033,7 @@ fn caption_editor(s: &State, i: &InspectorUi, enabled: bool) -> Option<El> {
 }
 
 fn detail_heading(s: &State, kind: InspectorKind, record: &serde_json::Value) -> String {
-    let default = || local(s, "Детали записи", "Record details");
+    let default = || s.t(i18n("rune.character-data.record-details", "Детали записи"));
     if kind != InspectorKind::Events {
         return default();
     }
@@ -1063,11 +1083,10 @@ fn detail(s: &State, i: &InspectorUi) -> El {
     let text = selected
         .map(|r| serde_json::to_string_pretty(&r.record).unwrap_or_default())
         .unwrap_or_else(|| {
-            local(
-                s,
+            s.t(i18n(
+                "rune.character-data.select-a-row-to-inspect",
                 "Выберите строку для просмотра.",
-                "Select a row to inspect.",
-            )
+            ))
         });
     let mut content = col().w_full().gap(3.0).grow(1.0).min_w(0.0);
     if let Some(r) = selected {
@@ -1089,7 +1108,7 @@ fn detail(s: &State, i: &InspectorUi) -> El {
                 .child(
                     sk::button(
                         "inspector-copy",
-                        local(s, "Копировать", "Copy"),
+                        s.t(i18n("rune.character-data.copy", "Копировать")),
                         None,
                         false,
                         |visual| visual.h(26.0),
@@ -1147,17 +1166,17 @@ fn detail(s: &State, i: &InspectorUi) -> El {
             } else if image.is_ready() {
                 frame.pixels_fit(image.pixels(), SurfaceFit::Fit)
             } else {
-                frame
-                    .center()
-                    .child(sk::hint(local(s, "Загрузка…", "Loading…")))
+                frame.center().child(sk::hint(
+                    s.t(i18n("rune.character-data.loading", "Загрузка…")),
+                ))
             }
         } else {
             frame
                 .center()
                 .child(sk::hint(if i.data.pending() == Some(Pending::Image) {
-                    local(s, "Загрузка…", "Loading…")
+                    s.t(i18n("rune.character-data.loading", "Загрузка…"))
                 } else {
-                    local(s, "Нет превью", "No preview")
+                    s.t(i18n("rune.character-data.no-preview", "Нет превью"))
                 }))
         };
         body = body.child(preview);
@@ -1176,7 +1195,10 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
     let next = i.data.offset() + PAGE < count;
     let title = format!(
         "{} — {}",
-        local(s, "Просмотр данных персонажа", "Character data viewer"),
+        s.t(i18n(
+            "rune.character-data.character-data-viewer",
+            "Просмотр данных персонажа"
+        )),
         s.t(character_definition(i.data.character()).name)
     );
     let mut body = col()
@@ -1192,22 +1214,20 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                 .gap(18.0)
                 .child(check(
                     "inspector-extended",
-                    local(
-                        s,
+                    s.t(i18n(
+                        "rune.character-data.extended-output-all-columns",
                         "Расширенный вывод (все колонки)",
-                        "Extended output (all columns)",
-                    ),
+                    )),
                     i.extended,
                     enabled,
                     move |s| update(s, scope, |i| i.extended = !i.extended),
                 ))
                 .child(check(
                     "inspector-wrap",
-                    local(
-                        s,
+                    s.t(i18n(
+                        "rune.character-data.wrap-text-auto-row-height",
                         "Перенос текста + авто высота строк",
-                        "Wrap text + auto row height",
-                    ),
+                    )),
                     i.wrap,
                     enabled,
                     move |s| update(s, scope, |i| i.wrap = !i.wrap),
@@ -1223,7 +1243,18 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
         ));
     if let Some(snapshot) = i.data.snapshot() {
         if i.data.kind() == InspectorKind::Images && snapshot.image_total > i.data.rows().len() {
-            body=body.child(sk::hint(format!("{} {} / {}",local(s,"Снимок последних вложений; поиск и экспорт только в пределах снимка:","Latest attachments snapshot; search and export are scoped to retained rows:"),i.data.rows().len(),snapshot.image_total)).key("inspector-image-snapshot-info"));
+            body = body.child(
+                sk::hint(format!(
+                    "{} {} / {}",
+                    s.t(i18n(
+                        "rune.character-data.latest-attachments-snapshot-search-and",
+                        "Снимок последних вложений; поиск и экспорт только в пределах снимка:"
+                    )),
+                    i.data.rows().len(),
+                    snapshot.image_total
+                ))
+                .key("inspector-image-snapshot-info"),
+            );
         }
         if let Some(catalog) = &snapshot.event_catalog {
             body = body.child(event_source_picker(s, i, catalog, enabled, &mut menus));
@@ -1233,18 +1264,19 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                 sk::hint(if let Some(e) = &snapshot.embedding_error {
                     e.clone()
                 } else {
-                    local(
-                        s,
+                    s.t(i18n(
+                        "rune.character-data.current-model-s-derived-cache",
                         "Производный кеш текущей модели; только метаданные, без векторов.",
-                        "Current model's derived cache; metadata only, no vectors.",
-                    )
+                    ))
                 })
                 .key("inspector-embedding-info"),
             );
         }
     } else if !i.ready() {
-        body = body
-            .child(sk::hint(local(s, "Чтение данных…", "Reading data…")).key("inspector-loading"));
+        body = body.child(
+            sk::hint(s.t(i18n("rune.character-data.reading-data", "Чтение данных…")))
+                .key("inspector-loading"),
+        );
     }
     if let Some(e) = i.data.error() {
         body = body.child(label(e, 12.0, 400.0, DANGER).wrap().key("inspector-error"));
@@ -1252,7 +1284,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
     if i.data.exported() {
         body = body.child(
             label(
-                local(s, "Экспорт сохранён", "Export saved"),
+                s.t(i18n("rune.character-data.export-saved", "Экспорт сохранён")),
                 12.0,
                 500.0,
                 SUCCESS,
@@ -1317,7 +1349,10 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                         "Правки только для выбранной Миты",
                     ))
                 } else {
-                    local(s, "Только чтение · снимок", "Read only · snapshot")
+                    s.t(i18n(
+                        "rune.character-data.read-only-snapshot",
+                        "Только чтение · снимок",
+                    ))
                 })),
         )
         .child(detail(s, i));
@@ -1332,7 +1367,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
         .child(
             sk::button_enabled(
                 "inspector-refresh",
-                local(s, "Обновить", "Refresh"),
+                s.t(i18n("rune.character-data.refresh", "Обновить")),
                 None,
                 false,
                 enabled,
@@ -1344,7 +1379,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
         .child(
             sk::button_enabled(
                 "inspector-export",
-                local(s, "Экспорт строк", "Export rows"),
+                s.t(i18n("rune.character-data.export-rows", "Экспорт строк")),
                 None,
                 false,
                 enabled
@@ -1360,7 +1395,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
         .child(
             sk::button(
                 "inspector-close",
-                local(s, "Закрыть", "Close"),
+                s.t(i18n("rune.character-data.close", "Закрыть")),
                 None,
                 false,
                 std::convert::identity,
@@ -1372,7 +1407,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
         .width(1080.0)
         .fit()
         .open(true)
-        .close_label(local(s, "Закрыть", "Close"))
+        .close_label(s.t(i18n("rune.character-data.close", "Закрыть")))
         .on_close(move |s: &mut State| s.inspector_close_at(scope))
         .child(
             col()

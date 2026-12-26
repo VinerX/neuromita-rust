@@ -198,32 +198,4 @@ impl<'a> MediaTasks<'a> {
         };
         publish(Update::CaptureReceipt(ticket, origin, result));
     }
-
-    pub(super) async fn capture(
-        &mut self,
-        origin: ChatOrigin,
-        action: Action,
-        selected: ChatSelection,
-        publish: &impl Fn(Update),
-    ) {
-        if origin.selection() == selected {
-            if self.api.selection.snapshot() != origin.selection() {
-                publish(Update::ChatError(
-                    origin,
-                    "Chat selection changed before capture".into(),
-                ));
-                self.capture.clear();
-                publish(Update::VideoCapture(self.capture.view()));
-                return;
-            }
-            if let Some(text) = self
-                .capture
-                .action(origin, action, &self.api.speech_chat)
-                .await
-            {
-                publish(Update::Sent(origin, text));
-            }
-            publish(Update::VideoCapture(self.capture.view()));
-        }
-    }
 }

@@ -63,6 +63,8 @@ pub(crate) mod memory_purge;
 mod memory_purge_tests;
 pub mod message_actions;
 pub mod selection;
+mod session_command;
+pub(crate) use session_command::SessionCommand;
 pub mod storage;
 pub(crate) mod tv_observation;
 pub mod view;
@@ -192,8 +194,8 @@ pub struct TimelineEvent {
     pub content: EventContent,
 }
 
-pub(crate) struct GameCommit {
-    pub state: crate::games::GameSlot,
+pub(crate) struct ReplyCommit {
+    pub game: Option<crate::games::GameSlot>,
     pub expected_head: u64,
 }
 
@@ -321,36 +323,33 @@ impl SessionTimeline {
         self.selection_repository.clone()
     }
 
+    #[cfg(all(test, feature = "sqlite-system"))]
     pub(crate) fn unity_session_command(
         &mut self,
         command: &str,
         intent: serde_json::Value,
     ) -> Result<serde_json::Value, domain::TimelineError> {
+        self.apply_session(SessionCommand::decode(command, intent)?)
+    }
+
+    pub(crate) fn apply_session(
+        &mut self,
+        command: SessionCommand,
+    ) -> Result<serde_json::Value, domain::TimelineError> {
         #[cfg(feature = "sqlite-system")]
         if let Some(repository) = &mut self.selection_repository {
-            let response = repository.unity_session_command(command, intent)?;
-            if matches!(
-                command,
-                "prepare"
-                    | "reconnect"
-                    | "commit"
-                    | "hardcore_end"
-                    | "hardcore_reset"
-                    | "hardcore_actor_death"
-            ) {
+            let refresh = command.refreshes_timeline();
+            let reset_character = command.reset_character();
+            let response = repository.apply_session(command)?;
+            if refresh {
                 self.refresh_persistent_timeline(None)?;
             }
-            if command == "hardcore_actor_death" {
-                if let Some(character) = response["template_id"]
-                    .as_str()
-                    .and_then(CharacterId::parse)
-                {
-                    self.notify_memory_changed(character);
-                }
+            if let Some(character) = reset_character {
+                self.notify_memory_changed(character);
             }
             return Ok(response);
         }
-        let _ = (command, intent);
+        let _ = command;
         Err(domain::TimelineError::Invalid(
             "Unity joint sessions require persistent Timeline storage",
         ))
@@ -584,7 +583,7 @@ impl SessionTimeline {
     ) -> Result<(), domain::TimelineError> {
         #[cfg(feature = "sqlite-system")]
         if let Some(repository) = &self.selection_repository {
-            let owner = repository.unity_admit_game_scope(character, scope)?;
+            let owner = repository.unity_admit_game_scope(character, scope, self.selection())?;
             // This entry point feeds the template-only CharacterHandler. A second
             // actor must use its own exact snapshot, never the primary context.
             if owner.is_some_and(|owner| !owner.is_primary()) {
@@ -685,8 +684,10 @@ impl SessionTimeline {
             return Err(domain::TimelineError::Conflict);
         }
         #[cfg(feature = "sqlite-system")]
-        if let Some(repository) = &self.selection_repository {
-            return repository.unity_sandbox_write();
+        if let Some(repository) = &self.selection_repository
+            && repository.unity_sandbox_write()? != self.selection()
+        {
+            return Err(domain::TimelineError::ConcurrentWrite);
         }
         Ok(())
     }
@@ -696,8 +697,10 @@ impl SessionTimeline {
             self.store.context_epoch(self.branch, owner.template())?;
         }
         #[cfg(feature = "sqlite-system")]
-        if let Some(repository) = &self.selection_repository {
-            repository.unity_gameplay_ready()?;
+        if let Some(repository) = &self.selection_repository
+            && repository.unity_gameplay_ready()? != self.selection()
+        {
+            return Err(domain::TimelineError::ConcurrentWrite);
         }
         Ok(())
     }
@@ -783,11 +786,7 @@ impl SessionTimeline {
                 {
                     let mut repository = storage::SqliteTimelineRepository::open(&database)?;
                     let (session, root) = repository.open_or_create_session()?;
-                    Self::from_config(TimelineConfig::Sqlite {
-                        database,
-                        session,
-                        root,
-                    })
+                    Self::open_workspace(repository, session, root)
                 }
                 #[cfg(not(feature = "sqlite-system"))]
                 {
@@ -806,27 +805,37 @@ impl SessionTimeline {
                 use storage::SqliteTimelineRepository;
                 let mut store = SqliteTimelineRepository::open(&database)?;
                 store.create_session(session, root)?;
-                let commit_updates = watch::channel(()).0;
-                store.attach_commit_observer(commit_updates.clone());
-                let mut selection_repository = store.clone();
-                let selection = match selection_repository.selection()? {
-                    Some(selection) => selection,
-                    None => selection_repository.select_branch(root, None)?,
-                };
-                if store.branch(selection.branch_id)?.session_id != session {
-                    return Err(domain::TimelineError::Conflict);
-                }
-                Self::from_repository(store, selection, commit_updates)
+                Self::open_workspace(store, session, root)
             }
         }
     }
 
     #[cfg(feature = "sqlite-system")]
+    fn open_workspace(
+        mut store: storage::SqliteTimelineRepository,
+        session: SessionId,
+        root: BranchId,
+    ) -> Result<Self, domain::TimelineError> {
+        let commit_updates = watch::channel(()).0;
+        store.attach_commit_observer(commit_updates.clone());
+        store.enable_session_reader();
+        let selection = match store.selection()? {
+            Some(selection) => selection,
+            None => store.select_branch(root, None)?,
+        };
+        if store.branch(selection.branch_id)?.session_id != session {
+            return Err(domain::TimelineError::Conflict);
+        }
+        Self::from_repository(store, selection, commit_updates)
+    }
+
+    #[cfg(feature = "sqlite-system")]
     fn from_repository(
-        store: storage::SqliteTimelineRepository,
+        mut store: storage::SqliteTimelineRepository,
         selection: TimelineSelection,
         commit_updates: watch::Sender<()>,
     ) -> Result<Self, domain::TimelineError> {
+        store.enable_session_reader();
         let session = store.branch(selection.branch_id)?.session_id;
         let context_updates = Self::context_channels(&store, selection.branch_id)?;
         let timeline = Self {
@@ -875,6 +884,20 @@ impl SessionTimeline {
                 .transpose();
         }
         Ok(None)
+    }
+
+    /// Sample selection, primary owner, head and reset epoch in one SQLite snapshot.
+    pub(crate) fn current_primary_turn(
+        &self,
+        character: CharacterId,
+    ) -> Result<TimelineTurn, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if self.store.instance_binding().is_none()
+            && let Some(repository) = &self.selection_repository
+        {
+            return repository.current_primary_turn(self.session, self.selection(), character);
+        }
+        self.capture_turn(character, None, self.anchor())
     }
 
     pub(crate) fn capture_turn(
@@ -956,6 +979,53 @@ impl SessionTimeline {
             #[cfg(feature = "sqlite-system")]
             _sqlite: None,
         })
+    }
+
+    pub(crate) fn history_unchanged_for(
+        &self,
+        turn: TimelineTurn,
+        current: ContextAnchor,
+    ) -> Result<bool, domain::TimelineError> {
+        if current.branch_id != turn.selection.branch_id.0 || current.through < turn.context_head {
+            return Ok(false);
+        }
+        const PAGE_FACTS: usize = 64;
+        let mut after = turn.context_head;
+        // Only independent, unwitnessed appends may commute with a pending reply.
+        // Edits and disclosures can affect an earlier fact without a direct witness.
+        while after < current.through {
+            let page = self.store.read(
+                turn.selection.branch_id,
+                after,
+                Some(current.through),
+                PAGE_FACTS,
+                None,
+            )?;
+            if page.is_empty() {
+                return Ok(false);
+            }
+            for fact in page {
+                if fact.sequence != after + 1
+                    || fact.draft.observers.is_empty()
+                    || fact.draft.observers.contains(&turn.character)
+                    || !matches!(
+                        fact.draft.kind,
+                        EventKind::PlayerMessage
+                            | EventKind::CharacterMessage
+                            | EventKind::CharacterObservation
+                            | EventKind::CharacterStateChanged
+                            | EventKind::CharacterWorkingStateReplaced
+                            | EventKind::CharacterVariablesChanged
+                            | EventKind::CharacterMemoryChanged
+                            | EventKind::UnityEvent
+                    )
+                {
+                    return Ok(false);
+                }
+                after = fact.sequence;
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn assert_knowledge_turn(
@@ -2718,13 +2788,12 @@ impl SessionTimeline {
         at: ContextAnchor,
         previous: Option<prefix::CommittedPrefix>,
     ) -> Result<prefix::ProjectionPrefixRead, domain::TimelineError> {
-        let branch = self.inspection_branch(at)?;
-        let session = self.store.branch(branch)?.session_id;
         #[cfg(feature = "sqlite-system")]
         if let Some(repository) = &self.selection_repository {
-            return repository.read_projection_prefix(session, at, previous);
+            return repository.read_projection_prefix(self.session, at, previous);
         }
-        prefix::read_projection_prefix(session, at, previous, |after, through, limit| {
+        let branch = self.inspection_branch(at)?;
+        prefix::read_projection_prefix(self.session, at, previous, |after, through, limit| {
             self.store.read(branch, after, Some(through), limit, None)
         })
     }
@@ -3130,14 +3199,18 @@ impl SessionTimeline {
         &mut self,
         reply: GeneratedReply,
     ) -> Result<EventId, domain::TimelineError> {
-        self.append_reply_tracked(reply, None, &[])
+        let commit = ReplyCommit {
+            game: None,
+            expected_head: self.anchor().through,
+        };
+        self.append_reply_tracked(reply, commit, &[])
             .map(|accepted| accepted.message)
     }
 
     pub(crate) fn append_reply_tracked(
         &mut self,
         reply: GeneratedReply,
-        game_state: Option<GameCommit>,
+        commit: ReplyCommit,
         retrieved_facts: &[domain::MemoryId],
     ) -> Result<AcceptedReplyEvents, domain::TimelineError> {
         let GeneratedReply {
@@ -3381,13 +3454,8 @@ impl SessionTimeline {
                 }
             }
         }
-        let expected_head = game_state
-            .as_ref()
-            .map_or_else(|| self.anchor().through, |commit| commit.expected_head);
-        if let Some(GameCommit {
-            state: mut game, ..
-        }) = game_state
-        {
+        let expected_head = commit.expected_head;
+        if let Some(mut game) = commit.game {
             for draft in &drafts {
                 if matches!(
                     draft.kind,
@@ -3631,6 +3699,44 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", database.display(), suffix));
         }
+    }
+
+    #[test]
+    fn pending_history_ignores_only_unwitnessed_independent_appends() {
+        let mut timeline = SessionTimeline::new();
+        let turn = timeline.current_primary_turn(CharacterId::Crazy).unwrap();
+        let private = EventId::new();
+        timeline
+            .publish_player_message(CharacterId::Kind, private, Arc::from("private"))
+            .unwrap();
+        assert!(
+            timeline
+                .history_unchanged_for(turn, timeline.anchor())
+                .unwrap()
+        );
+        let shared = ConversationMessage::new(
+            "shared",
+            ConversationSpeaker::Character(CharacterId::Kind),
+            json!("heard"),
+            [CharacterId::Crazy],
+        );
+        timeline
+            .publish_conversation_message(timeline.selection(), shared)
+            .unwrap();
+        assert!(
+            !timeline
+                .history_unchanged_for(turn, timeline.anchor())
+                .unwrap()
+        );
+        let after_shared = timeline.current_primary_turn(CharacterId::Crazy).unwrap();
+        let mut reset = EventDraft::new(EventKind::CharacterContextReset);
+        reset.observers.insert(CharacterId::Kind);
+        timeline.append_test_fact("reset", reset).unwrap();
+        assert!(
+            !timeline
+                .history_unchanged_for(after_shared, timeline.anchor())
+                .unwrap()
+        );
     }
 
     #[test]

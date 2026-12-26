@@ -129,10 +129,9 @@ fn parse_dshow_devices(text: &str) -> Vec<AudioInputDevice> {
                 && let Some((id, _)) = alternative.split_once('"')
                 && !id.is_empty()
                 && id.len() <= 506
+                && let Some(device) = devices.last_mut()
             {
-                if let Some(device) = devices.last_mut() {
-                    device.id = format!("audio={id}");
-                }
+                device.id = format!("audio={id}");
             }
             last_audio = false;
             continue;

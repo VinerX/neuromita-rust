@@ -116,10 +116,12 @@ impl Hub {
             api.clone(),
             Job::Request(handle),
             route,
-            id,
-            attempt,
-            false,
-            connection,
+            DeliveryAttempt {
+                id,
+                uid: attempt,
+                durable: false,
+                connection,
+            },
         ));
         Ok(())
     }
@@ -186,10 +188,12 @@ impl Hub {
             api.clone(),
             Job::Cartridge(Box::new(generation)),
             route,
-            id,
-            attempt,
-            false,
-            connection,
+            DeliveryAttempt {
+                id,
+                uid: attempt,
+                durable: false,
+                connection,
+            },
         ));
         Ok(())
     }
@@ -209,7 +213,7 @@ impl Hub {
             return None;
         }
         let receipt = cartridge_runtime::Receipt::capture(&mut wire).ok()?;
-        let task = Task::deserialize(&wire).ok()?;
+        let mut task = Task::deserialize(&wire).ok()?;
         let id = task.req_id;
         if task.kind != "answer"
             || !task.is_player_reply()
@@ -240,6 +244,7 @@ impl Hub {
         }
         let fingerprint = player_fingerprint(&wire).ok()?;
         let access = Access::capture(api, task.character, None).ok()?;
+        task.extract_directives(access.game_master_enabled);
         let (mut frame, at) = {
             let timeline = api.timeline.lock().ok()?;
             let frame = timeline
@@ -269,9 +274,7 @@ impl Hub {
         }
         let completed = Instant::now().checked_sub(age)?;
         let context = task.game_context(None).ok()?;
-        if context.scene.is_none() {
-            return None;
-        }
+        context.scene.as_ref()?;
         let reply = ReplyRequest::new(task.character, EventId(id), RequestSource::Game(recipient))
             .with_audience(task.response_audience(Some(&task.sender)))
             .with_game_context(context);
@@ -490,10 +493,12 @@ impl Hub {
             api,
             Job::Request(handle),
             route,
-            id,
-            attempt,
-            true,
-            connection,
+            DeliveryAttempt {
+                id,
+                uid: attempt,
+                durable: true,
+                connection,
+            },
         ));
         Ok(attempt)
     }

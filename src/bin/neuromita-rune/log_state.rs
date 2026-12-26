@@ -12,22 +12,12 @@ use super::{
 use std::{path::PathBuf, time::Duration};
 use uuid::Uuid;
 
+#[derive(Default)]
 pub(super) struct LogUi {
     model: Logs,
     cursor: LogCursor,
     work: Option<(Uuid, FileWork<(LogCursor, LogDelta)>)>,
     document: LogDocument,
-}
-
-impl Default for LogUi {
-    fn default() -> Self {
-        Self {
-            model: Default::default(),
-            cursor: Default::default(),
-            work: None,
-            document: Default::default(),
-        }
-    }
 }
 
 impl LogUi {

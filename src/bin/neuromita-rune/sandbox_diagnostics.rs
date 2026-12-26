@@ -3,6 +3,7 @@ use super::{
     state::{ChatSurfaceStamp, State},
     theme::*,
 };
+use crate::desktop_common::contracts::DiagnosticReply;
 use neuromita::localization::i18n;
 use neuromita::{
     character::{CharacterId, character_definition},
@@ -42,6 +43,7 @@ pub(super) struct DiagnosticsUi {
     removal: Removal,
     pub open: bool,
     session: Option<Uuid>,
+    reply: Option<DiagnosticReply>,
     revision: u64,
     ready: bool,
     view: Option<Arc<DiagnosticView>>,
@@ -80,12 +82,13 @@ impl DiagnosticSurface {
 impl DiagnosticsUi {
     #[cfg(test)]
     pub fn begin(&mut self, ticket: Uuid) {
-        self.begin_at(ticket, Section::Prompt);
+        self.begin_at(ticket, Section::Prompt, None);
     }
-    pub fn begin_at(&mut self, ticket: Uuid, section: Section) {
+    pub fn begin_at(&mut self, ticket: Uuid, section: Section, reply: Option<DiagnosticReply>) {
         *self = Self {
             open: true,
             session: Some(ticket),
+            reply,
             section,
             format: true,
             highlight: true,
@@ -93,6 +96,10 @@ impl DiagnosticsUi {
             ..Default::default()
         };
     }
+    pub fn reply(&self) -> Option<DiagnosticReply> {
+        self.reply
+    }
+
     pub fn observe(&mut self, ticket: Uuid, view: Option<Arc<DiagnosticView>>) -> bool {
         if !self.open || self.ready || self.session != Some(ticket) {
             return false;
@@ -106,11 +113,11 @@ impl DiagnosticsUi {
         self.ready
     }
     #[cfg(test)]
-    #[cfg(test)]
     pub fn copy_removed(&self) -> bool {
         self.removal == Removal::Removed
     }
 
+    #[cfg(test)]
     pub fn view(&self) -> Option<&DiagnosticView> {
         self.view.as_deref()
     }
@@ -295,7 +302,7 @@ fn number(count: u64) -> String {
     let digits = count.to_string();
     let mut result = String::new();
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             result.push(' ');
         }
         result.push(digit);
@@ -611,15 +618,14 @@ fn messages(s: &State, view: &DiagnosticView) -> Vec<MessageBlock> {
 // A category may recur, especially for archived requests. Keep each run
 // independently selectable so neither grouping nor folding changes wire order.
 fn message_runs(messages: &mut [MessageBlock]) -> impl Iterator<Item = &mut [MessageBlock]> {
-    let mut start = 0;
     messages
         .chunk_by_mut(|left, right| left.group == right.group)
-        .map(move |run| {
+        .scan(0, |start, run| {
             for message in run.iter_mut() {
-                message.run = start;
+                message.run = *start;
             }
-            start += run.len();
-            run
+            *start += run.len();
+            Some(run)
         })
 }
 fn tree(s: &State, view: &DiagnosticView, format: bool) -> RequestTree {
@@ -795,11 +801,9 @@ fn code(value: &str, query: &str, highlight: bool) -> El {
             }
         }
     }
-    if highlight {
-        if let Some(pattern) = search_pattern(query) {
-            for m in pattern.find_iter(value).take(1024) {
-                spans.push(rune::Span::new(m.start(), m.end()).bg(c(ACCENT_SOFT), 1.0));
-            }
+    if highlight && let Some(pattern) = search_pattern(query) {
+        for m in pattern.find_iter(value).take(1024) {
+            spans.push(rune::Span::new(m.start(), m.end()).bg(c(ACCENT_SOFT), 1.0));
         }
     }
     rune::rich(value, spans)
@@ -1217,11 +1221,11 @@ fn navigation(s: &State, ui: &DiagnosticsUi, tree: &RequestTree, binding: Diagno
             |visual| visual.h(30.0).w(32.0).radius(4.0),
         )
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            if let Some((index, group)) = target {
-                if let Some(ui) = DiagnosticsUi::at(s, binding) {
-                    ui.select_block(index, group);
-                    tx.scroll_into_view(format!("diagnostic-block-{index}"));
-                }
+            if let Some((index, group)) = target
+                && let Some(ui) = DiagnosticsUi::at(s, binding)
+            {
+                ui.select_block(index, group);
+                tx.scroll_into_view(format!("diagnostic-block-{index}"));
             }
         })
         .build()
@@ -1252,11 +1256,11 @@ fn navigation(s: &State, ui: &DiagnosticsUi, tree: &RequestTree, binding: Diagno
                         return false;
                     }
                     let target = if event.mods.shift { backward } else { forward };
-                    if let Some((index, group)) = target {
-                        if let Some(ui) = DiagnosticsUi::at(s, binding) {
-                            ui.select_block(index, group);
-                            tx.scroll_into_view(format!("diagnostic-block-{index}"));
-                        }
+                    if let Some((index, group)) = target
+                        && let Some(ui) = DiagnosticsUi::at(s, binding)
+                    {
+                        ui.select_block(index, group);
+                        tx.scroll_into_view(format!("diagnostic-block-{index}"));
                     }
                     true
                 })
@@ -1593,7 +1597,7 @@ fn viewer(s: &State, ui: &DiagnosticsUi, v: &DiagnosticView, binding: Diagnostic
                 .child(code(&json(&v.usage),"",false)),
         })
         .child(row().w_full().items_center().gap(6.0)
-            .child(sk::button("diagnostic-expand",if ui.wide{s.t(i18n("rune.diagnostics.restore-size", "Обычный размер"))}else{s.t(i18n("rune.diagnostics.expand", "Развернуть"))},None,false,|visual|visual.h(33.0).radius(5.0)).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.wide=!ui.wide;ui.changed();}).build())
+            .child(sk::button("diagnostic-expand",if ui.wide{s.t(i18n("rune.diagnostics.restore-size", "Обычный размер"))}else{s.t(i18n("rune.diagnostics.expand", "Развернуть"))},None,false,|visual|visual.h(33.0).radius(5.0)).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.wide = !ui.wide;ui.changed();}).build())
             .child(spacer())
             .child(copy_button("diagnostic-copy-all",s.t(i18n("rune.diagnostics.copy-json", "Копировать JSON")),json))
             .child(copy_button("diagnostic-copy-messages",s.t(i18n("rune.diagnostics.copy-messages", "Копировать сообщения")),|view|{

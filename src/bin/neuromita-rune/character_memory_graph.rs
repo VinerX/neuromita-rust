@@ -1,5 +1,6 @@
 //! Read-only graph browser over the character-owned snapshot.
 use super::{settings_kit as sk, state::State, theme::*};
+use neuromita::localization::i18n;
 use neuromita::{
     character::CharacterMemorySnapshot,
     memory::MemoryRelation,
@@ -169,13 +170,6 @@ impl GraphBrowser {
 }
 fn now() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
-}
-fn local(s: &State, ru: &str, en: &str) -> String {
-    if s.locale.as_str() == "ru" {
-        ru.into()
-    } else {
-        en.into()
-    }
 }
 fn change(
     s: &mut State,
@@ -435,11 +429,10 @@ fn graph_canvas(s: &State, graph: &GraphBrowser, scope: Scope, enabled: bool) ->
                 .absolute(0.0, 0.0)
                 .size(WIDTH * z, HEIGHT * z)
                 .center()
-                .child(sk::hint(local(
-                    s,
+                .child(sk::hint(s.t(i18n(
+                    "rune.memory-graph.no-available-relations",
                     "Нет доступных связей",
-                    "No available relations",
-                ))),
+                )))),
         );
     }
     col()
@@ -462,7 +455,7 @@ fn evidence(s: &State, edge: &GraphEdge, snapshot: &CharacterMemorySnapshot) -> 
         .child(sk::ink(r.predicate.clone()).wrap_anywhere());
     if edge.explicit {
         details = details.child(label(
-            local(s, "Явная связь", "Explicit relation"),
+            s.t(i18n("rune.memory-graph.explicit-relation", "Явная связь")),
             11.0,
             600.0,
             SUCCESS,
@@ -472,7 +465,10 @@ fn evidence(s: &State, edge: &GraphEdge, snapshot: &CharacterMemorySnapshot) -> 
         details = details.child(label(
             format!(
                 "{}: {}",
-                local(s, "Извлечено из записей", "Extracted from records"),
+                s.t(i18n(
+                    "rune.memory-graph.extracted-from-records",
+                    "Извлечено из записей"
+                )),
                 edge.source_count
             ),
             11.0,
@@ -509,7 +505,7 @@ fn evidence(s: &State, edge: &GraphEdge, snapshot: &CharacterMemorySnapshot) -> 
         if edge.source_count > edge.sources.len() {
             details = details.child(sk::hint(format!(
                 "{} {} / {}",
-                local(s, "Показано", "Shown"),
+                s.t(i18n("rune.memory-graph.shown", "Показано")),
                 edge.sources.len(),
                 edge.source_count
             )));
@@ -532,7 +528,10 @@ pub(super) fn view(
         list = list.child(
             sk::button_enabled(
                 "memory-graph-edge-back",
-                local(s, "К списку связей", "Back to relations"),
+                s.t(i18n(
+                    "rune.memory-graph.back-to-relations",
+                    "К списку связей",
+                )),
                 None,
                 false,
                 enabled,
@@ -548,7 +547,7 @@ pub(super) fn view(
                 .child(
                     sk::button_enabled(
                         "memory-graph-focus",
-                        local(s, "Все соседи", "All neighbours"),
+                        s.t(i18n("rune.memory-graph.all-neighbours", "Все соседи")),
                         None,
                         false,
                         enabled,
@@ -587,9 +586,9 @@ pub(super) fn view(
                             "{} · {}{}",
                             r.predicate,
                             if edge.explicit {
-                                local(s, "явная", "explicit")
+                                s.t(i18n("rune.memory-graph.explicit", "явная"))
                             } else {
-                                local(s, "извлечена", "extracted")
+                                s.t(i18n("rune.memory-graph.extracted", "извлечена"))
                             },
                             if edge.source_count > 0 {
                                 format!(" · {}", edge.source_count)
@@ -614,7 +613,10 @@ pub(super) fn view(
             );
         }
     }
-    let search = local(s, "Сущность или связь", "Entity or relation");
+    let search = s.t(i18n(
+        "rune.memory-graph.entity-or-relation",
+        "Сущность или связь",
+    ));
     let prev = p.offset.saturating_sub(PAGE_EDGES);
     let next = p.next_offset;
     col()
@@ -629,7 +631,7 @@ pub(super) fn view(
                 .child(
                     sk::button_enabled(
                         "memory-graph-back",
-                        local(s, "Записи памяти", "Memory records"),
+                        s.t(i18n("rune.memory-graph.memory-records", "Записи памяти")),
                         None,
                         false,
                         enabled,
@@ -641,9 +643,17 @@ pub(super) fn view(
                     .build(),
                 )
                 .child(
-                    label(local(s, "Граф связей", "Relation graph"), 15.0, 700.0, TEXT).grow(1.0),
+                    label(
+                        s.t(i18n("rune.memory-graph.relation-graph", "Граф связей")),
+                        15.0,
+                        700.0,
+                        TEXT,
+                    )
+                    .grow(1.0),
                 )
-                .child(sk::hint(local(s, "Только чтение", "Read only"))),
+                .child(sk::hint(
+                    s.t(i18n("rune.memory-graph.read-only", "Только чтение")),
+                )),
         )
         .child(
             row()
@@ -661,7 +671,7 @@ pub(super) fn view(
                 .child(
                     sk::button_enabled(
                         "memory-graph-submit",
-                        local(s, "Найти", "Search"),
+                        s.t(i18n("rune.memory-graph.search", "Найти")),
                         None,
                         false,
                         enabled,
@@ -675,7 +685,7 @@ pub(super) fn view(
                 .child(
                     sk::button_enabled(
                         "memory-graph-all",
-                        local(s, "Все связи", "All relations"),
+                        s.t(i18n("rune.memory-graph.all-relations", "Все связи")),
                         None,
                         false,
                         enabled
@@ -693,16 +703,22 @@ pub(super) fn view(
         )
         .child(sk::hint(format!(
             "{}: {} · {}: {} · {}: {}{}",
-            local(s, "Сущностей в связях", "Linked entities"),
+            s.t(i18n(
+                "rune.memory-graph.linked-entities",
+                "Сущностей в связях"
+            )),
             p.total_nodes,
-            local(s, "Связей", "Relations"),
+            s.t(i18n("rune.memory-graph.relations", "Связей")),
             p.total_edges,
-            local(s, "Найдено", "Matching"),
+            s.t(i18n("rune.memory-graph.matching", "Найдено")),
             p.matching_edges,
             graph
                 .focus
                 .as_ref()
-                .map(|f| format!(" · {}: {f}", local(s, "Соседи", "Neighbours")))
+                .map(|f| format!(
+                    " · {}: {f}",
+                    s.t(i18n("rune.memory-graph.neighbours", "Соседи"))
+                ))
                 .unwrap_or_default()
         )))
         .child(
@@ -711,13 +727,13 @@ pub(super) fn view(
                 .items_center()
                 .gap(8.0)
                 .child(label(
-                    local(s, "● Явные", "● Explicit"),
+                    s.t(i18n("rune.memory-graph.explicit-legend", "● Явные")),
                     11.0,
                     500.0,
                     SUCCESS,
                 ))
                 .child(label(
-                    local(s, "● Извлечённые", "● Extracted"),
+                    s.t(i18n("rune.memory-graph.extracted-legend", "● Извлечённые")),
                     11.0,
                     500.0,
                     ACCENT_HOVER,
@@ -825,11 +841,10 @@ pub(super) fn view(
                     })
                     .build(),
                 )
-                .child(sk::hint(local(
-                    s,
+                .child(sk::hint(s.t(i18n(
+                    "rune.memory-graph.memory-snapshot-refresh-on-demand",
                     "Снимок памяти · обновление по кнопке",
-                    "Memory snapshot · refresh on demand",
-                ))),
+                )))),
         )
 }
 

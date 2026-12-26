@@ -13,9 +13,11 @@ resolver = "2"
 
 [profile.dev]
 debug = 0
+incremental = true
 
 [profile.test]
 debug = 0
+incremental = true
 
 # Rune splits layout, shaping and rendering across crates. Keep the application
 # incremental while optimizing the hot paths used by every debug frame.
@@ -97,4 +99,4 @@ serde_json = "1"
 thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_System_RemoteDesktop", "Win32_Security", "Wdk_Graphics_Direct3D"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_System_RemoteDesktop", "Win32_Security", "Wdk_Graphics_Direct3D"] }

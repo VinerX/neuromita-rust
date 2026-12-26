@@ -86,6 +86,31 @@ pub struct Candidate {
     pub decision: Decision,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct QueryExclusions {
+    pub outside_window: usize,
+    pub current: usize,
+    pub non_dialogue: usize,
+    pub wrong_role: usize,
+    pub empty: usize,
+    pub over_slots: usize,
+}
+
+/// Character counts for the archive query, including its separators in `used`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HistoryQueryBudget {
+    pub limit: usize,
+    pub used: usize,
+    pub input: usize,
+    pub reaction: usize,
+    pub focus: usize,
+    pub event: usize,
+    pub history: usize,
+    pub description: usize,
+    /// None means the dialogue tail was disabled, not that every row passed.
+    pub exclusions: Option<QueryExclusions>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistorySelection {
     pub mode: HistoryGenerationMode,
@@ -98,67 +123,8 @@ pub struct HistorySelection {
     pub candidates: Vec<Candidate>,
     #[serde(default)]
     pub timing: RetrievalTiming,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::knowledge::retrieval_fusion::{RetrievalEvidence, RetrievalKey};
-
-    #[test]
-    fn reorder_tracks_source_and_id_then_accounts_for_render_limits() {
-        let id = Uuid::new_v4();
-        let hit = |source, id: Uuid| FusedHit {
-            key: RetrievalKey {
-                character: crate::identity::CharacterId::Kind,
-                source,
-                id: id.to_string(),
-            },
-            content: "private content".into(),
-            score: 0.125,
-            evidence: vec![RetrievalEvidence {
-                method: RetrievalMethod::Vector,
-                rank: 2,
-                raw_score: None,
-            }],
-            metadata: Default::default(),
-        };
-        let mut hits = [
-            hit(RetrievalSource::Memory, id),
-            hit(RetrievalSource::History, id),
-            hit(RetrievalSource::History, Uuid::new_v4()),
-        ];
-        let mut trace = HistorySelection::new(
-            HistoryGenerationSettings {
-                max_results: 2,
-                ..Default::default()
-            },
-            12,
-        );
-        trace.capture(&hits);
-        hits.swap(0, 1);
-        hits[0].score = 0.9;
-        trace.reordered(&hits);
-        trace.finish(&[]);
-        let [first, second, third] = trace.candidates.as_slice() else {
-            panic!()
-        };
-        assert_eq!(
-            (first.history, first.initial_rank, first.vector),
-            (true, 2, Some(3))
-        );
-        assert_eq!((first.initial_score, first.final_score), (0.125, 0.9));
-        assert_eq!(first.decision, Decision::Included);
-        assert_eq!(second.decision, Decision::TextBudget);
-        assert_eq!(third.decision, Decision::Limit);
-        let wire = serde_json::to_string(&trace).unwrap();
-        assert!(!wire.contains("private content"));
-        let mut restored: HistorySelection = serde_json::from_str(&wire).unwrap();
-        restored.candidates.retain(|row| !row.history);
-        restored.finish(&[crate::memory::MemoryId(id)]);
-        assert_eq!(restored.outcome, Selection::NoHistory);
-        assert_eq!(restored.candidates[0].decision, Decision::Included);
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_budget: Option<Box<HistoryQueryBudget>>,
 }
 
 impl HistorySelection {
@@ -173,7 +139,16 @@ impl HistorySelection {
             outcome: Selection::NoMatch,
             candidates: Vec::new(),
             timing: RetrievalTiming::default(),
+            query_budget: None,
         }
+    }
+
+    pub(crate) fn separate_history(
+        &mut self,
+        result: &super::history_retrieval::HistorySearchResult,
+    ) {
+        self.capture(&result.hits);
+        self.finish(&[]);
     }
 
     pub(super) fn capture(&mut self, hits: &[FusedHit]) {
@@ -255,5 +230,66 @@ impl HistorySelection {
                 Decision::TextBudget
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::knowledge::retrieval_fusion::{RetrievalEvidence, RetrievalKey};
+
+    #[test]
+    fn reorder_tracks_source_and_id_then_accounts_for_render_limits() {
+        let id = Uuid::new_v4();
+        let hit = |source, id: Uuid| FusedHit {
+            key: RetrievalKey {
+                character: crate::identity::CharacterId::Kind,
+                source,
+                id: id.to_string(),
+            },
+            content: "private content".into(),
+            score: 0.125,
+            evidence: vec![RetrievalEvidence {
+                method: RetrievalMethod::Vector,
+                rank: 2,
+                raw_score: None,
+            }],
+            metadata: Default::default(),
+        };
+        let mut hits = [
+            hit(RetrievalSource::Memory, id),
+            hit(RetrievalSource::History, id),
+            hit(RetrievalSource::History, Uuid::new_v4()),
+        ];
+        let mut trace = HistorySelection::new(
+            HistoryGenerationSettings {
+                max_results: 2,
+                ..Default::default()
+            },
+            12,
+        );
+        trace.capture(&hits);
+        hits.swap(0, 1);
+        hits[0].score = 0.9;
+        trace.reordered(&hits);
+        trace.finish(&[]);
+        let [first, second, third] = trace.candidates.as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            (first.history, first.initial_rank, first.vector),
+            (true, 2, Some(3))
+        );
+        assert_eq!((first.initial_score, first.final_score), (0.125, 0.9));
+        assert_eq!(first.decision, Decision::Included);
+        assert_eq!(second.decision, Decision::TextBudget);
+        assert_eq!(third.decision, Decision::Limit);
+        let wire = serde_json::to_string(&trace).unwrap();
+        assert!(!wire.contains("private content"));
+        let mut restored: HistorySelection = serde_json::from_str(&wire).unwrap();
+        restored.candidates.retain(|row| !row.history);
+        restored.finish(&[crate::memory::MemoryId(id)]);
+        assert_eq!(restored.outcome, Selection::NoHistory);
+        assert_eq!(restored.candidates[0].decision, Decision::Included);
     }
 }

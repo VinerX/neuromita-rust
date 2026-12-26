@@ -40,7 +40,13 @@ pub(super) fn compare_pixels(a: &[u8], b: &[u8], px: [u32; 2]) -> (usize, u8, Op
     let mut count = 0;
     let mut max = 0;
     let mut bounds = None::<[usize; 4]>;
-    for (i, (a, b)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+    for (i, (a, b)) in a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .enumerate()
+    {
         let delta = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         if delta > 0 {
             count += 1;

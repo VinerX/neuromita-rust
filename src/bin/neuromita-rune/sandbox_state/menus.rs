@@ -23,6 +23,7 @@ pub(in crate::desktop) struct SessionRead<'a> {
     pub game_links: Option<usize>,
     pub voice_phase: RuntimePhase,
     pub telegram_ready: bool,
+    pub api_voice: Option<neuromita::remote_voice::RemoteVoiceReadiness>,
     pub speech_phase: SpeechSessionPhase,
     pub rag_restore: HistoryGenerationMode,
     pub capture_available: bool,
@@ -138,7 +139,8 @@ impl State {
             game_links: self.games_ui.link_sessions,
             voice_phase: self.engine_ui.service(AiService::Tts).phase,
             telegram_ready: self.telegram().phase() == 3,
-            speech_phase: self.speech.session().phase.clone(),
+            api_voice: self.cloud_voice_ui.readiness(self.inspector_character()),
+            speech_phase: self.speech.session().phase,
             rag_restore: self.knowledge_restore(),
             capture_available: capture.is_some_and(|view| view.available),
             selected_camera_missing: values
