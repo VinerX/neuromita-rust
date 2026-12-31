@@ -253,7 +253,24 @@ fn validate_effect(value: &Value) -> Option<&str> {
         ("player.speed", false, "player") => (0.5..=2.).contains(&magnitude),
         ("mita.calm", false, "nearby" | "selected") => (0.1..=5.).contains(&magnitude),
         ("animation.unlock", true, "player") => text(effect, "animation").is_some(),
-        ("cognition.area", false, "nearby") => {
+        ("player.heal", false, "player") => {
+            magnitude as f32 > 0.
+                && magnitude <= 1.
+                && duration == 0.
+                && !effect
+                    .get("allowEmptyTargets")
+                    .map_or(Some(false), Value::as_bool)?
+        }
+        ("cognition.dispel", false, "nearby") => {
+            magnitude as f32 > 0.
+                && magnitude <= 1.
+                && duration == 0.
+                && match effect.get("effectId") {
+                    None | Some(Value::Null) => true,
+                    Some(id) => id.as_str() == Some(""),
+                }
+        }
+        ("cognition.area", false, "nearby" | "pair") => {
             let topic = effect
                 .get("topic")
                 .filter(|v| !v.is_null())
@@ -454,7 +471,10 @@ mod tests {
             {"id":"speed","type":"player.speed","title":"Speed","magnitude":2},
             {"id":"calm","type":"mita.calm","target":"selected","title":"Calm"},
             {"id":"dance","type":"animation.unlock","permanent":true,"animation":"dance","title":"Dance"},
-            {"id":"focus","type":"cognition.area","target":"nearby","durationSeconds":20,"effectId":"topic_fixation","title":"Focus"}
+            {"id":"focus","type":"cognition.area","target":"nearby","durationSeconds":20,"effectId":"topic_fixation","title":"Focus"},
+            {"id":"relay","type":"cognition.area","target":"pair","durationSeconds":20,"effectId":"emotional_resonance","title":"Relay"},
+            {"id":"heal","type":"player.heal","target":"player","magnitude":0.25,"title":"Heal"},
+            {"id":"dispersion","type":"cognition.dispel","target":"nearby","effectId":"","cooldownSeconds":180,"title":"Dispel"}
         ]);
         assert!(CartridgeSession::validate(CHARACTER, &data).is_ok());
         for (index, key, value) in [
@@ -473,6 +493,17 @@ mod tests {
             (3, "effectId", Value::Null),
             (3, "magnitude", json!(0)),
             (3, "target", json!("selected")),
+            (4, "effectId", json!("")),
+            (5, "target", json!("nearby")),
+            (5, "allowEmptyTargets", json!(true)),
+            (5, "durationSeconds", json!(1)),
+            (5, "magnitude", json!(0)),
+            (6, "target", json!("pair")),
+            (6, "permanent", json!(true)),
+            (6, "effectId", json!("focus")),
+            (6, "effectId", json!(false)),
+            (6, "durationSeconds", json!(1)),
+            (6, "magnitude", json!(1.1)),
         ] {
             let mut invalid = data.clone();
             row(&mut invalid)["effects"][index][key] = value;
