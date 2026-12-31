@@ -4861,8 +4861,8 @@
     "translation": "Check the response format or switch models."
   },
   "rune.generation.retrieval": {
-    "source": "Не удалось получить контекст. Проверьте настройки RAG и доступность моделей в AI Hub.",
-    "translation": "Context retrieval failed. Check RAG settings and model availability in AI Hub."
+    "source": "Не удалось подготовить контекст ответа. Подробности в системных логах.",
+    "translation": "Could not prepare the context for the reply. See the system logs for details."
   },
   "rune.generation.context-changed": {
     "source": "{character} — за время ответа состояние изменилось. Ответ не применён. Повторите запрос в игре.",

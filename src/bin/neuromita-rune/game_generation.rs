@@ -19,7 +19,7 @@ fn message(character: String, issue: GenerationIssue) -> neuromita::localization
         Http(_) | Configuration => i18n("rune.generation.configuration", "Проверьте адрес API и выбранную модель."),
         Connection => i18n("rune.generation.connection", "Проверьте подключение к API и повторите запрос."),
         Response => i18n("rune.generation.response", "Проверьте формат ответа или смените модель."),
-        Retrieval => i18n("rune.generation.retrieval", "Не удалось получить контекст. Проверьте настройки RAG и доступность моделей в AI Hub."),
+        Retrieval => i18n("rune.generation.retrieval", "Не удалось подготовить контекст ответа. Подробности в системных логах."),
     };
     let code = match issue {
         Http(code) => format!(" (HTTP {code})"),

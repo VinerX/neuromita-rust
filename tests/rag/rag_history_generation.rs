@@ -1391,6 +1391,65 @@ impl neuromita::knowledge::reranking::RerankProvider for JointReranker {
 }
 
 #[tokio::test]
+async fn history_off_preserves_local_facts_without_using_the_embedding_provider() {
+    use neuromita::{
+        api::CharacterApi,
+        knowledge::semantic_memory::SemanticMemoryRetriever,
+        memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRecord},
+    };
+    use std::sync::atomic::Ordering;
+
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let mut application = config(tx);
+    let embedding = Arc::new(JointEmbedding::new());
+    application.knowledge = KnowledgeRetrieval::semantic(Arc::new(
+        SemanticMemoryRetriever::new(embedding.clone(), 64).unwrap(),
+    ));
+    let app = ApplicationLifecycle::start(application).await.unwrap();
+    let owner = CharacterApi::get(CharacterId::Crazy).unwrap();
+    let record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::High, "Orchid on the shelf");
+    owner
+        .edit_memories(
+            owner.memories().await.unwrap(),
+            vec![MemoryCommand::ImportRecord { record }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        SettingsApi::snapshot::<HistoryGenerationSettings>()
+            .unwrap()
+            .value
+            .mode,
+        HistoryGenerationMode::Off
+    );
+    let focus =
+        ChatApi::publish_message(CharacterId::Crazy, UserInput::new("Orchid".into()).unwrap())
+            .unwrap();
+    let request = ChatApi::reply(ReplyRequest::new(
+        CharacterId::Crazy,
+        focus,
+        RequestSource::Presenter,
+    ))
+    .unwrap();
+    let call = next_call(&mut calls).await;
+    let evidence = call.input.prepared_knowledge.unwrap_or_default();
+    call.reply.send("Confirmed".into()).unwrap();
+    let done = timeout(Duration::from_secs(5), request.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    app.shutdown().await.unwrap();
+    assert!(matches!(
+        done.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+    assert_eq!(embedding.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(embedding.documents.load(Ordering::SeqCst), 0);
+    assert!(evidence.contains("Orchid on the shelf"), "{evidence}");
+}
+
+#[tokio::test]
 async fn separate_vector_memory_and_keyword_history_do_not_claim_a_joint_ranking() {
     use neuromita::{
         api::CharacterApi,

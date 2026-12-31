@@ -403,7 +403,8 @@ impl MessageHandler {
                     let started = std::time::Instant::now();
                     let progress = |stage| record.retrieval_stage(Some(stage));
                     let mut timing = Default::default();
-                    let lexical_only = history_policy.mode == HistoryGenerationMode::KeywordFts
+                    // Off still includes local facts, without acquiring the embedding/reranking runtime.
+                    let lexical_only = matches!(history_policy.mode, HistoryGenerationMode::Off | HistoryGenerationMode::KeywordFts)
                         || (!history_policy.search_memory && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts));
                     let lease = if lexical_only {None} else {Some(match self.knowledge.try_read() {
                         Some(ready) => ready,
