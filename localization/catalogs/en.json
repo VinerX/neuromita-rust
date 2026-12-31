@@ -2576,6 +2576,98 @@
     "source": "Запуск",
     "translation": "Startup"
   },
+  "rune.logs.startup.migrations": {
+    "source": "Миграции",
+    "translation": "Migrations"
+  },
+  "rune.logs.startup.settings": {
+    "source": "Загрузка настроек",
+    "translation": "Loading settings"
+  },
+  "rune.logs.startup.sources": {
+    "source": "Подготовка источников",
+    "translation": "Preparing sources"
+  },
+  "rune.logs.startup.listeners": {
+    "source": "Запуск слушателей",
+    "translation": "Starting listeners"
+  },
+  "rune.logs.startup.timeline": {
+    "source": "Загрузка истории",
+    "translation": "Loading history"
+  },
+  "rune.logs.startup.services": {
+    "source": "Инициализация служб",
+    "translation": "Initializing services"
+  },
+  "rune.logs.startup.retrieval_dispatch": {
+    "source": "Подготовка поиска",
+    "translation": "Preparing search"
+  },
+  "rune.logs.startup.owners": {
+    "source": "Инициализация компонентов",
+    "translation": "Initializing components"
+  },
+  "rune.logs.startup.presenter": {
+    "source": "Подготовка интерфейса",
+    "translation": "Preparing the interface"
+  },
+  "rune.logs.startup.providers": {
+    "source": "Инициализация провайдеров",
+    "translation": "Initializing providers"
+  },
+  "rune.logs.startup.profile": {
+    "source": "Открытие профиля",
+    "translation": "Opening profile"
+  },
+  "rune.logs.startup.prompts": {
+    "source": "Загрузка промптов",
+    "translation": "Loading prompts"
+  },
+  "rune.logs.failure.connect": {
+    "source": "Не удалось подключиться",
+    "translation": "Connection failed"
+  },
+  "rune.logs.failure.read_body": {
+    "source": "Сбой при чтении ответа",
+    "translation": "Failed to read the response"
+  },
+  "rune.logs.failure.invalid_http_json": {
+    "source": "Некорректный JSON HTTP-ответа",
+    "translation": "Invalid JSON in the HTTP response"
+  },
+  "rune.logs.failure.invalid_stream": {
+    "source": "Некорректные данные в потоке ответа",
+    "translation": "Invalid data in the response stream"
+  },
+  "rune.logs.failure.incomplete_stream": {
+    "source": "Поток оборвался до завершения",
+    "translation": "Response stream ended prematurely"
+  },
+  "rune.logs.failure.response_too_large": {
+    "source": "Ответ превысил допустимый размер",
+    "translation": "Response exceeded the size limit"
+  },
+  "rune.logs.failure.invalid_answer_json": {
+    "source": "Некорректный JSON ответа модели",
+    "translation": "Invalid JSON in the model response"
+  },
+  "rune.logs.failure.incomplete_answer_json": {
+    "source": "Неполный JSON ответа модели",
+    "translation": "Incomplete JSON in the model response"
+  },
+  "rune.logs.failure.invalid_answer_schema": {
+    "source": "Ответ модели не соответствует схеме",
+    "translation": "Model response does not match the schema"
+  },
+  "rune.logs.failure.missing_answer": {
+    "source": "В ответе нет текста",
+    "translation": "Response contains no text"
+  },
+  "rune.logs.failure.incomplete_answer": {
+    "source": "Модель не завершила ответ",
+    "translation": "Model did not finish its response"
+  },
   "rune.logs.worker": {
     "source": "Фоновая служба",
     "translation": "Worker"
