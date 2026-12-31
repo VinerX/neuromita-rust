@@ -10,6 +10,19 @@ pub enum LapRestRole {
 }
 
 impl LapRestRole {
+    pub const fn permission(self) -> &'static str {
+        match self {
+            Self::PlayerRests => "lap_player_rests",
+            Self::MitaRests => "lap_mita_rests",
+        }
+    }
+
+    pub fn for_permission(action: &str) -> Option<Self> {
+        [Self::PlayerRests, Self::MitaRests]
+            .into_iter()
+            .find(|role| role.permission() == action)
+    }
+
     pub fn description(self) -> &'static str {
         match self {
             Self::PlayerRests => "The player wants to rest their head on your lap.",
@@ -19,10 +32,11 @@ impl LapRestRole {
 
     pub fn from_payload(action: &str, value: &serde_json::Value) -> Option<Self> {
         use serde::Deserialize;
-        if action != "lap_rest" || !value.is_string() {
+        if !value.is_string() {
             return None;
         }
-        Self::deserialize(value).ok()
+        let role = Self::deserialize(value).ok()?;
+        (action == "lap_rest" || action == role.permission()).then_some(role)
     }
 }
 
@@ -37,6 +51,8 @@ impl PlayerAction {
         "kiss",
         "romance_hold",
         "lap_rest",
+        LapRestRole::PlayerRests.permission(),
+        LapRestRole::MitaRests.permission(),
         "hold_hands",
         "walk_hand_player",
         "walk_hand_mita",
@@ -93,6 +109,15 @@ impl EventDraft {
         let Some(action) = raw.as_str().and_then(PlayerAction::parse) else {
             return RequestMarker::Invalid;
         };
+        match self.payload.get("lap_rest_role") {
+            Some(value) if LapRestRole::from_payload(action.as_str(), value).is_none() => {
+                return RequestMarker::Invalid;
+            }
+            None if LapRestRole::for_permission(action.as_str()).is_some() => {
+                return RequestMarker::Invalid;
+            }
+            _ => {}
+        }
         let Some(&recipient) = self.observers.first() else {
             return RequestMarker::Invalid;
         };
@@ -124,9 +149,39 @@ mod tests {
     }
 
     #[test]
+    fn lap_permissions_are_directional_and_require_matching_evidence() {
+        for (role, other) in [
+            (LapRestRole::PlayerRests, LapRestRole::MitaRests),
+            (LapRestRole::MitaRests, LapRestRole::PlayerRests),
+        ] {
+            let mut draft = ask();
+            let key = role.permission();
+            draft.payload.insert("relationship_ask".into(), json!(key));
+            assert_eq!(draft.interaction_recipient(), None);
+            draft.payload.insert("lap_rest_role".into(), json!(other));
+            assert_eq!(draft.interaction_recipient(), None);
+            draft.payload.insert("lap_rest_role".into(), json!(role));
+            assert_eq!(draft.interaction_recipient(), Some(Kind));
+            assert_ne!(
+                PlayerAction::parse(key),
+                PlayerAction::parse(other.permission())
+            );
+            assert_eq!(
+                LapRestRole::from_payload("lap_rest", &json!(role)),
+                Some(role)
+            );
+        }
+    }
+
+    #[test]
     fn only_a_canonical_action_from_the_player_to_one_eligible_recipient_counts() {
         let mut draft = ask();
         for action in PlayerAction::PERMISSIONS.iter().copied().chain(["carry"]) {
+            if let Some(role) = LapRestRole::for_permission(action) {
+                draft.payload.insert("lap_rest_role".into(), json!(role));
+            } else {
+                draft.payload.remove("lap_rest_role");
+            }
             draft
                 .payload
                 .insert("relationship_ask".into(), json!(action));

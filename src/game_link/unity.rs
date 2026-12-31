@@ -1013,6 +1013,9 @@ impl Task {
             return Err("invalid private player interaction request".into());
         }
         let lap_role = match self.data.get("lap_rest_role") {
+            None if LapRestRole::for_permission(action).is_some() => {
+                return Err("missing lap_rest_role".into());
+            }
             None => None,
             Some(value) => Some(
                 LapRestRole::from_payload(action, value)
@@ -2179,7 +2182,36 @@ mod tests {
     }
 
     #[test]
-    fn lap_direction_is_private_context_not_a_new_permission() {
+    fn directional_lap_requests_require_matching_roles() {
+        for (role, other) in [
+            ("player_rests", "mita_rests"),
+            ("mita_rests", "player_rests"),
+        ] {
+            let mut task = lap_request();
+            let action = format!("lap_{role}");
+            task.data.insert("relationship_ask".into(), json!(action));
+            task.data.insert(
+                "reason_content".into(),
+                json!(format!("The player requests permission for {action}.")),
+            );
+            task.context.get_mut("relationship_social").unwrap()["ask"] = json!(action);
+            assert!(task.sandbox_input().is_err());
+            task.data.insert("lap_rest_role".into(), json!(other));
+            assert!(task.sandbox_input().is_err());
+            task.data.insert("lap_rest_role".into(), json!(role));
+            let context = task.game_context(None).unwrap();
+            assert_eq!(
+                context.relationship_social.ask.as_deref(),
+                Some(action.as_str())
+            );
+            let events = task.reaction_events(&task.audience()).unwrap();
+            assert_eq!(events[0].payload["relationship_ask"], action);
+            assert_eq!(events[0].payload["lap_rest_role"], role);
+        }
+    }
+
+    #[test]
+    fn legacy_lap_direction_is_private_context() {
         for (role, description) in [
             (
                 "player_rests",

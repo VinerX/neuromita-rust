@@ -190,6 +190,26 @@ impl PlayerProjection {
         if !update.valid() {
             return Err("invalid relationship patch");
         }
+        if let Some(role) = self
+            .social
+            .ask
+            .as_deref()
+            .and_then(LapRestRole::for_permission)
+        {
+            let wrong_lap = |key: &str| {
+                key == "lap_rest" || LapRestRole::for_permission(key).is_some_and(|r| r != role)
+            };
+            if update.player.decisions().any(|(key, value)| {
+                wrong_lap(key) && matches!(value, Permission::Allow | Permission::Once)
+            }) || update
+                .player
+                .temporary
+                .iter()
+                .any(|(key, rule)| wrong_lap(key) && rule.decision == Permission::Allow)
+            {
+                return Err("cannot grant another lap role in this reply");
+            }
+        }
         if !update.player.temporary.is_empty() && self.time_ms.is_none() {
             return Err("temporary relationship update requires a game clock");
         }
@@ -357,8 +377,7 @@ impl PlayerProjection {
             .filter(|(_, rule)| (rule.start_ms..rule.until_ms).contains(&now))
             .map(|(key, rule)| format!("{key}={}s", (rule.until_ms - now).div_ceil(1000)))
             .collect();
-        (!remaining.is_empty())
-            .then(|| format!("[Temporary decisions remaining] {}", remaining.join(", ")))
+        (!remaining.is_empty()).then(|| format!("[Remaining] {}", remaining.join(" ")))
     }
 
     pub(crate) fn fit_participants(&mut self) {
@@ -390,17 +409,28 @@ impl PlayerProjection {
         } else {
             ""
         };
+        let mut state = self.effective();
         let instructions = if let Some(social) = self.social_prompt() {
             format!(
                 "[Persistent State] {initial} {social} Optional state_update.relationships.player: label, summary, carry, permissions. allow/deny/ask/once.{timed} Data: "
             )
         } else {
+            let missing = ACTIONS
+                .iter()
+                .copied()
+                .filter(|key| !state.permissions.contains_key(*key))
+                .collect::<Vec<_>>();
+            let keys = if missing.is_empty() {
+                "keys below".to_owned()
+            } else if state.permissions.is_empty() {
+                missing.join(",")
+            } else {
+                format!("keys below plus {}", missing.join(","))
+            };
             format!(
-                "[Persistent State] {initial} Optional state_update.relationships.player: label (public,{LABEL_LIMIT}), summary (private,{SUMMARY_LIMIT}), carry (pickup), permissions ({}). allow/deny/ask/once (single use).{timed} Scores/coercion never grant consent. Current data: ",
-                ACTIONS.join(",")
+                "[Persistent State] {initial} Optional state_update.relationships.player: label (public,{LABEL_LIMIT}), summary (private,{SUMMARY_LIMIT}), carry (pickup), permissions ({keys}). allow/deny/ask/once (single use).{timed} Scores/coercion never grant consent. Current data: "
             )
         };
-        let mut state = self.effective();
         let mut data = serde_json::to_string(&state).expect("serializable player relationship");
         if instructions.chars().count() + data.chars().count() > 800 {
             // Reserve room for the exact decisions before shortening private prose.
@@ -422,6 +452,26 @@ impl PlayerProjection {
             data = serde_json::to_string(&state).expect("serializable player relationship");
         }
         instructions + &data
+    }
+}
+
+#[test]
+fn lap_reply_cannot_authorize_the_reverse_or_legacy_action() {
+    for role in [LapRestRole::PlayerRests, LapRestRole::MitaRests] {
+        let mut projection = PlayerProjection::default();
+        projection.time_ms = Some(1);
+        projection.social.ask = Some(role.permission().into());
+        projection.social.lap_role = Some(role);
+        for key in ["lap_rest", "lap_mita_rests", "lap_player_rests"] {
+            for patch in [
+                json!({"permissions":{(key):"once"}}),
+                json!({"permissions":{(key):"allow"}}),
+                json!({"temporary":{(key):{"decision":"allow","seconds":60}}}),
+            ] {
+                let change = serde_json::from_value(json!({"player":patch})).unwrap();
+                assert_eq!(projection.permits(&change), key == role.permission());
+            }
+        }
     }
 }
 
@@ -479,7 +529,10 @@ impl SocialInput {
                     }
             })
             && self.ask.as_deref().is_none_or(player_action)
-            && (self.lap_role.is_none() || self.ask.as_deref() == Some("lap_rest"))
+            && match self.ask.as_deref() {
+                Some("lap_rest") => true,
+                ask => self.lap_role == ask.and_then(LapRestRole::for_permission),
+            }
             && self.mood.as_deref().is_none_or(|m| {
                 matches!(
                     m,

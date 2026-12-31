@@ -613,7 +613,10 @@ mod tests {
             let choices = json!(["deny", "ask"]);
             assert_eq!(rules["carry"]["enum"], choices);
             let actions = rules["permissions"]["properties"].as_object().unwrap();
-            assert_eq!(actions.len(), 13);
+            assert_eq!(
+                actions.len(),
+                neuromita_timeline::PlayerAction::PERMISSIONS.len()
+            );
             assert!(actions.values().all(|rule| rule["enum"] == choices));
             assert_eq!(rules.get("temporary").is_some(), timed);
             if timed {
