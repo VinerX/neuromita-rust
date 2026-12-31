@@ -120,7 +120,7 @@ impl ResponseGenerator {
         messages: Vec<PromptMessage>,
         allowed: impl Fn() -> bool + Sync,
     ) -> Result<StructuredResponse, GenerationError> {
-        self.generate_isolated(preset, conversation, messages, None, allowed)
+        self.generate_isolated(preset, conversation, messages, None, None, allowed)
             .await
     }
 
@@ -130,6 +130,7 @@ impl ResponseGenerator {
         conversation: crate::generation::ConversationId,
         messages: Vec<PromptMessage>,
         frame: Option<&crate::generation::vision::Frame>,
+        diagnostic_id: Option<crate::identity::RequestId>,
         allowed: impl Fn() -> bool + Sync,
     ) -> Result<StructuredResponse, GenerationError> {
         if messages.is_empty() {
@@ -153,7 +154,7 @@ impl ResponseGenerator {
             let mut sink = NoopObserver;
             let mut observer = AttemptObserver {
                 inner: &mut sink,
-                log: template.diagnostic_attempt(number, &secrets),
+                log: template.diagnostic_attempt(number, &secrets, diagnostic_id),
                 body_started: false,
                 suggested: None,
             };

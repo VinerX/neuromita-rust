@@ -2,10 +2,14 @@ use super::{
     CredentialReference, GenerationError, GenerationInput, GenerationObserver, GenerationProvider,
     MessageTransform, PreparedRequest, PromptMessage, PromptRole, ProviderFuture, ProviderKind,
     ProviderTemplate, StructuredResponse,
-    http::{NativeCall, NativeEvent, ResponseMetadata, StreamUpdate, send_json, send_sse},
+    http::{
+        NativeCall, NativeEvent, ResponseMetadata, StreamRejection, StreamUpdate, send_json,
+        send_sse,
+    },
     transforms::{TrackedPrompt, apply_tracked_transforms},
 };
 use crate::generation::structured::ResponseMode;
+use crate::generation_contract::ProviderFailureDetail;
 pub use neuromita_generation::openai::{JsonOutput, OpenAiOptions, OpenAiProtocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -300,7 +304,11 @@ impl OpenAiProvider {
                     (OpenAiProtocol::Responses, None)
                         if result.finish_reason.as_deref() == Some("completed") =>
                     {
-                        StructuredResponse::parse_for(&result.text, scope)
+                        StructuredResponse::parse_for_observed(
+                            &result.text,
+                            scope,
+                            Some(&mut *observer),
+                        )
                     }
                     (_, Some(call))
                         if result.finish_reason.as_deref() == Some("tool_calls")
@@ -309,7 +317,11 @@ impl OpenAiProvider {
                         native_structured(call)
                     }
                     (_, None) if result.finish_reason.as_deref() == Some("stop") => {
-                        StructuredResponse::parse_for(&result.text, scope)
+                        StructuredResponse::parse_for_observed(
+                            &result.text,
+                            scope,
+                            Some(&mut *observer),
+                        )
                     }
                     _ => Err(GenerationError::Response(
                         "provider did not finish stream successfully".into(),
@@ -324,7 +336,7 @@ impl OpenAiProvider {
                     |bytes| observe(bytes, config.protocol),
                 )
                 .await?;
-                decode(&bytes, config.protocol, scope)
+                decode(&bytes, config.protocol, scope, observer)
             };
             if let Err(error) = &result
                 && !matches!(error, GenerationError::EmptySpoken)
@@ -711,7 +723,7 @@ fn native_from_body(
     }))
 }
 
-fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, GenerationError> {
+fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, StreamRejection> {
     let value: Value = serde_json::from_str(data)
         .map_err(|_| GenerationError::Response("invalid OpenAI SSE JSON".into()))?;
     let mut update = StreamUpdate::progress("");
@@ -725,9 +737,9 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
             }
             Some("response.completed") => {
                 if value["response"]["status"] != "completed" {
-                    return Err(GenerationError::Response(
-                        "Responses stream not completed".into(),
-                    ));
+                    return Err(
+                        GenerationError::Response("Responses stream not completed".into()).into(),
+                    );
                 }
                 update.terminal = true;
                 update.finish_reason = Some("completed".into());
@@ -741,12 +753,16 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                             .as_u64(),
                     });
             }
-            Some(
-                "response.failed" | "response.incomplete" | "error" | "response.refusal.delta",
-            ) => {
+            Some("response.incomplete") => {
+                return Err(StreamRejection::incomplete(GenerationError::Response(
+                    "Responses stream failed or proposed unsupported output".into(),
+                )));
+            }
+            Some("response.failed" | "error" | "response.refusal.delta") => {
                 return Err(GenerationError::Response(
                     "Responses stream failed or proposed unsupported output".into(),
-                ));
+                )
+                .into());
             }
             Some("response.output_item.added") if value["item"]["type"] == "function_call" => {
                 update.native = Some(NativeEvent::Start {
@@ -777,41 +793,37 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
             Some("response.output_item.added" | "response.output_item.done")
                 if value["item"]["type"] != "message" && value["item"]["type"] != "reasoning" =>
             {
-                return Err(GenerationError::Response(
-                    "unsupported Responses output item".into(),
-                ));
+                return Err(
+                    GenerationError::Response("unsupported Responses output item".into()).into(),
+                );
             }
             Some("response.content_part.added") if value["part"]["type"] != "output_text" => {
-                return Err(GenerationError::Response(
-                    "unsupported Responses content part".into(),
-                ));
+                return Err(
+                    GenerationError::Response("unsupported Responses content part".into()).into(),
+                );
             }
             Some(_) => {}
             None => {
-                return Err(GenerationError::Response(
-                    "Responses event lacks type".into(),
-                ));
+                return Err(GenerationError::Response("Responses event lacks type".into()).into());
             }
         }
     } else {
         if value["error"].is_object() {
-            return Err(GenerationError::Response("provider stream error".into()));
+            return Err(GenerationError::Response("provider stream error".into()).into());
         }
         let choices = value["choices"]
             .as_array()
             .ok_or_else(|| GenerationError::Response("Chat SSE event lacks choices".into()))?;
         if choices.len() > 1 || choices.first().is_some_and(|choice| choice["index"] != 0) {
-            return Err(GenerationError::Response(
-                "unexpected chat stream choice".into(),
-            ));
+            return Err(GenerationError::Response("unexpected chat stream choice".into()).into());
         }
         if let Some(choice) = choices.first() {
             if choice["delta"]["refusal"].is_string()
                 || choice["delta"]["function_call"].is_object()
             {
-                return Err(GenerationError::Response(
-                    "unsupported chat stream action".into(),
-                ));
+                return Err(
+                    GenerationError::Response("unsupported chat stream action".into()).into(),
+                );
             }
             if let Some(calls) = choice["delta"]["tool_calls"]
                 .as_array()
@@ -825,7 +837,8 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                 {
                     return Err(GenerationError::Response(
                         "multiple or invalid chat stream tools".into(),
-                    ));
+                    )
+                    .into());
                 }
                 let call = &calls[0];
                 if let (Some(id), Some(name)) =
@@ -845,7 +858,8 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                 } else {
                     return Err(GenerationError::Response(
                         "invalid chat streamed tool delta".into(),
-                    ));
+                    )
+                    .into());
                 }
             }
             update.delta = choice["delta"]["content"]
@@ -854,9 +868,13 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                 .into();
             if let Some(reason) = choice["finish_reason"].as_str() {
                 if reason != "stop" && reason != "tool_calls" {
-                    return Err(GenerationError::Response(format!(
-                        "chat stream finished: {reason}"
-                    )));
+                    let error =
+                        GenerationError::Response(format!("chat stream finished: {reason}"));
+                    return Err(if reason == "length" {
+                        StreamRejection::incomplete(error)
+                    } else {
+                        error.into()
+                    });
                 }
                 update.finish_reason = Some(reason.into());
                 update.terminal = true;
@@ -933,9 +951,12 @@ fn decode<'a>(
     bytes: &[u8],
     protocol: OpenAiProtocol,
     scope: impl Into<super::memory_refs::ResponseScope<'a>>,
+    observer: &mut dyn GenerationObserver,
 ) -> Result<StructuredResponse, GenerationError> {
-    let body: Value = serde_json::from_slice(bytes)
-        .map_err(|_| GenerationError::Response("provider returned invalid JSON".into()))?;
+    let body: Value = serde_json::from_slice(bytes).map_err(|_| {
+        observer.failure_detail(ProviderFailureDetail::InvalidHttpJson);
+        GenerationError::Response("provider returned invalid JSON".into())
+    })?;
     let metadata = observe(bytes, protocol);
     let valid = if protocol == OpenAiProtocol::Responses {
         body["status"] == "completed" && body.get("error").is_none_or(Value::is_null)
@@ -950,6 +971,12 @@ fn decode<'a>(
                 .is_none_or(Value::is_null)
     };
     if !valid || body["choices"][0]["message"]["function_call"].is_object() {
+        if (protocol == OpenAiProtocol::Responses && body["status"] == "incomplete")
+            || (protocol != OpenAiProtocol::Responses
+                && body["choices"][0]["finish_reason"] == "length")
+        {
+            observer.failure_detail(ProviderFailureDetail::IncompleteAnswer);
+        }
         return Err(GenerationError::Response(
             "provider did not complete one answer successfully".into(),
         ));
@@ -977,8 +1004,11 @@ fn decode<'a>(
     let text = metadata
         .answer_text
         .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| GenerationError::Response("provider has no answer text".into()))?;
-    StructuredResponse::parse_for(&text, scope)
+        .ok_or_else(|| {
+            observer.failure_detail(ProviderFailureDetail::MissingAnswer);
+            GenerationError::Response("provider has no answer text".into())
+        })?;
+    StructuredResponse::parse_for_observed(&text, scope, Some(observer))
 }
 
 #[cfg(test)]
@@ -1388,11 +1418,20 @@ mod tests {
         let valid = reply(
             r#"{"segments":[{"text":"","intents":[{"type":"dialogue.broadcast_system_message","payload":{"message":"Guide"}}]}]}"#,
         );
-        assert!(decode(&valid, OpenAiProtocol::Compatible, ResponseMode::Speech).is_err());
+        assert!(
+            decode(
+                &valid,
+                OpenAiProtocol::Compatible,
+                ResponseMode::Speech,
+                &mut NoopObserver
+            )
+            .is_err()
+        );
         let control = decode(
             &valid,
             OpenAiProtocol::Compatible,
             ResponseMode::GameMasterObservation,
+            &mut NoopObserver,
         )
         .unwrap();
         assert_eq!(control.segments[0].intents[0].payload["message"], "Guide");
@@ -1400,10 +1439,47 @@ mod tests {
             decode(
                 &reply("{}"),
                 OpenAiProtocol::Compatible,
-                ResponseMode::GameMasterObservation
+                ResponseMode::GameMasterObservation,
+                &mut NoopObserver,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn decode_distinguishes_http_json_answer_json_and_schema_failures() {
+        #[derive(Default)]
+        struct Observed(Option<ProviderFailureDetail>);
+        impl GenerationObserver for Observed {
+            fn failure_detail(&mut self, detail: ProviderFailureDetail) {
+                self.0 = Some(detail);
+            }
+        }
+
+        let check = |bytes: &[u8], expected| {
+            let mut observed = Observed::default();
+            let result = decode(
+                bytes,
+                OpenAiProtocol::Compatible,
+                ResponseMode::Speech,
+                &mut observed,
+            );
+            assert!(result.is_err());
+            assert_eq!(observed.0, Some(expected));
+        };
+        check(b"<html>", ProviderFailureDetail::InvalidHttpJson);
+        for (text, detail) in [
+            ("{", ProviderFailureDetail::IncompleteAnswerJson),
+            ("{!", ProviderFailureDetail::InvalidAnswerJson),
+            (
+                r#"{"segments":"wrong-type"}"#,
+                ProviderFailureDetail::InvalidAnswerSchema,
+            ),
+            ("", ProviderFailureDetail::MissingAnswer),
+        ] {
+            let reply = json!({"choices":[{"finish_reason":"stop","message":{"content":text}}]});
+            check(&serde_json::to_vec(&reply).unwrap(), detail);
+        }
     }
 
     #[test]
@@ -1419,6 +1495,7 @@ mod tests {
                     &serde_json::to_vec(&body).unwrap(),
                     OpenAiProtocol::Compatible,
                     ResponseMode::Speech,
+                    &mut NoopObserver,
                 )
                 .is_err()
             );
@@ -1433,6 +1510,7 @@ mod tests {
                     &serde_json::to_vec(&body).unwrap(),
                     OpenAiProtocol::Responses,
                     ResponseMode::Speech,
+                    &mut NoopObserver,
                 )
                 .is_err()
             );
@@ -1457,6 +1535,30 @@ mod tests {
         let step = stream_event(&end.to_string(), OpenAiProtocol::Compatible).unwrap();
         assert!(step.terminal && step.native.is_none());
         assert_eq!(step.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn stream_distinguishes_provider_incompletion_from_invalid_events() {
+        for (frame, protocol, expected) in [
+            (
+                r#"{"type":"response.incomplete"}"#,
+                OpenAiProtocol::Responses,
+                ProviderFailureDetail::IncompleteAnswer,
+            ),
+            (
+                r#"{"choices":[{"index":0,"finish_reason":"length"}]}"#,
+                OpenAiProtocol::Compatible,
+                ProviderFailureDetail::IncompleteAnswer,
+            ),
+            (
+                "{!",
+                OpenAiProtocol::Responses,
+                ProviderFailureDetail::InvalidStream,
+            ),
+        ] {
+            let rejection = stream_event(frame, protocol).err().unwrap();
+            assert_eq!(rejection.detail, expected);
+        }
     }
 
     #[test]

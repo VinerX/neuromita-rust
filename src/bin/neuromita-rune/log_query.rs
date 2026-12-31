@@ -1,5 +1,57 @@
 //! Selection and ordering are shared by the visible journal and the clipboard.
 use super::{Format, is_issue};
+use neuromita::diagnostics::attempt::Attempt;
+
+fn canonical_request_id(id: &str) -> Option<uuid::Uuid> {
+    let request = uuid::Uuid::try_parse(id).ok()?;
+    (!request.is_nil() && request.hyphenated().to_string() == id).then_some(request)
+}
+
+pub(super) fn attempt(line: &str) -> Option<(Attempt, Option<uuid::Uuid>)> {
+    let (prefix, _) = line.split_once("neuromita::diagnostics::attempt: ")?;
+    let (first, rest) = prefix.trim_start().split_once(char::is_whitespace)?;
+    let (level, span) = if chrono::DateTime::parse_from_rfc3339(first).is_ok() {
+        rest.trim_start().split_once(char::is_whitespace)?
+    } else {
+        (first, rest)
+    };
+    if !matches!(level, "INFO" | "WARN") {
+        return None;
+    }
+    let span_id = span
+        .trim()
+        .strip_prefix("generation{")
+        .and_then(|span| span.strip_suffix("}:"))
+        .and_then(|fields| unique_field(fields, "request_id="))
+        .and_then(canonical_request_id);
+    let event = Attempt::parse(line)?;
+    let request = match (event.request_id.map(|id| id.0), span_id) {
+        (Some(id), Some(other)) if id != other => None,
+        (id, from_span) => id.or(from_span),
+    };
+    Some((event, request))
+}
+
+fn unique_field<'a>(fields: &'a str, key: &str) -> Option<&'a str> {
+    let mut values = fields
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix(key));
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+pub(super) fn failed_request_id(line: &str) -> Option<uuid::Uuid> {
+    let (_, event) = line.split_once("neuromita::diagnostics::generation: ")?;
+    let event = event.strip_prefix("text generation failed ").or_else(|| {
+        let (location, message) = event.split_once(' ')?;
+        let (file, line) = location.strip_suffix(':')?.rsplit_once(':')?;
+        if !file.ends_with(".rs") || line.parse::<u32>().is_err() {
+            return None;
+        }
+        message.strip_prefix("text generation failed ")
+    })?;
+    canonical_request_id(unique_field(event, "request_id=")?)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HttpFailure {
@@ -16,25 +68,15 @@ impl HttpFailure {
             return None;
         }
         let (_, fields) = rest.split_once("text generation failed ")?;
-        let field = |key: &str| {
-            let mut values = fields
-                .split_whitespace()
-                .filter_map(|word| word.strip_prefix(key));
-            let value = values.next()?;
-            values.next().is_none().then_some(value)
-        };
+        let field = |key| unique_field(fields, key);
         if field("stage=")? != "ProviderHttp" {
             return None;
         }
         let id = field("request_id=")?;
-        let request = uuid::Uuid::try_parse(id).ok()?;
+        let request = canonical_request_id(id)?;
         let code = field("http_status=")?;
         let status = code.parse::<u16>().ok()?;
-        (!request.is_nil()
-            && request.hyphenated().to_string() == id
-            && code.len() == 3
-            && (400..=599).contains(&status))
-        .then_some(Self { request, status })
+        (code.len() == 3 && (400..=599).contains(&status)).then_some(Self { request, status })
     }
 }
 

@@ -91,6 +91,23 @@ pub struct ProviderReply {
     pub elapsed: Duration,
 }
 
+/// Closed diagnostic vocabulary for provider failures known at their source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFailureDetail {
+    Connect,
+    ReadBody,
+    InvalidHttpJson,
+    InvalidStream,
+    IncompleteStream,
+    ResponseTooLarge,
+    InvalidAnswerJson,
+    IncompleteAnswerJson,
+    InvalidAnswerSchema,
+    MissingAnswer,
+    IncompleteAnswer,
+}
+
 /// Best-effort synchronous observation at the provider boundary. Observer
 /// failures are not represented here and cannot change the generation result.
 pub trait GenerationObserver: Send {
@@ -98,6 +115,7 @@ pub trait GenerationObserver: Send {
     fn retry_scheduled(&mut self, _status: Option<u16>, _next: usize, _total: u8, _delay_ms: u64) {}
     fn request_prepared(&mut self, _request: PreparedRequest) {}
     fn response_received(&mut self, _response: ProviderReply) {}
+    fn failure_detail(&mut self, _detail: ProviderFailureDetail) {}
     fn stream_body_started(&mut self) {}
     fn stream_delta(&mut self, _delta: &str) {}
     fn stream_reset(&mut self) {}

@@ -17,7 +17,7 @@ use super::log_document::LogDocument;
 mod query;
 use neuromita::request::{RejectionCategory, RejectionCode, RejectionField};
 use neuromita::{
-    diagnostics::attempt::{Attempt, ResultKind},
+    diagnostics::attempt::ResultKind, generation_contract::ProviderFailureDetail,
     localization::i18n,
 };
 pub(super) use query::{HttpFailure, Order, Scope};
@@ -46,6 +46,8 @@ struct Labels {
     generation: String,
     desktop: String,
     startup: String,
+    startup_phases: [(&'static str, String); 12],
+    failure_details: [(ProviderFailureDetail, &'static str, String); 11],
     worker: String,
     capture: String,
     acceptance: String,
@@ -79,6 +81,7 @@ impl Default for Labels {
 }
 impl Labels {
     fn new(t: impl Fn(neuromita::localization::LocalizedText) -> String) -> Self {
+        use ProviderFailureDetail::*;
         Self {
             number: t(i18n("rune.logs.number", "Попытка")),
             success: t(i18n("rune.logs.success", "Ответ получен")),
@@ -99,6 +102,152 @@ impl Labels {
             generation: t(i18n("rune.logs.generation", "Генерация")),
             desktop: t(i18n("rune.logs.desktop", "Приложение")),
             startup: t(i18n("rune.logs.startup", "Запуск")),
+            startup_phases: [
+                (
+                    "migrations",
+                    t(i18n("rune.logs.startup.migrations", "Миграции")),
+                ),
+                (
+                    "settings",
+                    t(i18n("rune.logs.startup.settings", "Загрузка настроек")),
+                ),
+                (
+                    "sources",
+                    t(i18n("rune.logs.startup.sources", "Подготовка источников")),
+                ),
+                (
+                    "listeners",
+                    t(i18n("rune.logs.startup.listeners", "Запуск слушателей")),
+                ),
+                (
+                    "timeline",
+                    t(i18n("rune.logs.startup.timeline", "Загрузка истории")),
+                ),
+                (
+                    "services",
+                    t(i18n("rune.logs.startup.services", "Инициализация служб")),
+                ),
+                (
+                    "retrieval_dispatch",
+                    t(i18n(
+                        "rune.logs.startup.retrieval_dispatch",
+                        "Подготовка поиска",
+                    )),
+                ),
+                (
+                    "owners",
+                    t(i18n(
+                        "rune.logs.startup.owners",
+                        "Инициализация компонентов",
+                    )),
+                ),
+                (
+                    "presenter",
+                    t(i18n("rune.logs.startup.presenter", "Подготовка интерфейса")),
+                ),
+                (
+                    "providers",
+                    t(i18n(
+                        "rune.logs.startup.providers",
+                        "Инициализация провайдеров",
+                    )),
+                ),
+                (
+                    "profile",
+                    t(i18n("rune.logs.startup.profile", "Открытие профиля")),
+                ),
+                (
+                    "prompts",
+                    t(i18n("rune.logs.startup.prompts", "Загрузка промптов")),
+                ),
+            ],
+            failure_details: [
+                (
+                    Connect,
+                    stringify!(Connect),
+                    t(i18n("rune.logs.failure.connect", "Не удалось подключиться")),
+                ),
+                (
+                    ReadBody,
+                    stringify!(ReadBody),
+                    t(i18n(
+                        "rune.logs.failure.read_body",
+                        "Сбой при чтении ответа",
+                    )),
+                ),
+                (
+                    InvalidHttpJson,
+                    stringify!(InvalidHttpJson),
+                    t(i18n(
+                        "rune.logs.failure.invalid_http_json",
+                        "Некорректный JSON HTTP-ответа",
+                    )),
+                ),
+                (
+                    InvalidStream,
+                    stringify!(InvalidStream),
+                    t(i18n(
+                        "rune.logs.failure.invalid_stream",
+                        "Некорректные данные в потоке ответа",
+                    )),
+                ),
+                (
+                    IncompleteStream,
+                    stringify!(IncompleteStream),
+                    t(i18n(
+                        "rune.logs.failure.incomplete_stream",
+                        "Поток оборвался до завершения",
+                    )),
+                ),
+                (
+                    ResponseTooLarge,
+                    stringify!(ResponseTooLarge),
+                    t(i18n(
+                        "rune.logs.failure.response_too_large",
+                        "Ответ превысил допустимый размер",
+                    )),
+                ),
+                (
+                    InvalidAnswerJson,
+                    stringify!(InvalidAnswerJson),
+                    t(i18n(
+                        "rune.logs.failure.invalid_answer_json",
+                        "Некорректный JSON ответа модели",
+                    )),
+                ),
+                (
+                    IncompleteAnswerJson,
+                    stringify!(IncompleteAnswerJson),
+                    t(i18n(
+                        "rune.logs.failure.incomplete_answer_json",
+                        "Неполный JSON ответа модели",
+                    )),
+                ),
+                (
+                    InvalidAnswerSchema,
+                    stringify!(InvalidAnswerSchema),
+                    t(i18n(
+                        "rune.logs.failure.invalid_answer_schema",
+                        "Ответ модели не соответствует схеме",
+                    )),
+                ),
+                (
+                    MissingAnswer,
+                    stringify!(MissingAnswer),
+                    t(i18n(
+                        "rune.logs.failure.missing_answer",
+                        "В ответе нет текста",
+                    )),
+                ),
+                (
+                    IncompleteAnswer,
+                    stringify!(IncompleteAnswer),
+                    t(i18n(
+                        "rune.logs.failure.incomplete_answer",
+                        "Модель не завершила ответ",
+                    )),
+                ),
+            ],
             worker: t(i18n("rune.logs.worker", "Фоновая служба")),
             capture: t(i18n("rune.logs.capture", "Распознавание речи")),
             acceptance: t(i18n("rune.logs.acceptance", "Обработка ответа")),
@@ -228,13 +377,32 @@ impl Format {
         };
         let labels = &self.labels;
         if target(line) == Some("attempt")
-            && let Some(event) = Attempt::parse(line)
+            && let Some((event, request)) = query::attempt(line)
         {
+            let detail = event.detail.and_then(|detail| {
+                labels
+                    .failure_details
+                    .iter()
+                    .find(|(kind, _, _)| *kind == detail)
+            });
+            let status = event
+                .http_status
+                .filter(|_| !matches!(event.result, ResultKind::Http(_)));
             if self.technical {
-                return format!(
+                let mut output = format!(
                     "{prefix} provider={} model={} attempt={} result={:?} retry_ms={:?}",
                     event.provider, event.model, event.number, event.result, event.retry_ms
                 );
+                if let Some((_, name, _)) = detail {
+                    output.push_str(&format!(" detail={name}"));
+                }
+                if let Some(code) = status {
+                    output.push_str(&format!(" http_status={code}"));
+                }
+                if let Some(request) = request {
+                    output.push_str(&format!(" request_id={request}"));
+                }
+                return output;
             }
             let reason = match event.result {
                 ResultKind::Http(503) => labels.busy.clone(),
@@ -253,8 +421,11 @@ impl Format {
                     _ => format!(" · {} {ms} {}", labels.retry, labels.ms),
                 })
                 .unwrap_or_default();
+            let detail = detail
+                .map(|(_, _, reason)| format!(" · {reason}"))
+                .unwrap_or_default();
             return format!(
-                "{prefix} {} · {} · {} {} · {reason}{retry}",
+                "{prefix} {} · {} · {} {} · {reason}{detail}{retry}",
                 event.provider, event.model, labels.number, event.number
             );
         }
@@ -317,13 +488,77 @@ impl Format {
             .flatten();
         let field = token("rejection_field").and_then(RejectionField::from_label);
         let code = token("rejection_code").and_then(RejectionCode::from_label);
+        let phase = (name == "startup")
+            .then(|| token("phase"))
+            .flatten()
+            .and_then(|phase| labels.startup_phases.iter().find(|(id, _)| *id == phase));
+        let structured_detail = (name == "generation"
+            && line.contains("invalid structured response v3 "))
+        .then(|| token("detail"))
+        .flatten()
+        .and_then(|detail| {
+            labels.failure_details.iter().find(|(kind, id, _)| {
+                matches!(
+                    kind,
+                    ProviderFailureDetail::InvalidAnswerJson
+                        | ProviderFailureDetail::IncompleteAnswerJson
+                        | ProviderFailureDetail::InvalidAnswerSchema
+                        | ProviderFailureDetail::MissingAnswer
+                ) && *id == detail
+            })
+        });
+        let complete = match token("complete") {
+            Some("true") if provider => Some(true),
+            Some("false") if provider => Some(false),
+            _ => None,
+        };
+        let finish = token("finish_reason")
+            .map(|v| v.trim_matches('"'))
+            .filter(|value| {
+                provider
+                    && matches!(
+                        *value,
+                        "stop"
+                            | "STOP"
+                            | "length"
+                            | "MAX_TOKENS"
+                            | "SAFETY"
+                            | "content_filter"
+                            | "RECITATION"
+                            | "completed"
+                            | "tool_calls"
+                            | "other"
+                    )
+            });
         if self.technical {
             let mut output = format!("{prefix} target={name}");
+            if let Some((phase, _)) = phase {
+                output.push_str(&format!(" phase={phase}"));
+            }
             if let Some((stage, _)) = stage {
                 output.push_str(&format!(" stage={stage}"));
             }
             if let Some(code) = status {
                 output.push_str(&format!(" http_status={code}"));
+            }
+            if let Some(complete) = complete {
+                output.push_str(&format!(" complete={complete}"));
+            }
+            if let Some(finish) = finish {
+                output.push_str(&format!(" finish_reason={finish}"));
+            }
+            if let Some((_, detail, _)) = structured_detail {
+                output.push_str(&format!(" detail={detail}"));
+                for field in ["line", "column"] {
+                    if let Some(value) = number(field) {
+                        output.push_str(&format!(" {field}={value}"));
+                    }
+                }
+            }
+            if name == "generation"
+                && let Some(request) = query::failed_request_id(line)
+            {
+                output.push_str(&format!(" request_id={request}"));
             }
             if let Some(reason) = rejection {
                 output.push_str(&format!(" rejection_category={}", reason.as_str()));
@@ -351,6 +586,12 @@ impl Format {
             output
         } else {
             let mut output = format!("{prefix} · {title}");
+            if let Some((_, phase)) = phase {
+                output.push_str(&format!(" · {phase}"));
+            }
+            if let Some((_, _, reason)) = structured_detail {
+                output.push_str(&format!(" · {reason}"));
+            }
             if let Some(reason) = rejection {
                 output.push_str(&format!(" · {}", labels.rejection(reason)));
                 if let Some(field) = field {
@@ -372,7 +613,7 @@ impl Format {
                 }
             }
             if provider {
-                match token("finish_reason").map(|v| v.trim_matches('"')) {
+                match finish {
                     Some("MAX_TOKENS" | "length") => {
                         output.push_str(&format!(" · {}", labels.limit))
                     }
@@ -381,7 +622,9 @@ impl Format {
                     {
                         output.push_str(&format!(" · {}", labels.content_policy))
                     }
-                    _ if token("complete") == Some("false") => {
+                    _ if complete == Some(false)
+                        && matches!(stage, Some(("ProviderTransport" | "ProviderTimeout", _))) =>
+                    {
                         output.push_str(&format!(" · {}", labels.incomplete))
                     }
                     _ => {}
@@ -726,6 +969,168 @@ mod tests {
         ui.reset_query();
         assert_eq!(ui.document().line_count(), 2);
         assert!(ui.search.text.is_empty() && !ui.issues_only());
+    }
+
+    #[test]
+    fn startup_phase_is_localized_and_unknown_phase_is_hidden() {
+        let line = "WARN neuromita::diagnostics::startup: slow application startup phase phase=providers elapsed_us=2724000 profile=private";
+        let mut format = Format::default();
+        let simple = format.line(line);
+        assert!(simple.contains("Инициализация провайдеров") && simple.contains("2724 мс"));
+        assert!(!simple.contains("private"));
+        format.technical = true;
+        assert!(
+            format
+                .line(line)
+                .contains("phase=providers elapsed_us=2724000")
+        );
+        assert!(
+            !format
+                .line(&line.replace("phase=providers", "phase=private"))
+                .contains("private")
+        );
+    }
+
+    #[test]
+    fn failure_details_and_request_links_only_expose_known_fields() {
+        const ID: &str = "4ea1b8c5-f6cb-4d3e-9682-a3f186020fd4";
+        let attempt = r#"2026-12-30T00:00:00Z WARN generation{request_id=ID character=private}: neuromita::diagnostics::attempt: attempt_v1 {"provider":"OpenAI","model":"fixture","number":1,"result":"InvalidResponse","retry_ms":null,"detail":"incomplete_stream","http_status":200}"#
+            .replace("request_id=ID", &format!("request_id={ID}"));
+        let outcome = format!(
+            "WARN neuromita::diagnostics::generation: text generation failed request_id={ID} stage=ProviderResponseMalformed http_status=200 complete=false finish_reason=private body=private"
+        );
+        let mut format = Format::default();
+        assert!(format.line(&attempt).contains("Поток оборвался"));
+        assert!(
+            format
+                .line(&attempt.replace("incomplete_stream", "invalid_stream"))
+                .contains("Некорректные данные в потоке")
+        );
+        assert!(format.line(&outcome).contains("Некорректный ответ"));
+        assert!(!format.line(&outcome).contains("Ответ получен не полностью"));
+        assert!(!format.line(&attempt).contains(ID));
+        format.technical = true;
+        let detail = format.line(&attempt);
+        assert!(detail.contains("detail=IncompleteStream http_status=200"));
+        assert!(detail.contains(ID));
+        assert!(format.line(&outcome).contains(&format!("request_id={ID}")));
+        assert!(format.line(&outcome).contains("complete=false"));
+        assert!(!format.line(&outcome).contains("private"));
+        assert!(!detail.contains("private"));
+
+        assert!(
+            !format
+                .line(&attempt.replace("incomplete_stream", "private"))
+                .contains("model=")
+        );
+        assert!(
+            !format
+                .line(&outcome.replace(ID, "private"))
+                .contains("request_id=")
+        );
+        assert!(
+            !format
+                .line(&outcome.replace("stage=", &format!("request_id={ID} stage=")))
+                .contains("request_id=")
+        );
+    }
+
+    #[test]
+    fn formatted_attempts_show_and_find_request_ids_in_technical_view() {
+        use std::sync::{Arc, Mutex};
+
+        const FIELD_ID: &str = "4ea1b8c5-f6cb-4d3e-9682-a3f186020fd4";
+        const SPAN_ID: &str = "ad4b8541-52a1-4658-948b-a2f842162c8e";
+        const RETRY: &str = r#"{"provider":"OpenAI","model":"fixture","number":1,"result":{"Http":503},"retry_ms":10}"#;
+        const SUCCESS: &str = r#"{"provider":"OpenAI","model":"fixture","number":2,"result":"Success","retry_ms":null}"#;
+
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = LogBuffer::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_target(true)
+            .with_file(true)
+            .with_line_number(true)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "neuromita::diagnostics::attempt", request_id = %FIELD_ID, "attempt_v1 {RETRY}");
+            tracing::info!(target: "neuromita::diagnostics::attempt", request_id = %FIELD_ID, "attempt_v1 {SUCCESS}");
+            let span =
+                tracing::info_span!("generation", request_id = %SPAN_ID, character = "fixture");
+            let _entered = span.enter();
+            tracing::warn!(target: "neuromita::diagnostics::attempt", "attempt_v1 {RETRY}");
+            tracing::info!(target: "neuromita::diagnostics::attempt", "attempt_v1 {SUCCESS}");
+        });
+
+        let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("  WARN ") && lines[1].contains("  INFO "));
+        assert!(lines[2].contains("  WARN generation{") && lines[3].contains("  INFO generation{"));
+
+        let mut format = Format::default();
+        let mut search = query::Query {
+            scope: Scope::Requests,
+            ..Default::default()
+        };
+        for id in [FIELD_ID, SPAN_ID] {
+            search.needle = id.into();
+            format.technical = false;
+            assert!(search.project(&format, lines.iter().copied()).is_empty());
+
+            format.technical = true;
+            let visible = search.project(&format, lines.iter().copied());
+            assert_eq!(visible.len(), 2);
+            assert!(
+                visible[0]
+                    .contains("WARN provider=OpenAI model=fixture attempt=1 result=Http(503)")
+            );
+            assert!(
+                visible[1].contains("INFO provider=OpenAI model=fixture attempt=2 result=Success")
+            );
+            let request = format!(" request_id={id}");
+            assert!(visible.iter().all(|row| row.ends_with(&request)));
+        }
+
+        let conflicting = format!("{} request_id={FIELD_ID}", lines[2]);
+        assert!(!format.line(&conflicting).contains("request_id="));
+        let unrelated = lines[2].replace("generation{", "unrelated{");
+        assert!(format.line(&unrelated).contains("attempt=1"));
+        assert!(!format.line(&unrelated).contains("request_id="));
+    }
+
+    #[test]
+    fn structured_parse_projection_keeps_only_safe_detail_and_position() {
+        let line = "WARN neuromita::diagnostics::generation: invalid structured response v3 detail=IncompleteAnswerJson line=2 column=3 body=private";
+        let mut format = Format::default();
+        assert!(format.line(line).contains("Неполный JSON ответа модели"));
+        format.technical = true;
+        assert!(
+            format
+                .line(line)
+                .contains("detail=IncompleteAnswerJson line=2 column=3")
+        );
+        assert!(!format.line(line).contains("private"));
+        assert!(
+            !format
+                .line(&line.replace("IncompleteAnswerJson", "private"))
+                .contains("column=")
+        );
     }
 
     #[test]

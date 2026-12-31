@@ -66,8 +66,12 @@ impl ProviderTemplate {
         &self,
         number: usize,
         secrets: &[String],
+        request_id: Option<crate::identity::RequestId>,
     ) -> crate::diagnostics::attempt::Attempt {
-        crate::diagnostics::attempt::Attempt::new(self.kind(), self.model(), number, secrets)
+        let mut attempt =
+            crate::diagnostics::attempt::Attempt::new(self.kind(), self.model(), number, secrets);
+        attempt.request_id = request_id;
+        attempt
     }
 
     pub(crate) fn diagnostic_redaction_values(&self) -> Vec<String> {

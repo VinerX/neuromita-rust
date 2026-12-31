@@ -1,4 +1,5 @@
 use super::{GenerationError, GenerationObserver, ProviderReply, ProviderUsage};
+use crate::generation_contract::ProviderFailureDetail;
 use std::{sync::Arc, time::Instant};
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -55,6 +56,30 @@ pub(crate) struct StreamResult {
     pub text: String,
     pub native_call: Option<NativeCall>,
     pub finish_reason: Option<String>,
+}
+
+#[derive(Debug)]
+pub(super) struct StreamRejection {
+    error: GenerationError,
+    pub(super) detail: ProviderFailureDetail,
+}
+
+impl StreamRejection {
+    pub(super) fn incomplete(error: GenerationError) -> Self {
+        Self {
+            error,
+            detail: ProviderFailureDetail::IncompleteAnswer,
+        }
+    }
+}
+
+impl From<GenerationError> for StreamRejection {
+    fn from(error: GenerationError) -> Self {
+        Self {
+            error,
+            detail: ProviderFailureDetail::InvalidStream,
+        }
+    }
 }
 
 pub(super) struct RetryPlan {
@@ -133,6 +158,9 @@ async fn send_with_retry(
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
             Err(error) => {
+                if error.is_connect() {
+                    observer.failure_detail(ProviderFailureDetail::Connect);
+                }
                 if attempt == usize::from(retries) || !error.is_connect() {
                     return Err(provider_request_error(error));
                 }
@@ -166,6 +194,7 @@ pub(super) async fn send_json(
         let chunk = match response.chunk().await {
             Ok(chunk) => chunk,
             Err(error) => {
+                observer.failure_detail(ProviderFailureDetail::ReadBody);
                 let error = provider_request_error(error);
                 observer.response_received(ProviderReply {
                     status: Some(status.as_u16()),
@@ -195,6 +224,7 @@ pub(super) async fn send_json(
                 usage: None,
                 elapsed: started.elapsed(),
             });
+            observer.failure_detail(ProviderFailureDetail::ResponseTooLarge);
             let error = GenerationError::Response("response exceeds 8 MiB".into());
             observer.failed(&error);
             return Err(error);
@@ -267,11 +297,11 @@ impl SseDecoder {
     }
 }
 
-pub(super) async fn send_sse(
+pub(super) async fn send_sse<E: Into<StreamRejection>>(
     request: reqwest::RequestBuilder,
     plan: RetryPlan,
     observer: &mut dyn GenerationObserver,
-    mut parse: impl FnMut(&str) -> Result<StreamUpdate, GenerationError>,
+    mut parse: impl FnMut(&str) -> Result<StreamUpdate, E>,
     requires_done: bool,
 ) -> Result<StreamResult, GenerationError> {
     let started = Instant::now();
@@ -292,6 +322,7 @@ pub(super) async fn send_sse(
     let mut terminal = false;
     let mut done_marker = false;
     let mut failure = None;
+    let mut detail = Some(ProviderFailureDetail::InvalidStream);
 
     loop {
         let chunk = match response.chunk().await {
@@ -299,10 +330,12 @@ pub(super) async fn send_sse(
             Ok(None) => break,
             Err(error) => {
                 failure = Some(provider_request_error(error));
+                detail = Some(ProviderFailureDetail::ReadBody);
                 break;
             }
         };
         if raw.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            detail = Some(ProviderFailureDetail::ResponseTooLarge);
             failure = Some(GenerationError::Response(
                 "SSE response exceeds 8 MiB".into(),
             ));
@@ -426,7 +459,9 @@ pub(super) async fn send_sse(
                             terminal |= update.terminal;
                         }
                         Err(error) => {
-                            failure = Some(error);
+                            let rejection: StreamRejection = error.into();
+                            failure = Some(rejection.error);
+                            detail = Some(rejection.detail);
                             break;
                         }
                     }
@@ -447,8 +482,10 @@ pub(super) async fn send_sse(
 
     if failure.is_none() && !status.is_success() {
         failure = Some(GenerationError::Http(status.as_u16()));
+        detail = None;
     }
     if failure.is_none() && (!terminal || (requires_done && !done_marker) || !decoder.complete()) {
+        detail = Some(ProviderFailureDetail::IncompleteStream);
         failure = Some(GenerationError::Response(
             "SSE stream terminated before completion".into(),
         ));
@@ -464,6 +501,9 @@ pub(super) async fn send_sse(
         elapsed: started.elapsed(),
     });
     if let Some(error) = failure {
+        if let Some(detail) = detail {
+            observer.failure_detail(detail);
+        }
         observer.failed(&error);
         return Err(error);
     }

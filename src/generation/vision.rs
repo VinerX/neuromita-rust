@@ -172,6 +172,7 @@ impl VisionRoute {
                         .into(),
                     }],
                     Some(&frame),
+                    request.diagnostic_id,
                     || self.current(),
                 )
                 .await

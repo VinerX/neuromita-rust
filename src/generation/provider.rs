@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::diagnostics::attempt::{Attempt, ResultKind};
+use crate::generation_contract::ProviderFailureDetail;
 use serde_json::Value;
 
 use super::{
@@ -45,6 +46,7 @@ impl PreparedPrompt {
 }
 
 pub struct GenerationRequest {
+    pub(crate) diagnostic_id: Option<crate::identity::RequestId>,
     pub context: CharacterContext,
     pub prompt: Option<PreparedPrompt>,
     pub post_dsl: Option<PostDslProgram>,
@@ -73,6 +75,7 @@ impl GenerationRequest {
         prepared_knowledge: Option<String>,
     ) -> Self {
         Self {
+            diagnostic_id: None,
             context,
             prompt: None,
             post_dsl: None,
@@ -92,6 +95,11 @@ impl GenerationRequest {
             inline_graph: false,
             model_memory_policy: ModelMemoryAddPolicy::Ordinary,
         }
+    }
+
+    pub(crate) fn with_diagnostic_id(mut self, id: crate::identity::RequestId) -> Self {
+        self.diagnostic_id = Some(id);
+        self
     }
 
     /// Capture the model-write policy with this request, never from mutable global state.
@@ -460,7 +468,7 @@ impl ResponseGenerator {
             input.retries = attempts.http_policy(request.retries);
             let mut attempt = AttemptObserver {
                 inner: observer,
-                log: template.diagnostic_attempt(number, &secrets),
+                log: template.diagnostic_attempt(number, &secrets, request.diagnostic_id),
                 body_started: false,
                 suggested: None,
             };
@@ -520,7 +528,7 @@ impl ResponseGenerator {
                             {
                                 attempts
                                     .template()
-                                    .diagnostic_attempt(number, &secrets)
+                                    .diagnostic_attempt(number, &secrets, request.diagnostic_id)
                                     .emit(ResultKind::Timeout, None);
                                 observer.failed(&GenerationError::DeadlineExceeded);
                                 return Err(GenerationError::DeadlineExceeded);
@@ -774,7 +782,12 @@ impl GenerationObserver for AttemptObserver<'_> {
         self.inner.request_prepared(request);
     }
     fn response_received(&mut self, response: ProviderReply) {
+        self.log.http_status = response.status;
         self.inner.response_received(response);
+    }
+    fn failure_detail(&mut self, detail: ProviderFailureDetail) {
+        self.log.detail = Some(detail);
+        self.inner.failure_detail(detail);
     }
     fn stream_body_started(&mut self) {
         self.body_started = true;

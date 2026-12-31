@@ -1181,8 +1181,8 @@ impl RequestTrace {
                 }
                 _ => None,
             };
+            let reply = reply.filter(|r| status.is_some() && r.status == status);
             let rejection = reply
-                .filter(|r| status.is_some() && r.status == status)
                 .and_then(|r| r.rejection)
                 .or_else(|| ProviderRejection::for_failure(status, error));
             let finish_reason =

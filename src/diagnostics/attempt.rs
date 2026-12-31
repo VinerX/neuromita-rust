@@ -1,5 +1,6 @@
 //! Closed session-log schema. Never serialize requests, endpoints or error strings.
-use crate::generation_contract::{GenerationError, ProviderKind};
+use crate::generation_contract::{GenerationError, ProviderFailureDetail, ProviderKind};
+use crate::identity::RequestId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,11 +30,18 @@ impl ResultKind {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attempt {
+    /// Correlation is a tracing field, never part of the attempt_v1 JSON.
+    #[serde(skip)]
+    pub request_id: Option<RequestId>,
     pub provider: String,
     pub model: String,
     pub number: usize,
     pub result: ResultKind,
     pub retry_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ProviderFailureDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
 }
 
 fn valid_model(model: &str) -> bool {
@@ -63,6 +71,7 @@ impl Attempt {
                 .iter()
                 .any(|key| !key.is_empty() && model.contains(key.as_str()));
         Self {
+            request_id: None,
             provider: match kind {
                 ProviderKind::Gemini => "Gemini",
                 ProviderKind::OpenAi => "OpenAI",
@@ -72,29 +81,50 @@ impl Attempt {
             number,
             result: ResultKind::Success,
             retry_ms: None,
+            detail: None,
+            http_status: None,
         }
     }
 
     pub(crate) fn emit(&mut self, result: ResultKind, retry_ms: Option<u64>) {
         self.result = result;
         self.retry_ms = retry_ms;
+        if result == ResultKind::Success {
+            self.detail = None;
+            self.http_status = None;
+        }
         if let Ok(payload) = serde_json::to_string(self) {
+            let id = self.request_id.map(tracing::field::display);
             if result == ResultKind::Success {
-                tracing::info!(target:"neuromita::diagnostics::attempt", "attempt_v1 {}",payload);
+                tracing::info!(target: "neuromita::diagnostics::attempt", request_id = id, "attempt_v1 {payload}");
             } else {
-                tracing::warn!(target:"neuromita::diagnostics::attempt", "attempt_v1 {}",payload);
+                tracing::warn!(target: "neuromita::diagnostics::attempt", request_id = id, "attempt_v1 {payload}");
             }
         }
         self.number += 1;
+        self.detail = None;
+        self.http_status = None;
     }
 
     pub fn parse(line: &str) -> Option<Self> {
         let (_, message) = line.split_once("neuromita::diagnostics::attempt: ")?;
         let (_, payload) = message.split_once("attempt_v1 ")?;
-        let event: Self = serde_json::from_str(payload).ok()?;
+        let (json, request_id) = match payload.trim_end().rsplit_once(" request_id=") {
+            Some((json, raw)) => {
+                let id = uuid::Uuid::try_parse(raw).ok()?;
+                if id.is_nil() || id.hyphenated().to_string() != raw {
+                    return None;
+                }
+                (json, Some(RequestId(id)))
+            }
+            None => (payload, None),
+        };
+        let mut event: Self = serde_json::from_str(json).ok()?;
+        event.request_id = request_id;
         (matches!(event.provider.as_str(), "OpenAI" | "Gemini")
             && valid_model(&event.model)
             && event.number > 0
+            && event.http_status.is_none_or(|n| (100..600).contains(&n))
             && !matches!(event.result, ResultKind::Http(n) if !(100..600).contains(&n)))
         .then_some(event)
     }
@@ -125,24 +155,47 @@ mod tests {
             .with_line_number(true)
             .with_writer(move || writer.clone())
             .finish();
+        let id = RequestId::new();
         tracing::subscriber::with_default(subscriber, || {
             let mut log = Attempt {
+                request_id: Some(id),
                 provider: "OpenAI".into(),
                 model: "org/test".into(),
                 number: 1,
                 result: ResultKind::Success,
                 retry_ms: None,
+                detail: None,
+                http_status: None,
             };
             log.emit(ResultKind::Http(503), Some(100));
+            log.detail = Some(ProviderFailureDetail::IncompleteStream);
+            log.http_status = Some(200);
+            log.emit(ResultKind::InvalidResponse, None);
+            log.request_id = None;
             log.emit(ResultKind::Timeout, None);
         });
         let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         let events: Vec<_> = text.lines().filter_map(Attempt::parse).collect();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].request_id, Some(id));
+        assert_eq!(events[1].request_id, Some(id));
+        assert_eq!(events[2].request_id, None);
+        let first = text.lines().next().unwrap();
+        assert!(first.ends_with(&format!(" request_id={id}")));
+        assert!(!first.contains("\"request_id\""));
+        assert!(Attempt::parse(&format!("{first} request_id={id}")).is_none());
+        assert!(Attempt::parse(&first.replace(&id.to_string(), "private")).is_none());
         assert_eq!(events[0].result, ResultKind::Http(503));
         assert_eq!(events[1].number, 2);
-        assert_eq!(events[1].result, ResultKind::Timeout);
-        assert_eq!(events[1].retry_ms, None);
+        assert_eq!(
+            events[1].detail,
+            Some(ProviderFailureDetail::IncompleteStream)
+        );
+        assert_eq!(events[1].http_status, Some(200));
+        assert_eq!(events[2].result, ResultKind::Timeout);
+        assert_eq!(events[2].retry_ms, None);
+        assert_eq!(events[2].detail, None);
+        assert_eq!(events[2].http_status, None);
     }
 
     #[test]

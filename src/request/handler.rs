@@ -620,6 +620,7 @@ impl MessageHandler {
                     record.memory_budget(budget);
                 }
                 let request = GenerationRequest::new(context, preset, selected)
+                    .with_diagnostic_id(id)
                     .with_active_memory(active_memory.text)
                     .with_retries(settings.values.dialogue.retries)
                     .with_timing(settings.values.dialogue.timing)

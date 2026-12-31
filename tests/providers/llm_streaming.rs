@@ -1,15 +1,22 @@
 use neuromita::{
     app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
     character::CharacterId,
+    diagnostics::attempt::{Attempt, ResultKind},
     generation::{
-        GenerationPreset, GenerationProvider, ProviderTemplate, ResponseGenerator,
+        CredentialReference, GenerationPreset, GenerationProvider, ProviderTemplate,
+        ResponseGenerator,
         gemini::{GeminiProvider, GeminiRequestOptions, GeminiTemplate, GenerationSettings},
         openai::{OpenAiPresetDefinition, OpenAiProtocol, OpenAiProvider, OpenAiTemplate},
     },
+    generation_contract::{GenerationError, ProviderFailureDetail},
     request::{RequestOutcome, RequestState},
 };
 use serde_json::{Value, json};
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -310,6 +317,276 @@ async fn repeated_503_ends_without_provisional_speech_or_acceptance() {
 async fn rate_limited_stream_retries_before_reading_body() {
     run_stream(Some(OpenAiProtocol::Responses), false, true, false, false).await;
     run_stream(Some(OpenAiProtocol::Compatible), false, true, false, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stream_attempt_logs_distinguish_http_parse_failure_and_retry_success() {
+    const KEY: &str = "fixture-only-key";
+    const PROMPT: &str = "synthetic input for log privacy";
+    const HTTP_BODY: &str = "synthetic HTTP error body";
+    const SSE_BODY: &str = "synthetic malformed SSE JSON";
+    const ANSWER_BODY: &str = "synthetic malformed answer JSON";
+    let protocol = OpenAiProtocol::Compatible;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let _guard = APPLICATION.lock().await;
+    let buffer = LogBuffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,neuromita::diagnostics=info")
+        .with_ansi(false)
+        .with_target(true)
+        .with_file(true)
+        .with_line_number(true)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let endpoint = format!("http://{authority}/chat");
+    let server = tokio::spawn(async move {
+        for attempt in 0..5 {
+            let (socket, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert_eq!(request["stream"], true);
+            let prompt = format!("{PROMPT} turn {}", attempt.min(3));
+            assert!(request.to_string().contains(&prompt));
+            let status = match attempt {
+                0 => "400 Bad Request",
+                1 => {
+                    stream_reply(
+                        &mut stream,
+                        vec![format!("data: {{!{SSE_BODY}\r\n\r\n")],
+                        false,
+                    )
+                    .await;
+                    continue;
+                }
+                2 => {
+                    let frames = vec![
+                        event(json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"content": format!("{{!{ANSWER_BODY}")},
+                                "finish_reason": null
+                            }]
+                        })),
+                        event(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})),
+                        "data: [DONE]\r\n\r\n".into(),
+                    ];
+                    stream_reply(&mut stream, frames, false).await;
+                    continue;
+                }
+                3 => "503 Service Unavailable",
+                _ => {
+                    stream_reply(&mut stream, response_frames(Some(protocol)), false).await;
+                    continue;
+                }
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{HTTP_BODY} {KEY}",
+                HTTP_BODY.len() + 1 + KEY.len()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let mut options = protocol.options();
+    options.stream = true;
+    options.max_retries = 1;
+    let template = OpenAiTemplate::new(
+        OpenAiPresetDefinition {
+            protocol,
+            endpoint,
+            model: "stream-log-fixture".into(),
+            credential: Some(CredentialReference::Local("fixture".into())),
+            temperature: 0.2,
+            max_output_tokens: 256,
+            timeout_ms: 5000,
+            options,
+            transforms: protocol.transforms(),
+        },
+        Some(KEY),
+    )
+    .unwrap();
+    let provider = Arc::new(OpenAiProvider::new().unwrap()) as Arc<dyn GenerationProvider>;
+    let app = ApplicationLifecycle::start(ApplicationConfig::minimal(
+        GenerationPreset::new(ProviderTemplate::OpenAi(template)),
+        ResponseGenerator::new([provider]).unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    let mut request_ids = Vec::new();
+    for turn in 0..4 {
+        let request = app
+            .presenter()
+            .conversation
+            .reply(CharacterId::Crazy, format!("{PROMPT} turn {turn}"))
+            .unwrap();
+        let id = request.id().to_string();
+        assert!(
+            !request_ids.contains(&id),
+            "reused request ID for turn {turn}"
+        );
+        request_ids.push(id);
+        let mut updates = request.observe();
+        let terminal = timeout(Duration::from_secs(8), async {
+            while let Some(snapshot) = updates.next().await.unwrap() {
+                if snapshot.state.is_terminal() {
+                    return snapshot.state.clone();
+                }
+            }
+            panic!("missing terminal state");
+        })
+        .await
+        .unwrap();
+        match (turn, terminal) {
+            (
+                0,
+                RequestState::Finished(RequestOutcome::TextGenerationFailed(
+                    GenerationError::Http(400),
+                )),
+            ) => {}
+            (
+                1 | 2,
+                RequestState::Finished(RequestOutcome::TextGenerationFailed(
+                    GenerationError::Response(_),
+                )),
+            ) => {}
+            (3, RequestState::Finished(RequestOutcome::Success(response))) => {
+                assert_eq!(&*response.text, "stream response");
+            }
+            _ => panic!("unexpected terminal state for fixture turn {turn}"),
+        }
+    }
+    app.shutdown().await.unwrap();
+    server.await.unwrap();
+
+    let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    for (name, value) in [
+        ("credential", KEY),
+        ("endpoint", authority.as_str()),
+        ("prompt", PROMPT),
+        ("HTTP body", HTTP_BODY),
+        ("SSE body", SSE_BODY),
+        ("invalid answer JSON", ANSWER_BODY),
+        ("reasoning", "private thought"),
+        ("answer", "stream response"),
+    ] {
+        assert!(!log.contains(value), "session log leaked fixture {name}");
+    }
+
+    let attempts: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("neuromita::diagnostics::attempt: "))
+        .map(|line| {
+            let (message, request_id) = line
+                .rsplit_once(" request_id=")
+                .expect("attempt log must end with a request ID");
+            let event = Attempt::parse(message).expect("invalid attempt JSON before request ID");
+            assert_eq!(event.provider, "OpenAI");
+            assert_eq!(event.model, "stream-log-fixture");
+            (
+                request_id,
+                event.number,
+                event.result,
+                event.http_status,
+                event.detail,
+                event.retry_ms.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        attempts,
+        [
+            (
+                request_ids[0].as_str(),
+                1,
+                ResultKind::Http(400),
+                Some(400),
+                None,
+                false,
+            ),
+            (
+                request_ids[1].as_str(),
+                1,
+                ResultKind::InvalidResponse,
+                Some(200),
+                Some(ProviderFailureDetail::InvalidStream),
+                false,
+            ),
+            (
+                request_ids[2].as_str(),
+                1,
+                ResultKind::InvalidResponse,
+                Some(200),
+                Some(ProviderFailureDetail::InvalidAnswerJson),
+                false,
+            ),
+            (
+                request_ids[3].as_str(),
+                1,
+                ResultKind::Http(503),
+                None,
+                None,
+                true,
+            ),
+            (
+                request_ids[3].as_str(),
+                2,
+                ResultKind::Success,
+                None,
+                None,
+                false,
+            ),
+        ]
+    );
+    let failures: Vec<_> = log
+        .lines()
+        .filter_map(|line| {
+            let (_, event) = line.split_once("neuromita::diagnostics::generation: ")?;
+            let (_, fields) = event.split_once("text generation failed ")?;
+            Some(fields)
+        })
+        .collect();
+    assert_eq!(failures.len(), 3);
+    for (fields, id) in failures.iter().zip(&request_ids) {
+        let expected = format!("request_id={id}");
+        assert!(
+            fields
+                .split_whitespace()
+                .any(|field| field == expected.as_str())
+        );
+    }
+    assert!(failures[0].contains("stage=ProviderHttp") && failures[0].contains("http_status=400"));
+    for failure in &failures[1..] {
+        assert!(failure.contains("stage=ProviderResponseMalformed"));
+        assert!(failure.contains("http_status=200"));
+    }
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::generation_contract::object_or_json_string;
+use crate::generation_contract::{ProviderFailureDetail, object_or_json_string};
 pub use crate::generation_contract::{ResponseSegment, SegmentIntent};
 use crate::reminder_contract::{
     MAX_TEXT_BYTES, ReminderRequest, ReminderToolCommand, parse_repeat,
@@ -8,7 +8,7 @@ use crate::reminder_contract::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{GenerationError, ResponseEffect};
+use super::{GenerationError, GenerationObserver, ResponseEffect};
 pub use crate::character_state::CharacterWorkingState as WorkingState;
 use crate::games::ModelGameAction;
 use crate::{
@@ -86,6 +86,14 @@ impl StructuredResponse {
         raw: &str,
         scope: impl Into<super::memory_refs::ResponseScope<'a>>,
     ) -> Result<Self, GenerationError> {
+        Self::parse_for_observed(raw, scope, None)
+    }
+
+    pub(super) fn parse_for_observed<'a>(
+        raw: &str,
+        scope: impl Into<super::memory_refs::ResponseScope<'a>>,
+        mut observer: Option<&mut dyn GenerationObserver>,
+    ) -> Result<Self, GenerationError> {
         let super::memory_refs::ResponseScope { mode, records } = scope.into();
         let raw = raw.trim();
         let body = raw
@@ -100,21 +108,29 @@ impl StructuredResponse {
             })
             .unwrap_or(raw);
         let mut result: Self = serde_json::from_str(body).map_err(|error| {
-            let format = match body.trim_start().chars().next() {
-                None => "empty",
-                Some('`') => "markdown",
-                Some('<') => "markup",
-                Some('{') => "object",
-                _ => "non-object",
+            let detail = match error.classify() {
+                serde_json::error::Category::Eof if body.trim().is_empty() => {
+                    ProviderFailureDetail::MissingAnswer
+                }
+                serde_json::error::Category::Eof => ProviderFailureDetail::IncompleteAnswerJson,
+                serde_json::error::Category::Data => ProviderFailureDetail::InvalidAnswerSchema,
+                _ => ProviderFailureDetail::InvalidAnswerJson,
             };
-            tracing::warn!(target: "neuromita::diagnostics::generation",
-                format, category = ?error.classify(), line = error.line(), column = error.column(),
-                "invalid structured response v3");
+            if let Some(observer) = &mut observer {
+                observer.failure_detail(detail);
+            } else {
+                tracing::warn!(target: "neuromita::diagnostics::generation",
+                    detail = ?detail, line = error.line(), column = error.column(),
+                    "invalid structured response v3");
+            }
             GenerationError::Response(format!("invalid structured response v3: {error}"))
         })?;
         if mode == ResponseMode::GameMasterObservation
             && !serde_json::from_str::<Value>(body).is_ok_and(|value| value["segments"].is_array())
         {
+            if let Some(observer) = &mut observer {
+                observer.failure_detail(ProviderFailureDetail::InvalidAnswerSchema);
+            }
             return Err(GenerationError::Response(
                 "GameMaster observation requires explicit segments".into(),
             ));
@@ -126,7 +142,16 @@ impl StructuredResponse {
         {
             super::memory_refs::MemoryRefs::new(records).resolve(&mut result)?;
         }
-        result.validate_for(mode)?;
+        result.validate_for(mode).inspect_err(|error| {
+            if let Some(observer) = &mut observer {
+                let detail = if matches!(error, GenerationError::EmptySpoken) {
+                    ProviderFailureDetail::MissingAnswer
+                } else {
+                    ProviderFailureDetail::InvalidAnswerSchema
+                };
+                observer.failure_detail(detail);
+            }
+        })?;
         Ok(result)
     }
 
