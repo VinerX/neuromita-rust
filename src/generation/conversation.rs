@@ -471,12 +471,6 @@ impl LlmConversation {
                 && runtime.hardcore_scope.is_none()
         }) {
             segments.extend(crate::game_context::unity_prompt::static_sections(runtime));
-            segments.extend(
-                crate::game_context::unity_prompt::turn_instruction_sections(
-                    runtime,
-                    context.character_id,
-                ),
-            );
         }
         if let Some(runtime) = context.runtime_context.as_ref().filter(|r| {
             r.executor == crate::game_context::GameExecutor::Unity && r.hardcore_scope.is_some()

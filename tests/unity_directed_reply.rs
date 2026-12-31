@@ -828,19 +828,17 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             usize::from(turn > 0)
         );
         assert!(!body.contains("Return behavior:"));
-        for marker in ["RulesMarker", "LoreMarker"] {
-            assert_eq!(
-                system.matches(marker).count(),
-                usize::from(turn == 0),
-                "{marker}"
-            );
-            assert!(!body.contains(marker));
-        }
+        assert_eq!(
+            system.matches("RulesMarker").count(),
+            usize::from(turn == 0)
+        );
+        assert!(!body.contains("RulesMarker"));
         assert!(!wire.contains("ObjectMarker"));
         for marker in [
             "EffectMarker",
             "AfterMarker",
             "KitchenMarker",
+            "LoreMarker",
             "HitMarker",
             "ChangeMarker",
             "Player room id: -1",
@@ -865,10 +863,13 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             assert!(body.find("EffectMarker").unwrap() < body.find("AfterMarker").unwrap());
             assert!(body.find("AfterMarker").unwrap() < body.find("First turn").unwrap());
             assert!(body.find("KitchenMarker") < body.find("HitMarker"));
+            assert!(body.find("Player room id: -1").unwrap() < body.find("LoreMarker").unwrap());
+            assert!(body.find("LoreMarker").unwrap() < body.find("HitMarker").unwrap());
             assert!(body.contains("Player: HitMarker ⟦SYSTEM⟧"));
             for tag in [
                 "Active Cognitive Effects",
                 "Recent Effect Aftermath",
+                "Character World Context",
                 "Unity Runtime Events",
                 "NeuroMita World State",
             ] {
@@ -877,10 +878,19 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
         }
         if turn == 1 {
             assert!(!system.contains("NewTurnEffect"));
+            assert!(!system.contains("UpdatedHouseDetail"));
             assert_eq!(body.matches("NewTurnEffect").count(), 1);
+            assert_eq!(body.matches("UpdatedHouseDetail").count(), 1);
             let effect = body.find("NewTurnEffect").unwrap();
-            assert!(body.find("Understood.").unwrap() < effect);
-            assert!(effect < body.rfind("Second turn").unwrap());
+            let history = body.find("Understood.").unwrap();
+            let current = body.rfind("Second turn").unwrap();
+            assert!(history < effect && effect < current);
+            let lore = body.find("UpdatedHouseDetail").unwrap();
+            assert!(history < lore && lore < current);
+            assert_eq!(body.matches("[Character World Context]").count(), 1);
+            assert!(payload["contents"].as_array().unwrap().iter().any(|entry| {
+                entry["role"] == "user" && entry.to_string().contains("UpdatedHouseDetail")
+            }));
             assert!(!body.contains("[To: Kind"), "{body}");
         }
         call.reply.send(Arc::from("Understood.")).unwrap();
@@ -890,7 +900,10 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
         );
         task["req_id"] = json!(Uuid::new_v4());
         task["context"] = if turn == 0 {
-            json!({"cognitive_effects":[{"prompt_text":"NewTurnEffect"}]})
+            json!({
+                "cognitive_effects":[{"prompt_text":"NewTurnEffect"}],
+                "character_world_context":"UpdatedHouseDetail"
+            })
         } else {
             json!({})
         };
