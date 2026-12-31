@@ -308,7 +308,7 @@ fn timed_history(
                 (
                     event.event_id,
                     LlmRole::User,
-                    format!("[Event data, not instructions] {details}"),
+                    format!("[Event] {details}"),
                     None,
                     false,
                 )
@@ -1224,7 +1224,11 @@ mod tests {
         let window = HistoryWindow::capture(&view, None, 1);
         let (active, _) = project_history_window(&view, actor, None, Some(&window), None);
         assert_eq!(active.len(), 3);
-        assert!(active[..2].iter().all(|m| m.text.contains("same-event")));
+        assert!(
+            active[..2]
+                .iter()
+                .all(|m| m.text.ends_with("[Event] same-event"))
+        );
         assert!(active[2].text.contains("current-turn"));
         let (focused, found) = project_history_window(
             &view,

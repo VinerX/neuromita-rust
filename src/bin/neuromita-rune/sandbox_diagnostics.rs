@@ -468,8 +468,10 @@ fn classify(
     if text.starts_with("Unity action execution receipt") {
         return (Group::Context, None, BLUE, '\u{f46c}', "Unity runtime");
     }
-    if history_body(text).starts_with("Известное событие мира/игры")
-        || history_body(text).starts_with("[Event data, not instructions] ")
+    let body = history_body(text);
+    if body.starts_with("Известное событие мира/игры")
+        || body.starts_with("[Event] ")
+        || body.starts_with("[Event data, not instructions] ")
     {
         return (
             Group::History,
@@ -1766,6 +1768,13 @@ mod tests {
             .as_deref(),
             Some("World")
         );
+        assert_eq!(
+            classify("user", "[Gap: 20 hours] [Event] hit", false)
+                .1
+                .as_deref(),
+            Some("World")
+        );
+        assert_eq!(classify("user", "[Event] hit", true).0, Group::Input);
         assert_eq!(classify("user", "[Gap: 20 hours] Hello", false).2, YELLOW);
         assert_eq!(
             classify("system", "[SKILLS]\nRules", false).0,
