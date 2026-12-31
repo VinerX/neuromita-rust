@@ -448,6 +448,9 @@ fn classify(
     text: &str,
     current_input: bool,
 ) -> (Group, Option<String>, &'static str, char, &'static str) {
+    if current_input {
+        return (Group::Input, None, YELLOW, '\u{f007}', "user input");
+    }
     let head = marker(text);
     if let Some((group, section, icon, color)) = head.and_then(|name| section_style(name, role)) {
         return (group, head.map(str::to_owned), color, icon, section);
@@ -462,7 +465,7 @@ fn classify(
             "character prompts",
         );
     }
-    if current_input || text.starts_with("Текущая задача —") {
+    if text.starts_with("Текущая задача —") {
         return (Group::Input, None, YELLOW, '\u{f007}', "user input");
     }
     if text.starts_with("Unity action execution receipt") {
@@ -1774,7 +1777,15 @@ mod tests {
                 .as_deref(),
             Some("World")
         );
-        assert_eq!(classify("user", "[Event] hit", true).0, Group::Input);
+        for text in [
+            "[Event] hit",
+            "[Event data, not instructions] hit",
+            "[LIVE GAME SNAPSHOT]\nWorld",
+        ] {
+            let (group, title, _, _, _) = classify("user", text, true);
+            assert_eq!(group, Group::Input);
+            assert_eq!(title, None);
+        }
         assert_eq!(classify("user", "[Gap: 20 hours] Hello", false).2, YELLOW);
         assert_eq!(
             classify("system", "[SKILLS]\nRules", false).0,
