@@ -221,22 +221,7 @@ fn encode_prompt_with_media(
     };
     let native_tools = !declarations.is_empty();
     if !structured || native_tools {
-        let index = prompt
-            .iter()
-            .take_while(|m| m.role == PromptRole::System)
-            .count();
-        origins.insert(index, None);
-        prompt.insert(
-            index,
-            PromptMessage {
-                role: PromptRole::System,
-                text: format!(
-                    "Return only JSON conforming to this response schema:\n{}",
-                    contract.schema()
-                )
-                .into(),
-            },
-        );
+        contract.prepend_schema(&mut prompt, &mut origins);
     }
     assert_eq!(
         prompt.len(),
@@ -1036,9 +1021,15 @@ mod tests {
         assert!(before[0].text.contains("calculator("));
         assert_eq!(&*before[1].text, "Mita");
         assert_eq!(&*before[2].text, "stable");
-        assert!(before[3].text.contains("Archived moonstone"));
-        assert_eq!(&*before[6].text, "dynamic");
-        assert_eq!(before[6].role, PromptRole::Assistant);
+        assert_eq!(before[3].role, PromptRole::System);
+        assert!(
+            before[3]
+                .text
+                .contains("[Event] marks an observed world event")
+        );
+        assert!(before[4].text.contains("Archived moonstone"));
+        assert_eq!(&*before[7].text, "dynamic");
+        assert_eq!(before[7].role, PromptRole::Assistant);
         assert_eq!(before.last(), input.tool_history.last());
         assert!(before.iter().any(|m| m.text.as_ref() == "selected memory"));
         for dialect in [

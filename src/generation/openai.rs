@@ -483,22 +483,7 @@ fn encode<'a>(
         super::opencode::chat_output(&config.endpoint, config.protocol, config.options.output)
     };
     if output != JsonOutput::Schema {
-        let index = prompt
-            .iter()
-            .take_while(|m| m.role == PromptRole::System)
-            .count();
-        origins.insert(index, None);
-        prompt.insert(
-            index,
-            PromptMessage {
-                role: PromptRole::System,
-                text: format!(
-                    "Return only JSON conforming to this response schema:\n{}",
-                    contract.schema()
-                )
-                .into(),
-            },
-        );
+        contract.prepend_schema(&mut prompt, &mut origins);
     }
     assert_eq!(
         prompt.len(),
@@ -1017,11 +1002,17 @@ mod tests {
         let tools = super::super::ToolSettings::default();
         let encode_chat = |cfg: &OpenAiPresetDefinition| {
             encode(
-                vec![PromptMessage {
-                    role: PromptRole::User,
-                    text: "hello".into(),
-                }],
-                vec![None],
+                vec![
+                    PromptMessage {
+                        role: PromptRole::System,
+                        text: "character".into(),
+                    },
+                    PromptMessage {
+                        role: PromptRole::User,
+                        text: "hello".into(),
+                    },
+                ],
+                vec![None, None],
                 cfg,
                 super::super::tools::ToolAvailability::for_settings(&tools),
                 &[],
@@ -1038,7 +1029,8 @@ mod tests {
                 .unwrap()
                 .contains("response schema")
         );
-        assert_eq!(body["messages"][1]["content"], "hello");
+        assert_eq!(body["messages"][1]["content"], "character");
+        assert_eq!(body["messages"][2]["content"], "hello");
         assert_eq!(config.options, original.options);
         config.endpoint = "https://example.invalid/inference/go/openai/v1/chat/completions".into();
         assert_eq!(

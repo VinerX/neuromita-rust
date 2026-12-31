@@ -74,6 +74,23 @@ impl<'a> From<ToolAvailability<'a>> for ResponseContract<'a> {
 }
 
 impl ResponseContract<'_> {
+    pub(in crate::generation) fn prepend_schema(
+        self,
+        prompt: &mut Vec<PromptMessage>,
+        origins: &mut Vec<Option<crate::identity::EventId>>,
+    ) {
+        let schema = PromptMessage {
+            role: super::PromptRole::System,
+            text: format!(
+                "Return only JSON conforming to this response schema:\n{}",
+                self.schema()
+            )
+            .into(),
+        };
+        prompt.insert(0, schema);
+        origins.insert(0, None);
+    }
+
     pub(in crate::generation) fn schema(self) -> Value {
         match self {
             Self::Actor(tools) => tools::response_schema(tools),
