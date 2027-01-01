@@ -191,7 +191,7 @@ mod tests {
                 "memory_delete": ["m00000002"],
                 (field): [command]
             });
-            for scope in [&records[..], &[]] {
+            for scope in [&records[..], &records[..2]] {
                 let reply = StructuredResponse::parse_for(
                     &raw.to_string(),
                     ResponseScope {

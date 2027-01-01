@@ -135,9 +135,10 @@ impl StructuredResponse {
                 "GameMaster observation requires explicit segments".into(),
             ));
         }
-        if (result.memory_update.is_some()
-            || result.memory_delete.is_some()
-            || result.memory_merge.is_some())
+        if !records.is_empty()
+            && (result.memory_update.is_some()
+                || result.memory_delete.is_some()
+                || result.memory_merge.is_some())
             && let Err(error) = super::memory_refs::MemoryRefs::new(records).resolve(&mut result)
         {
             if mode == ResponseMode::GameMasterObservation
