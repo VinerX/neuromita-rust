@@ -737,6 +737,113 @@ async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_at
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "rune-ui")]
+#[tokio::test]
+async fn group_retry_projects_cappie_reply_without_republishing_player_input() {
+    use neuromita::presentation::{ChatRoster, GroupPhase};
+    use neuromita::timeline::domain::EventKind;
+
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let mut server = GeminiServer::start().await;
+    let app = ApplicationLifecycle::start(ApplicationConfig::minimal(
+        preset(&server.endpoint),
+        ResponseGenerator::new([
+            Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>
+        ])
+        .unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+    let api = app.presenter();
+    let scope = api
+        .selection
+        .select_roster(
+            api.selection.snapshot(),
+            ChatRoster::new([CharacterId::Crazy, CharacterId::Cappie]).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut turns = api.speech_chat.observe_group();
+    api.speech_chat
+        .send(scope.selection, "Shared player input".into())
+        .await
+        .unwrap();
+    server
+        .next()
+        .await
+        .respond
+        .send(Reply::Text("Crazy answer"))
+        .unwrap();
+    server
+        .next()
+        .await
+        .respond
+        .send(Reply::Structured(r#"{"segments":["#))
+        .unwrap();
+    let failed = timeout(
+        Duration::from_secs(10),
+        turns.wait_for(|turn| turn.as_ref().is_some_and(|turn| !turn.busy())),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone()
+    .unwrap();
+    assert_eq!(failed.speaker, CharacterId::Cappie);
+    assert!(matches!(failed.phase, GroupPhase::Failed(_)));
+    assert!(failed.retryable);
+
+    api.speech_chat
+        .retry_group(scope.selection, failed.attempt)
+        .await
+        .unwrap();
+    let retry = server.next().await;
+    assert_eq!(user_texts(&retry.body), ["Shared player input"]);
+    retry.respond.send(Reply::Text("Cappie answer")).unwrap();
+    let complete = timeout(
+        Duration::from_secs(10),
+        turns.wait_for(|turn| {
+            turn.as_ref()
+                .is_some_and(|turn| turn.attempt != failed.attempt && !turn.busy())
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone()
+    .unwrap();
+    assert_eq!(complete.input, failed.input);
+    assert_eq!(complete.speaker, CharacterId::Cappie);
+    assert!(matches!(complete.phase, GroupPhase::Completed));
+    let completed_request = complete.request.unwrap();
+    let group = api
+        .conversation
+        .snapshot_scope(scope, Some(complete))
+        .await
+        .unwrap();
+    let player_events: Vec<_> = group
+        .messages
+        .iter()
+        .filter(|message| message.kind == EventKind::PlayerMessage)
+        .map(|message| message.event_id)
+        .collect();
+    assert_eq!(player_events, [failed.input]);
+    let replies: Vec<_> = group
+        .messages
+        .iter()
+        .filter(|message| message.kind == EventKind::CharacterMessage)
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0].content, "Crazy answer");
+    assert_eq!(replies[1].content, "Cappie answer");
+    assert_eq!(replies[1].request_id, Some(completed_request));
+    assert!(server.calls.try_recv().is_err());
+    app.shutdown().await.unwrap();
+    server.shutdown().await;
+}
+
 #[cfg(feature = "sqlite-system")]
 #[tokio::test]
 async fn external_timeline_changes_cancel_running_and_queued_requests() {
