@@ -891,7 +891,15 @@ async fn group_retry_projects_cappie_reply_without_republishing_player_input() {
         .await
         .unwrap();
     let retry = server.next().await;
-    assert_eq!(user_texts(&retry.body), ["Shared player input"]);
+    let context = user_texts(&retry.body);
+    assert_eq!(
+        context
+            .iter()
+            .filter(|text| text.ends_with("Shared player input"))
+            .count(),
+        1
+    );
+    assert!(context.iter().any(|text| text.ends_with("Crazy answer")));
     retry.respond.send(Reply::Text("Cappie answer")).unwrap();
     let complete = timeout(
         Duration::from_secs(10),
