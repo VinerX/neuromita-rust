@@ -1391,6 +1391,58 @@ impl neuromita::knowledge::reranking::RerankProvider for JointReranker {
 }
 
 #[tokio::test]
+async fn both_sources_disabled_skip_vector_models_and_keep_the_active_window() {
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(
+        settings.revision,
+        HistoryGenerationSettings {
+            mode: HistoryGenerationMode::VectorKeywordFts,
+            active_messages: 1,
+            search_history: false,
+            search_memory: false,
+            ..settings.value
+        },
+    )
+    .unwrap();
+    let publish = |text: &str| {
+        ChatApi::publish_message(CharacterId::Crazy, UserInput::new(text.into()).unwrap()).unwrap()
+    };
+    let old = publish("Archived only");
+    let focus = publish("Current turn");
+    let request = ChatApi::reply(ReplyRequest::new(
+        CharacterId::Crazy,
+        focus,
+        RequestSource::Presenter,
+    ))
+    .unwrap();
+    let call = next_call(&mut calls).await;
+    let window = call.input.history_window.as_ref().unwrap();
+    assert!(!window.is_active(old));
+    assert!(window.is_active(focus));
+    assert_eq!(window.archived_count(), 0);
+    call.reply.send("Confirmed".into()).unwrap();
+    let done = timeout(Duration::from_secs(5), request.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        done.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+    assert_eq!(
+        SettingsApi::snapshot::<HistoryGenerationSettings>()
+            .unwrap()
+            .value
+            .mode,
+        HistoryGenerationMode::VectorKeywordFts
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn history_off_preserves_local_facts_without_using_the_embedding_provider() {
     use neuromita::{
         api::CharacterApi,

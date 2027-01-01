@@ -716,16 +716,19 @@ fn history_runtime_is_loaded_only_for_model_backed_searches() {
         VectorFts,
         VectorKeywordFts,
     ] {
-        for search_memory in [false, true] {
+        for (search_history, search_memory) in
+            [(true, true), (false, true), (true, false), (false, false)]
+        {
             let settings = HistoryGenerationSettings {
                 mode,
+                search_history,
                 search_memory,
                 ..Default::default()
             };
             let expected = match mode {
                 Off | KeywordFts => false,
                 Keyword | Fts => search_memory,
-                Vector | Fusion | VectorFts | VectorKeywordFts => true,
+                Vector | Fusion | VectorFts | VectorKeywordFts => search_history || search_memory,
             };
             assert_eq!(
                 settings.requires_model_runtime(),
@@ -737,8 +740,17 @@ fn history_runtime_is_loaded_only_for_model_backed_searches() {
 }
 
 impl HistoryGenerationSettings {
+    pub(crate) fn for_generation(mut self) -> Self {
+        if self.mode.vector() && !self.search_history && !self.search_memory {
+            // Disabling both sources must not expose the archived turns to the model.
+            self.mode = HistoryGenerationMode::Off;
+            self.limit_without_retrieval = true;
+        }
+        self
+    }
+
     pub(crate) fn requires_model_runtime(&self) -> bool {
-        self.mode.vector()
+        self.for_generation().mode.vector()
             || (self.search_memory
                 && matches!(
                     self.mode,

@@ -321,7 +321,11 @@ impl MessageHandler {
                     TurnIntent::Initiate => None,
                 };
                 use crate::knowledge::history_selection::{HistoryRoute, HistorySelection, RetrievalMonitor, RetrievalStage, Selection};
-                let history_policy = settings.values.history_generation;
+                let configured_history = settings.values.history_generation;
+                let history_policy = configured_history.for_generation();
+                let searchable = if configured_history.mode == HistoryGenerationMode::Off || history_policy.search_memory {
+                    context.memories.as_slice()
+                } else { &[] };
                 let relations = if history_policy.use_relations { context.memory_relations.as_slice() } else { &[] };
                 let mut game_selection = None;
                 if !profile.knowledge_enabled {
@@ -393,7 +397,7 @@ impl MessageHandler {
                     } else {
                         let query = LlmConversation::memory_query(&context);
                         let facts = crate::knowledge::KnowledgeRetrieval::lexical()
-                            .select_with_relations_at(context.character_id, &context.memories,
+                            .select_with_relations_at(context.character_id, searchable,
                                 &context.memory_islands, relations, &query, context.turn)
                             .await.map_err(|_| GenerationError::Retrieval("private memory retrieval failed".into()))?;
                         reservation = facts.reservation;
@@ -444,9 +448,6 @@ impl MessageHandler {
                         }
                         None => (LlmConversation::memory_query(&context), None, None),
                     };
-                    let searchable = if history_policy.mode == HistoryGenerationMode::Off || history_policy.search_memory {
-                        context.memories.as_slice()
-                    } else { &[] };
                     let mut selected = if joint_lexical || joint_semantic {
                         None
                     } else {
@@ -585,7 +586,7 @@ impl MessageHandler {
                 let history_window = history_window.or_else(|| {
                     (profile.knowledge_enabled && history_policy.mode == HistoryGenerationMode::Off
                         && history_policy.limit_without_retrieval)
-                        .then(|| HistoryWindow::capture(&context.view, focus, history_policy.active_messages.into()))
+                        .then(|| HistoryWindow::for_retrieval(&context.view, focus, history_policy))
                 });
                 if exact.is_none() && profile.knowledge_enabled && history_window.is_some() {
                     let latest = character.memories().await.map_err(|error| {

@@ -40,6 +40,20 @@ impl Gateway {
     }
 }
 
+// DeepSeek thinking with native tools requires replaying provider reasoning on
+// subsequent turns. Our history deliberately retains only visible dialogue.
+pub(super) fn uses_structured_tools(endpoint: &str, protocol: OpenAiProtocol, model: &str) -> bool {
+    protocol == OpenAiProtocol::Compatible
+        && matches!(
+            Gateway::identify(endpoint),
+            Some((_, OpenAiProtocol::Compatible))
+        )
+        && model
+            .rsplit('/')
+            .next()
+            .is_some_and(|id| id.starts_with("deepseek-"))
+}
+
 pub(super) fn chat_output(
     endpoint: &str,
     protocol: OpenAiProtocol,

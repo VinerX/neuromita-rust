@@ -548,7 +548,9 @@ fn encode<'a>(
         }
     }
     body[if responses { "input" } else { "messages" }] = messages.into();
-    let definitions = if parameters.is_none_or(|p| p.native_tools()) {
+    let definitions = if parameters.is_none_or(|p| p.native_tools())
+        && !super::opencode::uses_structured_tools(&config.endpoint, config.protocol, &config.model)
+    {
         contract.definitions()
     } else {
         Vec::new()
@@ -1038,7 +1040,11 @@ mod tests {
             options: protocol.options(),
             transforms: Vec::new(),
         };
-        let tools = super::super::ToolSettings::default();
+        let tools = super::super::ToolSettings {
+            enabled: true,
+            calculator: true,
+            ..Default::default()
+        };
         let encode_chat = |cfg: &OpenAiPresetDefinition| {
             encode(
                 vec![
@@ -1060,6 +1066,14 @@ mod tests {
         };
         let original = config.clone();
         let body = encode_chat(&config);
+        for field in ["tools", "tool_choice", "parallel_tool_calls"] {
+            assert!(body.get(field).is_none());
+        }
+        let instructions = body["messages"][0]["content"].as_str().unwrap();
+        assert!(instructions.contains("tool_call") && instructions.contains("calculator"));
+        config.model = "other-model".into();
+        assert!(encode_chat(&config)["tools"].is_array());
+        config.model = original.model.clone();
         assert_eq!(body["response_format"], json!({"type":"json_object"}));
         assert_eq!(body["messages"][0]["role"], "system");
         assert!(
@@ -1072,6 +1086,7 @@ mod tests {
         assert_eq!(body["messages"][2]["content"], "hello");
         assert_eq!(config.options, original.options);
         config.endpoint = "https://example.invalid/inference/go/openai/v1/chat/completions".into();
+        assert!(encode_chat(&config)["tools"].is_array());
         assert_eq!(
             encode_chat(&config)["response_format"]["type"],
             "json_schema"
