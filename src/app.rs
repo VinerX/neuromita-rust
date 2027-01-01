@@ -1050,8 +1050,7 @@ impl ApplicationLifecycle {
             let settings = settings_owner.snapshot_all()?;
             (
                 settings.values.native_knowledge.0.clone(),
-                settings.values.history_generation.mode
-                    == crate::settings::HistoryGenerationMode::KeywordFts,
+                !settings.values.history_generation.requires_model_runtime(),
             )
         };
         let authority: Arc<crate::knowledge::semantic_memory::DispatchAuthority> = {

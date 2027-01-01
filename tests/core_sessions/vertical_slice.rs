@@ -738,7 +738,7 @@ async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_at
 }
 
 #[tokio::test]
-async fn conflicting_prompt_seed_preserves_retained_memory_and_stops_before_provider() {
+async fn conflicting_prompt_seed_preserves_retained_memory_and_reaches_provider() {
     use neuromita::{
         memory::{MemoryCommand, MemoryKind, MemoryPriority},
         prompts::PromptCatalog,
@@ -813,15 +813,24 @@ async fn conflicting_prompt_seed_preserves_retained_memory_and_stops_before_prov
         .conversation
         .reply(character, "Retained memory".into())
         .unwrap();
+    server
+        .next()
+        .await
+        .respond
+        .send(Reply::Text("Accepted"))
+        .unwrap();
     assert!(matches!(
         finished(&request).await.state,
-        RequestState::Finished(RequestOutcome::InternalError(ref failure))
-            if failure.message.contains("prompt seed conflicts with retained memory kind")
+        RequestState::Finished(RequestOutcome::Success(_))
     ));
-    assert!(server.calls.try_recv().is_err());
-    assert_eq!(
-        api.characters.memories(character).await.unwrap().records(),
-        retained.records()
+    let after = api.characters.memories(character).await.unwrap();
+    assert_eq!(after.records().len(), 2);
+    assert!(after.records().contains(&retained.records()[0]));
+    assert!(
+        after
+            .records()
+            .iter()
+            .any(|r| r.content == "Earlier declaration")
     );
     app.shutdown().await.unwrap();
     server.shutdown().await;

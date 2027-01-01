@@ -1019,18 +1019,12 @@ impl CharacterMemories {
                     } else {
                         MemoryKind::Fact
                     };
-                    let matches = next
-                        .records
-                        .values()
-                        .filter(|record| record.content == *content)
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    if matches.len() > 1 {
-                        return Err("ambiguous exact seeded memory match");
-                    }
-                    if let Some(mut previous) = matches.into_iter().next() {
-                        if previous.kind != expected_kind {
-                            return Err("prompt seed conflicts with retained memory kind");
+                    let mut matches = next.records.values().filter(|record| {
+                        record.content == *content && record.kind == expected_kind
+                    });
+                    if let Some(mut previous) = matches.next().cloned() {
+                        if matches.next().is_some() {
+                            return Err("ambiguous exact seeded memory match");
                         }
                         if previous.state == MemoryState::Active
                             && (!rag_only || previous.priority == *priority)
@@ -1060,6 +1054,16 @@ impl CharacterMemories {
                         let change = MemoryChange::Upsert(previous);
                         next.apply_committed(&change)?;
                         changes.push(change);
+                    } else if let Some(other) =
+                        next.records.values().find(|r| r.content == *content)
+                    {
+                        // Existing saves own the visibility of their facts. Never promote
+                        // RAG-only text into the prompt, or duplicate a retained fact.
+                        if !self.records.contains_key(&other.id)
+                            || !matches!(other.kind, MemoryKind::Fact | MemoryKind::RagOnly)
+                        {
+                            return Err("prompt seed conflicts with retained memory kind");
+                        }
                     } else {
                         let mut record =
                             MemoryRecord::fact(MemoryId::new(), *priority, content.clone());

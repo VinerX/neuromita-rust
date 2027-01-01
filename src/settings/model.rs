@@ -703,7 +703,49 @@ impl Default for HistoryGenerationSettings {
     }
 }
 
+#[test]
+fn history_runtime_is_loaded_only_for_model_backed_searches() {
+    use HistoryGenerationMode::*;
+    for mode in [
+        Off,
+        Keyword,
+        Fts,
+        KeywordFts,
+        Vector,
+        Fusion,
+        VectorFts,
+        VectorKeywordFts,
+    ] {
+        for search_memory in [false, true] {
+            let settings = HistoryGenerationSettings {
+                mode,
+                search_memory,
+                ..Default::default()
+            };
+            let expected = match mode {
+                Off | KeywordFts => false,
+                Keyword | Fts => search_memory,
+                Vector | Fusion | VectorFts | VectorKeywordFts => true,
+            };
+            assert_eq!(
+                settings.requires_model_runtime(),
+                expected,
+                "{mode:?} memory={search_memory}"
+            );
+        }
+    }
+}
+
 impl HistoryGenerationSettings {
+    pub(crate) fn requires_model_runtime(&self) -> bool {
+        self.mode.vector()
+            || (self.search_memory
+                && matches!(
+                    self.mode,
+                    HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts
+                ))
+    }
+
     fn default_enabled(enabled: &bool) -> bool {
         *enabled
     }

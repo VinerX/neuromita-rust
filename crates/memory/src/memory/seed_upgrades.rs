@@ -185,6 +185,39 @@ impl CharacterMemories {
 mod tests {
     use super::*;
 
+    #[test]
+    fn retained_visibility_wins_without_blocking_unrelated_seeds() {
+        let seed = |text: &str, rag_only| MemoryCommand::SeedFromPrompt {
+            priority: MemoryPriority::High,
+            content: text.into(),
+            entities: Vec::new(),
+            rag_only,
+            days_before_start: None,
+        };
+        for rag in [true, false] {
+            let mut book = CharacterMemories::default();
+            let mut saved = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "saved");
+            if rag {
+                saved.kind = MemoryKind::RagOnly;
+            }
+            saved.protected = true;
+            book.apply_committed(&MemoryChange::Upsert(saved.clone()))
+                .unwrap();
+            let commands = [seed("saved", !rag), seed("independent", false)];
+            let changes = book.resolve_prompt(&commands, None).unwrap();
+            assert_eq!(changes.len(), 1);
+            book.apply_committed(&changes[0]).unwrap();
+            assert_eq!(book.records[&saved.id], saved);
+            assert_eq!(book.records.len(), 2);
+            assert!(book.resolve_prompt(&commands, None).unwrap().is_empty());
+        }
+        assert!(
+            CharacterMemories::default()
+                .resolve_prompt(&[seed("new", false), seed("new", true)], None)
+                .is_err()
+        );
+    }
+
     fn stock() -> (CharacterMemories, Vec<MemoryCommand>) {
         let mut book = CharacterMemories::default();
         for row in rooms() {
