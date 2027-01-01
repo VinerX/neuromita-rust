@@ -135,12 +135,24 @@ impl StructuredResponse {
                 "GameMaster observation requires explicit segments".into(),
             ));
         }
-        if !records.is_empty()
-            && (result.memory_update.is_some()
-                || result.memory_delete.is_some()
-                || result.memory_merge.is_some())
+        if (result.memory_update.is_some()
+            || result.memory_delete.is_some()
+            || result.memory_merge.is_some())
+            && let Err(error) = super::memory_refs::MemoryRefs::new(records).resolve(&mut result)
         {
-            super::memory_refs::MemoryRefs::new(records).resolve(&mut result)?;
+            if mode == ResponseMode::GameMasterObservation
+                || result.tool_call.is_some()
+                || result.full_text().trim().is_empty()
+            {
+                return Err(error);
+            }
+            // An add may replace a deleted fact. Never apply half of a failed memory batch.
+            result.memory_add = None;
+            result.memory_update = None;
+            result.memory_delete = None;
+            result.memory_merge = None;
+            tracing::warn!(target: "neuromita::diagnostics::generation",
+                "discarded memory changes with an unresolved reference; preserving speech");
         }
         result.validate_for(mode).inspect_err(|error| {
             if let Some(observer) = &mut observer {

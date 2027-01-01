@@ -178,6 +178,73 @@ mod tests {
         }
     }
     #[test]
+    fn unresolved_fact_labels_keep_speech_without_partial_memory_writes() {
+        let records = [fact(1), fact((1 << 32) + 1), fact(2)];
+        for (field, command) in [
+            ("memory_update", "m000000ff|replace"),
+            ("memory_delete", "m00000001"),
+            ("memory_merge", "m00000002,m000000ff:merged"),
+        ] {
+            let raw = json!({
+                "segments": [{"text": "still here"}],
+                "memory_add": ["normal|replacement"],
+                "memory_delete": ["m00000002"],
+                (field): [command]
+            });
+            for scope in [&records[..], &[]] {
+                let reply = StructuredResponse::parse_for(
+                    &raw.to_string(),
+                    ResponseScope {
+                        mode: ResponseMode::Speech,
+                        records: scope,
+                    },
+                )
+                .unwrap();
+                assert_eq!(&*reply.full_text(), "still here");
+                assert!(reply.memory_add.is_none());
+                assert!(reply.memory_update.is_none());
+                assert!(reply.memory_delete.is_none());
+                assert!(reply.memory_merge.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn observation_with_an_unknown_target_still_fails() {
+        let raw = json!({"segments":[{"text":"ok"}],"memory_delete":["m000000ff"]});
+        assert!(
+            StructuredResponse::parse_for(
+                &raw.to_string(),
+                ResponseScope {
+                    mode: ResponseMode::GameMasterObservation,
+                    records: &[fact(2)]
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stale_label_cannot_bypass_other_response_checks() {
+        let records = [fact(2)];
+        for raw in [
+            json!({"segments":[],"memory_delete":["m000000ff"]}),
+            json!({"segments":[{"text":"ok","target":"unknown"}],"memory_delete":["m000000ff"]}),
+        ] {
+            assert!(
+                StructuredResponse::parse_for(
+                    &raw.to_string(),
+                    ResponseScope {
+                        mode: ResponseMode::Speech,
+                        records: &records
+                    },
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn only_operation_targets_expand_in_the_captured_scope() {
         let mut records = [fact(1), fact(2), fact(3), fact(4)];
         let raw=json!({"segments":[{"text":"m00000001"}],"memory_update":["m00000001|normal|keep m00000002"],"memory_delete":["m00000002"],"memory_merge":["m00000003,m00000004:tea:m00000001"]}).to_string();
