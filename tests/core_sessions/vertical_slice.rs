@@ -737,6 +737,97 @@ async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_at
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn conflicting_prompt_seed_preserves_retained_memory_and_stops_before_provider() {
+    use neuromita::{
+        memory::{MemoryCommand, MemoryKind, MemoryPriority},
+        prompts::PromptCatalog,
+    };
+
+    const CONTENT: &str = "Synthetic retained memory";
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let mut server = GeminiServer::start().await;
+    let root = std::env::temp_dir().join(format!("neuromita-seed-conflict-{}", Uuid::new_v4()));
+    for character in [CharacterId::Crazy, CharacterId::Cappie] {
+        let set = root.join(character.as_str()).join("Default");
+        std::fs::create_dir_all(&set).unwrap();
+        std::fs::write(set.join("config.json"), "{}").unwrap();
+        std::fs::write(set.join("main_template.txt"), "[<init.script>]\nFixture").unwrap();
+        std::fs::write(
+            set.join("init.script"),
+            format!("SEED_MEMORY High | Earlier declaration\nSEED_RAG_MEMORY High | {CONTENT}\n"),
+        )
+        .unwrap();
+    }
+    let config = ApplicationConfig::minimal(
+        preset(&server.endpoint),
+        ResponseGenerator::new([
+            Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>
+        ])
+        .unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .with_prompt_catalog(PromptCatalog::new(&root));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let api = app.presenter();
+    let clean = api
+        .conversation
+        .reply(CharacterId::Crazy, "Clean memory".into())
+        .unwrap();
+    server
+        .next()
+        .await
+        .respond
+        .send(Reply::Text("Accepted"))
+        .unwrap();
+    assert!(matches!(
+        finished(&clean).await.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+    let clean_memory = api.characters.memories(CharacterId::Crazy).await.unwrap();
+    assert_eq!(clean_memory.records().len(), 2);
+    assert!(
+        clean_memory
+            .records()
+            .iter()
+            .any(|record| record.content == CONTENT && record.kind == MemoryKind::RagOnly)
+    );
+
+    let character = CharacterId::Cappie;
+    let empty = api.characters.memories(character).await.unwrap();
+    let retained = api
+        .characters
+        .edit_memories(
+            character,
+            empty,
+            vec![MemoryCommand::Add {
+                priority: MemoryPriority::Normal,
+                content: CONTENT.into(),
+            }],
+        )
+        .await
+        .unwrap()
+        .snapshot;
+    let request = api
+        .conversation
+        .reply(character, "Retained memory".into())
+        .unwrap();
+    assert!(matches!(
+        finished(&request).await.state,
+        RequestState::Finished(RequestOutcome::InternalError(ref failure))
+            if failure.message.contains("prompt seed conflicts with retained memory kind")
+    ));
+    assert!(server.calls.try_recv().is_err());
+    assert_eq!(
+        api.characters.memories(character).await.unwrap().records(),
+        retained.records()
+    );
+    app.shutdown().await.unwrap();
+    server.shutdown().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(feature = "rune-ui")]
 #[tokio::test]
 async fn group_retry_projects_cappie_reply_without_republishing_player_input() {
