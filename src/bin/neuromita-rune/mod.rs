@@ -159,6 +159,274 @@ fn desktop_spec() -> AppSpec<State> {
     spec
 }
 
+#[cfg(windows)]
+mod window_work_area {
+    use std::mem::size_of;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        },
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                GWL_STYLE, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed, MINMAXINFO,
+                SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SPI_SETWORKAREA, SWP_NOACTIVATE,
+                SWP_NOZORDER, SetWindowPos, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE,
+                WM_GETMINMAXINFO, WM_SETTINGCHANGE, WM_SIZE, WS_THICKFRAME,
+            },
+        },
+    };
+
+    fn work_area(hwnd: HWND) -> Option<RECT> {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: hwnd belongs to the current native window and info is an initialized out buffer.
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            (!monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+        }
+    }
+
+    fn fit_frame(frame: RECT, area: RECT, reposition: bool) -> Option<RECT> {
+        let width = frame.right.saturating_sub(frame.left);
+        let height = frame.bottom.saturating_sub(frame.top);
+        let fit_width = width.min(area.right.saturating_sub(area.left));
+        let fit_height = height.min(area.bottom.saturating_sub(area.top));
+        if fit_width <= 0 || fit_height <= 0 {
+            return None;
+        }
+        if !reposition && fit_width == width && fit_height == height {
+            return None;
+        }
+        let left = frame.left.clamp(area.left, area.right - fit_width);
+        let top = frame.top.clamp(area.top, area.bottom - fit_height);
+        let right = left + fit_width;
+        let bottom = top + fit_height;
+        (left != frame.left || top != frame.top || right != frame.right || bottom != frame.bottom)
+            .then_some(RECT {
+                left,
+                top,
+                right,
+                bottom,
+            })
+    }
+
+    fn fit_window(hwnd: HWND, reposition: bool) {
+        let mut frame = RECT::default();
+        // SAFETY: synchronous UI-thread calls on the live window; frame is stack-owned.
+        unsafe {
+            if IsIconic(hwnd) != 0
+                || IsZoomed(hwnd) != 0
+                || (GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0)
+                || GetWindowRect(hwnd, &mut frame) == 0
+            {
+                return;
+            }
+            if let Some(target) =
+                work_area(hwnd).and_then(|area| fit_frame(frame, area, reposition))
+            {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    target.left,
+                    target.top,
+                    target.right - target.left,
+                    target.bottom - target.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    unsafe extern "system" fn placement_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        was_minimized_or_maximized: usize,
+    ) -> LRESULT {
+        let size_reason = wparam as u32;
+        if message == WM_SIZE {
+            match size_reason {
+                SIZE_MINIMIZED | SIZE_MAXIMIZED => {
+                    // SAFETY: update this callback's reference data on its owning UI thread.
+                    unsafe { SetWindowSubclass(hwnd, Some(placement_proc), id, 1) };
+                }
+                SIZE_RESTORED if was_minimized_or_maximized != 0 => {
+                    // Clear before fitting, since SetWindowPos can deliver a nested WM_SIZE.
+                    unsafe { SetWindowSubclass(hwnd, Some(placement_proc), id, 0) };
+                }
+                _ => {}
+            }
+        }
+        // SAFETY: forward the original message along the subclass chain exactly once.
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        match message {
+            WM_GETMINMAXINFO if lparam != 0 => {
+                if let Some(area) = work_area(hwnd) {
+                    // SAFETY: the message supplies a writable MINMAXINFO for this call.
+                    let limits = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+                    let width = area.right.saturating_sub(area.left);
+                    let height = area.bottom.saturating_sub(area.top);
+                    if width > 0 && height > 0 {
+                        limits.ptMinTrackSize.x = limits.ptMinTrackSize.x.min(width);
+                        limits.ptMinTrackSize.y = limits.ptMinTrackSize.y.min(height);
+                    }
+                }
+            }
+            WM_SIZE if size_reason == SIZE_RESTORED && was_minimized_or_maximized != 0 => {
+                fit_window(hwnd, true);
+            }
+            WM_DISPLAYCHANGE => fit_window(hwnd, true),
+            WM_SETTINGCHANGE if size_reason == SPI_SETWORKAREA => fit_window(hwnd, true),
+            WM_DPICHANGED | WM_EXITSIZEMOVE => fit_window(hwnd, false),
+            _ => {}
+        }
+        result
+    }
+
+    pub(super) fn attach(hwnd: HWND) {
+        // SAFETY: Rune invokes the hook on the window's owning thread before its first draw.
+        unsafe {
+            let special_state = usize::from(IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0);
+            SetWindowSubclass(hwnd, Some(placement_proc), 0, special_state);
+        }
+        fit_window(hwnd, true);
+    }
+
+    pub(super) fn detach(hwnd: HWND) {
+        // SAFETY: Rune releases the hook on the owning thread before destroying the window.
+        unsafe { RemoveWindowSubclass(hwnd, Some(placement_proc), 0) };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOSIZE, SendMessageW, WS_OVERLAPPEDWINDOW,
+        };
+
+        fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            }
+        }
+
+        fn edges(frame: Option<RECT>) -> Option<(i32, i32, i32, i32)> {
+            frame.map(|r| (r.left, r.top, r.right, r.bottom))
+        }
+
+        #[test]
+        fn clips_the_outer_frame_to_the_work_area_at_high_dpi() {
+            let area = rect(0, 40, 1920, 1080);
+            let frame = rect(140, 80, 2504, 1508);
+            assert_eq!(
+                edges(fit_frame(frame, area, true)),
+                Some((0, 40, 1920, 1080))
+            );
+        }
+
+        #[test]
+        fn restores_position_on_a_display_with_negative_coordinates() {
+            let area = rect(-1280, -120, 0, 560);
+            let frame = rect(-400, 40, 600, 640);
+            assert_eq!(
+                edges(fit_frame(frame, area, true)),
+                Some((-1000, -40, 0, 560))
+            );
+            assert!(fit_frame(frame, area, false).is_none());
+        }
+
+        #[test]
+        fn preserves_a_fitting_window_and_ignores_invalid_geometry() {
+            let area = rect(0, 0, 1920, 1040);
+            let frame = rect(100, 50, 1650, 970);
+            assert!(fit_frame(frame, area, true).is_none());
+            assert!(fit_frame(frame, rect(0, 0, 0, 0), true).is_none());
+            assert!(fit_frame(rect(0, 0, 0, 10), area, true).is_none());
+        }
+
+        #[test]
+        fn native_hidden_window_fits_on_creation_and_restore_message() {
+            struct TestWindow(HWND);
+            impl Drop for TestWindow {
+                fn drop(&mut self) {
+                    // SAFETY: the test owns this window on the current thread.
+                    unsafe { DestroyWindow(self.0) };
+                }
+            }
+
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            // SAFETY: the class string is terminated and the test creates a hidden window.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    320,
+                    320,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            let window = TestWindow(hwnd);
+            let area = work_area(window.0).expect("available Windows monitor");
+            let mut frame = RECT::default();
+            // SAFETY: these synchronous calls only touch the test-owned hidden window.
+            unsafe {
+                assert_ne!(
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        area.left,
+                        area.top,
+                        area.right - area.left + 100,
+                        area.bottom - area.top + 100,
+                        SWP_NOZORDER | SWP_NOACTIVATE
+                    ),
+                    0
+                );
+                attach(hwnd);
+                assert_ne!(GetWindowRect(hwnd, &mut frame), 0);
+                assert!(fit_frame(frame, area, true).is_none());
+                assert_ne!(
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        area.left - 20,
+                        area.top - 20,
+                        0,
+                        0,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE
+                    ),
+                    0
+                );
+                assert_ne!(GetWindowRect(hwnd, &mut frame), 0);
+                assert!(fit_frame(frame, area, true).is_some());
+                SendMessageW(hwnd, WM_SIZE, SIZE_MAXIMIZED as WPARAM, 0);
+                SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED as WPARAM, 0);
+                assert_ne!(GetWindowRect(hwnd, &mut frame), 0);
+                assert!(fit_frame(frame, area, true).is_none());
+                detach(hwnd);
+            }
+        }
+    }
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     page_registry::validate_builtin().map_err(std::io::Error::other)?;
     let options = options::Options::parse(std::env::args().skip(1).collect())?;
@@ -206,6 +474,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let fonts = spec.fonts;
     let mut app = App::new(spec).wheel_line(36.0);
+    #[cfg(windows)]
+    {
+        use rune::raw_window_handle::RawWindowHandle;
+        app = app
+            .on_window(|window| {
+                let _ = window.with_raw_handle(|handle| {
+                    if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                        window_work_area::attach(handle.hwnd.get() as _);
+                    }
+                });
+            })
+            .on_window_released(|window| {
+                let _ = window.with_raw_handle(|handle| {
+                    if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                        window_work_area::detach(handle.hwnd.get() as _);
+                    }
+                });
+            });
+    }
     let handle = app.handle();
     #[cfg(target_os = "windows")]
     handle.set_color_scheme(rune::ColorScheme::Dark);
