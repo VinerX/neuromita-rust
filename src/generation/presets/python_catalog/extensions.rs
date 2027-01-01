@@ -87,14 +87,13 @@ impl Extensions {
                 }
                 r.remove("test_url");
             }
-            if let Some(settings) = r.get_mut("model_settings").and_then(Value::as_object_mut) {
-                if settings
+            if let Some(settings) = r.get_mut("model_settings").and_then(Value::as_object_mut)
+                && settings
                     .get("sparse_response")
                     .is_some_and(Value::is_boolean)
-                {
-                    notes.push("sparse_response");
-                    settings.remove("sparse_response");
-                }
+            {
+                notes.push("sparse_response");
+                settings.remove("sparse_response");
             }
             if let Some(transforms) = r
                 .get_mut("protocol_overrides")

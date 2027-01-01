@@ -127,7 +127,7 @@ impl Task {
         item: &Map<String, Value>,
         observers: BTreeSet<CharacterId>,
     ) -> Option<SemanticEvent> {
-        use crate::game_context::unity_prompt::neutralize;
+        use crate::prompt_text::neutralize;
         let field = |key| {
             item.get(key)
                 .and_then(Value::as_str)

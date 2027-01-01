@@ -136,7 +136,7 @@ pub(crate) fn activity_text(event: &ProjectedWorldEvent) -> Option<String> {
         }
     }
     let text = event.payload["text"].as_str()?;
-    Some(crate::game_context::unity_prompt::neutralize(&format!(
+    Some(crate::prompt_text::neutralize(&format!(
         "[{}] {text}",
         parts.join(", ")
     )))

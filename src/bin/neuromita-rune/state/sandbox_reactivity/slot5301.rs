@@ -52,7 +52,7 @@ fn reveal_and_press(rt: &mut Runtime<State>, key: &'static str) {
 fn type_chars(rt: &mut Runtime<State>, value: &str) {
     for ch in value.chars() {
         rt.key(rune::KeyEvent {
-            key: rune::Key::Text(ch.to_string().into()),
+            key: rune::Key::Text(ch.to_string()),
             mods: Default::default(),
         });
         settle(rt);

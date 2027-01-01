@@ -2,11 +2,12 @@
 use super::ChatApiState;
 use crate::{
     character::{CharacterContext, GenerationFocus, character_definition},
-    game_context::{GameExecutor, GameRuntimeContext, unity_prompt::neutralize},
+    game_context::{GameExecutor, GameRuntimeContext},
     generation::{
         GenerationRequest, PreparedPrompt, ProposedResponse, ResponseGenerator, ResponseSegment,
     },
     identity::CharacterId,
+    prompt_text::neutralize,
     request::TurnIntent,
     timeline::{ContextAnchor, selection::TimelineTurn, view::MitaView},
 };

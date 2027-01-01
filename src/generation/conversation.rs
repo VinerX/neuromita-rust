@@ -295,7 +295,7 @@ fn timed_history(
                         && event.payload.len() == 1
                         && let Some(text) = event.payload.get("text").and_then(Value::as_str)
                     {
-                        crate::game_context::unity_prompt::neutralize(text)
+                        crate::prompt_text::neutralize(text)
                     } else {
                         serde_json::json!({
                             "kind": event.kind,

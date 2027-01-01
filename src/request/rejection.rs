@@ -109,7 +109,11 @@ impl ProviderRejection {
         let status = status?;
         let failed = !(200..300).contains(&status);
         const LIMIT: usize = 64 * 1024;
-        let body = &raw[raw.ceil_char_boundary(raw.len().saturating_sub(LIMIT))..];
+        let mut start = raw.len().saturating_sub(LIMIT);
+        while !raw.is_char_boundary(start) {
+            start += 1;
+        }
+        let body = &raw[start..];
         if failed || body.contains("\"error\"") || body.contains("\"blockReason\"") {
             if raw.len() <= LIMIT
                 && let Ok(value) = serde_json::from_str::<Value>(body)
@@ -340,6 +344,16 @@ mod tests {
                 serde_json::from_str::<ProviderRejection>(&safe).unwrap(),
                 rejection
             );
+        }
+    }
+
+    #[test]
+    fn streaming_error_survives_a_window_start_inside_a_utf8_character() {
+        let event = r#"data: {"error":{"message":"invalid request"}}"#;
+        for split in 1..4 {
+            let padding = "x".repeat(64 * 1024 + split - "😀\n".len() - event.len());
+            let raw = format!("😀{padding}\n{event}");
+            assert!(ProviderRejection::from_response(Some(200), &raw).is_some());
         }
     }
 

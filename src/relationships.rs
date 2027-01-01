@@ -458,8 +458,10 @@ impl PlayerProjection {
 #[test]
 fn lap_reply_cannot_authorize_the_reverse_or_legacy_action() {
     for role in [LapRestRole::PlayerRests, LapRestRole::MitaRests] {
-        let mut projection = PlayerProjection::default();
-        projection.time_ms = Some(1);
+        let mut projection = PlayerProjection {
+            time_ms: Some(1),
+            ..Default::default()
+        };
         projection.social.ask = Some(role.permission().into());
         projection.social.lap_role = Some(role);
         for key in ["lap_rest", "lap_mita_rests", "lap_player_rests"] {

@@ -28,6 +28,7 @@ pub mod mcp;
 pub mod music;
 pub mod preset_transfer;
 pub use neuromita_contracts::prompt_contract;
+mod prompt_text;
 pub mod prompts;
 #[cfg(feature = "sqlite-system")]
 pub mod python_knowledge;
