@@ -701,8 +701,8 @@ fn native_from_body(
         }));
     }
     let choice = &body["choices"][0];
-    let calls = choice["message"]["tool_calls"].as_array();
-    if calls.is_none_or(Vec::is_empty) {
+    let calls = chat_tool_calls(&choice["message"])?;
+    if calls.is_none_or(<[Value]>::is_empty) {
         return Ok(None);
     }
     let calls = calls.expect("present and nonempty");
@@ -721,6 +721,16 @@ fn native_from_body(
         args: required_string(&calls[0]["function"], "arguments")?.to_owned(),
         metadata: None,
     }))
+}
+
+fn chat_tool_calls(message: &Value) -> Result<Option<&[Value]>, GenerationError> {
+    match message.get("tool_calls") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(calls)) => Ok(Some(calls)),
+        Some(_) => Err(GenerationError::Response(
+            "chat tool_calls must be an array".into(),
+        )),
+    }
 }
 
 fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, StreamRejection> {
@@ -825,9 +835,8 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, St
                     GenerationError::Response("unsupported chat stream action".into()).into(),
                 );
             }
-            if let Some(calls) = choice["delta"]["tool_calls"]
-                .as_array()
-                .filter(|calls| !calls.is_empty())
+            if let Some(calls) =
+                chat_tool_calls(&choice["delta"])?.filter(|calls| !calls.is_empty())
             {
                 if calls.len() != 1
                     || calls[0]["index"] != 0
@@ -1514,6 +1523,28 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn chat_rejects_malformed_tool_lists_even_when_speech_is_valid() {
+        let answer = r#"{"segments":[{"text":"answer"}]}"#;
+        for protocol in [OpenAiProtocol::LmStudio, OpenAiProtocol::Compatible] {
+            for calls in [json!({"id":"invalid"}), json!("invalid"), json!(42)] {
+                let body = json!({"choices":[{"finish_reason":"stop","message":{"content":answer,"tool_calls":calls}}]});
+                assert!(
+                    decode(
+                        &serde_json::to_vec(&body).unwrap(),
+                        protocol,
+                        ResponseMode::Speech,
+                        &mut NoopObserver,
+                    )
+                    .is_err()
+                );
+                let frame =
+                    json!({"choices":[{"index":0,"delta":{"content":answer,"tool_calls":calls}}]});
+                assert!(stream_event(&frame.to_string(), protocol).is_err());
+            }
         }
     }
 
